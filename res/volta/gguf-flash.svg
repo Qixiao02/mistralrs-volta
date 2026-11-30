@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 500" width="1000" height="500" role="img" aria-label="Qwen3.8-Flash-Next GGUF 开发分支历史数据：单流解码 30.1/23.0/16.26/15.89/12.04 ms/token（10-21 基线到 74b233eb8）；8K 输入聚合解码 C1/C2/C4/C8/C16 为 81.7/105.1/183.5/293.1/394.0 tok/s；Alpha3 与 0.0.6 未重测" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#080D18"/><stop offset="1" stop-color="#0F1B30"/></linearGradient>
+<linearGradient id="acc" x1="0" x2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset=".5" stop-color="#76B900"/><stop offset="1" stop-color="#22D3EE"/></linearGradient>
+<linearGradient id="accv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#22D3EE"/></linearGradient>
+<radialGradient id="halo" cx=".95" cy="0" r=".7"><stop offset="0" stop-color="#22D3EE" stop-opacity=".09"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient>
+<radialGradient id="halo2" cx="0" cy="1" r=".6"><stop offset="0" stop-color="#76B900" stop-opacity=".07"/><stop offset="1" stop-color="#76B900" stop-opacity="0"/></radialGradient></defs>
+<rect x="1" y="1" width="998" height="498" rx="20" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="998" height="498" rx="20" fill="url(#halo)"/>
+<rect x="1" y="1" width="998" height="498" rx="20" fill="url(#halo2)"/>
+<rect x="36" y="31" width="5" height="26" rx="2.5" fill="url(#accv)"/>
+<text x="54.0" y="52.0" font-size="23" fill="#E6EDF7" font-weight="700">Qwen3.8-Flash-Next GSQ-RCO IQ3_S GGUF · 4 x V100 TP4 · 开发分支历史数据</text>
+<text x="54.0" y="80.0" font-size="15" fill="#8EA0BC">2026-10-21 至 10-25 · f16 KV · CUDA graph · 纯文本 · 0.0.5 Alpha3 与 0.0.6 都没有重新测速</text>
+<text x="36.0" y="478.0" font-size="14" fill="#8EA0BC">说明：4 × V100-SXM2-32GB TP4 · F16 KV · 全体同时解码窗口历史对照（见 res/volta/DATA-SOURCES.md）</text>
+<text x="84.0" y="130.0" font-size="18" fill="#E6EDF7" font-weight="700">单流解码 ms/token（越低越好）</text>
+<text x="84.0" y="152.0" font-size="14" fill="#8EA0BC">10-21 基线和之后的四个提交</text>
+<line x1="84.0" y1="416.0" x2="484.0" y2="416.0" stroke="#2E4064" stroke-width="1"/>
+<text x="74.0" y="421.0" font-size="14" fill="#8EA0BC" text-anchor="end">0</text>
+<line x1="84.0" y1="361.0" x2="484.0" y2="361.0" stroke="#18243C" stroke-width="1"/>
+<text x="74.0" y="366.0" font-size="14" fill="#8EA0BC" text-anchor="end">8</text>
+<line x1="84.0" y1="306.0" x2="484.0" y2="306.0" stroke="#18243C" stroke-width="1"/>
+<text x="74.0" y="311.0" font-size="14" fill="#8EA0BC" text-anchor="end">16</text>
+<line x1="84.0" y1="251.0" x2="484.0" y2="251.0" stroke="#18243C" stroke-width="1"/>
+<text x="74.0" y="256.0" font-size="14" fill="#8EA0BC" text-anchor="end">24</text>
+<line x1="84.0" y1="196.0" x2="484.0" y2="196.0" stroke="#18243C" stroke-width="1"/>
+<text x="74.0" y="201.0" font-size="14" fill="#8EA0BC" text-anchor="end">32</text>
+<path d="M112.0,416.0 V213.1 Q112.0,209.1 116.0,209.1 H132.0 Q136.0,209.1 136.0,213.1 V416.0 Z" fill="#3987e5"/>
+<text x="124.0" y="201.1" font-size="15" fill="#E6EDF7" text-anchor="middle" font-weight="600">30.1</text>
+<text x="124.0" y="440.0" font-size="13.5" fill="#B4C0D4" text-anchor="middle">10-21 基线</text>
+<path d="M192.0,416.0 V261.9 Q192.0,257.9 196.0,257.9 H212.0 Q216.0,257.9 216.0,261.9 V416.0 Z" fill="#3987e5"/>
+<text x="204.0" y="249.9" font-size="15" fill="#E6EDF7" text-anchor="middle" font-weight="600">23.0</text>
+<text x="204.0" y="440.0" font-size="13.5" fill="#B4C0D4" text-anchor="middle">Phase A</text>
+<path d="M272.0,416.0 V308.2 Q272.0,304.2 276.0,304.2 H292.0 Q296.0,304.2 296.0,308.2 V416.0 Z" fill="#3987e5"/>
+<text x="284.0" y="296.2" font-size="15" fill="#E6EDF7" text-anchor="middle" font-weight="600">16.26</text>
+<text x="284.0" y="440.0" font-size="13.5" fill="#B4C0D4" text-anchor="middle">Phase B</text>
+<path d="M352.0,416.0 V310.8 Q352.0,306.8 356.0,306.8 H372.0 Q376.0,306.8 376.0,310.8 V416.0 Z" fill="#3987e5"/>
+<text x="364.0" y="298.8" font-size="15" fill="#E6EDF7" text-anchor="middle" font-weight="600">15.89</text>
+<text x="364.0" y="440.0" font-size="13.5" fill="#B4C0D4" text-anchor="middle">GLU 接线</text>
+<path d="M432.0,416.0 V337.2 Q432.0,333.2 436.0,333.2 H452.0 Q456.0,333.2 456.0,337.2 V416.0 Z" fill="#3987e5"/>
+<text x="444.0" y="325.2" font-size="15" fill="#E6EDF7" text-anchor="middle" font-weight="600">12.04</text>
+<text x="444.0" y="440.0" font-size="13.5" fill="#B4C0D4" text-anchor="middle">槽位拆分</text>
+<line x1="518.0" y1="112.0" x2="518.0" y2="440.0" stroke="#22324F" stroke-width="1"/>
+<text x="574.0" y="130.0" font-size="18" fill="#E6EDF7" font-weight="700">聚合解码 tok/s</text>
+<text x="574.0" y="152.0" font-size="14" fill="#8EA0BC">每路 8K 输入 · 并发 1 到 16</text>
+<line x1="574.0" y1="416.0" x2="964.0" y2="416.0" stroke="#2E4064" stroke-width="1"/>
+<text x="564.0" y="421.0" font-size="14" fill="#8EA0BC" text-anchor="end">0</text>
+<line x1="574.0" y1="361.0" x2="964.0" y2="361.0" stroke="#18243C" stroke-width="1"/>
+<text x="564.0" y="366.0" font-size="14" fill="#8EA0BC" text-anchor="end">100</text>
+<line x1="574.0" y1="306.0" x2="964.0" y2="306.0" stroke="#18243C" stroke-width="1"/>
+<text x="564.0" y="311.0" font-size="14" fill="#8EA0BC" text-anchor="end">200</text>
+<line x1="574.0" y1="251.0" x2="964.0" y2="251.0" stroke="#18243C" stroke-width="1"/>
+<text x="564.0" y="256.0" font-size="14" fill="#8EA0BC" text-anchor="end">300</text>
+<line x1="574.0" y1="196.0" x2="964.0" y2="196.0" stroke="#18243C" stroke-width="1"/>
+<text x="564.0" y="201.0" font-size="14" fill="#8EA0BC" text-anchor="end">400</text>
+<path d="M601.0,416.0 V375.1 Q601.0,371.1 605.0,371.1 H621.0 Q625.0,371.1 625.0,375.1 V416.0 Z" fill="#69a800"/>
+<text x="613.0" y="363.1" font-size="15" fill="#E6EDF7" text-anchor="middle" font-weight="600">81.7</text>
+<text x="613.0" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">C1</text>
+<path d="M679.0,416.0 V362.2 Q679.0,358.2 683.0,358.2 H699.0 Q703.0,358.2 703.0,362.2 V416.0 Z" fill="#69a800"/>
+<text x="691.0" y="350.2" font-size="15" fill="#E6EDF7" text-anchor="middle" font-weight="600">105.1</text>
+<text x="691.0" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">C2</text>
+<path d="M757.0,416.0 V319.1 Q757.0,315.1 761.0,315.1 H777.0 Q781.0,315.1 781.0,319.1 V416.0 Z" fill="#69a800"/>
+<text x="769.0" y="307.1" font-size="15" fill="#E6EDF7" text-anchor="middle" font-weight="600">183.5</text>
+<text x="769.0" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">C4</text>
+<path d="M835.0,416.0 V258.8 Q835.0,254.8 839.0,254.8 H855.0 Q859.0,254.8 859.0,258.8 V416.0 Z" fill="#69a800"/>
+<text x="847.0" y="246.8" font-size="15" fill="#E6EDF7" text-anchor="middle" font-weight="600">293.1</text>
+<text x="847.0" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">C8</text>
+<path d="M913.0,416.0 V203.3 Q913.0,199.3 917.0,199.3 H933.0 Q937.0,199.3 937.0,203.3 V416.0 Z" fill="#69a800"/>
+<text x="925.0" y="191.3" font-size="15" fill="#E6EDF7" text-anchor="middle" font-weight="600">394.0</text>
+<text x="925.0" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">C16</text>
+</svg>

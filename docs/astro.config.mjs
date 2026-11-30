@@ -195,6 +195,8 @@ export default defineConfig({
                 'guides/perf/distributed-inference',
                 'guides/perf/topology',
                 'guides/perf/throughput-tuning',
+                'guides/perf/v100-long-context',
+                'guides/perf/deepseek41-v100',
               ],
             },
             {

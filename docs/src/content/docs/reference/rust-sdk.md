@@ -31,7 +31,7 @@ Returns raw logits of the first generated token plus the prompt tokens. Example:
 
 ## Reasoning
 
-`ReasoningEffort::{Off, Low, Medium, High, XHigh}` is accepted by `TextMessages::with_reasoning_effort`, `MultimodalMessages::with_reasoning_effort`, `RequestBuilder::with_reasoning_effort`, and `AgentBuilder::with_reasoning_effort`. The existing `enable_thinking(bool)` or `with_enable_thinking(bool)` methods remain available. Omission leaves effort unspecified with thinking enabled; contradictory explicit controls return a request-validation error.
+`ReasoningEffort::{Off, Low, Medium, High, XHigh, Budget(ReasoningBudget)}` (`ReasoningBudget::new(n)` takes 1 to 100 for templates with a numeric budget) is accepted by `TextMessages::with_reasoning_effort`, `MultimodalMessages::with_reasoning_effort`, `RequestBuilder::with_reasoning_effort`, and `AgentBuilder::with_reasoning_effort`. The existing `enable_thinking(bool)` or `with_enable_thinking(bool)` methods remain available. Omission leaves effort unspecified with thinking enabled; contradictory explicit controls return a request-validation error.
 
 ```rust
 let messages = TextMessages::new()

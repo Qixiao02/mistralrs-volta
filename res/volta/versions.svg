@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 250" width="1200" height="250" role="img" aria-label="版本演进：v0.0.1-v0.0.4 Qwen3.8 长文 16/16 与 9,092 预填；v0.0.5-v0.0.6 GLM-5.3 8 卡上线与 73s 直读；v0.0.7-v0.0.8 DFlash2、PinnedSlab 204.3 tok/s 与 512K-1M；v0.0.9 LeapQuant-R4I8 与静态全图；v0.1.0-v0.1.1 Waves 1A-2A &amp; 5-10 与 Issue #7 热修；当前 v0.1.2 全链路稳定性与抗挂死加固，53/53 真卡单测与 6 波 8 卡混沌压测全绿" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#070C17"/><stop offset="1" stop-color="#0F1B30"/></linearGradient>
+  <linearGradient id="lineGrad" x1="0" x2="1"><stop offset="0" stop-color="#2E4064"/><stop offset=".75" stop-color="#22D3EE"/><stop offset="1" stop-color="#A6E22E"/></linearGradient>
+  <radialGradient id="halo" cx=".92" cy=".15" r=".55"><stop offset="0" stop-color="#76B900" stop-opacity=".14"/><stop offset="1" stop-color="#070C17" stop-opacity="0"/></radialGradient>
+  <filter id="dotBloom" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+</defs>
+<style>
+  .now { animation: now 2.4s ease-in-out infinite; }
+  @keyframes now { 0%,100% { opacity: .25; transform: scale(.92); } 50% { opacity: .95; transform: scale(1.08); } }
+  @media (prefers-reduced-motion: reduce) { .now { animation: none; } }
+</style>
+<rect x="1" y="1" width="1198" height="248" rx="18" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="1198" height="248" rx="18" fill="url(#halo)"/>
+
+<line x1="104" y1="74" x2="1094" y2="74" stroke="url(#lineGrad)" stroke-width="3"/>
+
+<!-- Node 1: v0.0.1 - v0.0.4 -->
+<circle cx="104" cy="74" r="9" fill="#0C1424" stroke="#5E7AA8" stroke-width="2.5"/>
+<text x="104" y="118" font-size="17" fill="#E6EDF7" text-anchor="middle" font-weight="800">v0.0.1–v0.0.4</text>
+<text x="104" y="142" font-size="13" fill="#8EA0BC" text-anchor="middle">2026-10-15..18</text>
+<text x="104" y="174" font-size="13.5" fill="#D5DEEB" text-anchor="middle" font-weight="600">Qwen3.8 长文基线</text>
+<text x="104" y="198" font-size="12.5" fill="#8EA0BC" text-anchor="middle">9,092 预填 · 16/16 检索</text>
+
+<!-- Node 2: v0.0.5 - v0.0.6 -->
+<circle cx="302" cy="74" r="9" fill="#0C1424" stroke="#5E7AA8" stroke-width="2.5"/>
+<text x="302" y="118" font-size="17" fill="#E6EDF7" text-anchor="middle" font-weight="800">v0.0.5–v0.0.6</text>
+<text x="302" y="142" font-size="13" fill="#8EA0BC" text-anchor="middle">2026-10-28 / 11-12</text>
+<text x="302" y="174" font-size="13.5" fill="#D5DEEB" text-anchor="middle" font-weight="600">GLM-5.3 8 卡上线</text>
+<text x="302" y="198" font-size="12.5" fill="#8EA0BC" text-anchor="middle">73 s 直读 · 0.58 s 恢复</text>
+
+<!-- Node 3: v0.0.7 - v0.0.8 -->
+<circle cx="500" cy="74" r="9" fill="#0C1424" stroke="#22D3EE" stroke-width="2.5"/>
+<text x="500" y="118" font-size="17" fill="#7FE3F5" text-anchor="middle" font-weight="800">v0.0.7–v0.0.8</text>
+<text x="500" y="142" font-size="13" fill="#8EA0BC" text-anchor="middle">2026-11-13..14</text>
+<text x="500" y="174" font-size="13.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">DFlash2 · PinnedSlab</text>
+<text x="500" y="198" font-size="12.5" fill="#8EA0BC" text-anchor="middle">PLD 204 · 512K-1M · TP8</text>
+
+<!-- Node 4: v0.0.9 -->
+<circle cx="698" cy="74" r="9" fill="#0C1424" stroke="#22D3EE" stroke-width="2.5"/>
+<text x="698" y="118" font-size="17.5" fill="#7FE3F5" text-anchor="middle" font-weight="800">v0.0.9</text>
+<text x="698" y="142" font-size="13" fill="#8EA0BC" text-anchor="middle">2026-11-18</text>
+<text x="698" y="174" font-size="13.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">LeapQuant · 静态全图</text>
+<text x="698" y="198" font-size="12.5" fill="#8EA0BC" text-anchor="middle">GLM 619 · Qwen MTP4</text>
+
+<!-- Node 5: v0.1.0 - v0.1.1 -->
+<circle cx="896" cy="74" r="9" fill="#0C1424" stroke="#22D3EE" stroke-width="2.5"/>
+<text x="896" y="118" font-size="17" fill="#7FE3F5" text-anchor="middle" font-weight="800">v0.1.0–v0.1.1</text>
+<text x="896" y="142" font-size="13" fill="#8EA0BC" text-anchor="middle">2026-11-21..22</text>
+<text x="896" y="174" font-size="13.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">Waves 1A-2A &amp; 5-10</text>
+<text x="896" y="198" font-size="12.5" fill="#8EA0BC" text-anchor="middle">GLM +51% · Qwen 859 · #7</text>
+
+<!-- Node 6: v0.1.2 Current -->
+<circle class="now" cx="1094" cy="74" r="18" fill="none" stroke="#A6E22E" stroke-width="2" style="transform-origin:1094px 74px"/>
+<circle cx="1094" cy="74" r="10" fill="#B8F347" stroke="#A6E22E" stroke-width="2" filter="url(#dotBloom)"/>
+<text x="1094" y="118" font-size="19" fill="#B8F347" text-anchor="middle" font-weight="800">v0.1.2 当前</text>
+<text x="1094" y="142" font-size="13" fill="#A6E22E" text-anchor="middle" font-weight="600">2026-11-23</text>
+<text x="1094" y="174" font-size="13.5" fill="#F8FAFC" text-anchor="middle" font-weight="700">全链路稳定性加固</text>
+<text x="1094" y="198" font-size="12.5" fill="#CBD5E1" text-anchor="middle">53/53 真卡 · 6 波混沌全绿</text>
+
+<text x="600" y="232" font-size="12.5" fill="#7F92B0" text-anchor="middle">CLI crate 沿用上游版本 0.9.4 · 发布标签按语义化版本 v0.x.y 维护（21/21 四环境 + 53/53 真卡单测 + 6 波混沌全绿）</text>
+</svg>

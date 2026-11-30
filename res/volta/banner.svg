@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 370" width="1200" height="370" role="img" aria-label="mistralrs-volta：NVIDIA Tesla V100 专属高速推理引擎，支持 4 卡单机 MTP4 与 8 卡双岛协同（PP2xTP4 与 TP8），256K-1M 超长上下文，当前版本 v0.1.2" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#050911"/>
+    <stop offset=".55" stop-color="#0A1324"/>
+    <stop offset="1" stop-color="#0F1C33"/>
+  </linearGradient>
+  <linearGradient id="wordmark" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0" stop-color="#D9FF7A"/>
+    <stop offset=".45" stop-color="#80D400"/>
+    <stop offset="1" stop-color="#22D3EE"/>
+  </linearGradient>
+  <linearGradient id="accentLine" x1="0" x2="1">
+    <stop offset="0" stop-color="#84CC16" stop-opacity="0"/>
+    <stop offset=".2" stop-color="#A6E22E"/>
+    <stop offset=".8" stop-color="#22D3EE"/>
+    <stop offset="1" stop-color="#22D3EE" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="sweep" x1="0" x2="1">
+    <stop offset="0" stop-color="#FFFFFF" stop-opacity="0"/>
+    <stop offset=".5" stop-color="#22D3EE" stop-opacity=".07"/>
+    <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+  </linearGradient>
+  <radialGradient id="haloR" cx=".82" cy=".42" r=".48">
+    <stop offset="0" stop-color="#76B900" stop-opacity=".18"/>
+    <stop offset=".55" stop-color="#22D3EE" stop-opacity=".07"/>
+    <stop offset="1" stop-color="#050911" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="haloL" cx=".12" cy=".18" r=".42">
+    <stop offset="0" stop-color="#22D3EE" stop-opacity=".10"/>
+    <stop offset="1" stop-color="#050911" stop-opacity="0"/>
+  </radialGradient>
+  <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+    <path d="M36 0H0V36" fill="none" stroke="#16233B" stroke-width="0.9"/>
+  </pattern>
+  <filter id="bloom" x="-25%" y="-25%" width="150%" height="150%">
+    <feGaussianBlur stdDeviation="2.4" result="blur"/>
+    <feComponentTransfer in="blur" result="dimBlur"><feFuncA type="linear" slope="0.65"/></feComponentTransfer>
+    <feMerge><feMergeNode in="dimBlur"/><feMergeNode in="SourceGraphic"/></feMerge>
+  </filter>
+  <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
+    <feGaussianBlur stdDeviation="3.2" result="blur"/>
+    <feComponentTransfer in="blur" result="dimBlur"><feFuncA type="linear" slope="0.45"/></feComponentTransfer>
+    <feMerge><feMergeNode in="dimBlur"/><feMergeNode in="SourceGraphic"/></feMerge>
+  </filter>
+  <clipPath id="clip"><rect width="1200" height="370" rx="22"/></clipPath>
+</defs>
+<style>
+  .sweep { animation: sweep 7.5s linear infinite; }
+  @keyframes sweep { from { transform: translateX(-600px); } to { transform: translateX(1400px); } }
+  .pulseLink { stroke-dasharray: 8 10; animation: flow 1.1s linear infinite; }
+  @keyframes flow { to { stroke-dashoffset: -36; } }
+  .shmFlow { stroke-dasharray: 6 8; animation: shm 0.9s linear infinite; }
+  @keyframes shm { to { stroke-dashoffset: -28; } }
+  .nodeGlow { animation: breathe 3s ease-in-out infinite; }
+  @keyframes breathe { 0%,100% { opacity: .28; } 50% { opacity: .95; } }
+  .barPulse { transform-box: fill-box; transform-origin: 50% 100%; animation: bscale 1.6s ease-in-out infinite alternate; }
+  @keyframes bscale { from { transform: scaleY(.45); opacity: .7; } to { transform: scaleY(1); opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .sweep,.pulseLink,.shmFlow,.nodeGlow,.barPulse { animation: none; } }
+</style>
+<g clip-path="url(#clip)">
+  <rect width="1200" height="370" fill="url(#bg)"/>
+  <rect width="1200" height="370" fill="url(#grid)" opacity=".55"/>
+  <rect width="1200" height="370" fill="url(#haloR)"/>
+  <rect width="1200" height="370" fill="url(#haloL)"/>
+  <rect class="sweep" width="480" height="370" fill="url(#sweep)"/>
+  <rect x="1" y="1" width="1198" height="368" rx="21" fill="none" stroke="#1E304F" stroke-width="1.5"/>
+  <line x1="60" y1="2" x2="1140" y2="2" stroke="url(#accentLine)" stroke-width="2" filter="url(#bloom)"/>
+
+  <text x="56" y="106" font-size="68" fill="url(#wordmark)" font-weight="800" letter-spacing="-1.5" filter="url(#softGlow)">mistralrs-volta</text>
+  <text x="58" y="148" font-size="22.5" fill="#E6EDF7" font-weight="600">NVIDIA Tesla V100 专属高速推理引擎 · 4 卡与 8 卡多机协同</text>
+  <text x="58" y="182" font-size="15.5" fill="#94A8C7">让无 FP8/BF16 硬件的 Tesla V100 原生高速运行 256K–1M NVFP4 大模型</text>
+
+  <g transform="translate(58, 212)">
+    <rect x="0" y="0" width="142" height="38" rx="19" fill="#0B1E14" stroke="#76B900" stroke-width="1.5" filter="url(#bloom)"/>
+    <circle cx="20" cy="19" r="4" fill="#A6E22E" filter="url(#bloom)"/>
+    <text x="33" y="25" font-size="16" fill="#B8F347" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">v0.1.2</text>
+    <text x="98" y="24" font-size="13.5" fill="#CBD5E1">新版</text>
+
+    <rect x="154" y="0" width="144" height="38" rx="19" fill="#0B1628" stroke="#29436B"/>
+    <text x="172" y="25" font-size="15.5" fill="#A6E22E" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">256K</text>
+    <text x="220" y="24" font-size="13.5" fill="#94A8C7">超长上下文</text>
+
+    <rect x="310" y="0" width="124" height="38" rx="19" fill="#0B1628" stroke="#29436B"/>
+    <text x="325" y="25" font-size="15.5" fill="#7FE3F5" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">4 卡</text>
+    <text x="364" y="24" font-size="13" fill="#94A8C7">TP4+MTP4</text>
+
+    <rect x="446" y="0" width="148" height="38" rx="19" fill="#0A1E2B" stroke="#1E6B85" stroke-width="1.2"/>
+    <text x="463" y="25" font-size="15.5" fill="#22D3EE" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">8 卡</text>
+    <text x="502" y="24" font-size="13.5" fill="#94A8C7">PP2 与 TP8</text>
+  </g>
+
+  <line x1="58" y1="280" x2="620" y2="280" stroke="#1E2F4D" stroke-width="1"/>
+  <text x="58" y="310" font-size="14" fill="#CBD5E1">主力模型：GLM-5.3-Flash (8 卡 PP2×TP4/TP8) · Qwen3.8-Flash-Next (4 卡 MTP4)</text>
+  <text x="58" y="336" font-size="13" fill="#7FA0C4">Waves 1A–2A &amp; 5–10 · 统一 L1+L2 LRU · 抗挂死加固 · 53/53 真卡 + 混沌全绿</text>
+
+  <rect x="668" y="30" width="484" height="122" rx="14" fill="#091220" stroke="#223659" stroke-width="1.4"/>
+  <text x="686" y="54" font-size="13.5" fill="#A6E22E" font-weight="700">第一组 0~3 号卡 (NVLink 高速互联)</text>
+  <text x="920" y="54" font-size="12.5" fill="#8EA3C4">前 25/23 层 · 词嵌入与主干</text>
+
+  <rect x="686" y="68" width="98" height="68" rx="9" fill="#0C172B" stroke="#273D63" stroke-width="1.2"/>
+  <rect class="nodeGlow" x="686" y="68" width="98" height="68" rx="9" fill="none" stroke="#76B900" stroke-width="1.4" filter="url(#bloom)" style="animation-delay:-0.00s"/>
+  <text x="698" y="90" font-size="14" fill="#E6EDF7" font-weight="700">GPU 0</text>
+  <rect class="barPulse" x="698" y="102" width="12" height="22" rx="2" fill="#84CC16" style="animation-delay:-0.00s"/>
+  <rect class="barPulse" x="715" y="98" width="12" height="26" rx="2" fill="#A6E22E" style="animation-delay:-0.30s"/>
+  <rect class="barPulse" x="732" y="104" width="12" height="20" rx="2" fill="#22D3EE" style="animation-delay:-0.60s"/>
+  <rect class="barPulse" x="749" y="96" width="12" height="28" rx="2" fill="#38BDF8" style="animation-delay:-0.90s"/>
+  <line x1="784" y1="102" x2="802" y2="102" stroke="#183624" stroke-width="5" stroke-linecap="round"/>
+  <line class="pulseLink" x1="784" y1="102" x2="802" y2="102" stroke="#A6E22E" stroke-width="2.5" stroke-linecap="round" filter="url(#bloom)"/>
+
+  <rect x="802" y="68" width="98" height="68" rx="9" fill="#0C172B" stroke="#273D63" stroke-width="1.2"/>
+  <rect class="nodeGlow" x="802" y="68" width="98" height="68" rx="9" fill="none" stroke="#76B900" stroke-width="1.4" filter="url(#bloom)" style="animation-delay:-0.45s"/>
+  <text x="814" y="90" font-size="14" fill="#E6EDF7" font-weight="700">GPU 1</text>
+  <rect class="barPulse" x="814" y="102" width="12" height="22" rx="2" fill="#84CC16" style="animation-delay:-0.25s"/>
+  <rect class="barPulse" x="831" y="98" width="12" height="26" rx="2" fill="#A6E22E" style="animation-delay:-0.55s"/>
+  <rect class="barPulse" x="848" y="104" width="12" height="20" rx="2" fill="#22D3EE" style="animation-delay:-0.85s"/>
+  <rect class="barPulse" x="865" y="96" width="12" height="28" rx="2" fill="#38BDF8" style="animation-delay:-1.15s"/>
+  <line x1="900" y1="102" x2="918" y2="102" stroke="#183624" stroke-width="5" stroke-linecap="round"/>
+  <line class="pulseLink" x1="900" y1="102" x2="918" y2="102" stroke="#A6E22E" stroke-width="2.5" stroke-linecap="round" filter="url(#bloom)"/>
+
+  <rect x="918" y="68" width="98" height="68" rx="9" fill="#0C172B" stroke="#273D63" stroke-width="1.2"/>
+  <rect class="nodeGlow" x="918" y="68" width="98" height="68" rx="9" fill="none" stroke="#76B900" stroke-width="1.4" filter="url(#bloom)" style="animation-delay:-0.90s"/>
+  <text x="930" y="90" font-size="14" fill="#E6EDF7" font-weight="700">GPU 2</text>
+  <rect class="barPulse" x="930" y="102" width="12" height="22" rx="2" fill="#84CC16" style="animation-delay:-0.50s"/>
+  <rect class="barPulse" x="947" y="98" width="12" height="26" rx="2" fill="#A6E22E" style="animation-delay:-0.80s"/>
+  <rect class="barPulse" x="964" y="104" width="12" height="20" rx="2" fill="#22D3EE" style="animation-delay:-1.10s"/>
+  <rect class="barPulse" x="981" y="96" width="12" height="28" rx="2" fill="#38BDF8" style="animation-delay:-1.40s"/>
+  <line x1="1016" y1="102" x2="1034" y2="102" stroke="#183624" stroke-width="5" stroke-linecap="round"/>
+  <line class="pulseLink" x1="1016" y1="102" x2="1034" y2="102" stroke="#A6E22E" stroke-width="2.5" stroke-linecap="round" filter="url(#bloom)"/>
+
+  <rect x="1034" y="68" width="98" height="68" rx="9" fill="#0C172B" stroke="#273D63" stroke-width="1.2"/>
+  <rect class="nodeGlow" x="1034" y="68" width="98" height="68" rx="9" fill="none" stroke="#76B900" stroke-width="1.4" filter="url(#bloom)" style="animation-delay:-1.35s"/>
+  <text x="1046" y="90" font-size="14" fill="#E6EDF7" font-weight="700">GPU 3</text>
+  <rect class="barPulse" x="1046" y="102" width="12" height="22" rx="2" fill="#84CC16" style="animation-delay:-0.75s"/>
+  <rect class="barPulse" x="1063" y="98" width="12" height="26" rx="2" fill="#A6E22E" style="animation-delay:-1.05s"/>
+  <rect class="barPulse" x="1080" y="104" width="12" height="20" rx="2" fill="#22D3EE" style="animation-delay:-1.35s"/>
+  <rect class="barPulse" x="1097" y="96" width="12" height="28" rx="2" fill="#38BDF8" style="animation-delay:-1.65s"/>
+
+  <line x1="756" y1="152" x2="756" y2="218" stroke="#15324B" stroke-width="6" stroke-linecap="round"/>
+  <line class="shmFlow" x1="756" y1="152" x2="756" y2="218" stroke="#22D3EE" stroke-width="3" stroke-linecap="round" filter="url(#bloom)"/>
+  <rect x="782" y="168" width="352" height="34" rx="8" fill="#0B192B" stroke="#1F5673"/>
+  <text x="958" y="189" font-size="12" fill="#7FE3F5" text-anchor="middle" font-weight="600">异步信箱 + WarmNextPrompt + PinnedSlabArena</text>
+
+  <rect x="668" y="218" width="484" height="122" rx="14" fill="#091220" stroke="#223659" stroke-width="1.4"/>
+  <text x="686" y="242" font-size="13.5" fill="#22D3EE" font-weight="700">第二组 4~7 号卡 (NVLink 高速互联)</text>
+  <text x="920" y="242" font-size="12.5" fill="#8EA3C4">后 20/22 层 + DFlash2 / PLD</text>
+
+  <rect x="686" y="256" width="98" height="68" rx="9" fill="#0C172B" stroke="#273D63" stroke-width="1.2"/>
+  <rect class="nodeGlow" x="686" y="256" width="98" height="68" rx="9" fill="none" stroke="#22D3EE" stroke-width="1.4" filter="url(#bloom)" style="animation-delay:-1.80s"/>
+  <text x="698" y="278" font-size="14" fill="#E6EDF7" font-weight="700">GPU 4</text>
+  <rect class="barPulse" x="698" y="290" width="12" height="22" rx="2" fill="#22D3EE" style="animation-delay:-1.00s"/>
+  <rect class="barPulse" x="715" y="286" width="12" height="26" rx="2" fill="#38BDF8" style="animation-delay:-1.30s"/>
+  <rect class="barPulse" x="732" y="292" width="12" height="20" rx="2" fill="#84CC16" style="animation-delay:-1.60s"/>
+  <rect class="barPulse" x="749" y="284" width="12" height="28" rx="2" fill="#A6E22E" style="animation-delay:-1.90s"/>
+  <line x1="784" y1="290" x2="802" y2="290" stroke="#15324B" stroke-width="5" stroke-linecap="round"/>
+  <line class="pulseLink" x1="784" y1="290" x2="802" y2="290" stroke="#22D3EE" stroke-width="2.5" stroke-linecap="round" filter="url(#bloom)"/>
+
+  <rect x="802" y="256" width="98" height="68" rx="9" fill="#0C172B" stroke="#273D63" stroke-width="1.2"/>
+  <rect class="nodeGlow" x="802" y="256" width="98" height="68" rx="9" fill="none" stroke="#22D3EE" stroke-width="1.4" filter="url(#bloom)" style="animation-delay:-2.25s"/>
+  <text x="814" y="278" font-size="14" fill="#E6EDF7" font-weight="700">GPU 5</text>
+  <rect class="barPulse" x="814" y="290" width="12" height="22" rx="2" fill="#22D3EE" style="animation-delay:-1.25s"/>
+  <rect class="barPulse" x="831" y="286" width="12" height="26" rx="2" fill="#38BDF8" style="animation-delay:-1.55s"/>
+  <rect class="barPulse" x="848" y="292" width="12" height="20" rx="2" fill="#84CC16" style="animation-delay:-1.85s"/>
+  <rect class="barPulse" x="865" y="284" width="12" height="28" rx="2" fill="#A6E22E" style="animation-delay:-2.15s"/>
+  <line x1="900" y1="290" x2="918" y2="290" stroke="#15324B" stroke-width="5" stroke-linecap="round"/>
+  <line class="pulseLink" x1="900" y1="290" x2="918" y2="290" stroke="#22D3EE" stroke-width="2.5" stroke-linecap="round" filter="url(#bloom)"/>
+
+  <rect x="918" y="256" width="98" height="68" rx="9" fill="#0C172B" stroke="#273D63" stroke-width="1.2"/>
+  <rect class="nodeGlow" x="918" y="256" width="98" height="68" rx="9" fill="none" stroke="#22D3EE" stroke-width="1.4" filter="url(#bloom)" style="animation-delay:-2.70s"/>
+  <text x="930" y="278" font-size="14" fill="#E6EDF7" font-weight="700">GPU 6</text>
+  <rect class="barPulse" x="930" y="290" width="12" height="22" rx="2" fill="#22D3EE" style="animation-delay:-1.50s"/>
+  <rect class="barPulse" x="947" y="286" width="12" height="26" rx="2" fill="#38BDF8" style="animation-delay:-1.80s"/>
+  <rect class="barPulse" x="964" y="292" width="12" height="20" rx="2" fill="#84CC16" style="animation-delay:-2.10s"/>
+  <rect class="barPulse" x="981" y="284" width="12" height="28" rx="2" fill="#A6E22E" style="animation-delay:-2.40s"/>
+  <line x1="1016" y1="290" x2="1034" y2="290" stroke="#15324B" stroke-width="5" stroke-linecap="round"/>
+  <line class="pulseLink" x1="1016" y1="290" x2="1034" y2="290" stroke="#22D3EE" stroke-width="2.5" stroke-linecap="round" filter="url(#bloom)"/>
+
+  <rect x="1034" y="256" width="98" height="68" rx="9" fill="#0C172B" stroke="#273D63" stroke-width="1.2"/>
+  <rect class="nodeGlow" x="1034" y="256" width="98" height="68" rx="9" fill="none" stroke="#22D3EE" stroke-width="1.4" filter="url(#bloom)" style="animation-delay:-3.15s"/>
+  <text x="1046" y="278" font-size="14" fill="#E6EDF7" font-weight="700">GPU 7</text>
+  <rect class="barPulse" x="1046" y="290" width="12" height="22" rx="2" fill="#22D3EE" style="animation-delay:-1.75s"/>
+  <rect class="barPulse" x="1063" y="286" width="12" height="26" rx="2" fill="#38BDF8" style="animation-delay:-2.05s"/>
+  <rect class="barPulse" x="1080" y="292" width="12" height="20" rx="2" fill="#84CC16" style="animation-delay:-2.35s"/>
+  <rect class="barPulse" x="1097" y="284" width="12" height="28" rx="2" fill="#A6E22E" style="animation-delay:-2.65s"/>
+</g>
+</svg>

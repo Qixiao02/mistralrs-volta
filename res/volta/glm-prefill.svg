@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" width="1000" height="560" role="img" aria-label="GLM-5.3-Flash NVFP4 v0.1.0 预填吞吐：左 HTTP 服务从 v0.0.8 2,327/4,092 跃升至 v0.1.0 Waves 1A-2A 5,898 稳态与 7,223 峰值 tok/s；右 PP2xTP4 测试驱动矩阵三代演进至 7,978 (4x64K) 与 7,340 (4x256K)" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#080D18"/><stop offset="1" stop-color="#0F1B30"/></linearGradient><linearGradient id="accv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><linearGradient id="limeGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#69A800"/><stop offset="1" stop-color="#C6F36B"/></linearGradient><linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0284C7"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><radialGradient id="halo" cx=".95" cy="0" r=".7"><stop offset="0" stop-color="#22D3EE" stop-opacity=".09"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient><radialGradient id="halo2" cx="0" cy="1" r=".6"><stop offset="0" stop-color="#76B900" stop-opacity=".07"/><stop offset="1" stop-color="#76B900" stop-opacity="0"/></radialGradient></defs>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#halo)"/>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#halo2)"/>
+<rect x="34" y="28" width="5" height="26" rx="2.5" fill="url(#accv)"/>
+<text x="50" y="49" font-size="22" fill="#E6EDF7" font-weight="700">GLM-5.3-Flash NVFP4 · v0.1.0 预填吞吐实测（tok/s）</text>
+<text x="50" y="74" font-size="14" fill="#8EA0BC">8 × V100-SXM2-32GB · I8G64 KV · 左：HTTP 服务端到端（v0.0.8 → v0.1.0）· 右：PP2×TP4 驱动矩阵三代演进</text>
+<rect x="34" y="96" width="338" height="402" rx="14" fill="#0A1220" stroke="#1E304F"/>
+<text x="52" y="122" font-size="16" fill="#E6EDF7" font-weight="700">HTTP 服务实机演进</text>
+<text x="52" y="142" font-size="12" fill="#8EA0BC">端到端请求 · 越高越好</text>
+<line x1="86" y1="412.0" x2="354" y2="412.0" stroke="#2E4064"/>
+<text x="78" y="416.0" font-size="12" fill="#8EA0BC" text-anchor="end">0</text>
+<line x1="86" y1="332.7" x2="354" y2="332.7" stroke="#18243C"/>
+<text x="78" y="336.7" font-size="12" fill="#8EA0BC" text-anchor="end">3K</text>
+<line x1="86" y1="253.3" x2="354" y2="253.3" stroke="#18243C"/>
+<text x="78" y="257.3" font-size="12" fill="#8EA0BC" text-anchor="end">6K</text>
+<line x1="86" y1="174.0" x2="354" y2="174.0" stroke="#18243C"/>
+<text x="78" y="178.0" font-size="12" fill="#8EA0BC" text-anchor="end">9K</text>
+<path d="M110.8,412.0 V354.5 Q110.8,350.5 114.8,350.5 H142.8 Q146.8,350.5 146.8,354.5 V412.0 Z" fill="#475569"/>
+<text x="128.8" y="343.5" font-size="12.5" fill="#E6EDF7" text-anchor="middle" font-weight="700">2,327</text>
+<text x="128.8" y="429" font-size="11.5" fill="#B4C0D4" text-anchor="middle" font-weight="600">v0.0.8</text>
+<text x="128.8" y="444" font-size="11" fill="#8EA0BC" text-anchor="middle">TP8 ~70K</text>
+<path d="M171.6,412.0 V307.8 Q171.6,303.8 175.6,303.8 H203.6 Q207.6,303.8 207.6,307.8 V412.0 Z" fill="#3987e5"/>
+<text x="189.6" y="296.8" font-size="12.5" fill="#E6EDF7" text-anchor="middle" font-weight="700">4,092</text>
+<text x="189.6" y="429" font-size="11.5" fill="#B4C0D4" text-anchor="middle" font-weight="600">v0.0.8</text>
+<text x="189.6" y="444" font-size="11" fill="#8EA0BC" text-anchor="middle">PP2 ~70K</text>
+<path d="M232.4,412.0 V260.0 Q232.4,256.0 236.4,256.0 H264.4 Q268.4,256.0 268.4,260.0 V412.0 Z" fill="#22d3ee"/>
+<text x="250.4" y="249.0" font-size="12.5" fill="#E6EDF7" text-anchor="middle" font-weight="700">5,898</text>
+<text x="250.4" y="429" font-size="11.5" fill="#B4C0D4" text-anchor="middle" font-weight="600">v0.1.0</text>
+<text x="250.4" y="444" font-size="11" fill="#8EA0BC" text-anchor="middle">8路稳态</text>
+<path d="M293.2,412.0 V225.0 Q293.2,221.0 297.2,221.0 H325.2 Q329.2,221.0 329.2,225.0 V412.0 Z" fill="#a6e22e"/>
+<text x="311.2" y="214.0" font-size="12.5" fill="#D9FF7A" text-anchor="middle" font-weight="700">7,223</text>
+<text x="311.2" y="429" font-size="11.5" fill="#B4C0D4" text-anchor="middle" font-weight="600">v0.1.0</text>
+<text x="311.2" y="444" font-size="11" fill="#8EA0BC" text-anchor="middle">8路峰值</text>
+<rect x="48" y="454" width="310" height="34" rx="8" fill="#0F1C31" stroke="#22324F"/>
+<text x="203" y="469" font-size="11" fill="#A9B7CC" text-anchor="middle">EnvA v0.1.0 长文边界: 128K 20.6s · 244K 40.9s</text>
+<text x="203" y="483" font-size="10.5" fill="#7FB2E5" text-anchor="middle">BOUNDARY=25, min_free=3,080 MiB (0 OOM)</text>
+<rect x="386" y="96" width="580" height="402" rx="14" fill="#0A1220" stroke="#1E304F"/>
+<text x="404" y="122" font-size="16" fill="#E6EDF7" font-weight="700">PP2×TP4 内核三代矩阵（测试驱动 · 至 4×256K）</text>
+<rect x="404" y="133" width="11" height="11" rx="2.5" fill="#3d6600"/>
+<text x="420" y="143" font-size="12" fill="#B4C0D4">opt=baseline</text>
+<rect x="514" y="133" width="11" height="11" rx="2.5" fill="#69a800"/>
+<text x="530" y="143" font-size="12" fill="#B4C0D4">融合算子+分片</text>
+<rect x="648" y="133" width="11" height="11" rx="2.5" fill="#a6e22e"/>
+<text x="664" y="143" font-size="12" fill="#B4C0D4">P0+P1+RecvLane</text>
+<line x1="434" y1="456.0" x2="952" y2="456.0" stroke="#2E4064"/>
+<text x="426" y="460.0" font-size="12" fill="#8EA0BC" text-anchor="end">0</text>
+<line x1="434" y1="362.0" x2="952" y2="362.0" stroke="#18243C"/>
+<text x="426" y="366.0" font-size="12" fill="#8EA0BC" text-anchor="end">3K</text>
+<line x1="434" y1="268.0" x2="952" y2="268.0" stroke="#18243C"/>
+<text x="426" y="272.0" font-size="12" fill="#8EA0BC" text-anchor="end">6K</text>
+<line x1="434" y1="174.0" x2="952" y2="174.0" stroke="#18243C"/>
+<text x="426" y="178.0" font-size="12" fill="#8EA0BC" text-anchor="end">9K</text>
+<path d="M448.0,456.0 V330.3 Q448.0,327.3 451.0,327.3 H459.0 Q462.0,327.3 462.0,330.3 V456.0 Z" fill="#3d6600"/>
+<path d="M464.0,456.0 V307.3 Q464.0,304.3 467.0,304.3 H475.0 Q478.0,304.3 478.0,307.3 V456.0 Z" fill="#69a800"/>
+<path d="M480.0,456.0 V267.5 Q480.0,264.5 483.0,264.5 H491.0 Q494.0,264.5 494.0,267.5 V456.0 Z" fill="#a6e22e"/>
+<text x="487.0" y="258.5" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="700">6,113</text>
+<text x="471.0" y="476" font-size="12.5" fill="#B4C0D4" text-anchor="middle">1×8K</text>
+<path d="M522.0,456.0 V292.5 Q522.0,289.5 525.0,289.5 H533.0 Q536.0,289.5 536.0,292.5 V456.0 Z" fill="#3d6600"/>
+<path d="M538.0,456.0 V271.7 Q538.0,268.7 541.0,268.7 H549.0 Q552.0,268.7 552.0,271.7 V456.0 Z" fill="#69a800"/>
+<path d="M554.0,456.0 V232.9 Q554.0,229.9 557.0,229.9 H565.0 Q568.0,229.9 568.0,232.9 V456.0 Z" fill="#a6e22e"/>
+<text x="561.0" y="223.9" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="700">7,217</text>
+<text x="545.0" y="476" font-size="12.5" fill="#B4C0D4" text-anchor="middle">1×32K</text>
+<path d="M596.0,456.0 V294.5 Q596.0,291.5 599.0,291.5 H607.0 Q610.0,291.5 610.0,294.5 V456.0 Z" fill="#3d6600"/>
+<path d="M612.0,456.0 V257.7 Q612.0,254.7 615.0,254.7 H623.0 Q626.0,254.7 626.0,257.7 V456.0 Z" fill="#69a800"/>
+<path d="M628.0,456.0 V218.3 Q628.0,215.3 631.0,215.3 H639.0 Q642.0,215.3 642.0,218.3 V456.0 Z" fill="#a6e22e"/>
+<text x="635.0" y="209.3" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="700">7,681</text>
+<text x="619.0" y="476" font-size="12.5" fill="#B4C0D4" text-anchor="middle">1×128K</text>
+<path d="M670.0,456.0 V311.4 Q670.0,308.4 673.0,308.4 H681.0 Q684.0,308.4 684.0,311.4 V456.0 Z" fill="#3d6600"/>
+<path d="M686.0,456.0 V262.7 Q686.0,259.7 689.0,259.7 H697.0 Q700.0,259.7 700.0,262.7 V456.0 Z" fill="#69a800"/>
+<path d="M702.0,456.0 V225.9 Q702.0,222.9 705.0,222.9 H713.0 Q716.0,222.9 716.0,225.9 V456.0 Z" fill="#a6e22e"/>
+<text x="709.0" y="216.9" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="700">7,439</text>
+<text x="693.0" y="476" font-size="12.5" fill="#B4C0D4" text-anchor="middle">1×256K</text>
+<path d="M744.0,456.0 V285.8 Q744.0,282.8 747.0,282.8 H755.0 Q758.0,282.8 758.0,285.8 V456.0 Z" fill="#3d6600"/>
+<path d="M760.0,456.0 V254.9 Q760.0,251.9 763.0,251.9 H771.0 Q774.0,251.9 774.0,254.9 V456.0 Z" fill="#69a800"/>
+<path d="M776.0,456.0 V209.0 Q776.0,206.0 779.0,206.0 H787.0 Q790.0,206.0 790.0,209.0 V456.0 Z" fill="#a6e22e"/>
+<text x="783.0" y="200.0" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="700">7,978</text>
+<text x="767.0" y="476" font-size="12.5" fill="#B4C0D4" text-anchor="middle">4×64K</text>
+<path d="M818.0,456.0 V308.0 Q818.0,305.0 821.0,305.0 H829.0 Q832.0,305.0 832.0,308.0 V456.0 Z" fill="#3d6600"/>
+<path d="M834.0,456.0 V255.6 Q834.0,252.6 837.0,252.6 H845.0 Q848.0,252.6 848.0,255.6 V456.0 Z" fill="#69a800"/>
+<path d="M850.0,456.0 V213.1 Q850.0,210.1 853.0,210.1 H861.0 Q864.0,210.1 864.0,213.1 V456.0 Z" fill="#a6e22e"/>
+<text x="857.0" y="204.1" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="700">7,847</text>
+<text x="841.0" y="476" font-size="12.5" fill="#B4C0D4" text-anchor="middle">4×128K</text>
+<path d="M892.0,456.0 V336.6 Q892.0,333.6 895.0,333.6 H903.0 Q906.0,333.6 906.0,336.6 V456.0 Z" fill="#3d6600"/>
+<path d="M908.0,456.0 V267.2 Q908.0,264.2 911.0,264.2 H919.0 Q922.0,264.2 922.0,267.2 V456.0 Z" fill="#69a800"/>
+<path d="M924.0,456.0 V229.0 Q924.0,226.0 927.0,226.0 H935.0 Q938.0,226.0 938.0,229.0 V456.0 Z" fill="#a6e22e"/>
+<text x="931.0" y="220.0" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="700">7,340</text>
+<text x="915.0" y="476" font-size="12.5" fill="#B4C0D4" text-anchor="middle">4×256K</text>
+<text x="34" y="524" font-size="13" fill="#8EA0BC">注：左图为实际 HTTP 服务吞吐，右图为同一测试驱动三轮优化基准；WarmNextPrompt 与分段检查点于 v0.1.0 并入主干。</text>
+<text x="34" y="544" font-size="12.5" fill="#7084A4">说明：8 × V100-SXM2-32GB (PP2×TP4 / TP8, I8G64 KV) · HTTP 端到端与测试驱动三代预填实测（见 DATA-SOURCES.md）</text>
+</svg>

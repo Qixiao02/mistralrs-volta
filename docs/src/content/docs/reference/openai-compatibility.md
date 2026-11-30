@@ -48,7 +48,7 @@ Accepted alongside the base Chat Completions fields. Several are mistral.rs exte
 - `repetition_penalty`: simpler alternative to frequency/presence.
 - `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_sequence_breakers`: DRY sampling parameters.
 - `grammar`: llguidance constraints beyond JSON schemas.
-- `reasoning_effort`: `off`, `low`, `medium`, `high`, or `xhigh`. `none` is accepted as an alias for `off`. Values are trimmed and case-insensitive.
+- `reasoning_effort`: `off`, `low`, `medium`, `high`, or `xhigh`, or an integer from 1 to 100 (a string such as `"50"`, or a JSON number) for templates with a numeric budget such as DeepSeek-V4.1. `none` is accepted as an alias for `off`; `max` aliases `xhigh`. Values are trimmed and case-insensitive. DeepSeek-V4.1 templates receive `low`, `high`, and `max` (50, 75, 100) or the integer as is, reject `medium`, and are not given an effort when thinking is off.
 - `enable_thinking`: legacy boolean toggle. If both controls are omitted, mistral.rs enables thinking and leaves the effort unspecified. An explicit positive effort enables thinking; `off` disables it. Contradictory pairs such as `reasoning_effort: "off"` with `enable_thinking: true` return a validation error.
 
 The selected effort is passed to the chat template as both `reasoning_effort` and the compatibility name `reasoning_strength`. The template determines how each tier affects the model; it may treat positive tiers alike or ignore controls it does not use. The Python SDK uses the same values and defaults.

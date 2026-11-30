@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" width="1000" height="560" role="img" aria-label="Qwen3.8-Flash-Next NVFP4 v0.1.0 EnvC 跃升与 256K 长文基线：EnvC B=1 Greedy 148.5-&gt;212.3 (+43%), Stoch 174.1-&gt;226.3 (+30%), B=4 337.2-&gt;592.6 (+76%)，L2 恢复 627 块；32K-256K 冷预填 8,475 至 9,092 tok/s，16/16 大海捞针全过" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#080D18"/><stop offset="1" stop-color="#0F1B30"/></linearGradient><linearGradient id="accv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><linearGradient id="limeGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#69A800"/><stop offset="1" stop-color="#C6F36B"/></linearGradient><linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0284C7"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><radialGradient id="halo" cx=".95" cy="0" r=".7"><stop offset="0" stop-color="#22D3EE" stop-opacity=".09"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient><radialGradient id="halo2" cx="0" cy="1" r=".6"><stop offset="0" stop-color="#76B900" stop-opacity=".07"/><stop offset="1" stop-color="#76B900" stop-opacity="0"/></radialGradient></defs>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#halo)"/>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#halo2)"/>
+<rect x="34" y="28" width="5" height="26" rx="2.5" fill="url(#accv)"/>
+<text x="50" y="49" font-size="22" fill="#E6EDF7" font-weight="700">Qwen3.8-Flash-Next NVFP4 · v0.1.0 EnvC 跃升与 256K 基线（tok/s）</text>
+<text x="50" y="74" font-size="13.5" fill="#8EA0BC">4 × V100 TP4 · I8G64 KV · 左：v0.0.9 → v0.1.0 Waves 5–7 验收 · 右：32K–256K 冷预填与 16/16 检索基线</text>
+<rect x="34" y="96" width="452" height="402" rx="14" fill="#0A1220" stroke="#1E304F"/>
+<text x="52" y="122" font-size="16" fill="#E6EDF7" font-weight="700">EnvC HTTP 实机验收：v0.0.9 vs v0.1.0</text>
+<rect x="52" y="133" width="11" height="11" rx="2.5" fill="#475569"/><text x="68" y="143" font-size="12" fill="#B4C0D4">v0.0.9</text>
+<rect x="128" y="133" width="11" height="11" rx="2.5" fill="#a6e22e"/><text x="144" y="143" font-size="12" fill="#B4C0D4">v0.1.0 (Waves 5–7 + L1/L2 LRU)</text>
+<line x1="88" y1="412.0" x2="464" y2="412.0" stroke="#2E4064"/>
+<text x="80" y="416.0" font-size="12" fill="#8EA0BC" text-anchor="end">0</text>
+<line x1="88" y1="344.0" x2="464" y2="344.0" stroke="#18243C"/>
+<text x="80" y="348.0" font-size="12" fill="#8EA0BC" text-anchor="end">200</text>
+<line x1="88" y1="276.0" x2="464" y2="276.0" stroke="#18243C"/>
+<text x="80" y="280.0" font-size="12" fill="#8EA0BC" text-anchor="end">400</text>
+<line x1="88" y1="208.0" x2="464" y2="208.0" stroke="#18243C"/>
+<text x="80" y="212.0" font-size="12" fill="#8EA0BC" text-anchor="end">600</text>
+<path d="M114.7,412.0 V365.5 Q114.7,361.5 118.7,361.5 H142.7 Q146.7,361.5 146.7,365.5 V412.0 Z" fill="#475569"/>
+<text x="130.7" y="355.5" font-size="11.5" fill="#CBD5E1" text-anchor="middle">148.5</text>
+<path d="M154.7,412.0 V343.8 Q154.7,339.8 158.7,339.8 H182.7 Q186.7,339.8 186.7,343.8 V412.0 Z" fill="#a6e22e"/>
+<text x="170.7" y="320.8" font-size="11.5" fill="#B8F347" text-anchor="middle" font-weight="700">+43%</text>
+<text x="170.7" y="333.8" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="700">212.3</text>
+<text x="150.7" y="432" font-size="12.5" fill="#B4C0D4" text-anchor="middle" font-weight="600">B=1 Greedy</text>
+<path d="M240.0,412.0 V356.8 Q240.0,352.8 244.0,352.8 H268.0 Q272.0,352.8 272.0,356.8 V412.0 Z" fill="#475569"/>
+<text x="256.0" y="346.8" font-size="11.5" fill="#CBD5E1" text-anchor="middle">174.1</text>
+<path d="M280.0,412.0 V339.1 Q280.0,335.1 284.0,335.1 H308.0 Q312.0,335.1 312.0,339.1 V412.0 Z" fill="#a6e22e"/>
+<text x="296.0" y="316.1" font-size="11.5" fill="#B8F347" text-anchor="middle" font-weight="700">+30%</text>
+<text x="296.0" y="329.1" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="700">226.3</text>
+<text x="276.0" y="432" font-size="12.5" fill="#B4C0D4" text-anchor="middle" font-weight="600">B=1 T=0.7</text>
+<path d="M365.3,412.0 V301.4 Q365.3,297.4 369.3,297.4 H393.3 Q397.3,297.4 397.3,301.4 V412.0 Z" fill="#475569"/>
+<text x="381.3" y="291.4" font-size="11.5" fill="#CBD5E1" text-anchor="middle">337.2</text>
+<path d="M405.3,412.0 V214.5 Q405.3,210.5 409.3,210.5 H433.3 Q437.3,210.5 437.3,214.5 V412.0 Z" fill="#a6e22e"/>
+<text x="421.3" y="191.5" font-size="11.5" fill="#B8F347" text-anchor="middle" font-weight="700">+76%</text>
+<text x="421.3" y="204.5" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="700">592.6</text>
+<text x="401.3" y="432" font-size="12.5" fill="#B4C0D4" text-anchor="middle" font-weight="600">B=4 混合</text>
+<rect x="48" y="448" width="424" height="38" rx="8" fill="#0F1C31" stroke="#22324F"/>
+<text x="260" y="464" font-size="11.5" fill="#A9B7CC" text-anchor="middle">TTFT: 32K 4.18 → 3.90 s · 96K 13.65 → 11.28 s</text>
+<text x="260" y="479" font-size="11" fill="#7FE3F5" text-anchor="middle">L1+L2 LRU 实测: demotions=5, promoted=627 块 (20,064 tok)</text>
+<rect x="498" y="96" width="468" height="402" rx="14" fill="#0A1220" stroke="#1E304F"/>
+<text x="516" y="122" font-size="16" fill="#E6EDF7" font-weight="700">32K–256K 冷预填与 16/16 大海捞针基线</text>
+<text x="516" y="142" font-size="12" fill="#8EA0BC">TP4 关闭 MTP 历史全长协议 · 256K 仅降 6.7%</text>
+<line x1="558" y1="326.0" x2="944" y2="326.0" stroke="#2E4064"/>
+<text x="550" y="330.0" font-size="12" fill="#8EA0BC" text-anchor="end">0</text>
+<line x1="558" y1="247.0" x2="944" y2="247.0" stroke="#18243C"/>
+<text x="550" y="251.0" font-size="12" fill="#8EA0BC" text-anchor="end">5K</text>
+<line x1="558" y1="168.0" x2="944" y2="168.0" stroke="#18243C"/>
+<text x="550" y="172.0" font-size="12" fill="#8EA0BC" text-anchor="end">10K</text>
+<path d="M589.2,326.0 V196.1 Q589.2,192.1 593.2,192.1 H619.2 Q623.2,192.1 623.2,196.1 V326.0 Z" fill="#22d3ee"/>
+<text x="606.2" y="186.1" font-size="12" fill="#7FE3F5" text-anchor="middle" font-weight="700">8,475</text>
+<text x="606.2" y="344" font-size="12" fill="#B4C0D4" text-anchor="middle">32K</text>
+<path d="M685.8,326.0 V187.0 Q685.8,183.0 689.8,183.0 H715.8 Q719.8,183.0 719.8,187.0 V326.0 Z" fill="#22d3ee"/>
+<text x="702.8" y="177.0" font-size="12" fill="#7FE3F5" text-anchor="middle" font-weight="700">9,048</text>
+<text x="702.8" y="344" font-size="12" fill="#B4C0D4" text-anchor="middle">64K</text>
+<path d="M782.2,326.0 V186.3 Q782.2,182.3 786.2,182.3 H812.2 Q816.2,182.3 816.2,186.3 V326.0 Z" fill="#22d3ee"/>
+<text x="799.2" y="176.3" font-size="12" fill="#7FE3F5" text-anchor="middle" font-weight="700">9,092</text>
+<text x="799.2" y="344" font-size="12" fill="#B4C0D4" text-anchor="middle">128K</text>
+<path d="M878.8,326.0 V189.1 Q878.8,185.1 882.8,185.1 H908.8 Q912.8,185.1 912.8,189.1 V326.0 Z" fill="#22d3ee"/>
+<text x="895.8" y="179.1" font-size="12" fill="#7FE3F5" text-anchor="middle" font-weight="700">8,915</text>
+<text x="895.8" y="344" font-size="12" fill="#B4C0D4" text-anchor="middle">256K</text>
+<line x1="516" y1="358" x2="948" y2="358" stroke="#1E304F"/>
+<text x="516" y="380" font-size="13.5" fill="#E6EDF7" font-weight="700">8K–256K 非推测自然文本解码（tok/s）</text>
+<text x="594" y="404" font-size="11.5" fill="#B4C0D4" text-anchor="end">8K 暖前缀</text>
+<path d="M602.0,392.0 H806.3 Q809.8,392.0 809.8,395.5 V403.5 Q809.8,407.0 806.3,407.0 H602.0 Z" fill="#69a800"/>
+<text x="817.8" y="404" font-size="12" fill="#E6EDF7" font-weight="700">110.72 tok/s</text>
+<text x="594" y="430" font-size="11.5" fill="#B4C0D4" text-anchor="end">128K 暖前缀</text>
+<path d="M602.0,418.0 H799.1 Q802.6,418.0 802.6,421.5 V429.5 Q802.6,433.0 799.1,433.0 H602.0 Z" fill="#69a800"/>
+<text x="810.6" y="430" font-size="12" fill="#E6EDF7" font-weight="700">106.90 tok/s</text>
+<text x="594" y="456" font-size="11.5" fill="#B4C0D4" text-anchor="end">256K 暖前缀</text>
+<path d="M602.0,444.0 H792.4 Q795.9,444.0 795.9,447.5 V455.5 Q795.9,459.0 792.4,459.0 H602.0 Z" fill="#69a800"/>
+<text x="803.9" y="456" font-size="12" fill="#E6EDF7" font-weight="700">103.31 tok/s</text>
+<text x="516" y="484" font-size="11.5" fill="#8EA0BC">256K 仅衰减 6.7% · 4K/32K/128K/256K 共 16/16 大海捞针全过</text>
+<text x="34" y="524" font-size="13" fill="#8EA0BC">注：左图为 v0.1.0 EnvC (L2=4096 MiB) HTTP 实测对比；右图为关闭 MTP 下全长协议基线，两者协议不同不直接相除。</text>
+<text x="34" y="544" font-size="12.5" fill="#7084A4">说明：4 × V100-SXM2-32GB (TP4, I8G64 KV) · EnvC MTP4+L1/L2 LRU 跃升与 32K–256K 16/16 检索基线实测</text>
+</svg>

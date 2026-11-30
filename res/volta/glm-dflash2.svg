@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" width="1000" height="560" role="img" aria-label="GLM-5.3-Flash NVFP4 v0.1.0 DFlash2 与 PLD 推测解码：HTTP 工具 171.7、纯 DFlash2 178.1、PLD+DFlash2 代码 192.1 到 204.3 tok/s；GSM8K 164.1 (2.04x)、math 162.6 (2.03x)、coding 149.2 (1.80x)" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#080D18"/><stop offset="1" stop-color="#0F1B30"/></linearGradient><linearGradient id="accv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><linearGradient id="limeGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#69A800"/><stop offset="1" stop-color="#C6F36B"/></linearGradient><linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0284C7"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><radialGradient id="halo" cx=".95" cy="0" r=".7"><stop offset="0" stop-color="#22D3EE" stop-opacity=".09"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient><radialGradient id="halo2" cx="0" cy="1" r=".6"><stop offset="0" stop-color="#76B900" stop-opacity=".07"/><stop offset="1" stop-color="#76B900" stop-opacity="0"/></radialGradient></defs>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#halo)"/>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#halo2)"/>
+<rect x="34" y="28" width="5" height="26" rx="2.5" fill="url(#accv)"/>
+<text x="50" y="49" font-size="22" fill="#E6EDF7" font-weight="700">GLM-5.3-Flash NVFP4 · v0.1.0 DFlash2 + PLD 推测解码实测（tok/s）</text>
+<text x="50" y="74" font-size="13.5" fill="#8EA0BC">8 × V100 · TP4 W8 Mega-Graph (562 MiB/卡) + pld=auto · 左：HTTP 服务实测 · 右：四类提示词 k=3/5/7 矩阵</text>
+<rect x="34" y="96" width="452" height="402" rx="14" fill="#0A1220" stroke="#1E304F"/>
+<text x="52" y="122" font-size="16" fill="#E6EDF7" font-weight="700">HTTP 端到端单流与工具推测</text>
+<text x="52" y="142" font-size="12" fill="#8EA0BC">0.0.7 → 0.1.0 服务全线上 · 自适应调档 k=7↔3↔1</text>
+<line x1="174.0" y1="164" x2="174.0" y2="450" stroke="#2E4064"/>
+<text x="174.0" y="468" font-size="12" fill="#8EA0BC" text-anchor="middle">0</text>
+<line x1="223.1" y1="164" x2="223.1" y2="450" stroke="#18243C"/>
+<text x="223.1" y="468" font-size="12" fill="#8EA0BC" text-anchor="middle">50</text>
+<line x1="272.2" y1="164" x2="272.2" y2="450" stroke="#18243C"/>
+<text x="272.2" y="468" font-size="12" fill="#8EA0BC" text-anchor="middle">100</text>
+<line x1="321.3" y1="164" x2="321.3" y2="450" stroke="#18243C"/>
+<text x="321.3" y="468" font-size="12" fill="#8EA0BC" text-anchor="middle">150</text>
+<line x1="370.4" y1="164" x2="370.4" y2="450" stroke="#18243C"/>
+<text x="370.4" y="468" font-size="12" fill="#8EA0BC" text-anchor="middle">200</text>
+<text x="166" y="193" font-size="12" fill="#C2CDDD" text-anchor="end">无推测常规 b1</text>
+<path d="M174.0,178.0 H253.3 Q257.3,178.0 257.3,182.0 V195.0 Q257.3,199.0 253.3,199.0 H174.0 Z" fill="#66768F"/>
+<text x="263.3" y="193" font-size="11.5" fill="#E6EDF7" font-weight="700">84.8</text>
+<text x="166" y="237" font-size="12" fill="#C2CDDD" text-anchor="end">0.1.0 B=1 (T=0.6)</text>
+<path d="M174.0,222.0 H303.1 Q307.1,222.0 307.1,226.0 V239.0 Q307.1,243.0 303.1,243.0 H174.0 Z" fill="#3987e5"/>
+<text x="313.1" y="237" font-size="11.5" fill="#E6EDF7" font-weight="700">135.6</text>
+<text x="166" y="281" font-size="12" fill="#C2CDDD" text-anchor="end">ToolChoice Schema</text>
+<path d="M174.0,266.0 H338.6 Q342.6,266.0 342.6,270.0 V283.0 Q342.6,287.0 338.6,287.0 H174.0 Z" fill="#22d3ee"/>
+<text x="348.6" y="281" font-size="11.5" fill="#E6EDF7" font-weight="700">171.7</text>
+<text x="166" y="325" font-size="12" fill="#C2CDDD" text-anchor="end">0.0.7 纯 DFlash2</text>
+<path d="M174.0,310.0 H344.9 Q348.9,310.0 348.9,314.0 V327.0 Q348.9,331.0 344.9,331.0 H174.0 Z" fill="#69a800"/>
+<text x="354.9" y="325" font-size="11.5" fill="#E6EDF7" font-weight="700">178.1</text>
+<text x="166" y="369" font-size="12" fill="#C2CDDD" text-anchor="end">PLD+DF2 代码 PP2</text>
+<path d="M174.0,354.0 H358.6 Q362.6,354.0 362.6,358.0 V371.0 Q362.6,375.0 358.6,375.0 H174.0 Z" fill="#8FD400"/>
+<text x="368.6" y="369" font-size="11.5" fill="#E6EDF7" font-weight="700">192.1</text>
+<text x="166" y="413" font-size="12" fill="#C2CDDD" text-anchor="end">PLD+DF2 代码 TP8</text>
+<path d="M174.0,398.0 H370.6 Q374.6,398.0 374.6,402.0 V415.0 Q374.6,419.0 370.6,419.0 H174.0 Z" fill="#a6e22e"/>
+<text x="380.6" y="413" font-size="11.5" fill="#D9FF7A" font-weight="700">204.3 (2.43×)</text>
+<rect x="498" y="96" width="468" height="402" rx="14" fill="#0A1220" stroke="#1E304F"/>
+<text x="516" y="122" font-size="16" fill="#E6EDF7" font-weight="700">四类提示词 k=3/5/7 矩阵（72/72 逐字一致）</text>
+<rect x="516" y="133" width="11" height="11" rx="2.5" fill="#66768F"/>
+<text x="531" y="143" font-size="12" fill="#B4C0D4">b1</text>
+<rect x="564" y="133" width="11" height="11" rx="2.5" fill="#3d6600"/>
+<text x="579" y="143" font-size="12" fill="#B4C0D4">k=3</text>
+<rect x="620" y="133" width="11" height="11" rx="2.5" fill="#69a800"/>
+<text x="635" y="143" font-size="12" fill="#B4C0D4">k=5</text>
+<rect x="676" y="133" width="11" height="11" rx="2.5" fill="#a6e22e"/>
+<text x="691" y="143" font-size="12" fill="#B4C0D4">k=7</text>
+<line x1="598.0" y1="164" x2="598.0" y2="450" stroke="#2E4064"/>
+<text x="598.0" y="468" font-size="12" fill="#8EA0BC" text-anchor="middle">0</text>
+<line x1="688.0" y1="164" x2="688.0" y2="450" stroke="#18243C"/>
+<text x="688.0" y="468" font-size="12" fill="#8EA0BC" text-anchor="middle">60</text>
+<line x1="778.0" y1="164" x2="778.0" y2="450" stroke="#18243C"/>
+<text x="778.0" y="468" font-size="12" fill="#8EA0BC" text-anchor="middle">120</text>
+<line x1="868.0" y1="164" x2="868.0" y2="450" stroke="#18243C"/>
+<text x="868.0" y="468" font-size="12" fill="#8EA0BC" text-anchor="middle">180</text>
+<text x="590" y="204" font-size="12.5" fill="#B4C0D4" text-anchor="end" font-weight="600">gsm (GSM8K)</text>
+<path d="M598.0,168.0 H716.4 Q718.9,168.0 718.9,170.5 V177.5 Q718.9,180.0 716.4,180.0 H598.0 Z" fill="#66768F"/>
+<text x="724.9" y="178" font-size="10.5" fill="#E6EDF7" font-weight="600">80.6</text>
+<path d="M598.0,183.0 H804.5 Q807.0,183.0 807.0,185.5 V192.5 Q807.0,195.0 804.5,195.0 H598.0 Z" fill="#3d6600"/>
+<text x="813.0" y="193" font-size="10.5" fill="#E6EDF7" font-weight="600">139.3</text>
+<path d="M598.0,198.0 H831.5 Q834.0,198.0 834.0,200.5 V207.5 Q834.0,210.0 831.5,210.0 H598.0 Z" fill="#69a800"/>
+<text x="840.0" y="208" font-size="10.5" fill="#E6EDF7" font-weight="600">157.3</text>
+<path d="M598.0,213.0 H841.6 Q844.1,213.0 844.1,215.5 V222.5 Q844.1,225.0 841.6,225.0 H598.0 Z" fill="#a6e22e"/>
+<text x="850.1" y="223" font-size="10.5" fill="#E6EDF7" font-weight="600">164.1 (2.04×)</text>
+<text x="590" y="276" font-size="12.5" fill="#B4C0D4" text-anchor="end" font-weight="600">math</text>
+<path d="M598.0,240.0 H716.0 Q718.5,240.0 718.5,242.5 V249.5 Q718.5,252.0 716.0,252.0 H598.0 Z" fill="#66768F"/>
+<text x="724.5" y="250" font-size="10.5" fill="#E6EDF7" font-weight="600">80.3</text>
+<path d="M598.0,255.0 H804.5 Q807.0,255.0 807.0,257.5 V264.5 Q807.0,267.0 804.5,267.0 H598.0 Z" fill="#3d6600"/>
+<text x="813.0" y="265" font-size="10.5" fill="#E6EDF7" font-weight="600">139.3</text>
+<path d="M598.0,270.0 H826.2 Q828.7,270.0 828.7,272.5 V279.5 Q828.7,282.0 826.2,282.0 H598.0 Z" fill="#69a800"/>
+<text x="834.7" y="280" font-size="10.5" fill="#E6EDF7" font-weight="600">153.8</text>
+<path d="M598.0,285.0 H839.4 Q841.9,285.0 841.9,287.5 V294.5 Q841.9,297.0 839.4,297.0 H598.0 Z" fill="#a6e22e"/>
+<text x="847.9" y="295" font-size="10.5" fill="#E6EDF7" font-weight="600">162.6 (2.03×)</text>
+<text x="590" y="348" font-size="12.5" fill="#B4C0D4" text-anchor="end" font-weight="600">coding</text>
+<path d="M598.0,312.0 H719.9 Q722.4,312.0 722.4,314.5 V321.5 Q722.4,324.0 719.9,324.0 H598.0 Z" fill="#66768F"/>
+<text x="728.4" y="322" font-size="10.5" fill="#E6EDF7" font-weight="600">82.9</text>
+<path d="M598.0,327.0 H797.9 Q800.4,327.0 800.4,329.5 V336.5 Q800.4,339.0 797.9,339.0 H598.0 Z" fill="#3d6600"/>
+<text x="806.4" y="337" font-size="10.5" fill="#E6EDF7" font-weight="600">134.9</text>
+<path d="M598.0,342.0 H818.0 Q820.5,342.0 820.5,344.5 V351.5 Q820.5,354.0 818.0,354.0 H598.0 Z" fill="#69a800"/>
+<text x="826.5" y="352" font-size="10.5" fill="#E6EDF7" font-weight="600">148.3</text>
+<path d="M598.0,357.0 H819.3 Q821.8,357.0 821.8,359.5 V366.5 Q821.8,369.0 819.3,369.0 H598.0 Z" fill="#a6e22e"/>
+<text x="827.8" y="367" font-size="10.5" fill="#E6EDF7" font-weight="600">149.2 (1.80×)</text>
+<text x="590" y="420" font-size="12.5" fill="#B4C0D4" text-anchor="end" font-weight="600">mixed</text>
+<path d="M598.0,384.0 H720.5 Q723.0,384.0 723.0,386.5 V393.5 Q723.0,396.0 720.5,396.0 H598.0 Z" fill="#66768F"/>
+<text x="729.0" y="394" font-size="10.5" fill="#E6EDF7" font-weight="600">83.3</text>
+<path d="M598.0,399.0 H742.5 Q745.0,399.0 745.0,401.5 V408.5 Q745.0,411.0 742.5,411.0 H598.0 Z" fill="#3d6600"/>
+<text x="751.0" y="409" font-size="10.5" fill="#E6EDF7" font-weight="600">98.0 (1.18×)</text>
+<path d="M598.0,414.0 H731.0 Q733.5,414.0 733.5,416.5 V423.5 Q733.5,426.0 731.0,426.0 H598.0 Z" fill="#69a800"/>
+<text x="739.5" y="424" font-size="10.5" fill="#E6EDF7" font-weight="600">90.3</text>
+<path d="M598.0,429.0 H717.5 Q720.0,429.0 720.0,431.5 V438.5 Q720.0,441.0 717.5,441.0 H598.0 Z" fill="#a6e22e"/>
+<text x="726.0" y="439" font-size="10.5" fill="#E6EDF7" font-weight="600">81.3 (0.98×)</text>
+<text x="34" y="524" font-size="13" fill="#8EA0BC">HTTP 推测解码已于 v0.0.7–v0.1.0 全面上线；推荐开启 MISTRALRS_ADAPTIVE_SPEC_K=1（7 ↔ 3 ↔ 1 自动调档，避免开放问答 k=7 退化）。</text>
+<text x="34" y="544" font-size="12.5" fill="#7084A4">说明：8 × V100-SXM2-32GB (PP2×TP4 / TP8, TP4 W8 DFlash2) · HTTP 单流与测试驱动 72/72 逐字一致矩阵实测</text>
+</svg>

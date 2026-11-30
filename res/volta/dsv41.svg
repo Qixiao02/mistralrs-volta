@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 466" width="1000" height="466" role="img" aria-label="DeepSeek-V4.1 Flash GGUF IQ2_XXS 解码每步耗时，0.0.5 Beta 1 包验收：993 token 提示 22.210/16.110/16.107 ms，8,175 token 提示 18.168/16.815/16.771 ms；8.5 ms 目标未达成" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#080D18"/><stop offset="1" stop-color="#0F1B30"/></linearGradient>
+<linearGradient id="acc" x1="0" x2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset=".5" stop-color="#76B900"/><stop offset="1" stop-color="#22D3EE"/></linearGradient>
+<linearGradient id="accv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#22D3EE"/></linearGradient>
+<radialGradient id="halo" cx=".95" cy="0" r=".7"><stop offset="0" stop-color="#22D3EE" stop-opacity=".09"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient>
+<radialGradient id="halo2" cx="0" cy="1" r=".6"><stop offset="0" stop-color="#76B900" stop-opacity=".07"/><stop offset="1" stop-color="#76B900" stop-opacity="0"/></radialGradient></defs>
+<rect x="1" y="1" width="998" height="464" rx="20" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="998" height="464" rx="20" fill="url(#halo)"/>
+<rect x="1" y="1" width="998" height="464" rx="20" fill="url(#halo2)"/>
+<rect x="36" y="31" width="5" height="26" rx="2.5" fill="url(#accv)"/>
+<text x="54.0" y="52.0" font-size="23" fill="#E6EDF7" font-weight="700">DeepSeek-V4.1 Flash GGUF IQ2_XXS · 解码每步耗时（ms，越低越好）</text>
+<text x="54.0" y="80.0" font-size="15" fill="#8EA0BC">4 x V100 TP4 · 完整 40 层 · 0.0.5 Beta 1 包验收（2026-10-27）· HTTP 墙钟残差 / 255 步 · 无推测解码</text>
+<text x="36.0" y="423.0" font-size="14" fill="#8EA0BC">8.5 ms/token 目标未达成。这些是带范围的历史测量，不是纯内核时间，也不是配对加速测试；2026-11-09 起暂停，0.0.6 未重测</text>
+<text x="36.0" y="444.0" font-size="14" fill="#8EA0BC">说明：4 × V100-SXM2-32GB TP4 · 完整 40 层历史实测口径见 res/volta/DATA-SOURCES.md</text>
+<line x1="250.0" y1="140.0" x2="250.0" y2="344.0" stroke="#2E4064" stroke-width="1"/>
+<text x="250.0" y="366.0" font-size="14" fill="#8EA0BC" text-anchor="middle">0</text>
+<line x1="456.7" y1="140.0" x2="456.7" y2="344.0" stroke="#18243C" stroke-width="1"/>
+<text x="456.7" y="366.0" font-size="14" fill="#8EA0BC" text-anchor="middle">8</text>
+<line x1="663.3" y1="140.0" x2="663.3" y2="344.0" stroke="#18243C" stroke-width="1"/>
+<text x="663.3" y="366.0" font-size="14" fill="#8EA0BC" text-anchor="middle">16</text>
+<line x1="870.0" y1="140.0" x2="870.0" y2="344.0" stroke="#18243C" stroke-width="1"/>
+<text x="870.0" y="366.0" font-size="14" fill="#8EA0BC" text-anchor="middle">24</text>
+<text x="236.0" y="161.5" font-size="15" fill="#B4C0D4" text-anchor="end">993 token 提示 · 首次</text>
+<path d="M250.0,146.0 H819.8 Q823.8,146.0 823.8,150.0 V162.0 Q823.8,166.0 819.8,166.0 H250.0 Z" fill="#3987e5"/>
+<text x="831.8" y="161.5" font-size="15" fill="#E6EDF7" font-weight="600">22.210</text>
+<text x="236.0" y="195.5" font-size="15" fill="#B4C0D4" text-anchor="end">993 token · 重复 1</text>
+<path d="M250.0,180.0 H662.2 Q666.2,180.0 666.2,184.0 V196.0 Q666.2,200.0 662.2,200.0 H250.0 Z" fill="#3987e5"/>
+<text x="674.2" y="195.5" font-size="15" fill="#E6EDF7" font-weight="600">16.110</text>
+<text x="236.0" y="229.5" font-size="15" fill="#B4C0D4" text-anchor="end">993 token · 重复 2</text>
+<path d="M250.0,214.0 H662.1 Q666.1,214.0 666.1,218.0 V230.0 Q666.1,234.0 662.1,234.0 H250.0 Z" fill="#3987e5"/>
+<text x="674.1" y="229.5" font-size="15" fill="#E6EDF7" font-weight="600">16.107</text>
+<text x="236.0" y="263.5" font-size="15" fill="#B4C0D4" text-anchor="end">8,175 token 提示 · 首次</text>
+<path d="M250.0,248.0 H715.3 Q719.3,248.0 719.3,252.0 V264.0 Q719.3,268.0 715.3,268.0 H250.0 Z" fill="#3987e5"/>
+<text x="727.3" y="263.5" font-size="15" fill="#E6EDF7" font-weight="600">18.168</text>
+<text x="236.0" y="297.5" font-size="15" fill="#B4C0D4" text-anchor="end">8,175 token · 重复 1</text>
+<path d="M250.0,282.0 H680.4 Q684.4,282.0 684.4,286.0 V298.0 Q684.4,302.0 680.4,302.0 H250.0 Z" fill="#3987e5"/>
+<text x="692.4" y="297.5" font-size="15" fill="#E6EDF7" font-weight="600">16.815</text>
+<text x="236.0" y="331.5" font-size="15" fill="#B4C0D4" text-anchor="end">8,175 token · 重复 2</text>
+<path d="M250.0,316.0 H679.3 Q683.3,316.0 683.3,320.0 V332.0 Q683.3,336.0 679.3,336.0 H250.0 Z" fill="#3987e5"/>
+<text x="691.3" y="331.5" font-size="15" fill="#E6EDF7" font-weight="600">16.771</text>
+<line x1="469.6" y1="126.0" x2="469.6" y2="344.0" stroke="#E6EDF7" stroke-width="1.5" stroke-dasharray="5 5"/>
+<text x="477.6" y="134.0" font-size="14.5" fill="#E6EDF7" font-weight="700">目标 8.5 ms · 未达成</text>
+</svg>

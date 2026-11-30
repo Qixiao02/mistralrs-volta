@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" width="1000" height="560" role="img" aria-label="GLM-5.3-Flash NVFP4 v0.1.0 前缀缓存首字延迟对数轴：16K 2.88-&gt;0.055s、36K EnvA 5.24-&gt;0.39-&gt;0.09s、70K Host-First 2.28-&gt;0.242s、256K 39.25-&gt;0.58s (快 67.7x)" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#080D18"/><stop offset="1" stop-color="#0F1B30"/></linearGradient><linearGradient id="accv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><linearGradient id="limeGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#69A800"/><stop offset="1" stop-color="#C6F36B"/></linearGradient><linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0284C7"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><radialGradient id="halo" cx=".95" cy="0" r=".7"><stop offset="0" stop-color="#22D3EE" stop-opacity=".09"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient><radialGradient id="halo2" cx="0" cy="1" r=".6"><stop offset="0" stop-color="#76B900" stop-opacity=".07"/><stop offset="1" stop-color="#76B900" stop-opacity="0"/></radialGradient></defs>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#halo)"/>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#halo2)"/>
+<rect x="34" y="28" width="5" height="26" rx="2.5" fill="url(#accv)"/>
+<text x="50" y="49" font-size="22" fill="#E6EDF7" font-weight="700">GLM-5.3-Flash NVFP4 · v0.1.0 前缀缓存首字延迟（秒，对数轴）</text>
+<text x="50" y="74" font-size="14" fill="#8EA0BC">HTTP 服务 · 8 × V100 PP2×TP4 · PinnedSlabArena + prompt_ids=replicated（v0.1.0 默认启用）</text>
+<circle cx="84" cy="108" r="5.5" fill="#a6e22e"/>
+<text x="96" y="113" font-size="14" fill="#B4C0D4">精确命中 (replicated / v0.1.0)</text>
+<circle cx="344" cy="108" r="5.5" fill="#3987e5"/>
+<text x="356" y="113" font-size="14" fill="#B4C0D4">部分命中 / local</text>
+<circle cx="544" cy="108" r="5.5" fill="#66768F"/>
+<text x="556" y="113" font-size="14" fill="#B4C0D4">冷请求（关闭缓存）</text>
+<line x1="163.7" y1="136" x2="163.7" y2="466" stroke="#18243C"/>
+<text x="163.7" y="486" font-size="13" fill="#8EA0BC" text-anchor="middle">0.05 s</text>
+<line x1="241.0" y1="136" x2="241.0" y2="466" stroke="#18243C"/>
+<text x="241.0" y="486" font-size="13" fill="#8EA0BC" text-anchor="middle">0.1 s</text>
+<line x1="318.2" y1="136" x2="318.2" y2="466" stroke="#18243C"/>
+<text x="318.2" y="486" font-size="13" fill="#8EA0BC" text-anchor="middle">0.2 s</text>
+<line x1="420.3" y1="136" x2="420.3" y2="466" stroke="#18243C"/>
+<text x="420.3" y="486" font-size="13" fill="#8EA0BC" text-anchor="middle">0.5 s</text>
+<line x1="497.5" y1="136" x2="497.5" y2="466" stroke="#18243C"/>
+<text x="497.5" y="486" font-size="13" fill="#8EA0BC" text-anchor="middle">1 s</text>
+<line x1="574.7" y1="136" x2="574.7" y2="466" stroke="#18243C"/>
+<text x="574.7" y="486" font-size="13" fill="#8EA0BC" text-anchor="middle">2 s</text>
+<line x1="676.8" y1="136" x2="676.8" y2="466" stroke="#18243C"/>
+<text x="676.8" y="486" font-size="13" fill="#8EA0BC" text-anchor="middle">5 s</text>
+<line x1="754.1" y1="136" x2="754.1" y2="466" stroke="#18243C"/>
+<text x="754.1" y="486" font-size="13" fill="#8EA0BC" text-anchor="middle">10 s</text>
+<line x1="831.3" y1="136" x2="831.3" y2="466" stroke="#18243C"/>
+<text x="831.3" y="486" font-size="13" fill="#8EA0BC" text-anchor="middle">20 s</text>
+<line x1="933.4" y1="136" x2="933.4" y2="466" stroke="#18243C"/>
+<text x="933.4" y="486" font-size="13" fill="#8EA0BC" text-anchor="middle">50 s</text>
+<line x1="152" y1="466" x2="944" y2="466" stroke="#2E4064"/>
+<text x="136" y="169" font-size="14" fill="#B4C0D4" text-anchor="end" font-weight="700">16K</text>
+<line x1="174.4" y1="164" x2="615.4" y2="164" stroke="#2E4064" stroke-width="2"/>
+<circle cx="174.4" cy="164" r="6.5" fill="#a6e22e" stroke="#0C1424" stroke-width="2"/>
+<text x="174.4" y="151" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.055 s</text>
+<circle cx="253.6" cy="164" r="6.5" fill="#3987e5" stroke="#0C1424" stroke-width="2"/>
+<text x="253.6" y="151" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.112 s</text>
+<circle cx="615.4" cy="164" r="6.5" fill="#66768F" stroke="#0C1424" stroke-width="2"/>
+<text x="615.4" y="151" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">2.88 s</text>
+<text x="136" y="215" font-size="14" fill="#B4C0D4" text-anchor="end" font-weight="700">32K</text>
+<line x1="217.5" y1="210" x2="676.8" y2="210" stroke="#2E4064" stroke-width="2"/>
+<circle cx="217.5" cy="210" r="6.5" fill="#a6e22e" stroke="#0C1424" stroke-width="2"/>
+<text x="217.5" y="197" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.081 s</text>
+<circle cx="310.1" cy="210" r="6.5" fill="#3987e5" stroke="#0C1424" stroke-width="2"/>
+<text x="310.1" y="197" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.186 s</text>
+<circle cx="676.8" cy="210" r="6.5" fill="#66768F" stroke="#0C1424" stroke-width="2"/>
+<text x="676.8" y="197" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">5.00 s</text>
+<text x="136" y="261" font-size="14" fill="#B4C0D4" text-anchor="end" font-weight="700">36K (v0.1.0)</text>
+<line x1="229.2" y1="256" x2="682.1" y2="256" stroke="#2E4064" stroke-width="2"/>
+<circle cx="229.2" cy="256" r="6.5" fill="#a6e22e" stroke="#0C1424" stroke-width="2"/>
+<text x="229.2" y="243" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.09 s (精确)</text>
+<circle cx="392.6" cy="256" r="6.5" fill="#3987e5" stroke="#0C1424" stroke-width="2"/>
+<text x="392.6" y="243" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.39 s (部分)</text>
+<circle cx="682.1" cy="256" r="6.5" fill="#66768F" stroke="#0C1424" stroke-width="2"/>
+<text x="682.1" y="243" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">5.24 s</text>
+<text x="136" y="307" font-size="14" fill="#B4C0D4" text-anchor="end" font-weight="700">64K</text>
+<line x1="285.4" y1="302" x2="749.0" y2="302" stroke="#2E4064" stroke-width="2"/>
+<circle cx="285.4" cy="302" r="6.5" fill="#a6e22e" stroke="#0C1424" stroke-width="2"/>
+<text x="285.4" y="289" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.149 s</text>
+<circle cx="383.7" cy="302" r="6.5" fill="#3987e5" stroke="#0C1424" stroke-width="2"/>
+<text x="383.7" y="289" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.360 s</text>
+<circle cx="749.0" cy="302" r="6.5" fill="#66768F" stroke="#0C1424" stroke-width="2"/>
+<text x="749.0" y="289" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">9.56 s</text>
+<text x="136" y="353" font-size="14" fill="#B4C0D4" text-anchor="end" font-weight="700">70K (Host)</text>
+<line x1="339.4" y1="348" x2="589.3" y2="348" stroke="#2E4064" stroke-width="2"/>
+<circle cx="339.4" cy="348" r="6.5" fill="#a6e22e" stroke="#0C1424" stroke-width="2"/>
+<text x="339.4" y="335" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.242 s (302.6K tok/s)</text>
+<circle cx="589.3" cy="348" r="6.5" fill="#3987e5" stroke="#0C1424" stroke-width="2"/>
+<text x="589.3" y="335" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">2.28 s (部分)</text>
+<text x="136" y="399" font-size="14" fill="#B4C0D4" text-anchor="end" font-weight="700">128K</text>
+<line x1="370.2" y1="394" x2="826.1" y2="394" stroke="#2E4064" stroke-width="2"/>
+<circle cx="370.2" cy="394" r="6.5" fill="#a6e22e" stroke="#0C1424" stroke-width="2"/>
+<text x="370.2" y="381" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.319 s</text>
+<circle cx="465.5" cy="394" r="6.5" fill="#3987e5" stroke="#0C1424" stroke-width="2"/>
+<text x="465.5" y="381" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.750 s</text>
+<circle cx="826.1" cy="394" r="6.5" fill="#66768F" stroke="#0C1424" stroke-width="2"/>
+<text x="826.1" y="381" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">19.09 s</text>
+<text x="136" y="445" font-size="14" fill="#B4C0D4" text-anchor="end" font-weight="700">256K</text>
+<line x1="436.8" y1="440" x2="906.4" y2="440" stroke="#2E4064" stroke-width="2"/>
+<circle cx="436.8" cy="440" r="6.5" fill="#a6e22e" stroke="#0C1424" stroke-width="2"/>
+<text x="436.8" y="427" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">0.58 s (67.7×)</text>
+<circle cx="536.8" cy="440" r="6.5" fill="#3987e5" stroke="#0C1424" stroke-width="2"/>
+<text x="536.8" y="427" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">1.423 s</text>
+<circle cx="906.4" cy="440" r="6.5" fill="#66768F" stroke="#0C1424" stroke-width="2"/>
+<text x="906.4" y="427" font-size="12" fill="#E6EDF7" text-anchor="middle" font-weight="600">39.25 s</text>
+<text x="34" y="518" font-size="13" fill="#8EA0BC">v0.1.0 默认 gpu_cache=2048, ram_cache=auto, prompt_ids=replicated（Host-First 纯内存池设 gpu_cache=0，释放约 5.2 GiB/卡）。</text>
+<text x="34" y="540" font-size="12.5" fill="#7084A4">说明：8 × V100-SXM2-32GB (PP2×TP4, PinnedSlabArena) · 36K / 70K / 256K 前缀缓存首字恢复 HTTP 实测</text>
+</svg>

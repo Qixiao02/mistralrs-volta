@@ -1,0 +1,67 @@
+# README 与配图的实测口径与条件说明
+
+根目录 `README.md` 和 `res/volta/*.svg` 中展示的每一组数字，均在下方说明对应的硬件拓扑、运行配置与测量口径。凡属历史基线或未重测项均如实标注。
+
+口径约定：
+
+- **测试驱动**：指不经 HTTP 与调度器、直接驱动推理阶段进程的矩阵基准（如 `glm5_next_pp2x4_run`）。
+- **HTTP 服务**：指经过 `mistralrs serve` 与完整调度器的端到端请求实测。
+- 同机优化对照均在同一台 8 × V100-SXM2-32GB（双 4 卡 NVLink 岛，岛间 PCIe）或 4 × V100-SXM2-32GB（单 NVLink 岛）节点上测量。
+
+## 1. 头图、指标卡与技术特性（`banner.svg` / `stats.svg` / `tech.svg`）
+
+| 图 / 位置 | 指标摘要 | 测量条件与配置 |
+| --- | --- | --- |
+| `banner.svg` | `v0.1.0`、256K–1M、4 卡 TP4+MTP4、8 卡 PP2 与 TP8、前 25/23 层 | GLM-5.3-Flash 推荐 `BOUNDARY=25`（主干+并发投机平衡）或 `BOUNDARY=23`（极限省显存）；Qwen3.8-Flash-Next 使用 4 卡 `TP4+MTP4+L1/L2 LRU` |
+| `stats.svg` | GLM `B=8` 公共 `451~525`（峰 `600`）、E2E `+51.0%`、P99 `-42% (62.6 ms)`、`PLD+DFlash2 192.1~204.3` vs `84.8` | `451.1–473.2 tok/s`（`B=8` 公共窗口）、`518.8–524.6`（引擎峰）、`556–600 tok/s`（HTTP 峰）、E2E `379.9–393.9 tok/s`（vs `260.8`）、P99 ITL `62.6–63.1 ms`（vs `109.0 ms`）为 `v0.1.0` `PP2xTP4 BOUNDARY=25, T=0.6` HTTP 实测；`204.3` / `192.1` 为 `pld=auto` 代码编辑 HTTP 单流；`84.8` 为关闭推测的常规单流 |
+| `stats.svg` | Qwen3.8 `B=8` 公共 `859.5`（E2E `672.6`）、`B=1` `212~248`（峰 `274.6`）、`B=4 592.6`、预填 `7,978 / 9,092` | `Qwen3.8-Flash-Next TP4+MTP4+L1/L2 LRU`：`16K T=0.6 L2=16384` 同机对照 `B=8` 公共 `848.3–859.5`、E2E `672.6 tok/s`（vs `1Cat 1.5.4-dev` `807.6 / 654.5`）、`B=1` Avg `231.5–247.8` / Peak 2s `264.6–274.6`、`16K B=1 TTFT 163 ms`；`EnvC`（`L2=4096`）实测 `B=1` `212.3/226.3`、`B=4` `592.6`、`32K TTFT 3.90 s`；GLM `4x64K` `7,978`、Qwen 128K `9,092` |
+| `stats.svg` | 热恢复 0.24 s (70K) / 0.58 s (256K) vs 冷算 39.25 s (快 67.7x)；启动 51 s / 73 s vs 256 s (快 5.02x) | `0.242 s`（`302,569.6 tok/s`）：`PP2xTP4` `gpu_cache=0` ~70K 精确命中；`0.58 s` vs `39.25 s`：256K `replicated` 热恢复对冷算；`51 s`：暖页就绪；`73 s` vs `256 s`：冷盘直读对全量读取 |
+| `stats.svg` | KV `6,528 B vs 3,552 B`、状态 `65.5 KB/头` 压缩 `2.56x`、21/21 四环境压测零 OOM / Qwen L2 恢复 `627 块 (20K tok)` | `LeapQuant-R4I8` 将 `[128,128] f32`（`65,536 B/头`）压缩 2.56×；四环境混沌 `21/21 PASS`；Qwen `EnvC` Prometheus 实测 L2 `demotions=5, promoted=627 blocks (20,064 tokens)` |
+| `tech.svg` | 十大核心能力卡片 (`v0.1.0`) | `原生 NVFP4 + W8 TC`、`I8G64 + R4I8 2.56x`、`512K-1M 冷热分层`、`融合 AR+HC+Norm`、`PLD+DF2 / MTP4 图`、`奇偶全图与零重捕`、`PP2xTP4 与双岛 TP8`、`统一 L1+L2 锁页 LRU`、`SPARSE_TOPK GPU 采样`、`21/21 混沌容错守护` |
+
+## 2. GLM-5.3-Flash NVFP4 实测口径（8 × V100，`PP2×TP4` / `TP8`，`I8G64` KV）
+
+### 并发投机与四环境稳定性（`v0.1.0` / `v0.0.9` / `v0.0.8`）
+
+| 指标 | 条件与配置 |
+| --- | --- |
+| 8 路预填 `5,881.7–5,897.7 tok/s`（HTTP 峰 `7,000–7,223 tok/s`）；`B=1` `125–135.6 tok/s`；`B=8` 公共 `451.1–473.2`（引擎峰 `518.8–524.6` / HTTP 峰 `556–600 tok/s`）；`B=8` E2E `379.9–393.9 tok/s`（`+45.7% ~ +51.0%` vs `260.8`）；P99 ITL `109.0 -> 62.6–63.1 ms` (`-42%`) | 8×V100 `PP2xTP4` (`BOUNDARY=25, gpu_cache=2048, kda_state=f32, GLM5_SPEC_TREE=off`), `T=0.6, top_p=0.95` 同机 HTTP 实测 |
+| `EnvA` (`9/9`): READY `56.2 s` (`min_free=6,962 MiB`); 风暴后 `B=8` Greedy `517.4`, `T=0.6` `494.5 tok/s`; `midchunk_cached=5,120`; `36K` `5.24 s -> 0.39 s -> 0.09 s`; 溢出 `237,920 -> L2 14,336 tok` (`min_free=3,600 MiB`); `128K` `20.6 s`, `244K` `40.9 s` (`min_free=3,080 MiB`) | 四环境混沌与边界验收（含 `B=1..8` 奇偶斜坡、`8->1` 排空、混合采样 `Greedy+TopK+Cat`、`B=12 + 30x RST` 风暴、Tools Auto/Required 与 1/2-img Vision） |
+| `EnvA_Submodes` (`4/4`): `ColdLatentTier(16K)` `20,392`-tok `HTTP 200`、`MAX_THINK=48` `content_len=449`; `EnvB_TP8` (`2/2`): READY `64.2 s`、`B=4` + 超限 `HTTP 400`, `dmar_delta=0` | 子模式与 `TP8 NVL` 严格 IOMMU 安全验证 |
+| `LeapQuant-R4I8` `2.56×` 循环状态压缩；GLM `B=8` Greedy 峰 `552–619.6 tok/s`、Stoch `412–454 tok/s` | 8×V100 `BOUNDARY=23, MultiVerifyGraph + Two-Gear 16->32` |
+| 启动至 READY：`PP2xTP4` `51 s`（冷盘直读 `73 s` vs 全量读取 `256 s`，RSS `1.35–2.17 GiB` vs `62–70.6 GiB`）、`TP8` `77 s`（`v0.1.0` `64.2 s`）；Host-First (`gpu_cache=0`) 空余显存：Stage 0 `9.11 GiB` / Stage 1 `5.59 GiB` / `TP8` 均匀 `7.12 GiB` | GLM-5.3-Flash NVFP4 8×V100，`kv_tokens=524288`，含 ViT + DFlash2 (`spec_k=7`) |
+| `B=1` 代码编辑 `192.11 tok/s` (`PP2xTP4`) / `204.32 tok/s` (`TP8`, `2.43x`)；`ToolChoice::Auto` `166.67 / 171.72 tok/s`；纯 DFlash2 HTTP 单流 `178.1 tok/s`（草稿每卡 ~562 MiB） | `pld=auto` + TP4 W8 DFlash2 `DrafterMegaGraph` (`spec_k=7`) HTTP 端到端实测 |
+| 4 路超长压测：`150K` (`39.76 s`)、`256K` (`70.28 s`)、4 路 `334,448 tok` (`80.56 s`) **0 OOM / 0 exit 70**；超池 `376,476 tok` 返回 `HTTP 400` | `PP2xTP4` Host-First `PinnedSlabArena` 压测 |
+
+### 图表分项口径（`glm-prefill.svg` / `glm-decode.svg` / `glm-ttft.svg` / `glm-dflash2.svg`）
+
+| 图表 | 指标与条件 |
+| --- | --- |
+| `glm-prefill.svg` | 左图 HTTP 服务：`TP8 ~70K` `2,327.0`、`PP2 ~70K` `4,092.2`、`v0.1.0` 8 路稳态 `5,881.7–5,897.7`（标 `5,898`）与峰值 `7,000–7,223 tok/s`，`EnvA` `128K` `20.6 s` / `244K` `40.9 s`。右图测试驱动三代对照：`opt=baseline` (`4,108–5,528`) -> 融合算子 (`4,842–6,514`) -> `P0+P1+RecvLane` (`6,113–7,978`, `4x256K = 7,340 tok/s`) |
+| `glm-decode.svg` | 左图 HTTP 并发演进：`B=1` `83.9`、`B=4` `273.0`、基线 `B=8 E2E` `260.8`（`P99 109.0 ms`）、`v0.1.0 B=8 E2E` `393.9`（`+51.0%`, `P99 62.6 ms`）、`B=8 公共` `473.2`、HTTP 峰 `600`、Greedy 峰 `619.6`。右图测试驱动非推测 1K–256K 稳态（CUDA Graph 贪心，每请求 256 步）：单流 `84.8 -> 78.3`、4 并发 `214.9 -> 194.7`、2×2 微批 `279.7 -> 260.9` |
+| `glm-ttft.svg` | HTTP 前缀缓存首字延迟：冷算 16K–256K `2.88 / 5.00 / 9.56 / 19.09 / 39.25 s`；Host-RAM `local` `0.112 -> 1.423 s`；`replicated` `0.055 -> 0.580 s`（快 `67.7x`）；`v0.1.0 EnvA 36K` `5.24 -> 0.39 -> 0.09 s`；~70K Host-First 精确命中 `0.242 s` (`302,569.6 tok/s`)；批量恢复单阶段 64K `25–27 ms`、256K `103–111 ms`（每 rank 上传 `2.6–3.1 GB/s`，4 卡共用 ~`12 GB/s`） |
+| `glm-dflash2.svg` | 左图 HTTP 实测：无推测 `84.8`、`B=1 (T=0.6)` `125–135.6`、Schema 工具 `166.7 / 171.7`、纯 DFlash2 `178.1`、PLD+DFlash2 代码 `192.1 / 204.3`。右图测试驱动 12 组矩阵（`mixed`/`coding`/`math`/`gsm` × `k=3/5/7`，`rows=exact` 输出 72/72 逐字一致） |
+
+## 3. Qwen3.8-Flash-Next NVFP4、KV 容量与历史基准（`swift-compare.svg` / `perf.svg` / `kv.svg`）
+
+| 项 | 指标与条件 |
+| --- | --- |
+| `swift-compare.svg` | 4 × V100 `TP4 + MTP4 + L2=16384 MiB` (`16K`, `T=0.6`) 同机对照 `1Cat-vllm-1.5.4-Dev`：Stage 1 冷预填 `7,870.4 / 7,967.4 / 7,982.2` vs `4,814.5`；Stage 2 `B=1` TTFT `235.1 / 188.2 / 163.0 ms` vs `923 ms`，Avg `222.8 / 247.8 (Peak 274.6) / 231.5` vs `258.4 (283.5)`；Stage 3 `B=8` 公共 `797.3 / 859.5 / 848.3` vs `807.6`，E2E `591.2 / 654.1 / 672.6 (24.36 s)` vs `654.5 (25.03 s)`，P99 Chunk `36.8 / 34.7 / 34.8 ms` vs `44.2 ms`；Prometheus 核验 `capture=16`, `replay=1446/1482`（零运行时图重捕） |
+| `perf.svg` 左图 (`EnvC`) | 4 × V100 `TP4+MTP4+GDN LeapQuant`, `L2=4096 MiB`, `--prefix-cache-n 16`：`B=1 Greedy` `148.5 -> 212.3 (+43%)`、`B=1 T=0.7` `174.1 -> 226.3 (+30%)`、`B=4 混合` `337.2 -> 592.6 (+76%)`、`32K TTFT` `4.18 -> 3.90 s`、`96K` `13.65 -> 11.28 s`、L2 恢复 `627 块 (20,064 tok)` |
+| `perf.svg` 右图（256K 基线） | `Swift-1.5-Qwen3.8-Flash-Next-NVFP4` 4 × V100 TP4（非推测，`I8G64` KV，CUDA Graph，`MAX_SEQS=4`）：32K–256K 冷预填 `8,475.0 / 9,047.9 / 9,091.8 / 8,915.3 tok/s`；自然文本暖前缀双轮均值解码 `110.72 / 106.90 / 103.31 tok/s`；4K/32K/128K/256K 共 **16/16 大海捞针精确检索全过** |
+| `kv.svg` & Host-RAM 换算 | Qwen3.8 每 token 每卡：`F16` `13,056 B` vs `I8G64` `7,104 B`（4 卡池 `1,052,672 tok`，36 层 GDN ~`28 MiB/卡/序列`）。GLM-5.3 每 token 每卡：`F16` `6,528 B` vs `I8G64` Stage 1 `3,552 B`（6 层 MLA × `592 B`）/ Stage 0 `2,960 B`（5 层 MLA）/ TP8 `6,512 B`（11 层 MLA）；Host-RAM 每 rank `3.47 MiB/1K` + 16K 断点 `17.43 MiB`（详见 `mistralrs-core/src/models/glm5_next/{config.rs,prefix_cache.rs}` 与 `mistralrs-core/src/paged_attention/kv_cache_manager.rs`） |
+| 历史对照图（`dsv41.svg` / `gguf-*.svg` / `qwen36.svg`） | 均为早期 `v0.0.4` / `v0.0.5` 阶段实测留档，图内已标注对应硬件配置与未重测边界 |
+
+## 4. 同指标双口径对照说明
+
+| 指标 | 口径 A | 口径 B | 图 / README 采用 |
+| --- | --- | --- | --- |
+| GLM 单流 1K 解码 | `84.8 tok/s` (`11.79 ms`，常规解码矩阵) | `84.5 tok/s` (`11.84 ms`，早期调优基线) | A |
+| GLM 单流预填 8K / 128K / 256K | `6,113 / 7,681 / 7,439`（单次加载连续矩阵） | `6,020 / 7,683 / 7,436`（另一次独立运行） | A |
+| GLM 启动就绪时间 | `51 s` (`PP2`) / `77 s` (`TP8`) 暖页含 ViT+DFlash2 | `73 s` 冷盘直读 vs `256 s` 全量读取 | 同时标明 `51 s`（暖页）与 `73 s`（冷盘直读） |
+| GLM 长提示冷首字 | `2.88 / 5.00 / 9.56 / 19.09 / 39.25 s`（前缀缓存对照轮） | `2.78 / 5.02 / 9.61 / 19.22 / 39.39 s`（常规 HTTP 轮） | 首字图采用 A |
+| GLM 分界层 | `BOUNDARY=25`（生产并发投机推荐） | `BOUNDARY=23`（极限省显存 Profile B / `stage.rs` 默认切分） | 主推档采用 `25`，极限省显存档并列标注 `23` |
+
+## 5. 图表配色说明
+
+所有配图均在深色背景表面 `#0c1424` 上校验对比度与色盲可区分性：分类色板 `#69a800,#3987e5,#d95926,#9085e9`，有序色阶 `#3d6600,#69a800,#a6e22e`，图上数值与标签统一采用高对比文字色。

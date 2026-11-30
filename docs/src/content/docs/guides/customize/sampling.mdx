@@ -139,4 +139,4 @@ let request = RequestBuilder::new()
 
 ## Seeds
 
-The engine-wide random seed is set with `--seed` on the CLI or `seed=` on the Python `Runner`. OpenAI-compatible generation requests can instead provide `seed` for a deterministic request-scoped stream. Each choice in an `n > 1` request receives a distinct deterministic stream.
+OpenAI-compatible generation requests can provide `seed` for a deterministic request-scoped sampling stream. Each choice in an `n > 1` request receives a distinct deterministic stream. The CLI `--seed` option seeds the initial accelerator's tensor RNG, rather than the token-sampling stream; CPU/NCCL coordinators skip device seeding.
