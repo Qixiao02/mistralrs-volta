@@ -108,8 +108,7 @@ pub(crate) fn resolve_gguf_quant(
             .collect::<Vec<_>>();
         if !iq_matches.is_empty() {
             bail!(
-                "`--quant {requested}` only matched unsupported IQ GGUF artifacts: {}. Choose a \
-                 supported Q/K quant",
+                "`--quant {requested}` matched IQ GGUF artifacts: {}. Select an explicit IQ quant name",
                 format_group_choices(&iq_matches)
             );
         }
@@ -512,9 +511,6 @@ fn quant_preferences(requested: &str) -> Result<QuantPreferences> {
     if lowered == "auto" {
         bail!("`--quant auto` does not select a GGUF artifact; choose a bit width or quant name");
     }
-    if is_iq_quant(&normalize_label(&lowered)) {
-        bail!("IQ GGUF formats are not supported; choose a supported Q/K quant");
-    }
     if lowered.chars().all(|ch| ch.is_ascii_digit())
         && !NUMERIC_QUANT_LEVELS.contains(&lowered.as_str())
     {
@@ -787,17 +783,17 @@ mod tests {
     }
 
     #[test]
-    fn explicit_iq_is_rejected_and_ud_names_do_not_cross_families() {
+    fn explicit_iq_is_selected_and_ud_names_do_not_cross_families() {
         let listing = files(&[
             "model-IQ4_NL.gguf",
             "model-IQ4_XS.gguf",
             "model-Q4_K_M.gguf",
             "model-UD-Q4_K_XL.gguf",
         ]);
-        let error = resolve_gguf_quant(&listing, "iq4_xs").unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("IQ GGUF formats are not supported"));
+        assert_eq!(
+            resolve_gguf_quant(&listing, "iq4_xs").unwrap().files,
+            files(&["model-IQ4_XS.gguf"])
+        );
         assert_eq!(
             resolve_gguf_quant(&listing, "ud-q4_k_xl").unwrap().label,
             "UD-Q4_K_XL"
@@ -810,7 +806,32 @@ mod tests {
         let error = resolve_gguf_quant(&listing, "4").unwrap_err();
         assert!(error
             .to_string()
-            .contains("only matched unsupported IQ GGUF artifacts"));
+            .contains("Select an explicit IQ quant name"));
+    }
+
+    #[test]
+    fn explicit_iq_split_and_ud_artifacts_keep_their_exact_family() {
+        let listing = files(&[
+            "IQ3_S/model-IQ3_S-00002-of-00002.gguf",
+            "IQ3_S/model-IQ3_S-00001-of-00002.gguf",
+            "model-UD-IQ2_M.gguf",
+            "model-IQ2_XS.gguf",
+        ]);
+        assert_eq!(
+            resolve_gguf_quant(&listing, "iq3_s").unwrap().files,
+            files(&[
+                "IQ3_S/model-IQ3_S-00001-of-00002.gguf",
+                "IQ3_S/model-IQ3_S-00002-of-00002.gguf"
+            ])
+        );
+        assert_eq!(
+            resolve_gguf_quant(&listing, "ud-iq2_m").unwrap().label,
+            "UD-IQ2_M"
+        );
+        assert_eq!(
+            resolve_gguf_quant(&listing, "iq2_xs").unwrap().label,
+            "IQ2_XS"
+        );
     }
 
     #[test]

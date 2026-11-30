@@ -4,65 +4,61 @@
 
 use candle_core::{Device, DeviceLocation, Result, Tensor};
 use candle_nn::Activation as CandleActivation;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, Once};
+use std::sync::{LazyLock, Mutex};
 
-/// Controller for the CUBLASLT handle and inhibition flag.
 pub struct CublasLtController {
-    handle: Mutex<Option<&'static CublasLtWrapper>>,
+    handles: Mutex<HashMap<DeviceLocation, &'static CublasLtWrapper>>,
     inhibit: AtomicBool,
-    /// The device location where cuBLASLt was initialized. This is important
-    /// because cuBLASLt handles are device-specific and using them with tensors
-    /// on different devices will cause CUBLAS errors.
-    device_location: Mutex<Option<DeviceLocation>>,
 }
 
 impl CublasLtController {
-    /// Set whether to inhibit CUBLASLT usage.
     pub fn set_inhibit(&self, value: bool) {
         self.inhibit.store(value, Ordering::SeqCst);
     }
 
-    /// Get the handle if not inhibited.
-    ///
-    /// Note: We check inhibit BEFORE reading handle_opt to avoid TOCTOU race.
-    /// If inhibit is checked after reading handle_opt, another thread could
-    /// call set_inhibit(true) between reading handle_opt and checking inhibit,
-    /// causing us to return a handle that should have been inhibited.
+    // Check inhibit before locking handles to avoid TOCTOU races with set_inhibit(true).
     pub fn get(&self) -> Option<&'static CublasLtWrapper> {
-        // Check inhibit first to prevent TOCTOU race condition
         if self.inhibit.load(Ordering::SeqCst) {
             return None;
         }
-        let handle_opt = self.handle.lock().unwrap();
-        *handle_opt
+        let handles = self.handles.lock().unwrap();
+        handles.values().next().copied()
     }
 
-    /// Get the handle only if the given device matches the device where cuBLASLt
-    /// was initialized. This is important for multi-GPU setups where using a
-    /// cuBLASLt handle with tensors on a different device causes CUBLAS errors.
     pub fn get_for_device(&self, device: &Device) -> Option<&'static CublasLtWrapper> {
-        // Check inhibit first to prevent TOCTOU race condition
-        if self.inhibit.load(Ordering::SeqCst) {
+        if self.inhibit.load(Ordering::SeqCst) || !device.is_cuda() {
             return None;
         }
-        // Check if the device matches the initialized device
-        let device_loc = self.device_location.lock().unwrap();
-        if let Some(init_loc) = *device_loc {
-            if device.location() != init_loc {
-                return None;
+        let loc = device.location();
+        {
+            let handles = self.handles.lock().unwrap();
+            if let Some(&wrapper) = handles.get(&loc) {
+                return Some(wrapper);
             }
         }
-        let handle_opt = self.handle.lock().unwrap();
-        *handle_opt
+        #[cfg(feature = "cuda")]
+        {
+            let wrapper_ptr = init_wrapper_for_device(device)?;
+            let mut handles = self.handles.lock().unwrap();
+            let entry = *handles.entry(loc).or_insert(wrapper_ptr);
+            if self.inhibit.load(Ordering::SeqCst) {
+                return None;
+            }
+            Some(entry)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            None
+        }
     }
 }
 
 pub static CUBLASLT_CONTROLLER: LazyLock<CublasLtController> =
     LazyLock::new(|| CublasLtController {
-        handle: Mutex::new(None),
+        handles: Mutex::new(HashMap::new()),
         inhibit: AtomicBool::new(false),
-        device_location: Mutex::new(None),
     });
 
 #[cfg(feature = "cuda")]
@@ -76,34 +72,47 @@ mod tests;
 #[cfg(feature = "cuda")]
 pub use api::{fused_batch_matmul, fused_batch_matmul_f8, CublasLt};
 
+#[cfg(feature = "cuda")]
+fn init_wrapper_for_device(device: &Device) -> Option<&'static CublasLtWrapper> {
+    if !device.is_cuda() {
+        return None;
+    }
+    if let Ok(cuda) = device.as_cuda_device() {
+        let capturing = unsafe {
+            candle_core::cuda::cudarc::driver::result::stream::is_capturing(
+                cuda.cuda_stream().cu_stream(),
+            )
+        };
+        if !matches!(
+            capturing,
+            Ok(candle_core::cuda::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+        ) {
+            return None;
+        }
+    }
+    let cublaslt = CublasLt::new(device).ok()?;
+    let wrapper = Box::new(CublasLtWrapper { cublaslt });
+    Some(Box::leak(wrapper))
+}
+
 pub fn maybe_init_cublas_lt_wrapper(device: Device) {
     #[cfg(feature = "cuda")]
-    if !device.is_cuda() {
-        return;
+    {
+        if !device.is_cuda() {
+            return;
+        }
+        let loc = device.location();
+        {
+            let handles = CUBLASLT_CONTROLLER.handles.lock().unwrap();
+            if handles.contains_key(&loc) {
+                return;
+            }
+        }
+        if let Some(wrapper_ptr) = init_wrapper_for_device(&device) {
+            let mut handles = CUBLASLT_CONTROLLER.handles.lock().unwrap();
+            handles.entry(loc).or_insert(wrapper_ptr);
+        }
     }
-
-    static INIT: Once = Once::new();
-
-    INIT.call_once(|| {
-        #[cfg(feature = "cuda")]
-        {
-            let wrapper = Box::new(CublasLtWrapper {
-                cublaslt: CublasLt::new(&device).unwrap(),
-            });
-            let wrapper_ptr = Box::leak(wrapper) as &'static CublasLtWrapper;
-
-            let mut handle_lock = CUBLASLT_CONTROLLER.handle.lock().unwrap();
-            *handle_lock = Some(wrapper_ptr);
-            let mut device_loc = CUBLASLT_CONTROLLER.device_location.lock().unwrap();
-            *device_loc = Some(device.location());
-        }
-
-        #[cfg(not(feature = "cuda"))]
-        {
-            let mut handle_lock = CUBLASLT_CONTROLLER.handle.lock().unwrap();
-            *handle_lock = None;
-        }
-    });
 }
 
 #[derive(Debug, Clone)]

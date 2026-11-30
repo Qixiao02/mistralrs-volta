@@ -1,0 +1,175 @@
+{
+  "repository": "ggml-org/llama.cpp",
+  "revision": "bed0a856606ee4a24a164066f73d2379447033f5",
+  "source_sha256": "0061131b615c5721fc88a78feeb22c1f8c450f1c2646a317d80796a653bf595c",
+  "tables": [
+    {
+      "name": "iq2xxs_grid",
+      "offset": 0,
+      "bytes": 2048,
+      "sha256": "05826b5d3e472a3a78f196be62ac78acf81df0f909626e12ab9fa2a5d490dd54"
+    },
+    {
+      "name": "iq2xs_grid",
+      "offset": 2048,
+      "bytes": 4096,
+      "sha256": "06e47aaca60b4dc1d9b5a3f34540437058a6b142b4d7a59d5ded769b4d1bf1de"
+    },
+    {
+      "name": "iq2s_grid",
+      "offset": 6144,
+      "bytes": 8192,
+      "sha256": "e1aa1473412b0552c2174c30ef22ab4073f6a181b85a17056e8249bd2932fd88"
+    },
+    {
+      "name": "iq3xxs_grid",
+      "offset": 14336,
+      "bytes": 1024,
+      "sha256": "46e35f5a997efdee6c99ce57854c8a0d4f0ff8ca57e5e8a60c0793ea580acf5d"
+    },
+    {
+      "name": "iq3s_grid",
+      "offset": 15360,
+      "bytes": 2048,
+      "sha256": "bd1af4945a1717c65610b0284e4628b9a1ba3b306fae3a06f6e5f597356e349f"
+    },
+    {
+      "name": "iq1s_grid",
+      "offset": 17408,
+      "bytes": 16384,
+      "sha256": "07540ffc1aeaf6ad4d97e96b0fcc765aae39671d4ae4a27bbd0e796fde167c6a"
+    }
+  ],
+  "formats": [
+    {
+      "dtype": 12,
+      "name": "Q4_K",
+      "blocks": 64,
+      "elements": 256,
+      "block_bytes": 144,
+      "oracle": "gguf-py",
+      "raw_sha256": "a2e02ab3158f796c0c3c1558de124c3b4ae71e48ca8ca51969c9e2c137e7f74c",
+      "f16_sha256": "cbb6b0a1012e9b6e66dd9baee92646af1b23cb3d05e8e7e386ecfddb673b64f3"
+    },
+    {
+      "dtype": 13,
+      "name": "Q5_K",
+      "blocks": 64,
+      "elements": 256,
+      "block_bytes": 176,
+      "oracle": "gguf-py",
+      "raw_sha256": "2fd96fd27849365b2e6f7b66d3ecfe636c08a0ec083f5e1f12649739c6677294",
+      "f16_sha256": "0b2fa2c6d020b23e2f7b210bda12200a7795a7fe1ab4bd5150a2f6a73f3e29bd"
+    },
+    {
+      "dtype": 14,
+      "name": "Q6_K",
+      "blocks": 64,
+      "elements": 256,
+      "block_bytes": 210,
+      "oracle": "gguf-py",
+      "raw_sha256": "f7fe320b0cfc052594f4ac718d456faeee4a01b2277cdc43fc9265e5975d39b5",
+      "f16_sha256": "0b97cde768cc7bec40f06cfa235ee03184358cbfe5dd429608a74e19d927bbf9"
+    },
+    {
+      "dtype": 16,
+      "name": "IQ2_XXS",
+      "blocks": 64,
+      "elements": 256,
+      "block_bytes": 66,
+      "oracle": "gguf-py",
+      "raw_sha256": "0edaec4eab3840c5b0e993c8c1d375d910da608878c76ca770d1f781391c54d3",
+      "f16_sha256": "c1f83303e862a889701556aa2622c3697ab68b279f2f25fbf8e8d7bd9b03fafb"
+    },
+    {
+      "dtype": 17,
+      "name": "IQ2_XS",
+      "blocks": 64,
+      "elements": 256,
+      "block_bytes": 74,
+      "oracle": "gguf-py",
+      "raw_sha256": "dd1c18bb52b863826116506022109561bba20ae24fe27fc24cfb37aafda79521",
+      "f16_sha256": "c21eb3d2e034847cee41769db82373a28b13d499874aadf4c45f2fe84faa94a3"
+    },
+    {
+      "dtype": 18,
+      "name": "IQ3_XXS",
+      "blocks": 64,
+      "elements": 256,
+      "block_bytes": 98,
+      "oracle": "gguf-py",
+      "raw_sha256": "23547c8bfb3f0b7440e3cbc4a4a70f394ce5a105f786b5f01976bf4a758ef2c2",
+      "f16_sha256": "560a021c3bd03583714724ba7d47924c901f3a99165d5b3483dfb18ce8cee49d"
+    },
+    {
+      "dtype": 19,
+      "name": "IQ1_S",
+      "blocks": 64,
+      "elements": 256,
+      "block_bytes": 50,
+      "oracle": "gguf-py",
+      "raw_sha256": "7972727def6496897b5b7ecc2fee6e51e7e0d0b0aaf935d1ce4acac8966ae36f",
+      "f16_sha256": "715c81e5e3aebf33dd035e39a62a51db0840d56326510a7dce14b91e23035877"
+    },
+    {
+      "dtype": 20,
+      "name": "IQ4_NL",
+      "blocks": 64,
+      "elements": 32,
+      "block_bytes": 18,
+      "oracle": "gguf-py",
+      "raw_sha256": "06e71d35269a077e66392fae03f57fc3b621854ea92f7907ac0125b08acfde41",
+      "f16_sha256": "b518cdcf8f879ebe3bb59b87943f99d7e049138878399b775e3f67f9d2a97759"
+    },
+    {
+      "dtype": 21,
+      "name": "IQ3_S",
+      "blocks": 64,
+      "elements": 256,
+      "block_bytes": 110,
+      "oracle": "gguf-py",
+      "raw_sha256": "08aee4c8d89760f589edd0a1abd64c9f187c7645af9da0d87295e29e7c09ad19",
+      "f16_sha256": "46c8c6c5b53081266984cacb63786b6f5b185950cdc2a13484f08367603716f4"
+    },
+    {
+      "dtype": 22,
+      "name": "IQ2_S",
+      "blocks": 64,
+      "elements": 256,
+      "block_bytes": 82,
+      "oracle": "gguf-py",
+      "raw_sha256": "7b49e6fee885da69771bdb3804f4456f8ff7802f750c626a141cf92e7983065a",
+      "f16_sha256": "226241767177ad50344b6309f05ec54b739f0b67e01df19b75e2987dc730c7b4"
+    },
+    {
+      "dtype": 23,
+      "name": "IQ4_XS",
+      "blocks": 64,
+      "elements": 256,
+      "block_bytes": 136,
+      "oracle": "gguf-py",
+      "raw_sha256": "ad4880e8028a2a1cf5bb7bf4c645e932d4632f33c7e15193625a325a1014ac66",
+      "f16_sha256": "c09f2aae353ce8d9ffd50e5e2248e2c2139d23b4cc00b7fcdccce2e9b7b2c1d3"
+    },
+    {
+      "dtype": 29,
+      "name": "IQ1_M",
+      "blocks": 64,
+      "elements": 256,
+      "block_bytes": 56,
+      "oracle": "gguf-py",
+      "raw_sha256": "af4dceab69921fdfeb5ccad232c92610eed5f4903577b5fe51b28f883d1c018b",
+      "f16_sha256": "fa7126e11753acdda4bd6b1e7bb329ba05a1a672fd4f9e89ac7eebc47afc2689"
+    },
+    {
+      "dtype": 42,
+      "name": "Q2_0",
+      "blocks": 64,
+      "elements": 64,
+      "block_bytes": 18,
+      "oracle": "ggml-quants.c equation",
+      "raw_sha256": "5c959e7a6bbf3391bd2de2a98de7db0e148b09c79ccbd097fb085549a84037da",
+      "f16_sha256": "336d694ccaf715ecb86c6517e3bb0c829464bd50bc179f9b88bad725d2be5c11"
+    }
+  ]
+}

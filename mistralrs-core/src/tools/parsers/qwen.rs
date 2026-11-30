@@ -1,8 +1,9 @@
-//! Qwen tool call parser.
+//! Qwen and GLM `<tool_call>` parser.
 //!
 //! Formats:
 //! `<tool_call>{"name":"...", "arguments":{...}}</tool_call>`
 //! `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`
+//! `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value></tool_call>`
 
 use candle_core::Result;
 use llguidance::api::TopLevelGrammar;
@@ -15,10 +16,14 @@ use crate::Tool;
 
 static QWEN_REGEX: OnceLock<Regex> = OnceLock::new();
 
-const FUNCTION_OPEN: &str = "<function=";
+pub(crate) const FUNCTION_OPEN: &str = "<function=";
 const FUNCTION_CLOSE: &str = "</function>";
 const PARAMETER_OPEN: &str = "<parameter=";
 const PARAMETER_CLOSE: &str = "</parameter>";
+pub(crate) const GLM_ARG_KEY_OPEN: &str = "<arg_key>";
+pub(crate) const GLM_ARG_KEY_CLOSE: &str = "</arg_key>";
+pub(crate) const GLM_ARG_VALUE_OPEN: &str = "<arg_value>";
+pub(crate) const GLM_ARG_VALUE_CLOSE: &str = "</arg_value>";
 
 pub struct QwenParser;
 
@@ -63,43 +68,42 @@ impl ToolFormatParser for QwenParser {
 
 fn qwen_tool_call_lark(tools: &[Tool], include_wrapper: bool) -> String {
     // Parallel calls arrive as consecutive <tool_call> blocks, so the grammar stays open for more
+    let body = "(json_call | xml_call | glm_call)";
+    let tail = format!(r#"("\n"? "<tool_call>" {body})*"#);
     let start = if include_wrapper {
-        r#"start: "<tool_call>" (json_call | xml_call) ("\n"? "<tool_call>" (json_call | xml_call))*"#
+        format!(r#"start: "<tool_call>" {body} {tail}"#)
     } else {
-        r#"start: (json_call | xml_call) ("\n"? <tool_call> (json_call | xml_call))*"#
-    };
-    let json_call = if include_wrapper {
-        r#"json_call: @json_body "</tool_call>""#
-    } else {
-        "json_call: @json_body </tool_call>"
-    };
-    let xml_end = if include_wrapper {
-        r#""</tool_call>""#
-    } else {
-        "</tool_call>"
+        format!("start: {body} {tail}")
     };
 
     format!(
         r#"{start}
-{json_call}
-xml_call: "\n"? xml_function "\n"? {xml_end}
+json_call: @json_body "</tool_call>"
+xml_call: "\n"? xml_function "\n"? "</tool_call>"
+glm_call: "\n"? glm_function "\n"? "</tool_call>"
 {}
 xml_param_value: (xml_param_text | xml_param_lt)*
 xml_param_text: /[^<]+/
 xml_param_lt: {}
+{}
+{}
+glm_arg_value: (xml_param_text | glm_arg_lt)*
+glm_arg_lt: {}
 {}"#,
         qwen_xml_function_rules(tools),
-        xml_param_lt_rule(),
+        lt_not_closing_rule("/parameter>"),
         qwen_xml_generic_rules(tools),
+        glm_xml_function_rules(tools),
+        lt_not_closing_rule("/arg_value>"),
+        glm_xml_generic_rules(tools),
     )
 }
 
-// Any `<` that does not open the closing `</parameter>` tag may appear inside a value (HTML, XML, code).
-fn xml_param_lt_rule() -> String {
-    const CLOSE: &str = "/parameter>";
+// Any `<` that does not open `close_suffix` (e.g. `/parameter>`) may appear inside a value (HTML, XML, code).
+fn lt_not_closing_rule(close_suffix: &str) -> String {
     let mut alternatives = vec![r#""<" /[^\/]/"#.to_string()];
-    for (idx, ch) in CLOSE.chars().enumerate().skip(1) {
-        let prefix = &CLOSE[..idx];
+    for (idx, ch) in close_suffix.chars().enumerate().skip(1) {
+        let prefix = &close_suffix[..idx];
         let escaped = if ch == '/' {
             "\\/".to_string()
         } else {
@@ -137,9 +141,17 @@ fn parse_qwen_tool_calls(message: &str) -> Result<Option<String>> {
             continue;
         }
 
-        match serde_json::from_str::<Value>(inner) {
-            Ok(value) => json_calls.push(value),
-            Err(_) => return Ok(None),
+        if inner.starts_with('{') {
+            match serde_json::from_str::<Value>(inner) {
+                Ok(value) => json_calls.push(value),
+                Err(_) => return Ok(None),
+            }
+            continue;
+        }
+
+        match parse_glm_xml_tool_call(inner) {
+            Some(call) => xml_calls.push(call),
+            None => return Ok(None),
         }
     }
 
@@ -172,7 +184,7 @@ fn parse_qwen_xml_tool_call(inner: &str) -> Option<QwenToolCall> {
     let mut rest = body;
     while let Some(start) = rest.find(PARAMETER_OPEN) {
         let (key, value_and_rest) = rest[start + PARAMETER_OPEN.len()..].split_once('>')?;
-        let (value, after) = split_parameter_value(value_and_rest)?;
+        let (value, after) = split_tag_value(value_and_rest, PARAMETER_CLOSE, PARAMETER_OPEN)?;
         if key.contains('\n')
             || arguments
                 .insert(key.trim().to_string(), qwen_xml_param_value(value))
@@ -188,12 +200,62 @@ fn parse_qwen_xml_tool_call(inner: &str) -> Option<QwenToolCall> {
     })
 }
 
+pub(crate) fn is_valid_glm_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '<' | '>' | '{' | '}' | '"' | '\''))
+}
+
+fn parse_glm_xml_tool_call(inner: &str) -> Option<QwenToolCall> {
+    let (name_raw, rest) = match inner.find(GLM_ARG_KEY_OPEN) {
+        Some(idx) => (&inner[..idx], &inner[idx..]),
+        None => (inner, ""),
+    };
+    let name = name_raw.trim();
+    if !is_valid_glm_tool_name(name) {
+        return None;
+    }
+
+    let mut arguments = Map::new();
+    let mut cursor = rest.trim_start();
+    while !cursor.is_empty() {
+        let after_key_open = cursor.strip_prefix(GLM_ARG_KEY_OPEN)?;
+        let (key_raw, after_key_close) = after_key_open.split_once(GLM_ARG_KEY_CLOSE)?;
+        let key = key_raw.trim();
+        if key.is_empty() || key_raw.contains('\n') {
+            return None;
+        }
+        let after_val_open = after_key_close
+            .trim_start()
+            .strip_prefix(GLM_ARG_VALUE_OPEN)?;
+        let (value, after_val_close) =
+            split_tag_value(after_val_open, GLM_ARG_VALUE_CLOSE, GLM_ARG_KEY_OPEN)?;
+        if arguments
+            .insert(key.to_string(), Value::String(value.to_string()))
+            .is_some()
+        {
+            return None;
+        }
+        cursor = after_val_close.trim_start();
+    }
+
+    Some(QwenToolCall {
+        name: name.to_string(),
+        arguments: Value::Object(arguments),
+    })
+}
+
 // A value ends only at a close tag followed by the next parameter or the end of the function body.
-fn split_parameter_value(text: &str) -> Option<(&str, &str)> {
-    text.match_indices(PARAMETER_CLOSE).find_map(|(idx, _)| {
-        let after = &text[idx + PARAMETER_CLOSE.len()..];
+fn split_tag_value<'a>(
+    text: &'a str,
+    close_tag: &str,
+    next_open: &str,
+) -> Option<(&'a str, &'a str)> {
+    text.match_indices(close_tag).find_map(|(idx, _)| {
+        let after = &text[idx + close_tag.len()..];
         let next = after.trim_start();
-        (next.is_empty() || next.starts_with(PARAMETER_OPEN)).then_some((&text[..idx], after))
+        (next.is_empty() || next.starts_with(next_open)).then_some((&text[..idx], after))
     })
 }
 
@@ -281,10 +343,74 @@ fn qwen_xml_args_rule(tool_idx: usize, tool: &Tool, rules: &mut Vec<String>) -> 
 }
 
 fn qwen_xml_generic_rules(tools: &[Tool]) -> &'static str {
-    if tools.iter().any(|tool| tool.function.parameters.is_none()) {
+    if tools.is_empty() || tools.iter().any(|tool| tool.function.parameters.is_none()) {
         r#"qwen_xml_generic_function: "<function=" /[a-zA-Z_][a-zA-Z0-9_]*/ ">" "\n"? qwen_xml_generic_params "</function>"
 qwen_xml_generic_params: (qwen_xml_generic_param "\n"?)*
 qwen_xml_generic_param: "<parameter=" /[a-zA-Z_][a-zA-Z0-9_]*/ ">" "\n"? xml_param_value "</parameter>""#
+    } else {
+        ""
+    }
+}
+
+fn glm_xml_function_rules(tools: &[Tool]) -> String {
+    let mut rules = Vec::new();
+    let mut branches = Vec::new();
+
+    for (tool_idx, tool) in tools.iter().enumerate() {
+        let branch = format!("glm_xml_tool_{tool_idx}");
+        let args = glm_xml_args_rule(tool_idx, tool, &mut rules);
+        let opener = lark_string(&tool.function.name);
+        rules.push(format!("{branch}: {opener} \"\\n\"? {args}"));
+        branches.push(branch);
+    }
+
+    if branches.is_empty() {
+        rules.push("glm_function: glm_xml_generic_function".to_string());
+    } else {
+        rules.push(format!("glm_function: {}", branches.join(" | ")));
+    }
+
+    rules.join("\n")
+}
+
+fn glm_xml_args_rule(tool_idx: usize, tool: &Tool, rules: &mut Vec<String>) -> String {
+    let args_rule = format!("glm_xml_args_{tool_idx}");
+    let Some(parameters) = tool.function.parameters.as_ref() else {
+        rules.push(format!("{args_rule}: glm_xml_generic_params"));
+        return args_rule;
+    };
+    let Some(Value::Object(properties)) = parameters.get("properties") else {
+        rules.push(format!("{args_rule}: glm_xml_generic_params"));
+        return args_rule;
+    };
+
+    let mut pairs = Vec::new();
+    let mut property_names = properties.keys().cloned().collect::<Vec<_>>();
+    property_names.sort();
+
+    for (prop_idx, name) in property_names.iter().enumerate() {
+        let pair = format!("glm_xml_arg_{tool_idx}_{prop_idx}");
+        let key_lit = lark_string(name);
+        rules.push(format!(
+            "{pair}: \"<arg_key>\" {key_lit} \"</arg_key>\" \"\\n\"? \"<arg_value>\" glm_arg_value \"</arg_value>\" \"\\n\"?"
+        ));
+        pairs.push(pair);
+    }
+
+    if pairs.is_empty() {
+        rules.push(format!("{args_rule}:"));
+    } else {
+        rules.push(format!("{args_rule}: ({})*", pairs.join(" | ")));
+    }
+
+    args_rule
+}
+
+fn glm_xml_generic_rules(tools: &[Tool]) -> &'static str {
+    if tools.is_empty() || tools.iter().any(|tool| tool.function.parameters.is_none()) {
+        r#"glm_xml_generic_function: /[a-zA-Z_][a-zA-Z0-9_]*/ "\n"? glm_xml_generic_params
+glm_xml_generic_params: (glm_xml_generic_param "\n"?)*
+glm_xml_generic_param: "<arg_key>" /[a-zA-Z_][a-zA-Z0-9_]*/ "</arg_key>" "\n"? "<arg_value>" glm_arg_value "</arg_value>""#
     } else {
         ""
     }
@@ -477,7 +603,7 @@ print(1 < 2)
         specialize_required_tool_call_grammar(&mut grammar, factory.tok_env().tok_trie());
 
         let lark = grammar.grammars[0].lark_grammar.as_ref().unwrap();
-        assert!(lark.contains("start: <tool_call> (json_call | xml_call)"));
+        assert!(lark.contains("start: <tool_call> (json_call | xml_call | glm_call)"));
         assert!(lark.contains("json_call: @json_body </tool_call>"));
 
         let parser = factory.create_parser(grammar).unwrap();
@@ -505,13 +631,14 @@ print(1 < 2)
                 strict: None,
             },
         };
-        let grammar = QwenParser.tool_call_grammar(&[tool], "<tool_call>");
+        let mut grammar = QwenParser.tool_call_grammar(&[tool], "<tool_call>");
         let trie = wrapper_token_trie();
         let start_token = trie.get_special_token("<tool_call>").unwrap();
         let end_token = trie.get_special_token("</tool_call>").unwrap();
         let eos = trie.eos_token();
         let env: toktrie::TokEnv = Arc::new(GreedyTokenizerEnv { trie: trie.clone() });
         let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+        specialize_required_tool_call_grammar(&mut grammar, factory.tok_env().tok_trie());
         let parser = factory.create_parser(grammar).unwrap();
         let mut matcher = llguidance::Matcher::new(Ok(parser));
 
@@ -537,5 +664,90 @@ print(1 < 2)
         matcher.consume_token(newline).unwrap();
         assert!(matcher.compute_mask().unwrap().is_allowed(start_token));
         matcher.consume_token(start_token).unwrap();
+    }
+
+    #[test]
+    fn parses_glm_xml_single_and_parallel_tool_calls() {
+        let parsed = parse_qwen_tool_calls(
+            "<tool_call>read_file<arg_key>path</arg_key><arg_value>src/main.rs</arg_value><arg_key>limit</arg_key><arg_value>100</arg_value></tool_call><tool_call>git_status</tool_call>",
+        )
+        .unwrap()
+        .unwrap();
+
+        let value: Value = serde_json::from_str(&parsed).unwrap();
+        let calls = value.as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["name"], "read_file");
+        assert_eq!(calls[0]["arguments"]["path"], "src/main.rs");
+        assert_eq!(calls[0]["arguments"]["limit"], "100");
+        assert_eq!(calls[1]["name"], "git_status");
+        assert_eq!(calls[1]["arguments"], json!({}));
+    }
+
+    #[test]
+    fn parses_glm_xml_code_with_less_than_and_trailing_newline() {
+        let parsed = parse_qwen_tool_calls(
+            "<tool_call>write_file\n<arg_key>content</arg_key>\n<arg_value>if a < b {\n    println!(\"</b>\");\n}\n</arg_value>\n</tool_call>",
+        )
+        .unwrap()
+        .unwrap();
+
+        let value: Value = serde_json::from_str(&parsed).unwrap();
+        assert_eq!(value[0]["name"], "write_file");
+        assert_eq!(
+            value[0]["arguments"]["content"],
+            "if a < b {\n    println!(\"</b>\");\n}\n"
+        );
+    }
+
+    #[test]
+    fn glm_continuation_grammar_accepts_non_special_added_tokens() {
+        let mut tokens = (0_u8..=127).map(|byte| vec![byte]).collect::<Vec<_>>();
+        let eos = u32::try_from(tokens.len()).expect("test vocabulary fits in u32");
+        tokens.push(b"\xff<eos>".to_vec());
+        for tag in [
+            &b"<tool_call>"[..],
+            &b"</tool_call>"[..],
+            &b"<arg_key>"[..],
+            &b"</arg_key>"[..],
+            &b"<arg_value>"[..],
+            &b"</arg_value>"[..],
+        ] {
+            tokens.push(tag.to_vec());
+        }
+        let vocab_size = u32::try_from(tokens.len()).expect("test vocabulary fits in u32");
+        let trie = toktrie::TokTrie::from(&toktrie::TokRxInfo::new(vocab_size, eos), &tokens);
+
+        let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" }, "limit": { "type": "integer" } },
+            "required": ["path"]
+        }))
+        .unwrap();
+        let tool = crate::Tool {
+            tp: ToolType::Function,
+            function: Function {
+                name: "read_file".to_string(),
+                description: None,
+                parameters: Some(parameters),
+                strict: None,
+            },
+        };
+        let mut grammar = QwenParser.tool_call_grammar(&[tool], "<tool_call>");
+        let env: toktrie::TokEnv = Arc::new(GreedyTokenizerEnv { trie: trie.clone() });
+        let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+        specialize_required_tool_call_grammar(&mut grammar, factory.tok_env().tok_trie());
+        let parser = factory.create_parser(grammar).unwrap();
+        let mut matcher = llguidance::Matcher::new(Ok(parser));
+
+        let call = "read_file<arg_key>path</arg_key><arg_value>a < b</arg_value><arg_key>limit</arg_key><arg_value>20</arg_value></tool_call>";
+        for token in trie.greedy_tokenize(call.as_bytes()) {
+            assert!(
+                matcher.compute_mask().unwrap().is_allowed(token),
+                "rejected token {token}"
+            );
+            matcher.consume_token(token).unwrap();
+        }
+        assert!(matcher.compute_mask().unwrap().is_allowed(eos));
     }
 }

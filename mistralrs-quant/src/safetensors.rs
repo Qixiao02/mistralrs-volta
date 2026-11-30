@@ -23,6 +23,15 @@ fn matches_dummy_regex(make_dummy_regexes: &Option<Arc<Vec<Regex>>>, path: &str)
         .is_some_and(|regexes| regexes.iter().any(|regex| regex.is_match(path)))
 }
 
+/// A tensor slice's bytes, copied one contiguous run at a time.
+fn slice_bytes(iterator: safetensors::slice::SliceIterator<'_>) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(iterator.remaining_byte_len());
+    for run in iterator {
+        raw.extend_from_slice(run);
+    }
+    raw
+}
+
 fn convert_slice<T: WithDType>(data: &[u8], shape: &[usize], device: &Device) -> Result<Tensor> {
     let size_in_bytes = T::DTYPE.size_in_bytes();
     let elem_count = data.len() / size_in_bytes;
@@ -719,7 +728,7 @@ impl Backend for ShardedSafeTensors {
                         shape[dim] = block_size;
 
                         let view_dtype: DType = view_dtype.try_into()?;
-                        let raw: Vec<u8> = iterator.into_iter().flatten().cloned().collect();
+                        let raw = slice_bytes(iterator);
                         Tensor::from_raw_buffer(&raw, view_dtype, &shape, dev)?.to_dtype(dtype)?
                     }
                     Self::SimpleBackend { b, .. } => {
@@ -786,7 +795,7 @@ impl Backend for ShardedSafeTensors {
                         shape[dim] = len;
 
                         let view_dtype: DType = view_dtype.try_into()?;
-                        let raw: Vec<u8> = iterator.into_iter().flatten().cloned().collect();
+                        let raw = slice_bytes(iterator);
                         Tensor::from_raw_buffer(&raw, view_dtype, &shape, dev)?.to_dtype(dtype)?
                     }
                     Self::SimpleBackend { b, .. } => {

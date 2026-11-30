@@ -35,6 +35,10 @@ impl DeviceMappedMask {
                         e.insert(cuda_peer_access.to_device(&tensor, &device)?);
                     }
                 }
+                #[cfg(all(feature = "v100", target_family = "unix"))]
+                for copy in masks.values() {
+                    crate::v100::flash_prefill::register_mask_copy(&tensor, copy);
+                }
                 Ok(Self::Custom(masks))
             }
         }

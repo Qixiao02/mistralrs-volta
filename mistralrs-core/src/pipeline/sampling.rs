@@ -11,6 +11,7 @@ use crate::sampler::{
     Sampler,
 };
 use crate::{
+    pipeline_parallel::RowOutcome,
     prefix_cacher::PrefixCacheManagerV2,
     sampler::Logprobs,
     sequence::{Sequence, SequenceRecognizer, SequenceState, StopReason, StreamingEmission},
@@ -85,6 +86,9 @@ fn activate_required_tool_call_grammar(
         tracing::warn!("Cannot force required tool call: llguidance is unavailable");
         return;
     };
+    if let Some(close_tag) = seq.open_reasoning_close_tag() {
+        crate::tools::prepend_reasoning_close_to_grammar(&mut grm, close_tag);
+    }
     crate::tools::specialize_required_tool_call_grammar(&mut grm, factory.tok_env().tok_trie());
     match crate::pipeline::llg::constraint_from_llg_grammar(factory, grm) {
         Ok(matcher) => {
@@ -117,6 +121,16 @@ fn response_stop_sequence(reason: Option<StopReason>, hidden_stop: Option<&str>)
         Some(StopReason::StopString { .. }) => hidden_stop.map(str::to_string),
         _ => None,
     }
+}
+
+// Common path must not inspect `stream_idx`, which only advances on the streaming master.
+fn common_tool_detection_text(seq: &Sequence, hidden_stop: Option<&str>) -> Option<String> {
+    let text = if seq.reasoning_mode().is_some() {
+        seq.get_response_content()
+    } else {
+        seq.peek_full_completion_text()
+    };
+    append_hidden_stop(text, hidden_stop)
 }
 
 // With a think-tag parser, only content outside the think block counts as tool text.
@@ -186,6 +200,63 @@ pub(crate) fn cache_finished_sequence(
     Ok(())
 }
 
+// A master with followers defers a closed channel to its next iteration, which ships the id so they stop decoding it too.
+fn cancels_on_closed_channel(follows: bool, leads: bool) -> bool {
+    follows || !leads
+}
+
+// A finished sequence is already Done on every rank; a closed client channel must not fail the batch.
+async fn send_done_response(seq: &Sequence, pipeline_name: String) {
+    let group = seq.get_mut_group();
+    let res = if group.is_chat {
+        group
+            .maybe_send_chat_done_response(
+                crate::ChatCompletionResponse {
+                    id: seq.id().to_string(),
+                    choices: group.get_choices().to_vec(),
+                    created: seq.creation_time(),
+                    model: pipeline_name,
+                    system_fingerprint: crate::SYSTEM_FINGERPRINT.to_string(),
+                    object: "chat.completion".to_string(),
+                    usage: group.get_usage(),
+                    adapter_generation: seq
+                        .adapter_generation()
+                        .map(|generation| generation.to_string()),
+                    agentic_tool_calls: None,
+                    files: None,
+                    session_id: None,
+                },
+                seq.responder(),
+            )
+            .await
+            .map_err(Box::new)
+    } else {
+        group
+            .maybe_send_completion_done_response(
+                crate::CompletionResponse {
+                    id: seq.id().to_string(),
+                    choices: group.get_completion_choices().to_vec(),
+                    created: seq.creation_time(),
+                    model: pipeline_name,
+                    system_fingerprint: crate::SYSTEM_FINGERPRINT.to_string(),
+                    object: "text_completion".to_string(),
+                    usage: group.get_usage(),
+                    adapter_generation: seq
+                        .adapter_generation()
+                        .map(|generation| generation.to_string()),
+                },
+                seq.responder(),
+            )
+            .await
+    };
+    if res.is_err() {
+        tracing::debug!(
+            sequence_id = *seq.id(),
+            "Client disconnected before receiving completion response"
+        );
+    }
+}
+
 pub(crate) async fn finish_or_add_toks_to_seq(
     this: &dyn Pipeline,
     prefix_cacher: &mut PrefixCacheManagerV2,
@@ -226,13 +297,19 @@ pub(crate) async fn finish_or_add_toks_to_seq(
 
     // If we can have a tool and we got a tool, stop the sequence early.
     // Doesn't conflict with the logic below because it does the same thing anyway.
-    if let Some(d) = tool_detection_text(seq, hidden_stop.as_deref()) {
+    if let Some(d) = common_tool_detection_text(seq, hidden_stop.as_deref()) {
         if let Some(ref mut state) = seq.tool_call_state {
-            let (_tool_use_still_possible, tool_use_is_done) = state.prefix_status(d.as_str())?;
+            let (could_be_tool, tool_use_is_done) = state.prefix_status(d.as_str())?;
 
-            if tool_use_is_done && state.stops_after_complete_tool_call() {
+            if tool_use_is_done
+                || (state.has_unsatisfied_obligation()
+                    && (could_be_tool || d.contains(crate::tools::QWEN_TOOL_CALL_CLOSE)))
+            {
                 if let Ok(tools) = state.complete_if_tool_call(d.as_str()) {
-                    if !tools.is_empty() {
+                    if !tools.is_empty()
+                        && tool_use_is_done
+                        && state.stops_after_complete_tool_call()
+                    {
                         seq.set_state(SequenceState::Done(StopReason::Eos));
                         is_done = Some(StopReason::Eos);
                     }
@@ -248,15 +325,23 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     // Skip when the sequence is already done: peek_delta() still contains
     // the tool call prefix from earlier generation, which would spuriously
     // re-activate the grammar on a completed sequence.
-    if matches!(seq.recognizer, SequenceRecognizer::None) && is_done.is_none() {
-        let text = tool_detection_text(seq, None);
+    // Native tool pipelines stay unconstrained on auto tool calls so GPU sampling and speculative decode cross the call.
+    if !this.keeps_argmax_through_tools()
+        && matches!(seq.recognizer, SequenceRecognizer::None)
+        && is_done.is_none()
+    {
+        let text = common_tool_detection_text(seq, None);
         let grm = seq
             .tool_call_state
             .as_mut()
             .and_then(|state| state.maybe_activate_continuation_grammar(text.as_deref()));
 
-        if let Some(grm) = grm {
+        if let Some(mut grm) = grm {
             if let Some(ref factory) = metadata.llg_factory {
+                crate::tools::specialize_required_tool_call_grammar(
+                    &mut grm,
+                    factory.tok_env().tok_trie(),
+                );
                 match crate::pipeline::llg::constraint_from_llg_grammar(factory, grm) {
                     Ok(matcher) => {
                         tracing::debug!("Activated tool call grammar");
@@ -279,32 +364,35 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     if is_done.is_some() {
         seq.flush_stop_pending_bytes();
     }
+    let common_is_done = is_done;
 
     // Handle streaming requests
     if seq.get_mut_group().is_streaming {
+        let mut finish_reason = common_is_done;
         let mut tool_use_still_possible = false;
         let mut tool_use_is_done = false;
-        if let Some(d) = tool_detection_text(seq, hidden_stop.as_deref()) {
+        let detection_text = tool_detection_text(seq, hidden_stop.as_deref());
+        if let Some(ref d) = detection_text {
             if let Some(ref state) = seq.tool_call_state {
                 (tool_use_still_possible, tool_use_is_done) = state.prefix_status(d.as_str())?;
             }
-        };
+        }
 
         // Send chunks when:
         // 1. Tool call is not possible (!tool_use_still_possible) - normal streaming
         // 2. Tool call is complete (tool_use_is_done) - send the tool call
-        // 3. Sequence is done (is_done.is_some()) - send buffered output as text since it wasn't a valid tool call
-        if !tool_use_still_possible || tool_use_is_done || is_done.is_some() {
-            if is_done.is_some() && seq.has_reasoning_state() {
+        // 3. Sequence is done (common_is_done.is_some()) - send buffered output as text since it wasn't a valid tool call
+        if !tool_use_still_possible || tool_use_is_done || common_is_done.is_some() {
+            if common_is_done.is_some() && seq.has_reasoning_state() {
                 seq.finalize_reasoning();
             }
             let mut streaming_emissions = if seq.return_logprobs() {
-                seq.take_ready_streaming_emissions(is_done.is_some())
+                seq.take_ready_streaming_emissions(common_is_done.is_some())
             } else {
                 Vec::new()
             };
             let delta_result = if seq.return_logprobs() {
-                if streaming_emissions.is_empty() && is_done.is_none() {
+                if streaming_emissions.is_empty() && common_is_done.is_none() {
                     Ok(None)
                 } else {
                     Ok(Some(
@@ -314,7 +402,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                             .collect::<String>(),
                     ))
                 }
-            } else if is_done.is_some() {
+            } else if common_is_done.is_some() {
                 Ok(Some(seq.get_final_delta()))
             } else {
                 seq.get_delta()
@@ -348,20 +436,19 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                             delta.as_str(),
                             parser_text.as_deref(),
                             has_external_reasoning_parser,
-                            is_done.is_some(),
+                            common_is_done.is_some(),
                         )?;
                         content_delta = parsed.content;
-                        let parsed_tool_use_is_done = parsed.tool_use_is_done;
-                        let _parsed_tool_use_still_possible = parsed.tool_use_still_possible;
-                        if parsed_tool_use_is_done || !parsed.tool_calls.is_empty() {
-                            is_done = Some(StopReason::ToolCalls);
+                        // Master streams while replicas do not; never invent a stop reason only on streaming.
+                        if common_is_done.is_some() && parsed.tool_use_is_done {
+                            finish_reason = Some(StopReason::ToolCalls);
                         }
                         parsed.tool_calls
                     } else {
                         Vec::new()
                     };
 
-                    if is_done.is_some() && !seq.stop_strings().is_empty() {
+                    if finish_reason.is_some() && !seq.stop_strings().is_empty() {
                         seq.flush_stop_pending_bytes();
                         if seq.return_logprobs() {
                             let tail = seq.take_ready_streaming_emissions(true);
@@ -389,12 +476,12 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                 },
                                 index: seq.get_response_index(),
                                 finish_reason: if idx + 1 == emission_count {
-                                    is_done.map(|reason| reason.to_string())
+                                    finish_reason.map(|reason| reason.to_string())
                                 } else {
                                     None
                                 },
                                 stop_sequence: if idx + 1 == emission_count {
-                                    response_stop_sequence(is_done, hidden_stop.as_deref())
+                                    response_stop_sequence(finish_reason, hidden_stop.as_deref())
                                 } else {
                                     None
                                 },
@@ -426,8 +513,11 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                 reasoning_content: reasoning_delta,
                             },
                             index: seq.get_response_index(),
-                            finish_reason: is_done.map(|reason| reason.to_string()),
-                            stop_sequence: response_stop_sequence(is_done, hidden_stop.as_deref()),
+                            finish_reason: finish_reason.map(|reason| reason.to_string()),
+                            stop_sequence: response_stop_sequence(
+                                finish_reason,
+                                hidden_stop.as_deref(),
+                            ),
                             logprobs: None,
                         });
                     }
@@ -440,7 +530,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                     text: fixup_sentencepiece!(emission.text),
                                     index: seq.get_response_index(),
                                     finish_reason: if idx + 1 == emission_count {
-                                        is_done.map(|reason| reason.to_string())
+                                        finish_reason.map(|reason| reason.to_string())
                                     } else {
                                         None
                                     },
@@ -448,12 +538,12 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                                 },
                             );
                         }
-                        if streaming_emissions.is_empty() && is_done.is_some() {
+                        if streaming_emissions.is_empty() && finish_reason.is_some() {
                             seq.add_streaming_completion_chunk_choice_to_group(
                                 crate::CompletionChunkChoice {
                                     text: String::new(),
                                     index: seq.get_response_index(),
-                                    finish_reason: is_done.map(|reason| reason.to_string()),
+                                    finish_reason: finish_reason.map(|reason| reason.to_string()),
                                     logprobs: None,
                                 },
                             );
@@ -463,7 +553,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                             crate::CompletionChunkChoice {
                                 text: fixup_sentencepiece!(delta),
                                 index: seq.get_response_index(),
-                                finish_reason: is_done.map(|x| x.to_string()),
+                                finish_reason: finish_reason.map(|x| x.to_string()),
                                 logprobs: None,
                             },
                         );
@@ -472,7 +562,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
             }
 
             // Send usage on final chunk.
-            let usage_opt = if is_done.is_some() {
+            let usage_opt = if finish_reason.is_some() {
                 seq.update_time_info();
                 let usage = seq.get_mut_group().get_usage();
                 seq.get_mut_group().total_prompt_toks = 0;
@@ -488,24 +578,71 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                 .await
                 .is_err()
             {
-                // If we can't send the response, cancel the sequence
-                seq.set_state(crate::sequence::SequenceState::Done(
-                    crate::sequence::StopReason::Canceled,
-                ));
-                this.reset_non_granular_state();
+                let role = crate::distributed::ReplicaRole::current();
+                if cancels_on_closed_channel(role.follows, role.leads()) {
+                    seq.set_state(crate::sequence::SequenceState::Done(
+                        crate::sequence::StopReason::Canceled,
+                    ));
+                    this.reset_non_granular_state();
+                }
+            }
+        } else if seq.get_mut_group().is_chat {
+            let has_external_reasoning_parser = seq.reasoning_mode().is_some();
+            let reasoning_delta = if seq.has_reasoning_state() {
+                seq.get_reasoning_content_delta()
+            } else {
+                None
+            };
+            let parsed = match (seq.tool_call_state.as_mut(), detection_text.as_deref()) {
+                (Some(state), Some(d)) => {
+                    Some(state.poll_streaming_tool_calls(d, has_external_reasoning_parser)?)
+                }
+                _ => None,
+            };
+            let (content_delta, tool_calls) = match parsed {
+                Some(parsed) => (parsed.content, parsed.tool_calls),
+                None => (None, Vec::new()),
+            };
+            if content_delta.is_some() || reasoning_delta.is_some() || !tool_calls.is_empty() {
+                seq.add_streaming_chunk_choice_to_group(crate::ChunkChoice {
+                    delta: crate::Delta {
+                        content: fixup_sentencepiece!(Option content_delta),
+                        role: "assistant".to_string(),
+                        tool_calls: Some(tool_calls).filter(|v| !v.is_empty()),
+                        reasoning_content: reasoning_delta,
+                    },
+                    index: seq.get_response_index(),
+                    finish_reason: None,
+                    stop_sequence: None,
+                    logprobs: None,
+                });
+                if seq
+                    .get_mut_group()
+                    .maybe_send_streaming_response(seq, this.name().clone(), None)
+                    .await
+                    .is_err()
+                {
+                    let role = crate::distributed::ReplicaRole::current();
+                    if cancels_on_closed_channel(role.follows, role.leads()) {
+                        seq.set_state(crate::sequence::SequenceState::Done(
+                            crate::sequence::StopReason::Canceled,
+                        ));
+                        this.reset_non_granular_state();
+                    }
+                }
             }
         }
 
         // Handle Done state regardless of tool detection - must be outside the tool_use check
         // to ensure sequence completes even when tool detection thinks output might be a tool call
-        if let Some(reason) = is_done {
+        if let Some(reason) = finish_reason {
             if use_prefix_cacher {
                 cache_finished_sequence(this, prefix_cacher, seq)?;
             }
             seq.set_state(crate::sequence::SequenceState::Done(reason));
             this.reset_non_granular_state();
         }
-    } else if let Some(mut reason) = is_done {
+    } else if let Some(mut reason) = common_is_done {
         /*
         ***********************
         Finish the sequence now
@@ -535,7 +672,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                         token,
                         bytes: logprob.bytes.clone().map(|b| b.into_bytes()),
                         logprob: logprob.logprob,
-                        top_logprobs: logprob.top_logprobs.clone().unwrap(),
+                        top_logprobs: logprob.top_logprobs.clone().unwrap_or_default(),
                     };
                     logprobs.push(resp_logprob);
                 }
@@ -636,49 +773,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
             // Ensure timing info is synced to group before sending response
             seq.update_time_info();
 
-            let group = seq.get_mut_group();
-            if group.is_chat {
-                group
-                    .maybe_send_chat_done_response(
-                        crate::ChatCompletionResponse {
-                            id: seq.id().to_string(),
-                            choices: group.get_choices().to_vec(),
-                            created: seq.creation_time(),
-                            model: pipeline_name,
-                            system_fingerprint: crate::SYSTEM_FINGERPRINT.to_string(),
-                            object: "chat.completion".to_string(),
-                            usage: group.get_usage(),
-                            adapter_generation: seq
-                                .adapter_generation()
-                                .map(|generation| generation.to_string()),
-                            agentic_tool_calls: None,
-                            files: None,
-                            session_id: None,
-                        },
-                        seq.responder(),
-                    )
-                    .await
-                    .map_err(candle_core::Error::msg)?;
-            } else {
-                group
-                    .maybe_send_completion_done_response(
-                        crate::CompletionResponse {
-                            id: seq.id().to_string(),
-                            choices: group.get_completion_choices().to_vec(),
-                            created: seq.creation_time(),
-                            model: pipeline_name,
-                            system_fingerprint: crate::SYSTEM_FINGERPRINT.to_string(),
-                            object: "text_completion".to_string(),
-                            usage: group.get_usage(),
-                            adapter_generation: seq
-                                .adapter_generation()
-                                .map(|generation| generation.to_string()),
-                        },
-                        seq.responder(),
-                    )
-                    .await
-                    .map_err(candle_core::Error::msg)?;
-            }
+            send_done_response(seq, pipeline_name).await;
         }
         this.reset_non_granular_state();
     }
@@ -787,6 +882,18 @@ impl CausalLogitsBatch {
     }
 }
 
+async fn report_seq_sampling_error(seq: &mut Sequence, err: candle_core::Error) {
+    if seq
+        .responder()
+        .send(crate::Response::InternalError(err.into()))
+        .await
+        .is_err()
+    {
+        tracing::warn!("Receiver disconnected");
+    }
+    seq.set_state(crate::sequence::SequenceState::Error);
+}
+
 async fn sample_and_add_toks_inner(
     this: &dyn Pipeline,
     seqs: &mut [&mut Sequence],
@@ -804,9 +911,21 @@ async fn sample_and_add_toks_inner(
     let max_model_len = metadata.max_seq_len;
     let eos_toks = metadata.eos_tok.clone();
 
-    let sampled_vec = match try_sample_batch_cuda(&logits, seqs, &rng)? {
-        Some(sampled) => sampled,
-        None => {
+    // Pipeline stages other than the last have no logits: they take the rows the last stage sampled. A failed
+    // exchange leaves the stages on different tokens, so it stops the whole group.
+    let stage = this.stage_runtime();
+    let sampled_vec = if let Some(runtime) = stage.filter(|runtime| runtime.mirrors()) {
+        runtime
+            .exchange_outcomes(seqs_len, Vec::new)
+            .unwrap_or_else(|err| crate::pipeline_parallel::stop_group(&format!("{err}")))
+            .into_iter()
+            .map(RowOutcome::into_result)
+            .collect()
+    } else {
+        let sampled_res: Result<Vec<Result<Logprobs>>> = async {
+            if let Some(sampled) = try_sample_batch_cuda(&logits, seqs, &rng)? {
+                return Ok(sampled);
+            }
             let logits_seq = logits.into_cpu_rows()?;
             let sampling_futures: Vec<_> = std::iter::zip(logits_seq, seqs.iter_mut())
                 .map(|(logits_per_seq, seq)| {
@@ -826,12 +945,40 @@ async fn sample_and_add_toks_inner(
                     )
                 })
                 .collect();
-            futures::future::join_all(sampling_futures).await
+            Ok(futures::future::join_all(sampling_futures).await)
         }
+        .await;
+        let sampled = match sampled_res {
+            Ok(sampled) => sampled,
+            Err(err) if stage.is_some() => {
+                let msg = err.to_string();
+                if crate::distributed::is_device_failure(&msg) {
+                    crate::pipeline_parallel::stop_group(&format!("sampling failed: {msg}"));
+                }
+                (0..seqs_len)
+                    .map(|_| Err(candle_core::Error::Msg(msg.clone())))
+                    .collect()
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(runtime) = stage {
+            runtime
+                .exchange_outcomes(seqs_len, || {
+                    sampled.iter().map(RowOutcome::from_result).collect()
+                })
+                .unwrap_or_else(|err| crate::pipeline_parallel::stop_group(&format!("{err}")));
+        }
+        sampled
     };
 
     for (sampled, seq) in std::iter::zip(sampled_vec, seqs.iter_mut()) {
-        let next_token = crate::handle_seq_error_stateaware_ok!(sampled, seq);
+        let next_token = match sampled {
+            Ok(v) => v,
+            Err(e) => {
+                report_seq_sampling_error(seq, e).await;
+                continue;
+            }
+        };
 
         let metadata = this.get_metadata();
         let eos_tok = seq.effective_eos_tokens(&metadata.eos_tok, disable_eos_stop);
@@ -847,7 +994,11 @@ pub(crate) fn can_sample_batch_cuda(seqs: &[&mut Sequence]) -> bool {
     {
         let mut categorical = None;
         for seq in seqs {
-            if !matches!(&seq.recognizer, SequenceRecognizer::None) || seq.tool_call_state.is_some()
+            if !matches!(&seq.recognizer, SequenceRecognizer::None)
+                || seq
+                    .tool_call_state
+                    .as_ref()
+                    .is_some_and(ToolCallState::blocks_argmax)
             {
                 return false;
             }
@@ -929,7 +1080,10 @@ struct CudaTokenBatchPlan {
 #[cfg(feature = "cuda")]
 fn cuda_token_sampling_plan(seq: &Sequence) -> Option<CudaBatchSamplingPlan> {
     if !matches!(&seq.recognizer, SequenceRecognizer::None)
-        || seq.tool_call_state.is_some()
+        || seq
+            .tool_call_state
+            .as_ref()
+            .is_some_and(ToolCallState::blocks_argmax)
         || seq.sampling_logprob_required()
         || seq.active_staged_speculative_len() != 0
     {
@@ -1235,6 +1389,89 @@ fn coalesce_batch_logits_to_cpu(logits: Vec<Tensor>) -> Result<Vec<Tensor>> {
         .collect()
 }
 
+/// Single-stream greedy and top-k/top-p otherwise copy a full logits row to host every step;
+/// `MISTRALRS_W7_GPU_SAMPLE` keeps candidate reduction on device and moves only the packed row.
+#[cfg(any(feature = "cuda", test))]
+fn single_stream_gpu_sample_allowed(
+    seq_count: usize,
+    sampling_logprob_required: bool,
+    gpu_sample_enabled: bool,
+) -> bool {
+    seq_count == 1 && !sampling_logprob_required && gpu_sample_enabled
+}
+
+/// Whether this CUDA token batch must fall back to the CPU logits path.
+#[cfg(any(feature = "cuda", test))]
+fn cuda_batch_needs_cpu_fallback(
+    seq_count: usize,
+    plans_agree_on_categorical: bool,
+    categorical: bool,
+    _all_argmax: bool,
+    sampling_logprob_required: bool,
+    gpu_sample_enabled: bool,
+) -> bool {
+    let single_stream_gpu_sample =
+        single_stream_gpu_sample_allowed(seq_count, sampling_logprob_required, gpu_sample_enabled);
+    !plans_agree_on_categorical || (seq_count == 1 && !categorical && !single_stream_gpu_sample)
+}
+
+#[cfg(test)]
+mod w7_gpu_sample_tests {
+    use super::cuda_batch_needs_cpu_fallback;
+
+    #[test]
+    fn single_stream_greedy_uses_the_gpu_top1_path_when_enabled() {
+        assert!(!cuda_batch_needs_cpu_fallback(
+            1, true, false, true, false, true
+        ));
+    }
+
+    #[test]
+    fn single_stream_greedy_falls_back_when_disabled() {
+        assert!(cuda_batch_needs_cpu_fallback(
+            1, true, false, true, false, false
+        ));
+    }
+
+    #[test]
+    fn single_stream_greedy_with_logprobs_falls_back() {
+        assert!(cuda_batch_needs_cpu_fallback(
+            1, true, false, true, true, true
+        ));
+    }
+
+    #[test]
+    fn single_stream_topk_uses_gpu_when_enabled_and_falls_back_when_disabled() {
+        assert!(!cuda_batch_needs_cpu_fallback(
+            1, true, false, false, false, true
+        ));
+        assert!(cuda_batch_needs_cpu_fallback(
+            1, true, false, false, false, false
+        ));
+    }
+
+    #[test]
+    fn batched_greedy_keeps_the_existing_gpu_path() {
+        assert!(!cuda_batch_needs_cpu_fallback(
+            4, true, false, true, false, false
+        ));
+    }
+
+    #[test]
+    fn mixed_plan_kinds_fall_back() {
+        assert!(cuda_batch_needs_cpu_fallback(
+            4, false, false, true, false, true
+        ));
+    }
+
+    #[test]
+    fn categorical_single_stream_is_unchanged() {
+        assert!(!cuda_batch_needs_cpu_fallback(
+            1, true, true, false, false, true
+        ));
+    }
+}
+
 #[cfg(feature = "cuda")]
 fn try_sample_batch_cuda(
     logits: &CausalLogitsBatch,
@@ -1262,7 +1499,12 @@ fn try_sample_batch_cuda(
     let mut samplers_and_plans = Vec::with_capacity(seqs.len());
     let mut sampling_logprob_required = false;
     for seq in seqs {
-        if !matches!(&seq.recognizer, SequenceRecognizer::None) || seq.tool_call_state.is_some() {
+        if !matches!(&seq.recognizer, SequenceRecognizer::None)
+            || seq
+                .tool_call_state
+                .as_ref()
+                .is_some_and(ToolCallState::blocks_argmax)
+        {
             return Ok(None);
         }
         let sampler = seq.sampler();
@@ -1277,17 +1519,23 @@ fn try_sample_batch_cuda(
         samplers_and_plans[0].1.kind,
         CudaBatchSamplingKind::Categorical
     );
-    if samplers_and_plans
-        .iter()
-        .any(|(_, plan)| matches!(plan.kind, CudaBatchSamplingKind::Categorical) != categorical)
-        || seqs.len() == 1 && !categorical
-    {
-        return Ok(None);
-    }
-
     let all_argmax = samplers_and_plans
         .iter()
         .all(|(_, plan)| plan.kind.is_argmax());
+    let plans_agree_on_categorical = samplers_and_plans
+        .iter()
+        .all(|(_, plan)| matches!(plan.kind, CudaBatchSamplingKind::Categorical) == categorical);
+    if cuda_batch_needs_cpu_fallback(
+        seqs.len(),
+        plans_agree_on_categorical,
+        categorical,
+        all_argmax,
+        sampling_logprob_required,
+        crate::perf_flags::w7_gpu_sample_enabled(),
+    ) {
+        return Ok(None);
+    }
+
     if all_argmax && !sampling_logprob_required {
         let packed = samplers_and_plans[0].0.sample_cuda_top1_batch(&logits)?;
         let sampled = std::iter::zip(packed, samplers_and_plans)
@@ -1318,7 +1566,7 @@ fn try_sample_batch_cuda(
             .collect::<Vec<_>>();
         let uniforms = Tensor::from_vec(uniforms, samplers_and_plans.len(), logits.device())?;
         let output = crate::ops::cuda_categorical_logits_f32_packed_batched(
-            &logits,
+            &logits.to_dtype(DType::F32)?,
             &inverse_temperatures,
             &uniforms,
         )?;
@@ -1357,7 +1605,7 @@ fn try_sample_batch_cuda(
             logits.device(),
         )?;
         let output = crate::ops::cuda_topk_logits_f32_packed_batched(
-            &logits,
+            &logits.to_dtype(DType::F32)?,
             common_k,
             &inverse_temperatures,
         )?;
@@ -1439,37 +1687,57 @@ pub async fn sample_sequence(
         activate_required_tool_call_grammar(seq, llg_factory.as_ref(), max_model_len, true);
     }
 
+    let stop_toks = seq.stop_tokens().to_vec();
+    let is_model_eos =
+        |token: u32| eos_tok.is_some_and(|eos| eos.contains(&token)) || stop_toks.contains(&token);
     let bias_if_not_allowed = match &mut seq.recognizer {
         SequenceRecognizer::Llguidance(ref mut llg) => {
             // llguidance's EOS is <|endoftext|>-style; turn enders like <|im_end|> must pass once the grammar could stop
             let grammar_can_stop =
                 llg.is_stopped() || llg.is_accepting().map_err(candle_core::Error::msg)?;
-            let is_model_eos = |token: u32| eos_tok.is_some_and(|eos| eos.contains(&token));
-            if !stop_token_requires_tool
-                && (grammar_can_stop && is_model_eos(first_lobprobs_response.token)
-                    || !llg.is_stopped()
+            let blocked_stop =
+                stop_token_requires_tool && is_model_eos(first_lobprobs_response.token);
+            if !blocked_stop
+                && ((!stop_token_requires_tool
+                    && grammar_can_stop
+                    && is_model_eos(first_lobprobs_response.token))
+                    || (!llg.is_stopped()
                         && llg
                             .validate_tokens(&[first_lobprobs_response.token])
                             .unwrap_or(0)
-                            == 1)
+                            == 1))
             {
                 None
             } else {
                 let mask = llg.compute_mask_or_eos().map_err(candle_core::Error::msg)?;
-                if mask.is_allowed(first_lobprobs_response.token) {
+                if !blocked_stop && mask.is_allowed(first_lobprobs_response.token) {
                     // shouldn't really happen, except for EOS
                     None
                 } else {
-                    let mut acc = vec![-f32::INFINITY; logits.shape().dims1().unwrap()];
+                    let vocab_size = logits.shape().dims1()?;
+                    let mut acc = vec![-f32::INFINITY; vocab_size];
                     mask.iter_set_entries(|idx| {
                         if idx < acc.len() {
                             acc[idx] = 0.0;
                         }
                     });
                     if grammar_can_stop && !stop_token_requires_tool {
-                        for token in eos_tok.unwrap_or_default() {
+                        for token in eos_tok.unwrap_or_default().iter().chain(stop_toks.iter()) {
                             if let Some(slot) = acc.get_mut(*token as usize) {
                                 *slot = 0.0;
+                            }
+                        }
+                    } else if stop_token_requires_tool {
+                        let has_non_stop = acc.iter().enumerate().any(|(idx, &val)| {
+                            val.is_finite()
+                                && u32::try_from(idx).is_ok_and(|tok| !is_model_eos(tok))
+                        });
+                        if has_non_stop {
+                            for token in eos_tok.unwrap_or_default().iter().chain(stop_toks.iter())
+                            {
+                                if let Some(slot) = acc.get_mut(*token as usize) {
+                                    *slot = -f32::INFINITY;
+                                }
                             }
                         }
                     }
@@ -1517,8 +1785,8 @@ pub async fn sample_sequence(
 
     match seq.recognizer {
         SequenceRecognizer::Llguidance(ref mut llg) => {
-            let ends_turn = eos_tok
-                .is_some_and(|eos| eos.contains(&second_logprobs_response.token))
+            let ends_turn = !stop_token_requires_tool
+                && is_model_eos(second_logprobs_response.token)
                 && llg.is_accepting().map_err(candle_core::Error::msg)?;
             if !llg.is_stopped() && !ends_turn {
                 llg.consume_token(second_logprobs_response.token)
@@ -1552,18 +1820,19 @@ mod tests {
     use tokio::sync::{mpsc::channel, Mutex};
 
     use super::*;
-    use crate::tools::{ToolCallState, ToolChoice};
+    use crate::pipeline::GeneralMetadata;
+    use crate::tools::{ToolCallFormat, ToolCallState, ToolChoice};
     use crate::{
         sampler::Sampler,
         sequence::{SeqStepType, SequenceGroup},
     };
 
-    fn terminal_test_sequence(
+    fn terminal_test_sequence_with_tx(
+        tx: tokio::sync::mpsc::Sender<crate::Response>,
         stop_tokens: Vec<u32>,
         max_len: Option<usize>,
         ignore_eos: bool,
     ) -> Sequence {
-        let (tx, _rx) = channel(1);
         let sampler = Sampler::new(
             None,
             0,
@@ -1585,7 +1854,7 @@ mod tests {
             "prompt".to_string(),
             0,
             0,
-            0,
+            1,
             tx,
             sampler,
             stop_tokens,
@@ -1616,6 +1885,15 @@ mod tests {
         )
     }
 
+    fn terminal_test_sequence(
+        stop_tokens: Vec<u32>,
+        max_len: Option<usize>,
+        ignore_eos: bool,
+    ) -> Sequence {
+        let (tx, _rx) = channel(1);
+        terminal_test_sequence_with_tx(tx, stop_tokens, max_len, ignore_eos)
+    }
+
     fn sampled_test_sequence(seed: u64, top_k: i64, top_p: f64) -> Sequence {
         let (tx, _rx) = channel(1);
         let sampler = Sampler::new(
@@ -1639,7 +1917,7 @@ mod tests {
             "prompt".to_string(),
             0,
             0,
-            0,
+            1,
             tx,
             sampler,
             vec![],
@@ -1786,6 +2064,43 @@ mod tests {
     }
 
     #[test]
+    fn glm_tool_call_coerces_schema_and_preserves_preamble() {
+        let params: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "recursive": { "type": "boolean" }
+                },
+                "required": ["path"]
+            }))
+            .unwrap();
+        let tool = Tool {
+            tp: ToolType::Function,
+            function: Function {
+                description: Some("Read file".to_string()),
+                name: "read_file".to_string(),
+                parameters: Some(params),
+                strict: None,
+            },
+        };
+        let mut state = ToolCallState::new(ToolChoice::Auto, Some(&[tool]), None).unwrap();
+        let raw = "Let me inspect the file.<tool_call>read_file<arg_key>path</arg_key><arg_value>Cargo.toml</arg_value><arg_key>limit</arg_key><arg_value>50</arg_value><arg_key>recursive</arg_key><arg_value>true</arg_value></tool_call>";
+
+        let (content, tool_calls) = parse_text_and_tool_calls(raw, Some(&mut state)).unwrap();
+
+        assert_eq!(content, Some("Let me inspect the file.".to_string()));
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0].function.name, "read_file");
+        let args: serde_json::Value =
+            serde_json::from_str(&tool_calls[0].function.arguments).unwrap();
+        assert_eq!(args["path"], "Cargo.toml");
+        assert_eq!(args["limit"], 50);
+        assert_eq!(args["recursive"], true);
+    }
+
+    #[test]
     fn reasoning_stream_does_not_fallback_to_raw_delta() {
         let tool = weather_tool();
         let mut state = ToolCallState::new(ToolChoice::Auto, Some(&[tool]), None).unwrap();
@@ -1925,5 +2240,598 @@ mod tests {
             cuda_token_batch_will_finish_with_metadata(&seqs, &[7], &[], &[], 1024, false,)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn only_a_master_with_followers_defers_a_closed_channel_to_its_next_iteration() {
+        assert!(cancels_on_closed_channel(false, false));
+        assert!(cancels_on_closed_channel(true, true));
+        assert!(cancels_on_closed_channel(true, false));
+        assert!(!cancels_on_closed_channel(false, true));
+    }
+
+    #[tokio::test]
+    async fn closed_client_channel_on_done_response_preserves_done_state() {
+        let chat_seq = terminal_test_sequence(vec![], None, false);
+        assert!(chat_seq.responder().is_closed());
+        chat_seq.set_state(SequenceState::Done(StopReason::Eos));
+        chat_seq.add_choice_to_group(crate::Choice {
+            finish_reason: "stop".to_string(),
+            stop_sequence: None,
+            index: 0,
+            message: crate::ResponseMessage {
+                content: Some("ok".to_string()),
+                role: "assistant".to_string(),
+                tool_calls: None,
+                reasoning_content: None,
+            },
+            logprobs: None,
+        });
+        send_done_response(&chat_seq, "test-model".to_string()).await;
+        assert!(matches!(
+            chat_seq.getstate(),
+            SequenceState::Done(StopReason::Eos)
+        ));
+
+        let mut emb_a = terminal_test_sequence(vec![], None, false);
+        let mut emb_b = terminal_test_sequence(vec![], None, false);
+        assert!(emb_a.responder().is_closed());
+        crate::pipeline::response::send_embedding_responses(
+            &mut [&mut emb_a, &mut emb_b],
+            vec![vec![1.0], vec![2.0]],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            emb_a.getstate(),
+            SequenceState::Done(StopReason::Length(0))
+        ));
+        assert!(matches!(
+            emb_b.getstate(),
+            SequenceState::Done(StopReason::Length(0))
+        ));
+    }
+
+    #[tokio::test]
+    async fn per_seq_sampling_failure_marks_only_failing_seq() {
+        let (tx_fail, mut rx_fail) = channel(2);
+        let mut failing = terminal_test_sequence_with_tx(tx_fail, vec![], None, false);
+        let mut healthy = terminal_test_sequence(vec![], None, false);
+        let fallback = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(7)));
+
+        report_seq_sampling_error(&mut failing, candle_core::Error::Msg("bad row".into())).await;
+        assert!(matches!(failing.getstate(), SequenceState::Error));
+        assert!(matches!(
+            rx_fail.recv().await,
+            Some(crate::Response::InternalError(_))
+        ));
+
+        let tok = sample_test_token(&mut healthy, fallback).await;
+        assert!(tok < 4);
+        assert!(!matches!(healthy.getstate(), SequenceState::Error));
+    }
+
+    #[tokio::test]
+    async fn stop_token_requires_tool_blocks_stop_and_stop_tok_ends_turn() {
+        struct TinyByteEnv {
+            trie: toktrie::TokTrie,
+        }
+        impl toktrie::TokenizerEnv for TinyByteEnv {
+            fn tok_trie(&self) -> &toktrie::TokTrie {
+                &self.trie
+            }
+            fn tokenize_bytes(&self, bytes: &[u8]) -> Vec<toktrie::TokenId> {
+                self.trie.greedy_tokenize(bytes)
+            }
+            fn tokenize_is_canonical(&self) -> bool {
+                false
+            }
+        }
+
+        let mut tokens: Vec<Vec<u8>> = (0_u8..=255).map(|b| vec![b]).collect();
+        let eos_id = u32::try_from(tokens.len()).unwrap();
+        for name in ["<eos>", "<|im_end|>"] {
+            let mut b = vec![toktrie::TokTrie::SPECIAL_TOKEN_MARKER];
+            b.extend_from_slice(name.as_bytes());
+            tokens.push(b);
+        }
+        let im_end_id = eos_id + 1;
+        let vocab_size = tokens.len();
+        let trie = toktrie::TokTrie::from(
+            &toktrie::TokRxInfo::new(u32::try_from(vocab_size).unwrap(), eos_id),
+            &tokens,
+        );
+        let env: toktrie::TokEnv = Arc::new(TinyByteEnv { trie });
+        let factory = Arc::new(llguidance::ParserFactory::new_simple(&env).unwrap());
+        let grm = llguidance::api::TopLevelGrammar::from_lark(r#"start: "ok""#.to_string());
+        let parser = factory.create_parser(grm).unwrap();
+
+        let fallback = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(11)));
+        let mut seq = terminal_test_sequence(vec![im_end_id], None, false);
+        seq.tool_call_state =
+            Some(ToolCallState::new(ToolChoice::Required, Some(&[weather_tool()]), None).unwrap());
+        seq.recognizer =
+            SequenceRecognizer::Llguidance(Box::new(llguidance::Matcher::new(Ok(parser))));
+
+        let mut logits_vec = vec![-50.0f32; vocab_size];
+        logits_vec[im_end_id as usize] = 10.0;
+        logits_vec[b'o' as usize] = 5.0;
+        let logits =
+            Tensor::from_vec(logits_vec, (1, 1, vocab_size), &candle_core::Device::Cpu).unwrap();
+        let out = sample_sequence(
+            logits,
+            &mut seq,
+            false,
+            Some(&[eos_id]),
+            Some(factory.clone()),
+            1024,
+            fallback.clone(),
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_ne!(out.token, im_end_id);
+        assert_eq!(out.token, u32::from(b'o'));
+
+        let grm2 = llguidance::api::TopLevelGrammar::from_lark(r#"start: /ok!?/"#.to_string());
+        let mut matcher2 = llguidance::Matcher::new(Ok(factory.create_parser(grm2).unwrap()));
+        matcher2.consume_token(u32::from(b'o')).unwrap();
+        matcher2.consume_token(u32::from(b'k')).unwrap();
+        assert!(!matcher2.is_stopped());
+        assert!(matcher2.is_accepting().unwrap());
+        let mut seq2 = terminal_test_sequence(vec![im_end_id], None, false);
+        seq2.recognizer = SequenceRecognizer::Llguidance(Box::new(matcher2));
+        let mut logits_end = vec![-50.0f32; vocab_size];
+        logits_end[im_end_id as usize] = 10.0;
+        let logits2 =
+            Tensor::from_vec(logits_end, (1, 1, vocab_size), &candle_core::Device::Cpu).unwrap();
+        let end_out = sample_sequence(
+            logits2,
+            &mut seq2,
+            false,
+            Some(&[eos_id]),
+            Some(factory),
+            1024,
+            fallback,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(end_out.token, im_end_id);
+        if let SequenceRecognizer::Llguidance(ref llg) = seq2.recognizer {
+            assert!(!llg.is_stopped());
+        }
+    }
+
+    struct TinyByteEnv {
+        trie: toktrie::TokTrie,
+    }
+
+    impl toktrie::TokenizerEnv for TinyByteEnv {
+        fn tok_trie(&self) -> &toktrie::TokTrie {
+            &self.trie
+        }
+        fn tokenize_bytes(&self, bytes: &[u8]) -> Vec<toktrie::TokenId> {
+            self.trie.greedy_tokenize(bytes)
+        }
+        fn tokenize_is_canonical(&self) -> bool {
+            false
+        }
+    }
+
+    fn tiny_byte_factory() -> (Arc<llguidance::ParserFactory>, u32) {
+        let mut tokens: Vec<Vec<u8>> = (0_u8..=255).map(|b| vec![b]).collect();
+        let eos_id = u32::try_from(tokens.len()).unwrap();
+        let mut eos_bytes = vec![toktrie::TokTrie::SPECIAL_TOKEN_MARKER];
+        eos_bytes.extend_from_slice(b"<eos>");
+        tokens.push(eos_bytes);
+        let trie = toktrie::TokTrie::from(
+            &toktrie::TokRxInfo::new(u32::try_from(tokens.len()).unwrap(), eos_id),
+            &tokens,
+        );
+        let env: toktrie::TokEnv = Arc::new(TinyByteEnv { trie });
+        (
+            Arc::new(llguidance::ParserFactory::new_simple(&env).unwrap()),
+            eos_id,
+        )
+    }
+
+    struct ParityTestPipeline {
+        metadata: Arc<GeneralMetadata>,
+        cache: crate::kv_cache::EitherCache,
+        keep_argmax: bool,
+    }
+
+    impl crate::pipeline::PreProcessingMixin for ParityTestPipeline {
+        fn get_chat_template(&self) -> Option<Arc<crate::pipeline::ChatTemplate>> {
+            None
+        }
+        fn get_input_processor_config(&self) -> Option<Arc<dyn std::any::Any>> {
+            None
+        }
+    }
+
+    impl crate::pipeline::IsqPipelineMixin for ParityTestPipeline {
+        fn re_isq_model(&mut self, _dtype: mistralrs_quant::IsqType) -> anyhow::Result<()> {
+            unreachable!()
+        }
+    }
+
+    impl crate::pipeline::CacheManagerMixin for ParityTestPipeline {
+        fn clone_in_cache(&self, _seqs: &mut [&mut Sequence]) -> Result<()> {
+            Ok(())
+        }
+        fn clone_out_cache(&self, _seqs: &mut [&mut Sequence]) {}
+        fn set_none_cache(
+            &self,
+            _seqs: &mut [&mut Sequence],
+            _reset_non_granular: bool,
+            _modify_draft_cache: bool,
+            _load_preallocated_cache: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn cache(&self) -> &crate::kv_cache::EitherCache {
+            &self.cache
+        }
+    }
+
+    impl crate::pipeline::MetadataMixin for ParityTestPipeline {
+        fn device(&self) -> candle_core::Device {
+            candle_core::Device::Cpu
+        }
+        fn tokenizer(&self) -> Option<Arc<tokenizers::Tokenizer>> {
+            None
+        }
+        fn name(&self) -> String {
+            "parity-test".to_string()
+        }
+        fn reset_non_granular_state(&self) {}
+        fn get_metadata(&self) -> Arc<GeneralMetadata> {
+            self.metadata.clone()
+        }
+        fn device_mapper(&self) -> Option<&dyn crate::device_map::DeviceMapper> {
+            None
+        }
+    }
+
+    impl crate::pipeline::AnyMoePipelineMixin for ParityTestPipeline {}
+
+    #[async_trait::async_trait]
+    impl Pipeline for ParityTestPipeline {
+        fn keeps_argmax_through_tools(&self) -> bool {
+            self.keep_argmax
+        }
+
+        fn forward_inputs(
+            &mut self,
+            _inputs: Box<dyn std::any::Any>,
+            _return_raw_logits: bool,
+        ) -> Result<crate::pipeline::ForwardInputsResult> {
+            unreachable!()
+        }
+
+        async fn sample_causal_gen(
+            &self,
+            _seqs: &mut [&mut Sequence],
+            _logits: Vec<Tensor>,
+            _prefix_cacher: &mut PrefixCacheManagerV2,
+            _disable_eos_stop: bool,
+            _rng: Arc<std::sync::Mutex<Isaac64Rng>>,
+        ) -> Result<()> {
+            unreachable!()
+        }
+
+        fn category(&self) -> crate::pipeline::ModelCategory {
+            crate::pipeline::ModelCategory::Text
+        }
+    }
+
+    fn parity_test_seq(
+        id: usize,
+        is_streaming: bool,
+        tool_choice: ToolChoice,
+        format: Option<ToolCallFormat>,
+        with_think_parser: bool,
+    ) -> (Sequence, tokio::sync::mpsc::Receiver<crate::Response>) {
+        let (tx, rx) = channel(512);
+        let sampler = Sampler::new(
+            Some(0.0),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            32,
+            1.0,
+            0.0,
+            HashMap::new(),
+            vec![],
+        )
+        .unwrap();
+        let group = Arc::new(Mutex::new(SequenceGroup::new(1, is_streaming, true, None)));
+        let mut seq = Sequence::new_waiting(
+            vec![1, 2, 3],
+            "prompt".to_string(),
+            id,
+            0,
+            1,
+            tx,
+            sampler,
+            vec![],
+            vec![],
+            None,
+            false,
+            false,
+            group,
+            0,
+            0,
+            SequenceRecognizer::None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            SeqStepType::PromptAndDecode,
+            None,
+            None,
+            None,
+            false,
+            false,
+            vec![],
+            Some(1),
+        );
+        seq.tool_call_state =
+            Some(ToolCallState::new(tool_choice, Some(&[weather_tool()]), format).unwrap());
+        if with_think_parser {
+            seq.enable_reasoning(
+                crate::reasoning_parsers::ReasoningMode::TagBased,
+                Box::new(crate::reasoning_parsers::TagReasoningContext::new_think_tags()),
+            );
+        }
+        seq.set_state(SequenceState::RunningCompletion);
+        (seq, rx)
+    }
+
+    fn token_stream(text: &str, eos_id: u32) -> Vec<u32> {
+        text.as_bytes()
+            .iter()
+            .map(|&b| u32::from(b))
+            .chain(std::iter::once(eos_id))
+            .collect()
+    }
+
+    async fn run_lockstep_parity(
+        text: &str,
+        tool_choice: ToolChoice,
+        format: Option<ToolCallFormat>,
+        with_think_parser: bool,
+        keep_argmax: bool,
+    ) -> (
+        SequenceState,
+        usize,
+        Vec<crate::ChatCompletionChunkResponse>,
+        crate::ChatCompletionResponse,
+    ) {
+        let (factory, eos_id) = tiny_byte_factory();
+        let eos_tok = [eos_id];
+        let pipeline = ParityTestPipeline {
+            metadata: Arc::new(GeneralMetadata {
+                max_seq_len: 1024,
+                llg_factory: Some(factory),
+                no_kv_cache: true,
+                no_prefix_cache: true,
+                num_hidden_layers: 1,
+                eos_tok: vec![eos_id],
+                kind: crate::pipeline::ModelKind::Normal,
+                is_xlora: false,
+                activation_dtype: DType::F32,
+                sliding_window: None,
+                cache_config: None,
+                cache_engine: None,
+                model_metadata: None,
+                modalities: crate::pipeline::Modalities {
+                    input: vec![crate::pipeline::SupportedModality::Text],
+                    output: vec![crate::pipeline::SupportedModality::Text],
+                },
+                loaded_for_uqff_write: false,
+            }),
+            cache: crate::kv_cache::EitherCache::Full(crate::kv_cache::Cache::new(0, false)),
+            keep_argmax,
+        };
+        let mut master_pc = PrefixCacheManagerV2::new(0, true, false);
+        let mut replica_pc = PrefixCacheManagerV2::new(0, true, false);
+        let (mut master_seq, mut master_rx) =
+            parity_test_seq(0, true, tool_choice.clone(), format, with_think_parser);
+        let (mut replica_seq, mut replica_rx) =
+            parity_test_seq(1, false, tool_choice, format, with_think_parser);
+
+        for (step, tok) in token_stream(text, eos_id).into_iter().enumerate() {
+            if !master_seq.is_running() {
+                break;
+            }
+            let lp = Logprobs {
+                token: tok,
+                logprob: 0.0,
+                bytes: None,
+                top_logprobs: None,
+            };
+            finish_or_add_toks_to_seq(
+                &pipeline,
+                &mut master_pc,
+                &mut master_seq,
+                lp.clone(),
+                Some(&eos_tok),
+                false,
+            )
+            .await
+            .unwrap();
+            finish_or_add_toks_to_seq(
+                &pipeline,
+                &mut replica_pc,
+                &mut replica_seq,
+                lp,
+                Some(&eos_tok),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                matches!(master_seq.getstate(), SequenceState::Done(_)),
+                matches!(replica_seq.getstate(), SequenceState::Done(_)),
+                "stop parity diverged at step {step} (tok={tok}): master={:?}, replica={:?}",
+                master_seq.getstate(),
+                replica_seq.getstate()
+            );
+            assert_eq!(
+                master_seq.generated_len(),
+                replica_seq.generated_len(),
+                "generated_len diverged at step {step}"
+            );
+        }
+
+        assert!(!master_seq.is_running());
+        assert!(!replica_seq.is_running());
+
+        let mut chunks = Vec::new();
+        while let Ok(resp) = master_rx.try_recv() {
+            if let crate::Response::Chunk(chunk) = resp {
+                chunks.push(chunk);
+            }
+        }
+        let done = match replica_rx.try_recv().unwrap() {
+            crate::Response::Done(done) => done,
+            _ => panic!("expected final non-streaming Done response"),
+        };
+        (
+            master_seq.getstate(),
+            master_seq.generated_len(),
+            chunks,
+            done,
+        )
+    }
+
+    #[tokio::test]
+    async fn master_and_replica_stop_in_lockstep_for_unknown_tool_and_eos() {
+        let raw = "<think>plan</think><tool_call>unknown_tool<arg_key>x</arg_key><arg_value>1</arg_value></tool_call>Checking now";
+        let (state, len, chunks, done) = run_lockstep_parity(
+            raw,
+            ToolChoice::Auto,
+            Some(ToolCallFormat::Qwen),
+            true,
+            true,
+        )
+        .await;
+        assert!(matches!(state, SequenceState::Done(StopReason::Eos)));
+        assert_eq!(len, raw.len() + 1);
+        assert_eq!(
+            chunks
+                .last()
+                .and_then(|c| c.choices[0].finish_reason.as_deref()),
+            Some("stop")
+        );
+        assert_eq!(done.choices[0].finish_reason, "stop");
+    }
+
+    #[tokio::test]
+    async fn master_and_replica_stop_in_lockstep_for_known_plus_malformed_tool_call() {
+        let raw = "<think>plan</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call><tool_call>{\"bad\": </tool_call>Checking now";
+        let (state, len, chunks, done) = run_lockstep_parity(
+            raw,
+            ToolChoice::Auto,
+            Some(ToolCallFormat::Qwen),
+            true,
+            true,
+        )
+        .await;
+        assert!(matches!(state, SequenceState::Done(StopReason::ToolCalls)));
+        assert_eq!(len, raw.len() + 1);
+        let streamed_tools: Vec<_> = chunks
+            .iter()
+            .flat_map(|c| c.choices[0].delta.tool_calls.iter().flatten())
+            .collect();
+        assert!(!streamed_tools.is_empty());
+        assert_eq!(streamed_tools[0].function.name, "get_weather");
+        assert_eq!(
+            chunks
+                .last()
+                .and_then(|c| c.choices[0].finish_reason.as_deref()),
+            Some("tool_calls")
+        );
+        assert_eq!(done.choices[0].finish_reason, "stop");
+    }
+
+    #[tokio::test]
+    async fn master_and_replica_stop_in_lockstep_without_reasoning_and_with_preamble() {
+        let raw = "Let me check. <tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>done";
+        let (state, _, chunks, done) = run_lockstep_parity(
+            raw,
+            ToolChoice::Auto,
+            Some(ToolCallFormat::Qwen),
+            false,
+            false,
+        )
+        .await;
+        assert!(matches!(state, SequenceState::Done(StopReason::ToolCalls)));
+        assert_eq!(
+            chunks
+                .last()
+                .and_then(|c| c.choices[0].finish_reason.as_deref()),
+            Some("tool_calls")
+        );
+        assert_eq!(done.choices[0].finish_reason, "tool_calls");
+    }
+
+    #[tokio::test]
+    async fn master_and_replica_stop_in_lockstep_under_required_tool_choice() {
+        let with_preamble = "Checking. <tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>done";
+        let (state_a, _, chunks_a, done_a) = run_lockstep_parity(
+            with_preamble,
+            ToolChoice::Required,
+            Some(ToolCallFormat::Qwen),
+            false,
+            true,
+        )
+        .await;
+        assert!(matches!(
+            state_a,
+            SequenceState::Done(StopReason::ToolCalls)
+        ));
+        assert_eq!(
+            chunks_a
+                .last()
+                .and_then(|c| c.choices[0].finish_reason.as_deref()),
+            Some("tool_calls")
+        );
+        assert_eq!(done_a.choices[0].finish_reason, "tool_calls");
+
+        let with_think = "<think>ok</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>done";
+        let (state_b, _, chunks_b, done_b) = run_lockstep_parity(
+            with_think,
+            ToolChoice::Required,
+            Some(ToolCallFormat::Qwen),
+            true,
+            true,
+        )
+        .await;
+        assert!(matches!(
+            state_b,
+            SequenceState::Done(StopReason::ToolCalls)
+        ));
+        assert_eq!(
+            chunks_b
+                .last()
+                .and_then(|c| c.choices[0].finish_reason.as_deref()),
+            Some("tool_calls")
+        );
+        assert_eq!(done_b.choices[0].finish_reason, "tool_calls");
     }
 }

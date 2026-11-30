@@ -47,7 +47,9 @@ struct CudaDecodeGraphForwardInput<'a> {
 }
 use crate::kv_cache::{FullCacheManager, HybridCacheManager, NormalCacheManager};
 use crate::lora::Ordering;
-use crate::paged_attention::{calculate_cache_config, AttentionImplementation, CacheEngine};
+use crate::paged_attention::{
+    agree_cache_config_across_ranks, calculate_cache_config, AttentionImplementation, CacheEngine,
+};
 use crate::pipeline::chat_template::{calculate_eos_tokens, BeginEndUnkPadTok, GenerationConfig};
 #[cfg(feature = "cuda")]
 use crate::pipeline::cuda_graph::{
@@ -109,6 +111,10 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
 
+const PAGED_ADMISSION_MAX_CHUNK: usize = 2048;
+const PAGED_ADMISSION_BYTES_PER_TOKEN: usize = 64 * 1024;
+const PAGED_ADMISSION_MIN_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+
 pub struct NormalPipeline {
     model: Box<dyn NormalModel + Send + Sync>,
     tokenizer: Arc<Tokenizer>,
@@ -128,6 +134,8 @@ pub struct NormalPipeline {
     source_weight_files: Vec<std::path::PathBuf>,
     source_weight_source: Option<Arc<dyn mistralrs_quant::QuantizedWeightSource>>,
     dynamic_lora: Option<Arc<DynamicLoraRuntime>>,
+    stage_runtime: Option<crate::pipeline_parallel::StageRuntime>,
+    tp_comm: Option<Arc<mistralrs_quant::Comm>>,
 }
 
 pub(crate) struct NormalPipelineBuildArgs {
@@ -151,6 +159,7 @@ pub(crate) struct NormalPipelineBuildArgs {
     pub source_weight_files: Vec<PathBuf>,
     pub source_weight_source: Option<Arc<dyn mistralrs_quant::QuantizedWeightSource>>,
     pub dynamic_lora: Option<Arc<DynamicLoraRuntime>>,
+    pub tp_comm: Option<Arc<mistralrs_quant::Comm>>,
 }
 
 pub(crate) fn build_normal_pipeline(
@@ -177,9 +186,11 @@ pub(crate) fn build_normal_pipeline(
         source_weight_files,
         source_weight_source,
         dynamic_lora,
+        tp_comm,
     } = args;
 
-    let model_metadata = model.model_config();
+    let model_metadata =
+        crate::pipeline_parallel::config::for_stage(model.model_config(), mapper.pipeline_stage())?;
     let num_hidden_layers = match model.cache() {
         EitherCache::Full(full) => full.lock().len(),
         EitherCache::Normal(normal) => normal.lock().unwrap().0.len(),
@@ -235,6 +246,8 @@ pub(crate) fn build_normal_pipeline(
             None,
             max_kv_tokens,
         )?;
+        let cache_config =
+            agree_cache_config_across_ranks(cache_config, tp_comm.as_ref(), &device, silent)?;
         let layer_devices = (0..num_hidden_layers)
             .map(|layer| mapper.device_for(layer, false).cloned())
             .collect();
@@ -299,6 +312,8 @@ pub(crate) fn build_normal_pipeline(
         source_weight_files,
         source_weight_source,
         dynamic_lora,
+        stage_runtime: None,
+        tp_comm,
     })))
 }
 
@@ -1037,6 +1052,8 @@ impl Loader for NormalLoader {
             .message("model")
         );
 
+        // the rank's communicator, before the NCCL mapper moves into the model
+        let mut tp_comm = None;
         let (model, tracker, dynamic_lora) = if use_distributed {
             let distributed_weights = match self.prepared_source.as_ref() {
                 Some(source) => {
@@ -1059,6 +1076,7 @@ impl Loader for NormalLoader {
                     model: &*self.inner,
                     weights: distributed_weights,
                 })?;
+            tp_comm = Some(mapper.get_comm_for(0)?);
             let sharded_vb = if let Some(reader) = uqff_reader.clone() {
                 sharded_vb.with_uqff_reader(reader)
             } else {
@@ -1480,6 +1498,7 @@ impl Loader for NormalLoader {
             source_weight_files,
             source_weight_source: weight_source,
             dynamic_lora,
+            tp_comm,
         })
     }
 
@@ -1628,6 +1647,7 @@ impl MetadataMixin for NormalPipeline {
                 .lock()
                 .expect("CUDA graph mutex poisoned")
                 .clear();
+            let _ = self.model.evict_speculative_cuda_graphs(usize::MAX);
             if self.model.cache().is_hybrid() {
                 if let Err(err) = self.model.cache().hybrid().release_graph_pad_slot() {
                     tracing::error!("Failed to release CUDA graph recurrent pad slot: {err}");
@@ -1635,11 +1655,16 @@ impl MetadataMixin for NormalPipeline {
             }
         }
     }
-    fn reclaim_cuda_graph_memory(&self, max_entries: usize) -> usize {
+    fn reclaim_cuda_graph_memory(
+        &self,
+        max_entries: usize,
+        origin: crate::distributed::GraphReclaimOrigin,
+    ) -> usize {
         #[cfg(feature = "cuda")]
         {
             crate::pipeline::cuda_graph::reclaim_cuda_graph_entries(
                 max_entries,
+                origin,
                 |limit| {
                     self.cuda_decode_graph
                         .lock()
@@ -1651,7 +1676,7 @@ impl MetadataMixin for NormalPipeline {
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = max_entries;
+            let _ = (max_entries, origin);
             0
         }
     }
@@ -1659,6 +1684,7 @@ impl MetadataMixin for NormalPipeline {
         #[cfg(feature = "cuda")]
         {
             if let Err(err) = self.precapture_cuda_decode_graphs_impl(ctx) {
+                crate::distributed::stop_group_on_precapture_failure("CUDA decode graph", &err);
                 self.cuda_decode_graph
                     .lock()
                     .expect("CUDA graph mutex poisoned")
@@ -1666,6 +1692,10 @@ impl MetadataMixin for NormalPipeline {
                 warn!("CUDA decode graph precapture failed, graphs will be captured lazily: {err}");
             }
             if let Err(err) = self.model.precapture_speculative_cuda_graphs() {
+                crate::distributed::stop_group_on_precapture_failure(
+                    "speculative CUDA graph",
+                    &err,
+                );
                 warn!("Speculative CUDA graph precapture failed, graphs will be captured lazily: {err}");
             }
         }
@@ -2291,7 +2321,8 @@ impl NormalPipeline {
                 );
             }
         }
-        eager_retry_allowed
+        // a device fault hits one rank: retrying eagerly would leave it out of step with the ranks still on graphs
+        eager_retry_allowed && crate::distributed::group_stopping_device_error(err).is_none()
     }
 }
 
@@ -2321,6 +2352,65 @@ impl Pipeline for NormalPipeline {
 
     fn requires_uniform_completion_batch(&self) -> bool {
         false
+    }
+
+    fn supports_cluster_vram_maintenance(&self) -> bool {
+        self.model.device().is_cuda()
+    }
+
+    fn probe_cluster_vram_health(&mut self) -> anyhow::Result<Option<super::ClusterVramHealth>> {
+        crate::utils::cuda_oom_ctx::probe_cuda_cluster_vram_health(
+            &self.execution_devices(),
+            self.tp_comm.as_deref(),
+            0,
+        )
+    }
+
+    fn wash_idle_cluster_memory(&mut self) -> anyhow::Result<super::ClusterWashReport> {
+        self.cleanup_cuda_graphs();
+        let mut pool_trimmed = false;
+        for dev in self.execution_devices() {
+            crate::v100::purge_all_v100_scratchpads(&dev);
+            let trimmed = crate::utils::cuda_oom_ctx::trim_cuda_mempool(&dev, 0);
+            #[cfg(feature = "cuda")]
+            if !trimmed {
+                let live = crate::pipeline::cuda_graph::live_cuda_graph_count(&dev);
+                if live > 0 {
+                    tracing::warn!(
+                        live_cuda_graphs = live,
+                        "idle cluster wash skipped pool trim while CUDA graphs remained live"
+                    );
+                }
+            }
+            pool_trimmed |= trimmed;
+        }
+        let health_after = self.probe_cluster_vram_health()?;
+        Ok(super::ClusterWashReport {
+            cleared_free_states: 0,
+            reaped_orphan_states: 0,
+            demoted_l1_blocks: 0,
+            pool_trimmed,
+            health_after,
+        })
+    }
+
+    fn estimate_request_vram(
+        &self,
+        prompt_tokens_est: usize,
+        _max_gen_tokens: usize,
+        _n_choices: usize,
+    ) -> Option<super::VramAdmissionEstimate> {
+        if !self.model.device().is_cuda() {
+            return None;
+        }
+        let chunk_tokens = prompt_tokens_est.clamp(1, PAGED_ADMISSION_MAX_CHUNK);
+        let transient_prefill_bytes = chunk_tokens
+            .saturating_mul(PAGED_ADMISSION_BYTES_PER_TOKEN)
+            .max(PAGED_ADMISSION_MIN_SCRATCH_BYTES);
+        Some(super::VramAdmissionEstimate {
+            persistent_kv_bytes: 0,
+            transient_prefill_bytes,
+        })
     }
 
     fn supports_batched_cuda_sampling(&self) -> bool {
@@ -2379,6 +2469,28 @@ impl Pipeline for NormalPipeline {
         self.dynamic_lora.clone()
     }
 
+    fn stage_runtime(&self) -> Option<&crate::pipeline_parallel::StageRuntime> {
+        self.stage_runtime.as_ref()
+    }
+
+    fn stage_handoff_spec(&self) -> Option<crate::pipeline_parallel::HandoffSpec> {
+        self.model.stage_handoff_spec()
+    }
+
+    fn attach_stage_runtime(
+        &mut self,
+        runtime: crate::pipeline_parallel::StageRuntime,
+    ) -> candle_core::Result<()> {
+        if self.model.is_xlora() || self.dynamic_lora.is_some() {
+            candle_core::bail!("pipeline parallelism does not support LoRA or X-LoRA");
+        }
+        if self.metadata.cache_engine.is_none() {
+            candle_core::bail!("pipeline parallelism needs PagedAttention");
+        }
+        self.stage_runtime = Some(runtime);
+        Ok(())
+    }
+
     fn forward_inputs(
         &mut self,
         inputs: Box<dyn Any>,
@@ -2405,23 +2517,41 @@ impl Pipeline for NormalPipeline {
             recurrent_batch_kind,
             adapter_leases,
         } = *inputs.downcast().expect("Downcast failed.");
-        let lora_execution = super::resolve_lora_execution(
+        let is_pp = self.stage_runtime.is_some();
+        if is_pp && return_raw_logits {
+            candle_core::bail!("pipeline parallelism does not support raw logits requests");
+        }
+        let lora_execution = match super::resolve_lora_execution(
             self.dynamic_lora.as_deref(),
             &input_ids,
             paged_attn_meta.as_ref(),
             &flash_meta,
             &adapter_leases,
-        )?;
+        ) {
+            Ok(exec) => exec,
+            Err(err) => {
+                if is_pp {
+                    crate::pipeline_parallel::stop_group(&format!("forward setup failed: {err}"));
+                }
+                return Err(err);
+            }
+        };
         let metadata = self.get_metadata();
         let paged_attn_meta = match (&metadata.cache_engine, &paged_attn_meta) {
             (Some(cache_engine), Some(meta)) => Some((cache_engine, meta)),
             (Some(_), None) => {
-                // This can happen if Rust-side user code is wrong
-                candle_core::bail!("Forward step expected a PagedAttention input metadata. This was not provided, please ensure that the scheduler config is correctly configured for PagedAttention.")
+                let err = candle_core::Error::Msg("Forward step expected a PagedAttention input metadata. This was not provided, please ensure that the scheduler config is correctly configured for PagedAttention.".to_string());
+                if is_pp {
+                    crate::pipeline_parallel::stop_group(&format!("forward setup failed: {err}"));
+                }
+                return Err(err);
             }
             (None, Some(_)) => {
-                // This should never happen but we handle it anyway
-                candle_core::bail!("Forward step got a PagedAttention input metadata but there is no cache engine. Please raise an issue.")
+                let err = candle_core::Error::Msg("Forward step got a PagedAttention input metadata but there is no cache engine. Please raise an issue.".to_string());
+                if is_pp {
+                    crate::pipeline_parallel::stop_group(&format!("forward setup failed: {err}"));
+                }
+                return Err(err);
             }
             (None, None) => None,
         };
@@ -2434,7 +2564,7 @@ impl Pipeline for NormalPipeline {
                     .map(|meta| (meta.0.get_kv_cache().clone(), meta.1.clone()));
 
                 #[cfg(feature = "cuda")]
-                if lora_execution.is_none() && !return_raw_logits {
+                if lora_execution.is_none() && !return_raw_logits && !is_pp {
                     match self.try_cuda_decode_graph_forward(CudaDecodeGraphForwardInput {
                         input_ids: &input_ids,
                         seqlen_offsets: &seqlen_offsets,
@@ -2465,14 +2595,25 @@ impl Pipeline for NormalPipeline {
                     }
                 }
 
-                let paged_attn_meta = paged_attn_meta
+                let paged_attn_meta = match paged_attn_meta
                     .map(|(kv_cache, metadata)| {
                         metadata
                             .materialize_decode_tensors()
                             .map(|metadata| (kv_cache, metadata))
                     })
                     .transpose()
-                    .map_err(candle_core::Error::msg)?;
+                    .map_err(candle_core::Error::msg)
+                {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        if is_pp {
+                            crate::pipeline_parallel::stop_group(&format!(
+                                "forward setup failed: {err}"
+                            ));
+                        }
+                        return Err(err);
+                    }
+                };
 
                 let mut ctx = ModelForwardContext::new(
                     &seqlen_offsets,
@@ -2484,10 +2625,24 @@ impl Pipeline for NormalPipeline {
                     &flash_meta,
                 )
                 .with_recurrent_batch_kind(recurrent_batch_kind)
-                .with_recurrent_metadata(self.recurrent_metadata(recurrent_batch_kind));
+                .with_recurrent_metadata(self.recurrent_metadata(recurrent_batch_kind))
+                .with_stage(
+                    self.stage_runtime
+                        .as_ref()
+                        .map(crate::pipeline_parallel::StageRuntime::begin_forward),
+                );
                 let eager_result = mistralrs_quant::with_lora_execution(lora_execution, || {
                     self.model.forward(&input_ids, &mut ctx)
                 });
+                // A failed handoff leaves the neighbouring stages waiting for data that will never come.
+                let eager_result = match ctx.stage() {
+                    Some(stage) => Ok(eager_result
+                        .and_then(|logits| stage.finish().map(|()| logits))
+                        .unwrap_or_else(|err| {
+                            crate::pipeline_parallel::stop_group(&format!("forward failed: {err}"))
+                        })),
+                    None => eager_result,
+                };
                 #[cfg(feature = "cuda")]
                 if eager_result.is_ok() {
                     if let Some(graph_event) = cuda_graph_eager_fallback.take() {

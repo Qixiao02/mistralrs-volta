@@ -109,10 +109,19 @@ impl StepSubmission {
 }
 
 #[cfg(feature = "cuda")]
+#[derive(Clone)]
+pub(crate) struct EagerDecodeLaunch {
+    pub(crate) step: super::cuda_graph::CudaGraphDecodeStep,
+    pub(crate) resident_token: candle_core::Tensor,
+    pub(crate) stream: Arc<CudaStream>,
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) struct CudaDecodeTail {
     result: Option<ForwardStepResult>,
     stream: Arc<CudaStream>,
     pending: bool,
+    eager: Option<EagerDecodeLaunch>,
 }
 
 #[cfg(feature = "cuda")]
@@ -122,7 +131,25 @@ impl CudaDecodeTail {
             result: Some(result),
             stream,
             pending: true,
+            eager: None,
         }
+    }
+
+    fn new_eager(
+        result: ForwardStepResult,
+        stream: Arc<CudaStream>,
+        eager: EagerDecodeLaunch,
+    ) -> Self {
+        Self {
+            result: Some(result),
+            stream,
+            pending: true,
+            eager: Some(eager),
+        }
+    }
+
+    fn eager_launch(&self) -> Option<&EagerDecodeLaunch> {
+        self.eager.as_ref()
     }
 
     fn causal_logits(&self) -> candle_core::Result<&candle_core::Tensor> {
@@ -305,32 +332,76 @@ pub(crate) fn submit_forward_lookahead<P: Pipeline + ?Sized>(
     let ForwardInputsResult::CausalGeneration { logits } = &result.output else {
         return Ok(Err(result));
     };
-    let Some(launch) = result.cuda_decode.as_ref() else {
-        return Ok(Err(result));
-    };
-    if launch.real_batch() != seqs.len()
-        || !sampling::can_launch_one_token_lookahead(seqs, pipeline.get_metadata().max_seq_len)
-    {
+    if result.cuda_decode.is_none() && result.eager_decode.is_none() {
         return Ok(Err(result));
     }
-    let stream = launch.graph_stream().clone();
+    if !sampling::can_launch_one_token_lookahead(seqs, pipeline.get_metadata().max_seq_len) {
+        return Ok(Err(result));
+    }
+    if let Some(launch) = result.cuda_decode.as_ref() {
+        if launch.real_batch() != seqs.len() {
+            return Ok(Err(result));
+        }
+        let stream = launch.graph_stream().clone();
+        let Some(current) =
+            sampling::try_submit_cuda_token_batch(logits, seqs, launch.resident_input(), rng)?
+        else {
+            return Ok(Err(result));
+        };
+        current.wait_on(&stream)?;
+
+        let ForwardStepResult {
+            output: _,
+            cuda_decode: Some(launch),
+            eager_decode: _,
+        } = result
+        else {
+            unreachable!("CUDA lookahead launch disappeared after submission")
+        };
+        let tail = pipeline
+            .replay_cuda_decode_one_token(launch)?
+            .map(|result| CudaDecodeTail::new(result, stream.clone()));
+        current.release_after(&stream)?;
+        return Ok(Ok(CudaStepSubmission::new(
+            current,
+            tail,
+            duration + started.elapsed(),
+        )));
+    }
+    let eager = result
+        .eager_decode
+        .as_ref()
+        .expect("eager lookahead launch was checked above")
+        .clone();
+    if eager.resident_token.dim(0)? != seqs.len() {
+        return Ok(Err(result));
+    }
+    let stream = eager.stream.clone();
     let Some(current) =
-        sampling::try_submit_cuda_token_batch(logits, seqs, launch.resident_input(), rng)?
+        sampling::try_submit_cuda_token_batch(logits, seqs, &eager.resident_token, rng)?
     else {
         return Ok(Err(result));
     };
     current.wait_on(&stream)?;
-
-    let ForwardStepResult {
-        output: _,
-        cuda_decode: Some(launch),
-    } = result
-    else {
-        unreachable!("CUDA lookahead launch disappeared after submission")
+    let next = eager
+        .step
+        .one_token_continuation(eager.resident_token.clone())?;
+    let tail = match next {
+        Some(next) => pipeline
+            .replay_eager_decode_one_token(&next)?
+            .map(|output| {
+                CudaDecodeTail::new_eager(
+                    output,
+                    stream.clone(),
+                    EagerDecodeLaunch {
+                        step: next,
+                        resident_token: eager.resident_token.clone(),
+                        stream: stream.clone(),
+                    },
+                )
+            }),
+        None => None,
     };
-    let tail = pipeline
-        .replay_cuda_decode_one_token(launch)?
-        .map(|result| CudaDecodeTail::new(result, stream.clone()));
     current.release_after(&stream)?;
     Ok(Ok(CudaStepSubmission::new(
         current,
@@ -352,24 +423,39 @@ pub(crate) fn submit_decode_tail<P: Pipeline + ?Sized>(
     if tail.batch_size()? != seqs.len() || !sampling::can_submit_cuda_token_batch_seqs(seqs) {
         return Ok(CudaTailSubmission::Unsupported(tail));
     }
+    let has_eager_tail = tail.eager_launch().is_some();
 
     let launch_next = lookahead.is_enabled()
         && sampling::can_launch_one_token_lookahead(seqs, pipeline.get_metadata().max_seq_len)
-        && tail.launch().is_some();
+        && (tail.launch().is_some() || has_eager_tail);
     let current = if launch_next {
-        let launch = tail
-            .launch()
-            .expect("CUDA decode tail launch was checked above");
-        let Some(current) = sampling::try_submit_cuda_token_batch(
-            tail.causal_logits()?,
-            seqs,
-            launch.resident_input(),
-            rng,
-        )?
-        else {
-            return Ok(CudaTailSubmission::Unsupported(tail));
-        };
-        current
+        if let Some(launch) = tail.launch() {
+            let Some(current) = sampling::try_submit_cuda_token_batch(
+                tail.causal_logits()?,
+                seqs,
+                launch.resident_input(),
+                rng,
+            )?
+            else {
+                return Ok(CudaTailSubmission::Unsupported(tail));
+            };
+            current
+        } else {
+            let eager = tail
+                .eager_launch()
+                .expect("eager decode tail launch was checked above")
+                .clone();
+            let Some(current) = sampling::try_submit_cuda_token_batch(
+                tail.causal_logits()?,
+                seqs,
+                &eager.resident_token,
+                rng,
+            )?
+            else {
+                return Ok(CudaTailSubmission::Unsupported(tail));
+            };
+            current
+        }
     } else {
         let Some(current) =
             sampling::try_submit_cuda_token_batch_owned(tail.causal_logits()?, seqs, rng)?
@@ -386,16 +472,44 @@ pub(crate) fn submit_decode_tail<P: Pipeline + ?Sized>(
 
     let stream = tail.stream.clone();
     current.wait_on(&stream)?;
-    let ForwardStepResult {
-        output: _,
-        cuda_decode: Some(launch),
-    } = tail.take_result()
-    else {
-        unreachable!("CUDA decode tail launch disappeared after submission")
+    let next_tail = if has_eager_tail {
+        let eager = tail
+            .eager_launch()
+            .expect("eager decode tail launch was checked above")
+            .clone();
+        tail.take_result();
+        match eager
+            .step
+            .one_token_continuation(eager.resident_token.clone())?
+        {
+            Some(next) => pipeline
+                .replay_eager_decode_one_token(&next)?
+                .map(|output| {
+                    CudaDecodeTail::new_eager(
+                        output,
+                        stream.clone(),
+                        EagerDecodeLaunch {
+                            step: next,
+                            resident_token: eager.resident_token.clone(),
+                            stream: stream.clone(),
+                        },
+                    )
+                }),
+            None => None,
+        }
+    } else {
+        let ForwardStepResult {
+            output: _,
+            cuda_decode: Some(launch),
+            eager_decode: _,
+        } = tail.take_result()
+        else {
+            unreachable!("CUDA decode tail launch disappeared after submission")
+        };
+        pipeline
+            .replay_cuda_decode_one_token(launch)?
+            .map(|result| CudaDecodeTail::new(result, stream.clone()))
     };
-    let next_tail = pipeline
-        .replay_cuda_decode_one_token(launch)?
-        .map(|result| CudaDecodeTail::new(result, stream.clone()));
     current.release_after(&stream)?;
     Ok(CudaTailSubmission::Submitted(CudaStepSubmission::new(
         current,

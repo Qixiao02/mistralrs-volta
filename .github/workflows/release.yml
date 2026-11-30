@@ -48,6 +48,7 @@ env:
 
 jobs:
   preflight:
+    if: github.repository == 'EricLBuehler/mistral.rs'
     runs-on: ubuntu-latest
     outputs:
       build_ref: ${{ steps.context.outputs.build_ref }}

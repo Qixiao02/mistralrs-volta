@@ -162,9 +162,16 @@ pub fn copy_blocks(
                     let (ptr_value, value_guard) = slice_ptr_on_stream(slice_value, 0, &stream);
                     (ptr_key, ptr_value, key_guard, value_guard)
                 }
+                (CudaStorageSlice::U8(slice_key), CudaStorageSlice::U8(slice_value)) => {
+                    ensure_allocation_stream(slice_key, &stream, layer, "key")?;
+                    ensure_allocation_stream(slice_value, &stream, layer, "value")?;
+                    let (ptr_key, key_guard) = slice_ptr_on_stream(slice_key, 0, &stream);
+                    let (ptr_value, value_guard) = slice_ptr_on_stream(slice_value, 0, &stream);
+                    (ptr_key, ptr_value, key_guard, value_guard)
+                }
                 _ => {
                     candle_core::bail!(
-                        "only f32, f16, bf16 and f8e4m3 input data types are supported"
+                        "only f32, f16, bf16, f8e4m3 and u8 cache data types are supported"
                     );
                 }
             };
@@ -239,7 +246,7 @@ pub fn copy_blocks(
                 stream.cu_stream() as i64,
             );
         },
-        candle_core::DType::F8E4M3 => unsafe {
+        candle_core::DType::F8E4M3 | candle_core::DType::U8 => unsafe {
             copy_blocks_u8(
                 key_cache_ptr,
                 value_cache_ptr,

@@ -17,10 +17,9 @@ use std::sync::{Mutex, OnceLock};
 
 struct WorkspaceSlot {
     slice: CudaSlice<u8>,
-    cap: usize,
 }
 
-type WsMap = Mutex<HashMap<candle::cuda_backend::DeviceId, &'static Mutex<WorkspaceSlot>>>;
+type WsMap = Mutex<HashMap<(candle::cuda_backend::DeviceId, usize), &'static Mutex<WorkspaceSlot>>>;
 
 static PAGED_ATTN_V2_WORKSPACE: OnceLock<WsMap> = OnceLock::new();
 
@@ -53,33 +52,34 @@ fn validate_kv_cache_scales(
     Ok(())
 }
 
+// A decode graph keeps the raw workspace address it was captured with, so a buffer is never freed or replaced once handed out;
+// each size class gets its own, allocated on a stream of its own so that a capture in progress never owns it.
 fn workspace_ensure(
     dev: &candle::cuda_backend::CudaDevice,
     bytes: usize,
 ) -> Result<(u64, std::sync::MutexGuard<'static, WorkspaceSlot>)> {
     let map = PAGED_ATTN_V2_WORKSPACE.get_or_init(|| Mutex::new(HashMap::new()));
-    let device_key = dev.id();
-    let device_mtx: &'static Mutex<WorkspaceSlot> = {
+    let capacity = bytes.max(1).next_power_of_two();
+    let key = (dev.id(), capacity);
+    let slot_mtx: &'static Mutex<WorkspaceSlot> = {
         let mut guard = map.lock().unwrap();
-        match guard.get(&device_key).copied() {
+        match guard.get(&key).copied() {
             Some(mtx) => mtx,
             None => {
-                let slice = unsafe { dev.alloc::<u8>(bytes.max(1))? };
-                let leaked = Box::leak(Box::new(Mutex::new(WorkspaceSlot {
-                    slice,
-                    cap: bytes.max(1),
-                })));
-                guard.insert(device_key, leaked);
+                let stream = dev
+                    .cuda_stream()
+                    .context()
+                    .new_stream()
+                    .map_err(candle::Error::wrap)?;
+                let slice = unsafe { stream.alloc::<u8>(capacity) }.map_err(candle::Error::wrap)?;
+                stream.synchronize().map_err(candle::Error::wrap)?;
+                let leaked = Box::leak(Box::new(Mutex::new(WorkspaceSlot { slice })));
+                guard.insert(key, leaked);
                 leaked
             }
         }
     };
-
-    let mut slot = device_mtx.lock().unwrap();
-    if slot.cap < bytes {
-        slot.slice = unsafe { dev.alloc::<u8>(bytes)? };
-        slot.cap = bytes;
-    }
+    let slot = slot_mtx.lock().unwrap();
     let ptr = slot.slice.device_ptr(slot.slice.stream()).0;
     Ok((ptr, slot))
 }

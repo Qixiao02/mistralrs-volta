@@ -1,4 +1,8 @@
 use candle_core::{DType, Device, Result, Tensor};
+#[cfg(any(feature = "v100", test))]
+use mistralrs_quant::{
+    CheckpointLinearSpec, ColumnParallelLayer, Fp8WeightScaleLayout, QuantizedConfig,
+};
 use mistralrs_quant::{
     Comm, LoraLinearSpec, QuantMethod, ReplicatedLayer, RowParallelLayer, Shard, ShardedVarBuilder,
 };
@@ -9,6 +13,94 @@ use crate::device_map::DeviceMapper;
 use super::config::{GdnConfig, GdnDims, GdnVHeadLayout};
 use super::norm::RmsNormGated;
 use super::projection::GdnInputProjection;
+
+#[cfg(any(feature = "v100", test))]
+const SPLIT_INPUT_PROJECTIONS: [&str; 4] = ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"];
+
+#[cfg(any(feature = "v100", test))]
+pub(super) fn split_inputs_are_unquantized(
+    prefix: &str,
+    config: &Option<QuantizedConfig>,
+) -> Result<bool> {
+    let Some(config) = config else {
+        return Ok(true);
+    };
+    match config {
+        QuantizedConfig::Fp8 { .. }
+        | QuantizedConfig::CompressedTensors { .. }
+        | QuantizedConfig::ModelOpt { .. } => {
+            for projection in SPLIT_INPUT_PROJECTIONS {
+                if config
+                    .resolve_checkpoint(&format!("{prefix}.{projection}"))?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+#[cfg(any(feature = "v100", test))]
+pub(super) fn quantized_split_inputs_support_row_shards(
+    vb: &ShardedVarBuilder,
+    dims: &GdnDims,
+    config: &Option<QuantizedConfig>,
+) -> Result<bool> {
+    let Some(config) = config else {
+        return Ok(false);
+    };
+    if vb.dtype() != DType::F16 {
+        return Ok(false);
+    }
+    let output_rows = [
+        dims.conv_dim,
+        dims.value_dim,
+        dims.num_v_heads,
+        dims.num_v_heads,
+    ];
+    let mut quantized = false;
+    for (name, out_dim) in SPLIT_INPUT_PROJECTIONS.into_iter().zip(output_rows) {
+        let projection = vb.pp(name);
+        let Some(spec) = config.resolve_checkpoint(&projection.prefix())? else {
+            continue;
+        };
+        let CheckpointLinearSpec::Fp8(spec) = spec else {
+            return Ok(false);
+        };
+        let Ok(scale_name) = spec.scale_names.weight_name(&projection) else {
+            return Ok(false);
+        };
+        let Some(shape) = projection.tensor_shape(scale_name) else {
+            return Ok(false);
+        };
+        let supported = match spec.weight_scale {
+            Fp8WeightScaleLayout::Tensor => shape.is_empty() || shape == [1],
+            Fp8WeightScaleLayout::Channel => shape == [out_dim] || shape == [out_dim, 1],
+            Fp8WeightScaleLayout::Block(_) => false,
+        };
+        if !supported {
+            return Ok(false);
+        }
+        quantized = true;
+    }
+    Ok(quantized)
+}
+
+#[cfg(any(feature = "v100", test))]
+pub(super) fn load_split_input_shard(
+    vb: ShardedVarBuilder,
+    shape: [usize; 2],
+    config: &Option<QuantizedConfig>,
+    comm: &Arc<Comm>,
+    shard: Shard,
+) -> Result<Tensor> {
+    ColumnParallelLayer::new_with_shard(shape[1], shape[0], config, false, comm, shard, vb)?
+        .dequantize_w()?
+        .to_dtype(DType::F16)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GdnInputProjectionKind {
@@ -282,6 +374,8 @@ impl GdnWeights {
                     in_proj_a,
                     merged_qkv_z,
                     merged_b_a,
+                    #[cfg(feature = "v100")]
+                    merged_qkvz_ba: None,
                 }
             }
             GdnInputProjectionKind::SplitQkvzGroupedBa => {
@@ -389,7 +483,267 @@ fn move_to_target(tensor: Tensor, target_device: Option<&Device>) -> Result<Tens
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use mistralrs_quant::{distributed::Id, linear_no_bias, ShardedSafeTensors};
+
     use super::*;
+
+    const TEST_TP_WORLD_SIZE: usize = 2;
+    const INPUT_SHARD_ASSERT_EPS: f32 = 1e-6;
+
+    fn split_fp8_fixture(
+        algorithm: &str,
+    ) -> Result<(GdnDims, ShardedVarBuilder, Option<QuantizedConfig>)> {
+        let dims = dims(GdnVHeadLayout::Grouped);
+        let config = Some(
+            serde_json::from_value(serde_json::json!({
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "linear_attn.in_proj_qkv": {"quant_algo": algorithm},
+                    "linear_attn.in_proj_z": {"quant_algo": algorithm},
+                },
+            }))
+            .unwrap(),
+        );
+        let mut tensors = HashMap::new();
+        let output_rows = [
+            dims.conv_dim,
+            dims.value_dim,
+            dims.num_v_heads,
+            dims.num_v_heads,
+        ];
+        for (idx, (name, rows)) in SPLIT_INPUT_PROJECTIONS
+            .into_iter()
+            .zip(output_rows)
+            .enumerate()
+        {
+            let prefix = format!("linear_attn.{name}");
+            let values = (0..rows * dims.hidden_size)
+                .map(|index| (((index * 7 + idx) % 17) as f32 - 8.) * 0.125)
+                .collect::<Vec<_>>();
+            let dtype = if idx < 2 { DType::F8E4M3 } else { DType::F16 };
+            tensors.insert(
+                format!("{prefix}.weight"),
+                Tensor::from_vec(values, (rows, dims.hidden_size), &Device::Cpu)?
+                    .to_dtype(dtype)?,
+            );
+            if idx < 2 {
+                let scale = if algorithm == "FP8_PER_CHANNEL_PER_TOKEN" {
+                    Tensor::from_vec(
+                        (0..rows)
+                            .map(|row| (row + 1) as f32 * 0.03125)
+                            .collect::<Vec<_>>(),
+                        rows,
+                        &Device::Cpu,
+                    )?
+                } else {
+                    Tensor::new(0.375f32, &Device::Cpu)?
+                };
+                tensors.insert(format!("{prefix}.weight_scale"), scale);
+                tensors.insert(
+                    format!("{prefix}.input_scale"),
+                    Tensor::new(0.5f32, &Device::Cpu)?,
+                );
+            }
+        }
+        let vb = ShardedSafeTensors::wrap(tensors, DType::F16, Device::Cpu).pp("linear_attn");
+        Ok((dims, vb, config))
+    }
+
+    #[test]
+    fn quantized_gdn_row_shards_preserve_fp8_scales_and_projection_outputs() -> Result<()> {
+        let comm = Arc::new(Comm::from_device(
+            Id::new(),
+            &Device::Cpu,
+            0,
+            TEST_TP_WORLD_SIZE,
+        )?);
+        for algorithm in ["FP8", "FP8_PER_CHANNEL_PER_TOKEN"] {
+            let (dims, vb, config) = split_fp8_fixture(algorithm)?;
+            assert!(quantized_split_inputs_support_row_shards(
+                &vb, &dims, &config
+            )?);
+            let output_rows = [
+                dims.conv_dim,
+                dims.value_dim,
+                dims.num_v_heads,
+                dims.num_v_heads,
+            ];
+            let input = Tensor::from_vec(
+                (0..3 * dims.hidden_size)
+                    .map(|index| ((index % 13) as f32 - 6.) * 0.125)
+                    .collect::<Vec<_>>(),
+                (3, dims.hidden_size),
+                &Device::Cpu,
+            )?;
+            for rank in 0..TEST_TP_WORLD_SIZE {
+                let mut local_weights = Vec::new();
+                let mut expected_outputs = Vec::new();
+                for (name, rows) in SPLIT_INPUT_PROJECTIONS.into_iter().zip(output_rows) {
+                    let projection = vb.pp(name);
+                    let full = linear_no_bias(dims.hidden_size, rows, &config, projection.clone())?
+                        .dequantize_w()?
+                        .to_dtype(DType::F32)?;
+                    let ranges = if name == "in_proj_qkv" {
+                        let key_rows = dims.key_dim / TEST_TP_WORLD_SIZE;
+                        let value_rows = dims.value_dim / TEST_TP_WORLD_SIZE;
+                        vec![
+                            (rank * key_rows, key_rows),
+                            (dims.key_dim + rank * key_rows, key_rows),
+                            (2 * dims.key_dim + rank * value_rows, value_rows),
+                        ]
+                    } else {
+                        vec![(
+                            rank * (rows / TEST_TP_WORLD_SIZE),
+                            rows / TEST_TP_WORLD_SIZE,
+                        )]
+                    };
+                    let mut pieces = Vec::new();
+                    let mut expected_weights = Vec::new();
+                    let full_output = input.matmul(&full.t()?)?;
+                    let mut output_pieces = Vec::new();
+                    for (offset, len) in ranges {
+                        let weight = load_split_input_shard(
+                            projection.clone(),
+                            [rows, dims.hidden_size],
+                            &config,
+                            &comm,
+                            Shard::Offset {
+                                dim: 0,
+                                offset,
+                                len,
+                            },
+                        )?;
+                        assert_eq!(weight.dtype(), DType::F16);
+                        pieces.push(weight.to_dtype(DType::F32)?);
+                        expected_weights.push(full.narrow(0, offset, len)?);
+                        output_pieces.push(full_output.narrow(1, offset, len)?);
+                    }
+                    let local = Tensor::cat(&pieces, 0)?;
+                    assert_eq!(
+                        local.to_vec2::<f32>()?,
+                        Tensor::cat(&expected_weights, 0)?.to_vec2::<f32>()?,
+                    );
+                    local_weights.push(local);
+                    expected_outputs.push(Tensor::cat(&output_pieces, 1)?);
+                }
+                let actual = input.matmul(&Tensor::cat(&local_weights, 0)?.t()?)?;
+                let expected = Tensor::cat(&expected_outputs, 1)?;
+                let error = actual
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .iter()
+                    .zip(expected.flatten_all()?.to_vec1::<f32>()?)
+                    .map(|(actual, expected)| (actual - expected).abs())
+                    .fold(0f32, f32::max);
+                assert!(
+                    error <= INPUT_SHARD_ASSERT_EPS,
+                    "{algorithm} rank={rank} error={error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quantized_gdn_tp_declines_unsupported_formats_and_scale_layouts() -> Result<()> {
+        let (dims, vb, _) = split_fp8_fixture("FP8")?;
+        for raw in [
+            serde_json::json!({"quant_method": "fp8", "weight_block_size": [2, 2]}),
+            serde_json::json!({"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4"}),
+            serde_json::json!({
+                "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "linear_attn.in_proj_qkv": {"quant_algo": "FP8"},
+                    "linear_attn.in_proj_z": {"quant_algo": "W4A16_NVFP4"},
+                }
+            }),
+        ] {
+            let config = Some(serde_json::from_value(raw).unwrap());
+            assert!(!quantized_split_inputs_support_row_shards(
+                &vb, &dims, &config
+            )?);
+        }
+        let config =
+            Some(serde_json::from_value(serde_json::json!({"quant_method": "fp8"})).unwrap());
+        let vb = ShardedSafeTensors::wrap(
+            HashMap::from([(
+                "in_proj_qkv.weight_scale".to_string(),
+                Tensor::new(&[1f32, 2., 3.], &Device::Cpu)?,
+            )]),
+            DType::F16,
+            Device::Cpu,
+        );
+        assert!(!quantized_split_inputs_support_row_shards(
+            &vb, &dims, &config
+        )?);
+        assert!(!quantized_split_inputs_support_row_shards(
+            &vb, &dims, &None
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn split_gdn_input_quantization_checks_every_projection() -> Result<()> {
+        let prefix = "model.language_model.layers.0.linear_attn";
+        for projection in SPLIT_INPUT_PROJECTIONS {
+            for algorithm in ["FP8", "W4A16_NVFP4"] {
+                let mut quantized_layers = serde_json::Map::new();
+                quantized_layers.insert(
+                    format!("{prefix}.{projection}"),
+                    serde_json::json!({"quant_algo": algorithm}),
+                );
+                let config = serde_json::from_value(serde_json::json!({
+                    "quant_method": "modelopt",
+                    "quant_algo": "MIXED_PRECISION",
+                    "quantized_layers": quantized_layers,
+                }))
+                .unwrap();
+                assert!(!split_inputs_are_unquantized(prefix, &Some(config))?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_gdn_unquantized_inputs_allow_quantized_output() -> Result<()> {
+        let prefix = "model.language_model.layers.0.linear_attn";
+        let config = serde_json::from_value(serde_json::json!({
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                format!("{prefix}.out_proj"): {"quant_algo": "FP8"},
+            },
+        }))
+        .unwrap();
+        assert!(split_inputs_are_unquantized(prefix, &Some(config))?);
+        let config = serde_json::from_value(serde_json::json!({
+            "quant_method": "fp8",
+            "modules_to_not_convert": SPLIT_INPUT_PROJECTIONS
+                .map(|projection| format!("{prefix}.{projection}")),
+        }))
+        .unwrap();
+        assert!(split_inputs_are_unquantized(prefix, &Some(config))?);
+        assert!(split_inputs_are_unquantized(prefix, &None)?);
+        Ok(())
+    }
+
+    #[test]
+    fn split_gdn_other_quantization_never_reads_raw_weights() -> Result<()> {
+        let config = serde_json::from_value(serde_json::json!({
+            "quant_method": "gptq",
+            "bits": 4,
+            "group_size": 128,
+        }))
+        .unwrap();
+        assert!(!split_inputs_are_unquantized(
+            "model.layers.0.linear_attn",
+            &Some(config)
+        )?);
+        Ok(())
+    }
 
     fn dims(layout: GdnVHeadLayout) -> GdnDims {
         GdnDims {

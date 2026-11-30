@@ -32,6 +32,7 @@ pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 256;
 pub const AGENTIC_LOOP_REENTRY_SENTINEL: Option<usize> = Some(0);
 const MAX_SKILL_TREE_ENTRIES: usize = 80;
 const MAX_SKILL_TREE_DEPTH: usize = 4;
+const AGENTIC_INTERNAL_STREAM_CHANNEL_CAP: usize = 64;
 
 /// Turn = number of completed user messages.
 fn count_user_messages(request: &NormalRequest) -> usize {
@@ -1289,7 +1290,12 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
         let mut usage_accumulator = AgenticUsageAccumulator::default();
 
         loop {
-            let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+            let channel_cap = if is_streaming {
+                AGENTIC_INTERNAL_STREAM_CHANNEL_CAP
+            } else {
+                1
+            };
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(channel_cap);
             current.response = sender;
 
             // Prevent the inner probe from re-entering the agentic loop or being rejected
@@ -1363,9 +1369,23 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
                     .await;
                 tokio::task::yield_now().await;
 
-                let approval = approve_agent_tool(&dispatch_ctx, tc, round).await;
+                let approval = tokio::select! {
+                    biased;
+                    _ = user_sender.closed() => {
+                        save_session(&this_clone, &session_id, &visible_req);
+                        return;
+                    }
+                    res = approve_agent_tool(&dispatch_ctx, tc, round) => res,
+                };
                 let outcome = if approval.approve {
-                    dispatch_tool(&dispatch_ctx, visible_req.clone(), tc, round).await
+                    tokio::select! {
+                        biased;
+                        _ = user_sender.closed() => {
+                            save_session(&this_clone, &session_id, &visible_req);
+                            return;
+                        }
+                        res = dispatch_tool(&dispatch_ctx, visible_req.clone(), tc, round) => res,
+                    }
                 } else {
                     Some(denied_tool_result(
                         visible_req.clone(),
@@ -1410,6 +1430,7 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
                 let mut last_choice = None;
                 let mut held_final_chunk: Option<crate::ChatCompletionChunkResponse> = None;
                 let mut round_reasoning_content = String::new();
+                let mut round_tool_calls: Vec<crate::ToolCallResponse> = Vec::new();
 
                 loop {
                     let resp = match recv_or_client_disconnect(&mut receiver, &user_sender).await {
@@ -1427,13 +1448,18 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
                             if let Some(reasoning_content) = &first_choice.delta.reasoning_content {
                                 round_reasoning_content.push_str(reasoning_content);
                             }
+                            if let Some(calls) = &first_choice.delta.tool_calls {
+                                crate::ToolCallResponse::merge_deltas(&mut round_tool_calls, calls);
+                            }
                             let is_final = first_choice.finish_reason.is_some();
                             if is_final {
                                 if let Some(usage) = &chunk.usage {
                                     usage_accumulator.add(usage);
                                 }
                             }
-                            if first_choice.delta.tool_calls.is_none() {
+                            if first_choice.delta.tool_calls.is_none()
+                                && round_tool_calls.is_empty()
+                            {
                                 if is_final {
                                     held_final_chunk = Some(chunk.clone());
                                 } else {
@@ -1453,23 +1479,22 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
                     }
                 }
 
-                let Some(choice) = last_choice else {
+                if last_choice.is_none() {
                     tracing::warn!("Engine closed without sending any chunks.");
                     save_session(&this_clone, &session_id, &visible_req);
                     break;
-                };
+                }
 
-                let tc_opt = match &choice.delta.tool_calls {
-                    Some(calls) if !calls.is_empty() => {
-                        if calls.len() > 1 {
-                            tracing::warn!(
-                                "Model returned {} tool calls; executing only the first.",
-                                calls.len()
-                            );
-                        }
-                        Some(&calls[0])
+                let tc_opt = if !round_tool_calls.is_empty() {
+                    if round_tool_calls.len() > 1 {
+                        tracing::warn!(
+                            "Model returned {} tool calls; executing only the first.",
+                            round_tool_calls.len()
+                        );
                     }
-                    _ => None,
+                    Some(&round_tool_calls[0])
+                } else {
+                    None
                 };
 
                 if tc_opt.is_none() || round >= max_rounds {
@@ -1495,9 +1520,23 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
                     .await;
                 tokio::task::yield_now().await;
 
-                let approval = approve_agent_tool(&dispatch_ctx, tc, round).await;
+                let approval = tokio::select! {
+                    biased;
+                    _ = user_sender.closed() => {
+                        save_session(&this_clone, &session_id, &visible_req);
+                        return;
+                    }
+                    res = approve_agent_tool(&dispatch_ctx, tc, round) => res,
+                };
                 let outcome = if approval.approve {
-                    dispatch_tool(&dispatch_ctx, visible_req.clone(), tc, round).await
+                    tokio::select! {
+                        biased;
+                        _ = user_sender.closed() => {
+                            save_session(&this_clone, &session_id, &visible_req);
+                            return;
+                        }
+                        res = dispatch_tool(&dispatch_ctx, visible_req.clone(), tc, round) => res,
+                    }
                 } else {
                     Some(denied_tool_result(
                         visible_req.clone(),
@@ -1535,7 +1574,9 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
         }
     });
 
-    get_mut_arcmutex!(this.handles).push(handle);
+    let mut handles = get_mut_arcmutex!(this.handles);
+    handles.retain(|h| !h.is_finished());
+    handles.push(handle);
 }
 
 #[cfg(test)]

@@ -18,6 +18,8 @@ use crate::{
     types::ExtractedMistralRsState,
 };
 
+const HEALTHY_BODY: &str = "OK";
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum TuneProfileRequest {
@@ -136,10 +138,16 @@ pub async fn models(State(state): ExtractedMistralRsState) -> Response {
   get,
   tag = "Mistral.rs",
   path = "/health",
-  responses((status = 200, description = "Server is healthy"))
+  responses(
+    (status = 200, description = "Server is healthy"),
+    (status = 503, description = "An engine has not moved for longer than its stall report limit")
+  )
 )]
-pub async fn health() -> &'static str {
-    "OK"
+pub async fn health(State(state): ExtractedMistralRsState) -> Response {
+    match state.stalled_engine() {
+        Some(stall) => (StatusCode::SERVICE_UNAVAILABLE, stall.to_string()).into_response(),
+        None => HEALTHY_BODY.into_response(),
+    }
 }
 
 #[utoipa::path(

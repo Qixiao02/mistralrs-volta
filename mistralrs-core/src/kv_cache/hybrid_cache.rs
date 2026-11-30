@@ -58,6 +58,29 @@ const GDN_PENDING_EPOCHS: usize = 1;
 const GDN_PENDING_KEY_BANK: usize = 2;
 const GDN_PENDING_METADATA_FIELDS: usize = 3;
 pub(crate) const GDN_PENDING_KEY_BANK_COUNT: usize = 2;
+#[cfg(feature = "cuda")]
+const RECURRENT_SWAP_DMA_ALIGN_BYTES: usize = 64;
+#[cfg(feature = "cuda")]
+const RECURRENT_LAYOUT_OPAQUE: u8 = 0;
+#[cfg(feature = "cuda")]
+const RECURRENT_LAYOUT_GDN_KEY_MAJOR: u8 = 1;
+#[cfg(feature = "cuda")]
+const RECURRENT_LAYOUT_GDN_VALUE_MAJOR: u8 = 2;
+
+#[cfg(feature = "cuda")]
+fn recurrent_layout_tag(layout: RecurrentStateLayout) -> u8 {
+    match layout {
+        RecurrentStateLayout::Opaque => RECURRENT_LAYOUT_OPAQUE,
+        RecurrentStateLayout::GdnKeyMajor => RECURRENT_LAYOUT_GDN_KEY_MAJOR,
+        RecurrentStateLayout::GdnValueMajor => RECURRENT_LAYOUT_GDN_VALUE_MAJOR,
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn align_up_recurrent_dma(offset: usize) -> usize {
+    let mask = RECURRENT_SWAP_DMA_ALIGN_BYTES - 1;
+    (offset + mask) & !mask
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GdnDeferredStateSpec {
@@ -462,6 +485,7 @@ pub struct RecurrentStatePool {
     device: Device,
     pending_transitions: Option<GdnPendingTransitionPool>,
     deferred_state: Option<GdnDeferredStatePool>,
+    leapquant: Option<crate::v100::gdn_leapquant::LeapQuantGdnPool>,
 }
 
 /// Initial pool capacity before dynamic growth: the pre-captured CUDA graph batch range plus the
@@ -497,6 +521,20 @@ struct RecurrentStatePoolConfig<'a> {
     conv_dtype: DType,
     recurrent_dtype: DType,
     device: &'a Device,
+}
+
+struct ResizedPoolStorage {
+    conv_state: Tensor,
+    recurrent_state: Tensor,
+    pending_transitions: Option<GdnPendingTransitionPool>,
+    deferred_state: Option<GdnDeferredStatePool>,
+    leapquant: Option<crate::v100::gdn_leapquant::LeapQuantGdnPool>,
+}
+
+struct LayoutPoolStorage {
+    conv_state: Tensor,
+    recurrent_state: Tensor,
+    leapquant: Option<crate::v100::gdn_leapquant::LeapQuantGdnPool>,
 }
 
 impl RecurrentStatePool {
@@ -539,18 +577,11 @@ impl RecurrentStatePool {
             device: device.clone(),
             pending_transitions: None,
             deferred_state: None,
+            leapquant: None,
         })
     }
 
-    fn resized_storage(
-        &self,
-        new_capacity: usize,
-    ) -> Result<(
-        Tensor,
-        Tensor,
-        Option<GdnPendingTransitionPool>,
-        Option<GdnDeferredStatePool>,
-    )> {
+    fn resized_storage(&self, new_capacity: usize) -> Result<ResizedPoolStorage> {
         let physical_capacity = new_capacity
             .checked_mul(self.checkpoint_lanes)
             .ok_or_else(|| candle_core::Error::msg("recurrent physical capacity overflow"))?;
@@ -575,30 +606,40 @@ impl RecurrentStatePool {
             .as_ref()
             .map(|deferred| deferred.resized(new_capacity))
             .transpose()?;
-        Ok((new_conv, new_recurrent, pending_transitions, deferred_state))
+        let leapquant = self
+            .leapquant
+            .as_ref()
+            .filter(|_| self.checkpoint_lanes == 1)
+            .map(|lq| lq.resized(physical_capacity, self.physical_capacity()))
+            .transpose()?;
+        Ok(ResizedPoolStorage {
+            conv_state: new_conv,
+            recurrent_state: new_recurrent,
+            pending_transitions,
+            deferred_state,
+            leapquant,
+        })
     }
 
-    fn install_resized_storage(
-        &mut self,
-        new_capacity: usize,
-        conv_state: Tensor,
-        recurrent_state: Tensor,
-        pending_transitions: Option<GdnPendingTransitionPool>,
-        deferred_state: Option<GdnDeferredStatePool>,
-    ) {
-        self.conv_state = conv_state;
-        self.recurrent_state = recurrent_state;
-        self.pending_transitions = pending_transitions;
-        self.deferred_state = deferred_state;
+    fn install_resized_storage(&mut self, new_capacity: usize, storage: ResizedPoolStorage) {
+        self.conv_state = storage.conv_state;
+        self.recurrent_state = storage.recurrent_state;
+        self.pending_transitions = storage.pending_transitions;
+        self.deferred_state = storage.deferred_state;
+        self.leapquant = storage.leapquant;
         self.allocated_slots.resize(new_capacity, false);
         self.capacity = new_capacity;
     }
 
-    fn checkpoint_storage(&self, checkpoint_lanes: usize) -> Result<(Tensor, Tensor)> {
+    fn checkpoint_storage(&self, checkpoint_lanes: usize) -> Result<LayoutPoolStorage> {
         self.layout_storage(self.capacity, checkpoint_lanes)
     }
 
-    fn layout_storage(&self, capacity: usize, checkpoint_lanes: usize) -> Result<(Tensor, Tensor)> {
+    fn layout_storage(
+        &self,
+        capacity: usize,
+        checkpoint_lanes: usize,
+    ) -> Result<LayoutPoolStorage> {
         let physical_capacity = capacity
             .checked_mul(checkpoint_lanes)
             .ok_or_else(|| candle_core::Error::msg("recurrent physical capacity overflow"))?;
@@ -610,18 +651,34 @@ impl RecurrentStatePool {
         let mut recurrent_shape = vec![physical_capacity];
         recurrent_shape.extend_from_slice(&self.state_dims);
         let recurrent_state = Tensor::zeros(recurrent_shape, self.recurrent_dtype, &self.device)?;
-        Ok((conv_state, recurrent_state))
+        let leapquant = if checkpoint_lanes == 1 {
+            self.leapquant
+                .as_ref()
+                .map(|lq| {
+                    let mut spec = lq.spec();
+                    spec.capacity = physical_capacity;
+                    crate::v100::gdn_leapquant::LeapQuantGdnPool::new(spec, &self.device)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(LayoutPoolStorage {
+            conv_state,
+            recurrent_state,
+            leapquant,
+        })
     }
 
     fn install_layout_storage(
         &mut self,
         capacity: usize,
         checkpoint_lanes: usize,
-        conv_state: Tensor,
-        recurrent_state: Tensor,
+        storage: LayoutPoolStorage,
     ) {
-        self.conv_state = conv_state;
-        self.recurrent_state = recurrent_state;
+        self.conv_state = storage.conv_state;
+        self.recurrent_state = storage.recurrent_state;
+        self.leapquant = storage.leapquant;
         self.allocated_slots.resize(capacity, false);
         self.allocated_slots.fill(false);
         self.allocated_count = 0;
@@ -631,15 +688,11 @@ impl RecurrentStatePool {
         self.deferred_state = None;
     }
 
-    fn install_checkpoint_storage(
-        &mut self,
-        checkpoint_lanes: usize,
-        conv_state: Tensor,
-        recurrent_state: Tensor,
-    ) {
+    fn install_checkpoint_storage(&mut self, checkpoint_lanes: usize, storage: LayoutPoolStorage) {
         self.checkpoint_lanes = checkpoint_lanes;
-        self.conv_state = conv_state;
-        self.recurrent_state = recurrent_state;
+        self.conv_state = storage.conv_state;
+        self.recurrent_state = storage.recurrent_state;
+        self.leapquant = storage.leapquant;
     }
 
     fn pending_transition_storage(
@@ -863,6 +916,9 @@ impl RecurrentStatePool {
             pending.clear_slot(slot_idx)?;
         }
         self.clear_deferred_state_slot(slot_idx)?;
+        if let Some(lq) = &self.leapquant {
+            lq.reset_slot(physical_slot)?;
+        }
         Ok(())
     }
 
@@ -917,23 +973,27 @@ impl RecurrentStatePool {
         self.recurrent_dtype
     }
 
-    fn snapshot_bytes(&self) -> Result<usize> {
+    pub(crate) fn snapshot_bytes(&self) -> Result<usize> {
         let conv_elements = self.conv_dim.checked_mul(self.conv_width).ok_or_else(|| {
             candle_core::Error::msg("recurrent convolution snapshot size overflow")
-        })?;
-        let recurrent_elements = self.state_dims.iter().try_fold(1usize, |elements, dim| {
-            elements
-                .checked_mul(*dim)
-                .ok_or_else(|| candle_core::Error::msg("recurrent state snapshot size overflow"))
         })?;
         let conv_bytes = conv_elements
             .checked_mul(self.conv_dtype.size_in_bytes())
             .ok_or_else(|| {
                 candle_core::Error::msg("recurrent convolution snapshot size overflow")
             })?;
-        let recurrent_bytes = recurrent_elements
-            .checked_mul(self.recurrent_dtype.size_in_bytes())
-            .ok_or_else(|| candle_core::Error::msg("recurrent state snapshot size overflow"))?;
+        let recurrent_bytes = if let Some(lq) = &self.leapquant {
+            lq.compressed_slot_bytes()
+        } else {
+            let recurrent_elements = self.state_dims.iter().try_fold(1usize, |elements, dim| {
+                elements.checked_mul(*dim).ok_or_else(|| {
+                    candle_core::Error::msg("recurrent state snapshot size overflow")
+                })
+            })?;
+            recurrent_elements
+                .checked_mul(self.recurrent_dtype.size_in_bytes())
+                .ok_or_else(|| candle_core::Error::msg("recurrent state snapshot size overflow"))?
+        };
         conv_bytes
             .checked_add(recurrent_bytes)
             .ok_or_else(|| candle_core::Error::msg("recurrent snapshot size overflow"))
@@ -949,6 +1009,133 @@ impl RecurrentStatePool {
 
     pub(crate) fn deferred_state(&self) -> Option<&GdnDeferredStatePool> {
         self.deferred_state.as_ref()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn leapquant(&self) -> Option<&crate::v100::gdn_leapquant::LeapQuantGdnPool> {
+        self.leapquant.as_ref()
+    }
+
+    pub(crate) fn is_leapquant(&self) -> bool {
+        self.leapquant.is_some()
+    }
+
+    pub(crate) fn reset_leapquant_slot(&self, slot_idx: usize) -> Result<()> {
+        if let Some(lq) = &self.leapquant {
+            lq.reset_slot(slot_idx)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_leapquant_slot_if_needed(&self, physical_slot: usize) -> Result<()> {
+        let Some(lq) = &self.leapquant else {
+            return Ok(());
+        };
+        if !self.device.is_cuda() || !lq.slot_needs_flush(physical_slot, 1) {
+            return Ok(());
+        }
+        let slot_u32 = u32::try_from(physical_slot).map_err(|_| {
+            candle_core::Error::msg(format!(
+                "recurrent physical slot {physical_slot} exceeds u32"
+            ))
+        })?;
+        let slot_tensor = Tensor::from_vec(vec![slot_u32], (1,), &self.device)?;
+        crate::v100::gdn_leapquant::flush_cuda(crate::v100::gdn_leapquant::LeapQuantFlushCtx {
+            recurrent_state: &self.recurrent_state,
+            leapquant: lq,
+            slots: &slot_tensor,
+            tiled_v_heads: lq.tiled_v_heads(),
+            min_flush_window: 1,
+        })?;
+        lq.mark_slots_flushed(&[slot_u32], 1);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn dequantize_leapquant_slots(
+        &self,
+        slots: &Tensor,
+        host_slots: Option<&[u32]>,
+        tiled_v_heads: bool,
+    ) -> Result<()> {
+        let Some(lq) = &self.leapquant else {
+            return Ok(());
+        };
+        crate::v100::gdn_leapquant::dequantize_to_f32_cuda(
+            &self.recurrent_state,
+            lq,
+            slots,
+            host_slots,
+            tiled_v_heads,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn quantize_leapquant_slots(
+        &self,
+        slots: &Tensor,
+        host_slots: Option<&[u32]>,
+    ) -> Result<()> {
+        let Some(lq) = &self.leapquant else {
+            return Ok(());
+        };
+        crate::v100::gdn_leapquant::quantize_from_f32_cuda(
+            &self.recurrent_state,
+            lq,
+            slots,
+            host_slots,
+        )
+    }
+
+    fn expected_snapshot_recurrent_dims(&self) -> Vec<usize> {
+        if let Some(lq) = &self.leapquant {
+            let [hv, rows, vdim] = lq.compressed_row_dims();
+            vec![1, hv, rows, vdim]
+        } else {
+            let mut shape = vec![1];
+            shape.extend_from_slice(&self.state_dims);
+            shape
+        }
+    }
+
+    fn snapshot_recurrent_slot(&self, physical_slot: usize) -> Result<Tensor> {
+        if self.leapquant.is_some() {
+            self.flush_leapquant_slot_if_needed(physical_slot)?;
+            return self
+                .recurrent_state
+                .narrow(0, physical_slot, 1)?
+                .narrow(2, 0, crate::v100::gdn_leapquant::LEAPQUANT_HEAD_F32_ROWS)?
+                .contiguous();
+        }
+        self.recurrent_state.narrow(0, physical_slot, 1)?.copy()
+    }
+
+    fn restore_recurrent_slot(&mut self, physical_slot: usize, source: &Tensor) -> Result<()> {
+        if let Some(lq) = &self.leapquant {
+            let expected = self.expected_snapshot_recurrent_dims();
+            let src = source.to_device(&self.device)?.contiguous()?;
+            if src.dims() == expected.as_slice() {
+                self.recurrent_state
+                    .narrow(0, physical_slot, 1)?
+                    .slice_set(&src, 2, 0)?;
+                lq.reset_slot(physical_slot)?;
+                return Ok(());
+            }
+            let mut full_dims = vec![1];
+            full_dims.extend_from_slice(&self.state_dims);
+            if src.dims() == full_dims.as_slice() {
+                self.recurrent_state.slice_set(&src, 0, physical_slot)?;
+                lq.reset_slot(physical_slot)?;
+                return Ok(());
+            }
+            candle_core::bail!(
+                "LeapQuant recurrent snapshot shape {:?} does not match {:?}",
+                src.dims(),
+                expected
+            );
+        }
+        let recurrent = source.to_device(&self.device)?.contiguous()?;
+        self.recurrent_state.slice_set(&recurrent, 0, physical_slot)
     }
 }
 
@@ -970,6 +1157,7 @@ impl Clone for RecurrentStatePool {
             device: self.device.clone(),
             pending_transitions: self.pending_transitions.clone(),
             deferred_state: self.deferred_state.clone(),
+            leapquant: self.leapquant.clone(),
         }
     }
 }
@@ -1070,6 +1258,7 @@ pub struct HybridCache {
     last_released_sequence_owners: Vec<Option<usize>>,
     recurrent_storage_generation: u64,
     recurrent_storage_locked: bool,
+    fixed_recurrent_capacity: bool,
     // Scratch slot CUDA graph pad rows write into; allocated on first use, dropped on reset
     graph_pad_slot: Option<usize>,
 }
@@ -1147,10 +1336,15 @@ impl HybridCache {
             last_released_sequence_owners: vec![None; INITIAL_POOL_CAPACITY],
             recurrent_storage_generation: 0,
             recurrent_storage_locked: false,
+            fixed_recurrent_capacity: false,
             graph_pad_slot: None,
         };
         cache.publish_recurrent_slot_metrics();
         Ok(cache)
+    }
+
+    pub fn has_graph_pad_slot(&self) -> bool {
+        self.graph_pad_slot.is_some()
     }
 
     /// Slot reserved for CUDA graph pad rows; never handed to a sequence while it lives.
@@ -1176,6 +1370,7 @@ impl HybridCache {
             if let HybridLayerCache::Recurrent(pool) = cache {
                 pool.clear_pending_transition_slot(slot_idx)?;
                 pool.clear_deferred_state_slot(slot_idx)?;
+                pool.reset_leapquant_slot(slot_idx)?;
                 let released = pool.free(slot_idx);
                 debug_assert!(released);
             }
@@ -1248,10 +1443,10 @@ impl HybridCache {
         let mut storage = storage.into_iter();
         for cache in &mut self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
-                let (conv_state, recurrent_state) = storage
+                let checkpoint = storage
                     .next()
                     .expect("one checkpoint allocation per recurrent pool");
-                pool.install_checkpoint_storage(physical_lanes, conv_state, recurrent_state);
+                pool.install_checkpoint_storage(physical_lanes, checkpoint);
                 pool.pending_transitions = None;
                 pool.deferred_state = None;
             }
@@ -1476,6 +1671,32 @@ impl HybridCache {
         used
     }
 
+    pub fn has_free_slot(&self) -> bool {
+        self.slot_owners.iter().any(Option::is_none)
+    }
+
+    pub fn num_free_slots(&self) -> usize {
+        self.slot_owners
+            .iter()
+            .filter(|owner| owner.is_none())
+            .count()
+    }
+
+    pub fn is_slot_initialized(&self, slot_idx: usize) -> bool {
+        self.initialized_slots
+            .get(slot_idx)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn set_fixed_recurrent_capacity(&mut self, fixed: bool) {
+        self.fixed_recurrent_capacity = fixed;
+    }
+
+    pub fn has_fixed_recurrent_capacity(&self) -> bool {
+        self.fixed_recurrent_capacity
+    }
+
     fn ensure_recurrent_slot_allocated(&self, slot_idx: usize) -> Result<()> {
         let mut pools = self
             .caches
@@ -1571,16 +1792,10 @@ impl HybridCache {
         let mut storage = storage.into_iter();
         for cache in &mut self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
-                let (conv_state, recurrent_state, pending_transitions, deferred_state) = storage
+                let resized = storage
                     .next()
                     .expect("one resized allocation per recurrent pool");
-                pool.install_resized_storage(
-                    min_capacity,
-                    conv_state,
-                    recurrent_state,
-                    pending_transitions,
-                    deferred_state,
-                );
+                pool.install_resized_storage(min_capacity, resized);
             }
         }
         self.slot_owners.resize(min_capacity, None);
@@ -1603,6 +1818,7 @@ impl HybridCache {
             min_capacity,
             checkpoint_lanes,
             RecurrentSpeculativeStorage::FullCheckpoints,
+            false,
         )
     }
 
@@ -1615,7 +1831,22 @@ impl HybridCache {
             min_capacity,
             checkpoint_lanes,
             RecurrentSpeculativeStorage::TransitionLog,
+            false,
         )
+    }
+
+    pub(crate) fn reserve_recurrent_serving_layout(
+        &mut self,
+        capacity: usize,
+        checkpoint_lanes: usize,
+        transition_log: bool,
+    ) -> Result<bool> {
+        let storage = if transition_log {
+            RecurrentSpeculativeStorage::TransitionLog
+        } else {
+            RecurrentSpeculativeStorage::FullCheckpoints
+        };
+        self.reserve_recurrent_layout_with_storage(capacity, checkpoint_lanes, storage, true)
     }
 
     pub(crate) fn reserve_gdn_pending_transitions(
@@ -1802,7 +2033,11 @@ impl HybridCache {
         min_capacity: usize,
         checkpoint_lanes: usize,
         speculative_storage: RecurrentSpeculativeStorage,
+        exact_capacity: bool,
     ) -> Result<bool> {
+        if exact_capacity && min_capacity == 0 {
+            candle_core::bail!("recurrent serving capacity must be nonzero");
+        }
         if checkpoint_lanes == 0 {
             candle_core::bail!("recurrent checkpoint lane count must be nonzero");
         }
@@ -1838,7 +2073,11 @@ impl HybridCache {
             );
         }
 
-        let capacity = current_capacity.max(min_capacity);
+        let capacity = if exact_capacity {
+            min_capacity
+        } else {
+            current_capacity.max(min_capacity)
+        };
         let physical_lanes = speculative_storage.physical_lanes(checkpoint_lanes);
         let changed = capacity != current_capacity
             || checkpoint_lanes != self.checkpoint_lanes
@@ -1853,15 +2092,10 @@ impl HybridCache {
             let mut storage = storage.into_iter();
             for cache in &mut self.caches {
                 if let HybridLayerCache::Recurrent(pool) = cache {
-                    let (conv_state, recurrent_state) = storage
+                    let layout = storage
                         .next()
                         .expect("one layout allocation per recurrent pool");
-                    pool.install_layout_storage(
-                        capacity,
-                        physical_lanes,
-                        conv_state,
-                        recurrent_state,
-                    );
+                    pool.install_layout_storage(capacity, physical_lanes, layout);
                 }
             }
             self.checkpoint_lanes = checkpoint_lanes;
@@ -1882,6 +2116,7 @@ impl HybridCache {
                 capacity,
                 checkpoint_lanes,
                 physical_lanes,
+                exact_capacity,
                 ?speculative_storage,
                 "Recurrent state pool reserved"
             );
@@ -1930,6 +2165,12 @@ impl HybridCache {
             candle_core::bail!("hybrid cache has no recurrent state pool");
         }
         if !self.slot_owners.iter().any(Option::is_none) {
+            if self.fixed_recurrent_capacity {
+                candle_core::bail!(
+                    "recurrent state pool exhausted at fixed capacity {}",
+                    self.recurrent_capacity()
+                );
+            }
             let new_capacity = self
                 .recurrent_capacity()
                 .checked_mul(2)
@@ -2013,6 +2254,7 @@ impl HybridCache {
             if let HybridLayerCache::Recurrent(pool) = cache {
                 pool.clear_pending_transition_slot(slot_idx)?;
                 pool.clear_deferred_state_slot(slot_idx)?;
+                pool.reset_leapquant_slot(slot_idx)?;
                 let released = pool.free(slot_idx);
                 debug_assert!(released);
             }
@@ -2084,10 +2326,10 @@ impl HybridCache {
             match cache {
                 HybridLayerCache::Attention(kv) => kv.reset(),
                 HybridLayerCache::Recurrent(pool) => {
-                    let (conv_state, recurrent_state) = storage
+                    let checkpoint = storage
                         .next()
                         .expect("one reset allocation per recurrent pool");
-                    pool.install_checkpoint_storage(physical_lanes, conv_state, recurrent_state);
+                    pool.install_checkpoint_storage(physical_lanes, checkpoint);
                     pool.clear_pending_transition_metadata()?;
                     pool.clear_deferred_state_metadata()?;
                     pool.allocated_slots.fill(false);
@@ -2370,6 +2612,39 @@ impl HybridCache {
         self.logical_state_indices_host.as_deref()
     }
 
+    /// Owner reported for rows a CUDA graph pads, whether onto the reserved pad slot or a missing (u32::MAX) one.
+    #[cfg(any(feature = "v100", test))]
+    pub(crate) const GRAPH_PAD_OWNER: usize = usize::MAX;
+
+    #[cfg(any(feature = "v100", test))]
+    pub(crate) fn current_sequence_slots(&self) -> Result<Vec<(usize, u32)>> {
+        let slots = self
+            .logical_state_indices_host
+            .as_deref()
+            .ok_or_else(|| candle_core::Error::msg("recurrent sequence slots are missing"))?;
+        let mut owners = Vec::with_capacity(slots.len());
+        for &slot in slots {
+            if slot == u32::MAX || self.graph_pad_slot == Some(slot as usize) {
+                owners.push((Self::GRAPH_PAD_OWNER, slot));
+                continue;
+            }
+            let Some(RecurrentSlotOwner::Sequence(owner)) =
+                self.slot_owners.get(slot as usize).copied().flatten()
+            else {
+                candle_core::bail!("recurrent batch slot {slot} has no sequence owner");
+            };
+            self.ensure_recurrent_slot_owned(slot as usize, RecurrentSlotOwner::Sequence(owner))?;
+            owners.push((owner, slot));
+        }
+        let sequence_slots = owners
+            .iter()
+            .filter(|&&(owner, _)| owner != Self::GRAPH_PAD_OWNER)
+            .map(|&(owner, slot)| (owner, slot as usize))
+            .collect::<Vec<_>>();
+        self.validate_sequence_slots(&sequence_slots)?;
+        Ok(owners)
+    }
+
     pub fn state_indices_for_layer(&mut self, layer: usize) -> Result<Option<Tensor>> {
         let device = match self.caches.get(layer) {
             Some(HybridLayerCache::Recurrent(pool)) => pool.device().clone(),
@@ -2434,6 +2709,148 @@ mod tests {
                 recurrent_dtype: Some(DType::F32),
             },
         }
+    }
+
+    #[test]
+    fn host_session_recurrent_snapshot_keeps_gdn_and_ple_opaque_state_in_place() -> Result<()> {
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            2,
+            RecurrentLayerConfig {
+                conv_dim: 2,
+                conv_width: 2,
+                state: RecurrentStateSpec::Opaque { dims: vec![3] },
+                recurrent_dtype: Some(DType::F32),
+            },
+        );
+        let mut cache = HybridCache::new_with_recurrent_overrides(
+            gdn_config(vec![
+                HybridLayerType::Recurrent,
+                HybridLayerType::Attention,
+                HybridLayerType::Recurrent,
+            ]),
+            DType::F16,
+            &[Device::Cpu, Device::Cpu, Device::Cpu],
+            &overrides,
+        )?;
+        let first_slot = cache.allocate_seq(10)?;
+        let slot = cache.allocate_seq(20)?;
+        assert_ne!(slot, 0);
+        assert!(cache.snapshot_host_recurrent_state(20, slot).is_err());
+        cache.release_seq(10, first_slot)?;
+        let mut aliases = Vec::new();
+        for pool in cache
+            .caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+        {
+            let conv = pool.conv_state.narrow(0, slot, 1)?;
+            let values = (0..conv.elem_count())
+                .map(|i| half::f16::from_bits(if i % 2 == 0 { 0x8000 } else { 0x7e35 }))
+                .collect::<Vec<_>>();
+            pool.conv_state.slice_set(
+                &Tensor::from_vec(values, conv.shape(), &Device::Cpu)?,
+                0,
+                slot,
+            )?;
+            let state = pool.recurrent_state.narrow(0, slot, 1)?;
+            pool.recurrent_state.slice_set(
+                &Tensor::full(3.5f32, state.shape(), &Device::Cpu)?,
+                0,
+                slot,
+            )?;
+            aliases.push((pool.conv_state.clone(), pool.recurrent_state.clone()));
+        }
+        let snapshot = cache.snapshot_host_recurrent_state(20, slot)?;
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].state_layout, RecurrentStateLayout::GdnKeyMajor);
+        assert_eq!(snapshot[1].state_layout, RecurrentStateLayout::Opaque);
+        for (conv, state) in &aliases {
+            conv.slice_set(
+                &Tensor::zeros(conv.narrow(0, slot, 1)?.shape(), conv.dtype(), &Device::Cpu)?,
+                0,
+                slot,
+            )?;
+            state.slice_set(
+                &Tensor::zeros(
+                    state.narrow(0, slot, 1)?.shape(),
+                    state.dtype(),
+                    &Device::Cpu,
+                )?,
+                0,
+                slot,
+            )?;
+        }
+        let bits = |tensor: &Tensor| -> Result<Vec<u16>> {
+            Ok(tensor
+                .flatten_all()?
+                .to_vec1::<half::f16>()?
+                .into_iter()
+                .map(half::f16::to_bits)
+                .collect())
+        };
+        assert_eq!(bits(&snapshot[1].conv_state)?[0], 0x8000);
+        let mut malformed = snapshot.clone();
+        malformed[1].recurrent_state = Tensor::zeros((1, 2), DType::F32, &Device::Cpu)?;
+        assert!(cache
+            .restore_host_recurrent_state_in_place(20, slot, &malformed)
+            .is_err());
+        assert!(aliases[0]
+            .1
+            .narrow(0, slot, 1)?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .all(|&value| value == 0.));
+        assert!(cache.snapshot_host_recurrent_state(99, slot).is_err());
+        cache.restore_host_recurrent_state_in_place(20, slot, &snapshot)?;
+        for ((conv, state), expected) in aliases.iter().zip(&snapshot) {
+            assert_eq!(
+                bits(&conv.narrow(0, slot, 1)?)?,
+                bits(&expected.conv_state)?
+            );
+            assert_eq!(
+                state.narrow(0, slot, 1)?.flatten_all()?.to_vec1::<f32>()?,
+                expected.recurrent_state.flatten_all()?.to_vec1::<f32>()?
+            );
+            assert!(state
+                .narrow(0, 0, 1)?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .iter()
+                .all(|&value| value == 0.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_session_recurrent_rejects_speculative_and_deferred_storage() -> Result<()> {
+        for transition in [false, true] {
+            let mut cache = HybridCache::new(
+                config(vec![HybridLayerType::Recurrent]),
+                DType::F32,
+                &[Device::Cpu],
+            )?;
+            if transition {
+                cache.configure_transition_lanes(4)?;
+            } else {
+                cache.configure_checkpoint_lanes(2)?;
+            }
+            let slot = cache.allocate_seq(10)?;
+            assert!(cache.snapshot_host_recurrent_state(10, slot).is_err());
+        }
+        let mut cache = HybridCache::new(
+            gdn_config(vec![HybridLayerType::Recurrent]),
+            DType::F32,
+            &[Device::Cpu],
+        )?;
+        cache.reserve_gdn_deferred_state(GdnDeferredStateSpec {
+            num_k_heads: 3,
+            depth: crate::cuda::gdn::GDN_DEFERRED_STATE_DEPTH,
+        })?;
+        let slot = cache.allocate_seq(10)?;
+        assert!(cache.snapshot_host_recurrent_state(10, slot).is_err());
+        Ok(())
     }
 
     #[test]
@@ -3033,6 +3450,216 @@ mod tests {
     }
 
     #[test]
+    fn recurrent_serving_layout_shrinks_unused_pools_and_metadata() -> Result<()> {
+        const CAPACITY: usize = 5;
+        const LANES: usize = 3;
+        let mut cache = HybridCache::new(
+            config(vec![
+                HybridLayerType::Recurrent,
+                HybridLayerType::Attention,
+                HybridLayerType::Recurrent,
+            ]),
+            DType::F32,
+            &[Device::Cpu, Device::Cpu, Device::Cpu],
+        )?;
+        cache.set_state_indices_with_host(
+            Some(Tensor::from_vec(vec![2u32], (1,), &Device::Cpu)?),
+            Some(vec![2]),
+        )?;
+
+        assert!(cache.reserve_recurrent_serving_layout(CAPACITY, LANES, false)?);
+        assert_eq!(cache.recurrent_capacity(), CAPACITY);
+        assert_eq!(cache.checkpoint_lanes(), LANES);
+        assert_eq!(cache.recurrent_storage_generation(), 1);
+        assert_eq!(cache.slot_owners, vec![None; CAPACITY]);
+        assert_eq!(cache.initialized_slots, vec![false; CAPACITY]);
+        assert_eq!(cache.pristine_zero_slots, vec![true; CAPACITY]);
+        assert_eq!(cache.last_released_sequence_owners, vec![None; CAPACITY]);
+        assert_eq!(cache.committed_lanes, vec![0; CAPACITY]);
+        assert!(cache.state_indices().is_none());
+        assert!(cache.state_indices_host().is_none());
+        assert!(cache.logical_state_indices_host().is_none());
+        assert!(cache.device_state_indices.is_empty());
+        for layer in [0, 2] {
+            let pool = cache.get(layer).unwrap().as_recurrent_pool().unwrap();
+            assert_eq!(pool.capacity(), CAPACITY);
+            assert_eq!(pool.physical_capacity(), CAPACITY * LANES);
+            assert_eq!(pool.num_free_slots(), CAPACITY);
+            assert_eq!(pool.conv_state.dims(), &[CAPACITY * LANES, 2, 3]);
+            assert_eq!(pool.recurrent_state.dims(), &[CAPACITY * LANES, 2, 2]);
+            assert_eq!(pool.conv_state.sum_all()?.to_scalar::<f32>()?, 0.0);
+            assert_eq!(pool.recurrent_state.sum_all()?.to_scalar::<f32>()?, 0.0);
+        }
+        assert!(cache
+            .reserve_recurrent_serving_layout(CAPACITY, LANES, false)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn recurrent_serving_layout_growth_and_reuse_preserve_live_checkpoints() -> Result<()> {
+        const CAPACITY: usize = 5;
+        const LANES: usize = 3;
+        let mut cache = HybridCache::new(
+            config(vec![HybridLayerType::Recurrent, HybridLayerType::Recurrent]),
+            DType::F32,
+            &[Device::Cpu, Device::Cpu],
+        )?;
+        cache.reserve_recurrent_serving_layout(CAPACITY, LANES, false)?;
+        let pad = cache.graph_pad_slot()?.unwrap();
+        assert_eq!(pad, 0);
+        for sequence in 1..CAPACITY {
+            assert_eq!(cache.allocate_seq(sequence)?, sequence);
+        }
+        let physical_capacity = CAPACITY * LANES;
+        let original_conv = (0..physical_capacity * 6)
+            .map(|value| value as f32)
+            .collect::<Vec<_>>();
+        let original_state = (0..physical_capacity * 4)
+            .map(|value| (value + 100) as f32)
+            .collect::<Vec<_>>();
+        for layer in 0..2 {
+            let pool = match cache.get_mut(layer).unwrap() {
+                HybridLayerCache::Recurrent(pool) => pool,
+                HybridLayerCache::Attention(_) => unreachable!(),
+            };
+            pool.conv_state = Tensor::from_vec(
+                original_conv.clone(),
+                (physical_capacity, 2, 3),
+                &Device::Cpu,
+            )?;
+            pool.recurrent_state = Tensor::from_vec(
+                original_state.clone(),
+                (physical_capacity, 2, 2),
+                &Device::Cpu,
+            )?;
+        }
+        cache.set_state_indices_with_host(
+            Some(Tensor::from_vec(vec![4u32, 2], (2,), &Device::Cpu)?),
+            Some(vec![4, 2]),
+        )?;
+        cache.commit_speculative_rows(&[(0, LANES), (1, 2)])?;
+        let mapped_slots = cache.state_indices_host().unwrap().to_vec();
+
+        assert_eq!(cache.allocate_seq(CAPACITY)?, CAPACITY);
+        assert_eq!(cache.recurrent_capacity(), CAPACITY * 2);
+        assert_eq!(cache.recurrent_storage_generation(), 2);
+        assert_eq!(cache.graph_pad_slot()?, Some(pad));
+        assert_eq!(cache.committed_lane(4)?, 2);
+        assert_eq!(cache.committed_lane(2)?, 1);
+        assert_eq!(cache.state_indices_host(), Some(mapped_slots.as_slice()));
+        for layer in 0..2 {
+            let pool = cache.get(layer).unwrap().as_recurrent_pool().unwrap();
+            assert_eq!(
+                pool.conv_state
+                    .narrow(0, 0, physical_capacity)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                original_conv
+            );
+            assert_eq!(
+                pool.recurrent_state
+                    .narrow(0, 0, physical_capacity)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                original_state
+            );
+            assert_eq!(
+                pool.recurrent_state
+                    .narrow(0, physical_capacity, physical_capacity)?
+                    .sum_all()?
+                    .to_scalar::<f32>()?,
+                0.0
+            );
+        }
+
+        assert!(cache.release_seq(2, 2)?);
+        assert!(!cache.release_seq(2, 2)?);
+        assert_eq!(cache.allocate_seq(20)?, 2);
+        assert!(cache.release_seq(2, 2).is_err());
+        assert_eq!(cache.committed_lane(2)?, 0);
+        cache.validate_sequence_slots(&[(20, 2), (4, 4), (CAPACITY, CAPACITY)])?;
+        for layer in 0..2 {
+            let pool = cache.get(layer).unwrap().as_recurrent_pool().unwrap();
+            assert_eq!(
+                pool.conv_state
+                    .narrow(0, 2 * LANES, LANES)?
+                    .sum_all()?
+                    .to_scalar::<f32>()?,
+                0.0
+            );
+            assert_eq!(
+                pool.recurrent_state
+                    .narrow(0, 2 * LANES, LANES)?
+                    .sum_all()?
+                    .to_scalar::<f32>()?,
+                0.0
+            );
+            assert_eq!(
+                pool.recurrent_state
+                    .narrow(0, 4 * LANES, LANES)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                original_state[4 * LANES * 4..5 * LANES * 4]
+            );
+        }
+        assert_eq!(cache.recurrent_storage_generation(), 2);
+        assert!(cache.release_graph_pad_slot()?);
+        assert_eq!(cache.allocate_seq(30)?, pad);
+        Ok(())
+    }
+
+    #[test]
+    fn recurrent_serving_layout_keeps_transition_lanes_logical() -> Result<()> {
+        const CAPACITY: usize = 5;
+        const LANES: usize = 8;
+        let mut cache = HybridCache::new(
+            gdn_config(vec![HybridLayerType::Recurrent]),
+            DType::F32,
+            &[Device::Cpu],
+        )?;
+        assert!(cache.reserve_recurrent_serving_layout(CAPACITY, LANES, true)?);
+        assert_eq!(cache.checkpoint_lanes(), LANES);
+        assert_eq!(cache.physical_checkpoint_lanes(), 1);
+        assert!(cache.uses_recurrent_transition_log());
+        let pool = cache.get(0).unwrap().as_recurrent_pool().unwrap();
+        assert_eq!(pool.capacity(), CAPACITY);
+        assert_eq!(pool.physical_capacity(), CAPACITY);
+        assert!(
+            cache.reserve_gdn_pending_transitions(GdnPendingTransitionSpec {
+                num_k_heads: 1,
+                max_rows: LANES,
+            })?
+        );
+        let pool = cache.get(0).unwrap().as_recurrent_pool().unwrap();
+        assert_eq!(pool.pending_transitions().unwrap().capacity(), CAPACITY);
+        Ok(())
+    }
+
+    #[test]
+    fn recurrent_serving_layout_rejects_used_pools_and_invalid_capacity() -> Result<()> {
+        let mut cache = HybridCache::new(
+            config(vec![HybridLayerType::Recurrent]),
+            DType::F32,
+            &[Device::Cpu],
+        )?;
+        assert!(cache.reserve_recurrent_serving_layout(0, 1, false).is_err());
+        assert!(cache
+            .reserve_recurrent_serving_layout(usize::MAX, 2, false)
+            .is_err());
+        assert_eq!(cache.recurrent_capacity(), INITIAL_POOL_CAPACITY);
+        assert_eq!(cache.recurrent_storage_generation(), 0);
+        let slot = cache.allocate_seq(10)?;
+        assert!(cache.reserve_recurrent_serving_layout(5, 1, false).is_err());
+        cache.release_seq(10, slot)?;
+        assert!(cache.reserve_recurrent_serving_layout(5, 1, false).is_err());
+        assert_eq!(cache.recurrent_capacity(), INITIAL_POOL_CAPACITY);
+        assert_eq!(cache.recurrent_storage_generation(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn recurrent_layout_reserves_capacity_and_lanes_atomically() -> Result<()> {
         let mut cache = HybridCache::new(
             config(vec![
@@ -3610,6 +4237,63 @@ mod tests {
     }
 
     #[test]
+    fn current_sequence_slots_follow_live_owners_after_growth_and_reuse() -> Result<()> {
+        let mut cache = HybridCache::new(
+            config(vec![HybridLayerType::Recurrent]),
+            DType::F32,
+            &[Device::Cpu],
+        )?;
+        let first = cache.allocate_seq(10)?;
+        let second = cache.allocate_seq(20)?;
+        cache.install_sequence_state_indices(&[(20, second), (10, first)])?;
+        assert_eq!(
+            cache.current_sequence_slots()?,
+            vec![(20, second as u32), (10, first as u32)]
+        );
+        cache.reserve_recurrent_capacity(17)?;
+        assert_eq!(
+            cache.current_sequence_slots()?,
+            vec![(20, second as u32), (10, first as u32)]
+        );
+        cache.release_seq(10, first)?;
+        assert!(cache.current_sequence_slots().is_err());
+        let replacement = cache.allocate_seq(30)?;
+        cache.install_sequence_state_indices(&[(30, replacement), (20, second)])?;
+        assert_eq!(
+            cache.current_sequence_slots()?,
+            vec![(30, replacement as u32), (20, second as u32)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn current_sequence_slots_report_graph_pad_rows_without_an_owner() -> Result<()> {
+        let mut cache = HybridCache::new(
+            config(vec![HybridLayerType::Recurrent]),
+            DType::F32,
+            &[Device::Cpu],
+        )?;
+        let live = cache.allocate_seq(10)?;
+        let pad = cache.graph_pad_slot()?.expect("pad slot");
+        cache.set_state_indices_tensors(
+            vec![live as u32, pad as u32, u32::MAX, pad as u32],
+            Vec::new(),
+        );
+        assert_eq!(
+            cache.current_sequence_slots()?,
+            vec![
+                (10, live as u32),
+                (HybridCache::GRAPH_PAD_OWNER, pad as u32),
+                (HybridCache::GRAPH_PAD_OWNER, u32::MAX),
+                (HybridCache::GRAPH_PAD_OWNER, pad as u32)
+            ]
+        );
+        cache.release_seq(10, live)?;
+        assert!(cache.current_sequence_slots().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn transition_snapshot_restore_uses_the_single_physical_row() -> Result<()> {
         let mut cache = HybridCache::new(
             config(vec![HybridLayerType::Recurrent]),
@@ -3768,6 +4452,305 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires an SM70 CUDA device"]
+    #[allow(clippy::cast_precision_loss)]
+    fn sm70_recurrent_prefix_snapshots_are_immutable_and_restore_bits_cuda() -> Result<()> {
+        use candle_core::cuda::cudarc::driver::sys::CUdevice_attribute;
+
+        const HEAD_DIM: usize = 128;
+        const CONV_WIDTH: usize = 4;
+        const LOCAL_HEADS: usize = 12;
+        const REPLICATED_HEADS: usize = 48;
+        #[cfg(feature = "v100")]
+        const CONTINUATION_TOKENS: usize = 91;
+
+        let device = Device::new_cuda(0)?;
+        let context = device.as_cuda_device()?.cuda_stream().context().clone();
+        let major = context
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .map_err(candle_core::Error::wrap)?;
+        let minor = context
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .map_err(candle_core::Error::wrap)?;
+        assert_eq!((major, minor), (7, 0));
+
+        let layer_config = |heads| RecurrentLayerConfig {
+            conv_dim: (heads + 2 * (heads / 3)) * HEAD_DIM,
+            conv_width: CONV_WIDTH,
+            state: RecurrentStateSpec::Gdn {
+                heads,
+                key_dim: HEAD_DIM,
+                value_dim: HEAD_DIM,
+            },
+            recurrent_dtype: Some(DType::F32),
+        };
+        let mut cache = HybridCache::new_with_recurrent_overrides(
+            HybridCacheConfig {
+                layer_types: vec![HybridLayerType::Recurrent; 2],
+                max_seq_len: 128 * 1024,
+                recurrent: layer_config(LOCAL_HEADS),
+            },
+            DType::F16,
+            &[device.clone(), device.clone()],
+            &HashMap::from([(1, layer_config(REPLICATED_HEADS))]),
+        )?;
+        let source = cache.allocate_seq(10)?;
+        let destination = cache.allocate_seq(20)?;
+        let untouched = cache.allocate_seq(30)?;
+        let source_indices = Tensor::from_vec(vec![source as u32], 1, &device)?;
+        let destination_indices = Tensor::from_vec(vec![destination as u32], 1, &device)?;
+        let bits = |tensor: &Tensor| -> Result<Vec<u32>> {
+            let values = tensor
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert!(values.iter().all(|value| value.is_finite()));
+            Ok(values.into_iter().map(f32::to_bits).collect())
+        };
+        let patterned = |dims: &[usize], salt: usize, dtype: DType| -> Result<Tensor> {
+            let values = (0..dims.iter().product::<usize>())
+                .map(|index| {
+                    let value = (index.wrapping_mul(37) + salt.wrapping_mul(17)) % 257;
+                    (value as f32 - 128.) / 4096.
+                })
+                .collect::<Vec<_>>();
+            Tensor::from_vec(values, dims, &device)?.to_dtype(dtype)
+        };
+        let mut initial = Vec::new();
+        for (layer, heads) in [LOCAL_HEADS, REPLICATED_HEADS].into_iter().enumerate() {
+            let conv = patterned(
+                &[1, layer_config(heads).conv_dim, CONV_WIDTH],
+                layer,
+                DType::F16,
+            )?;
+            let recurrent = patterned(&[1, heads, HEAD_DIM, HEAD_DIM], layer + 2, DType::F32)?;
+            let pool = cache
+                .get_mut(layer)
+                .unwrap()
+                .as_recurrent_pool_mut()
+                .unwrap();
+            assert_eq!(pool.state_layout(), RecurrentStateLayout::GdnKeyMajor);
+            pool.scatter_conv_state(&source_indices, &conv)?;
+            pool.scatter_recurrent_state(&source_indices, &recurrent)?;
+            initial.push((conv, recurrent));
+        }
+
+        let snapshots = cache.snapshot_recurrent_state(10, source)?;
+        for (layer, heads) in [LOCAL_HEADS, REPLICATED_HEADS].into_iter().enumerate() {
+            let pool = cache
+                .get_mut(layer)
+                .unwrap()
+                .as_recurrent_pool_mut()
+                .unwrap();
+            let conv = Tensor::ones(
+                (1, layer_config(heads).conv_dim, CONV_WIDTH),
+                DType::F16,
+                &device,
+            )?;
+            let recurrent = Tensor::ones((1, heads, HEAD_DIM, HEAD_DIM), DType::F32, &device)?;
+            pool.scatter_conv_state(&source_indices, &conv)?;
+            pool.scatter_recurrent_state(&source_indices, &recurrent)?;
+            pool.scatter_conv_state(&destination_indices, &conv)?;
+            pool.scatter_recurrent_state(&destination_indices, &recurrent)?;
+        }
+        assert!(cache.release_seq(10, source)?);
+        assert_eq!(cache.reserve_seq_uninitialized(40)?, source);
+        cache.reset_seq(40, source)?;
+        assert!(cache.release_seq(20, destination)?);
+        assert_eq!(cache.reserve_seq_uninitialized(50)?, destination);
+
+        for (layer, snapshot) in snapshots.iter().enumerate() {
+            assert_eq!(bits(&snapshot.conv_state)?, bits(&initial[layer].0)?);
+            assert_eq!(bits(&snapshot.recurrent_state)?, bits(&initial[layer].1)?);
+        }
+        cache.restore_recurrent_state(50, destination, &snapshots)?;
+        cache.install_sequence_state_indices(&[
+            (30, untouched),
+            (50, destination),
+            (40, source),
+        ])?;
+        assert_eq!(cache.committed_lane(destination)?, 0);
+        let restored = cache.snapshot_recurrent_state(50, destination)?;
+        for (layer, snapshot) in snapshots.iter().enumerate() {
+            assert_eq!(
+                bits(&restored[layer].conv_state)?,
+                bits(&snapshot.conv_state)?
+            );
+            assert_eq!(
+                bits(&restored[layer].recurrent_state)?,
+                bits(&snapshot.recurrent_state)?
+            );
+        }
+
+        #[cfg(feature = "v100")]
+        for (layer, heads) in [LOCAL_HEADS, REPLICATED_HEADS].into_iter().enumerate() {
+            let q = patterned(&[heads, CONTINUATION_TOKENS, HEAD_DIM], 4, DType::F32)?;
+            let k = patterned(&[heads, CONTINUATION_TOKENS, HEAD_DIM], 5, DType::F32)?;
+            let v = patterned(&[heads, CONTINUATION_TOKENS, HEAD_DIM], 6, DType::F32)?;
+            let g = Tensor::full(-0.05f32, (heads, CONTINUATION_TOKENS), &device)?;
+            let beta = Tensor::full(0.4f32, (heads, CONTINUATION_TOKENS), &device)?;
+            let inputs = crate::cuda::gdn::RecurrenceInputs {
+                q: &q,
+                k: &k,
+                v: &v,
+                g: &g,
+                beta: &beta,
+            };
+            let mut reference = snapshots[layer]
+                .recurrent_state
+                .reshape((heads, HEAD_DIM, HEAD_DIM))?
+                .copy()?;
+            let expected = crate::cuda::gdn::v100::chunked_recurrence(
+                inputs,
+                &mut reference,
+                crate::cuda::gdn::GdnStateSlots::Gathered,
+                heads,
+            )?
+            .expect("SM70 F32 state supports chunked recurrence");
+            let pool = cache
+                .get_mut(layer)
+                .unwrap()
+                .as_recurrent_pool_mut()
+                .unwrap();
+            let actual = crate::cuda::gdn::v100::chunked_recurrence(
+                inputs,
+                &mut pool.recurrent_state,
+                crate::cuda::gdn::GdnStateSlots::Pooled(&destination_indices),
+                heads,
+            )?
+            .expect("SM70 F32 state supports chunked recurrence");
+            assert_eq!(bits(&actual)?, bits(&expected)?);
+            assert_eq!(
+                bits(&pool.gather_recurrent_state(&destination_indices)?)?,
+                bits(&reference)?
+            );
+            assert_eq!(
+                bits(&snapshots[layer].recurrent_state)?,
+                bits(&initial[layer].1)?
+            );
+        }
+        let untouched_state = cache.snapshot_recurrent_state(30, untouched)?;
+        let reused_state = cache.snapshot_recurrent_state(40, source)?;
+        for snapshot in untouched_state.iter().chain(&reused_state) {
+            assert!(bits(&snapshot.conv_state)?
+                .into_iter()
+                .all(|value| value == 0));
+            assert!(bits(&snapshot.recurrent_state)?
+                .into_iter()
+                .all(|value| value == 0));
+        }
+        device.synchronize()?;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", feature = "v100"))]
+    #[test]
+    #[ignore = "requires an SM70 CUDA device"]
+    #[allow(clippy::cast_precision_loss)]
+    fn sm70_recurrent_prefill_split_rounding_diagnostic_cuda() -> Result<()> {
+        use crate::cuda::gdn::{v100::chunked_recurrence, GdnStateSlots, RecurrenceInputs};
+        use candle_core::cuda::cudarc::driver::sys::CUdevice_attribute;
+
+        const HEADS: usize = 12;
+        const HEAD_DIM: usize = 128;
+        const TOKENS: usize = 251;
+        const SPLITS: [usize; 2] = [128, 160];
+
+        let device = Device::new_cuda(0)?;
+        let context = device.as_cuda_device()?.cuda_stream().context().clone();
+        assert_eq!(
+            context
+                .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+                .map_err(candle_core::Error::wrap)?,
+            7
+        );
+        let patterned = |dims: &[usize], salt: usize| -> Result<Tensor> {
+            Tensor::from_vec(
+                (0..dims.iter().product::<usize>())
+                    .map(|index| {
+                        let value = (index.wrapping_mul(37) + salt.wrapping_mul(17)) % 257;
+                        (value as f32 - 128.) / 1024.
+                    })
+                    .collect::<Vec<_>>(),
+                dims,
+                &device,
+            )
+        };
+        let q = patterned(&[HEADS, TOKENS, HEAD_DIM], 1)?;
+        let q = (q.broadcast_div(&q.sqr()?.sum_keepdim(2)?.sqrt()?)? / (HEAD_DIM as f64).sqrt())?;
+        let k = patterned(&[HEADS, TOKENS, HEAD_DIM], 2)?;
+        let k = k.broadcast_div(&k.sqr()?.sum_keepdim(2)?.sqrt()?)?;
+        let v = patterned(&[HEADS, TOKENS, HEAD_DIM], 3)?;
+        let g = Tensor::full(-0.05f32, (HEADS, TOKENS), &device)?;
+        let beta = Tensor::full(0.4f32, (HEADS, TOKENS), &device)?;
+        let initial = patterned(&[HEADS, HEAD_DIM, HEAD_DIM], 4)?;
+        let run = |start, len, state: &mut Tensor| -> Result<Tensor> {
+            let q = q.narrow(1, start, len)?.contiguous()?;
+            let k = k.narrow(1, start, len)?.contiguous()?;
+            let v = v.narrow(1, start, len)?.contiguous()?;
+            let g = g.narrow(1, start, len)?.contiguous()?;
+            let beta = beta.narrow(1, start, len)?.contiguous()?;
+            chunked_recurrence(
+                RecurrenceInputs {
+                    q: &q,
+                    k: &k,
+                    v: &v,
+                    g: &g,
+                    beta: &beta,
+                },
+                state,
+                GdnStateSlots::Gathered,
+                HEADS,
+            )?
+            .ok_or_else(|| candle_core::Error::msg("SM70 chunked recurrence must be enabled"))
+        };
+        let report = |label: &str, split, expected: &Tensor, actual: &Tensor| -> Result<()> {
+            let expected = expected
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let actual = actual
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(expected.len(), actual.len());
+            assert!(expected
+                .iter()
+                .chain(&actual)
+                .all(|value| value.is_finite()));
+            let mut max_abs = 0f64;
+            let mut error_squared = 0f64;
+            let mut expected_squared = 0f64;
+            let mut different_bits = 0usize;
+            for (expected, actual) in expected.into_iter().zip(actual) {
+                let error = f64::from(expected) - f64::from(actual);
+                max_abs = max_abs.max(error.abs());
+                error_squared += error * error;
+                expected_squared += f64::from(expected).powi(2);
+                different_bits += usize::from(expected.to_bits() != actual.to_bits());
+            }
+            let relative_l2 = (error_squared / expected_squared).sqrt();
+            eprintln!(
+                "GDN split diagnostic label={label} tokens={TOKENS} split={split} max_abs={max_abs:.9e} relative_l2={relative_l2:.9e} different_bits={different_bits}"
+            );
+            Ok(())
+        };
+        let mut full_state = initial.copy()?;
+        let full_output = run(0, TOKENS, &mut full_state)?;
+        for split in SPLITS {
+            let mut split_state = initial.copy()?;
+            let first = run(0, split, &mut split_state)?;
+            let second = run(split, TOKENS - split, &mut split_state)?;
+            let split_output = Tensor::cat(&[first, second], 1)?;
+            report("output", split, &full_output, &split_output)?;
+            report("state", split, &full_state, &split_state)?;
+        }
+        device.synchronize()?;
+        Ok(())
+    }
+
     #[test]
     fn sequence_slot_validation_rejects_missing_stale_and_duplicate_slots() -> Result<()> {
         let mut cache = HybridCache::new(
@@ -3885,6 +4868,114 @@ mod tests {
         pool.conv_state = original_second;
         Ok(())
     }
+
+    #[test]
+    fn fixed_recurrent_capacity_blocks_resize_and_swaps_host_state() -> Result<()> {
+        let mut cache = HybridCache::new(
+            gdn_config(vec![
+                HybridLayerType::Recurrent,
+                HybridLayerType::Attention,
+                HybridLayerType::Recurrent,
+            ]),
+            DType::F32,
+            &[Device::Cpu, Device::Cpu, Device::Cpu],
+        )?;
+        assert!(cache.reserve_recurrent_serving_layout(2, 2, false)?);
+        cache.set_fixed_recurrent_capacity(true);
+        assert!(cache.has_fixed_recurrent_capacity());
+        assert_eq!(cache.recurrent_capacity(), 2);
+        assert!(cache.has_free_slot());
+        assert_eq!(cache.num_free_slots(), 2);
+
+        let slot0 = cache.reserve_seq_uninitialized(10)?;
+        let slot1 = cache.allocate_seq(20)?;
+        assert_eq!((slot0, slot1), (0, 1));
+        assert!(!cache.is_slot_initialized(slot0));
+        assert!(cache.is_slot_initialized(slot1));
+        assert!(!cache.has_free_slot());
+        assert_eq!(cache.num_free_slots(), 0);
+
+        let gen_before = cache.recurrent_storage_generation();
+        assert!(cache.reserve_seq_uninitialized(30).is_err());
+        assert!(cache.allocate_seq(30).is_err());
+        assert_eq!(cache.recurrent_capacity(), 2);
+        assert_eq!(cache.recurrent_storage_generation(), gen_before);
+
+        cache.install_sequence_state_indices(&[(20, slot1)])?;
+        assert!(cache.commit_speculative_rows(&[(0, 2)])?);
+        let physical_lane1 = cache.physical_slot(slot1, 1)?;
+
+        let mut expected = Vec::new();
+        for (layer_idx, layer) in cache.caches.iter_mut().enumerate() {
+            if let HybridLayerCache::Recurrent(pool) = layer {
+                let conv_shape = pool
+                    .conv_state
+                    .narrow(0, physical_lane1, 1)?
+                    .shape()
+                    .clone();
+                let state_shape = pool
+                    .recurrent_state
+                    .narrow(0, physical_lane1, 1)?
+                    .shape()
+                    .clone();
+                let conv_vals = (0..conv_shape.elem_count())
+                    .map(|i| (layer_idx as f32 + 1.0) * 10.0 + i as f32)
+                    .collect::<Vec<_>>();
+                let state_vals = (0..state_shape.elem_count())
+                    .map(|i| (layer_idx as f32 + 1.0) * 100.0 + i as f32)
+                    .collect::<Vec<_>>();
+                pool.conv_state.slice_set(
+                    &Tensor::from_vec(conv_vals.clone(), &conv_shape, &Device::Cpu)?,
+                    0,
+                    physical_lane1,
+                )?;
+                pool.recurrent_state.slice_set(
+                    &Tensor::from_vec(state_vals.clone(), &state_shape, &Device::Cpu)?,
+                    0,
+                    physical_lane1,
+                )?;
+                expected.push((conv_vals, state_vals));
+            }
+        }
+
+        let exported = cache.export_swapped_recurrent_state(20, slot1)?;
+        assert_eq!(exported.len(), 2);
+        for snap in &exported {
+            assert!(snap.conv_state.device().is_cpu());
+            assert!(snap.recurrent_state.device().is_cpu());
+        }
+
+        assert!(cache.release_seq(10, slot0)?);
+        assert!(cache.release_seq(20, slot1)?);
+        assert_eq!(cache.num_free_slots(), 2);
+
+        let restored_slot = cache.reserve_seq_uninitialized(20)?;
+        assert_eq!(restored_slot, 0);
+        cache.restore_recurrent_state(20, restored_slot, &exported)?;
+        assert!(cache.is_slot_initialized(restored_slot));
+
+        let restored_physical =
+            cache.physical_slot(restored_slot, cache.committed_lane(restored_slot)?)?;
+        let mut idx = 0;
+        for layer in &cache.caches {
+            if let HybridLayerCache::Recurrent(pool) = layer {
+                let got_conv = pool
+                    .conv_state
+                    .narrow(0, restored_physical, 1)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let got_state = pool
+                    .recurrent_state
+                    .narrow(0, restored_physical, 1)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                assert_eq!(got_conv, expected[idx].0);
+                assert_eq!(got_state, expected[idx].1);
+                idx += 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl PastKvLenCache for HybridCache {
@@ -3929,6 +5020,382 @@ pub(crate) struct RecurrentCheckpointStateSnapshot {
 }
 
 impl HybridCache {
+    fn validate_host_recurrent_slot(&self, sequence_id: usize, slot_idx: usize) -> Result<()> {
+        self.ensure_recurrent_slot_owned(slot_idx, RecurrentSlotOwner::Sequence(sequence_id))?;
+        if self.slot_owners.iter().enumerate().any(|(slot, owner)| {
+            matches!(owner, Some(RecurrentSlotOwner::Sequence(_))) && slot != slot_idx
+        }) {
+            candle_core::bail!("host session snapshots require exactly one sequence owner");
+        }
+        if self.checkpoint_lanes != 1
+            || self.physical_checkpoint_lanes() != 1
+            || self.speculative_storage != RecurrentSpeculativeStorage::FullCheckpoints
+            || self.committed_lane(slot_idx)? != 0
+            || self
+                .caches
+                .iter()
+                .filter_map(HybridLayerCache::as_recurrent_pool)
+                .any(|pool| {
+                    pool.pending_transitions.is_some()
+                        || pool.deferred_state.is_some()
+                        || !pool.conv_state.is_contiguous()
+                        || !pool.recurrent_state.is_contiguous()
+                })
+        {
+            candle_core::bail!("host session snapshots require single-lane recurrent state without speculative or deferred storage");
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn enable_gdn_leapquant(&mut self) -> Result<bool> {
+        if !crate::v100::gdn_leapquant::enabled() {
+            return Ok(false);
+        }
+        let mut enabled_any = false;
+        for cache in &mut self.caches {
+            if let HybridLayerCache::Recurrent(pool) = cache {
+                if pool.leapquant.is_some() || pool.checkpoint_lanes != 1 {
+                    continue;
+                }
+                if let [heads, key_dim, value_dim] = pool.state_dims.as_slice() {
+                    if let Some(spec) =
+                        crate::v100::gdn_leapquant::LeapQuantPoolSpec::from_candidate(
+                            crate::v100::gdn_leapquant::LeapQuantPoolCandidate {
+                                capacity: pool.physical_capacity(),
+                                conv_dim: pool.conv_dim,
+                                conv_width: pool.conv_width,
+                                conv_dtype: pool.conv_dtype,
+                                recurrent_dtype: pool.recurrent_dtype,
+                                state_layout: pool.state_layout,
+                                heads: *heads,
+                                key_dim: *key_dim,
+                                value_dim: *value_dim,
+                                device: &pool.device,
+                            },
+                            true,
+                        )
+                    {
+                        pool.leapquant = Some(crate::v100::gdn_leapquant::LeapQuantGdnPool::new(
+                            spec,
+                            &pool.device,
+                        )?);
+                        enabled_any = true;
+                    }
+                }
+            }
+        }
+        Ok(enabled_any)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_leapquant_for_test(&mut self) -> Result<()> {
+        for cache in &mut self.caches {
+            if let HybridLayerCache::Recurrent(pool) = cache {
+                if let [heads, key_dim, value_dim] = pool.state_dims.as_slice() {
+                    if let Some(spec) =
+                        crate::v100::gdn_leapquant::LeapQuantPoolSpec::from_candidate(
+                            crate::v100::gdn_leapquant::LeapQuantPoolCandidate {
+                                capacity: pool.physical_capacity(),
+                                conv_dim: pool.conv_dim,
+                                conv_width: pool.conv_width,
+                                conv_dtype: pool.conv_dtype,
+                                recurrent_dtype: pool.recurrent_dtype,
+                                state_layout: pool.state_layout,
+                                heads: *heads,
+                                key_dim: *key_dim,
+                                value_dim: *value_dim,
+                                device: &pool.device,
+                            },
+                            false,
+                        )
+                    {
+                        pool.leapquant = Some(crate::v100::gdn_leapquant::LeapQuantGdnPool::new(
+                            spec,
+                            &pool.device,
+                        )?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn snapshot_host_recurrent_state(
+        &self,
+        sequence_id: usize,
+        slot_idx: usize,
+    ) -> Result<Vec<RecurrentStateSnapshot>> {
+        self.validate_host_recurrent_slot(sequence_id, slot_idx)?;
+        self.ensure_recurrent_slot_initialized(slot_idx)?;
+        self.caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .map(|pool| {
+                let conv_state = pool
+                    .conv_state
+                    .narrow(0, slot_idx, 1)?
+                    .detach()
+                    .force_contiguous()?
+                    .to_device(&Device::Cpu)?;
+                let recurrent_state = pool
+                    .snapshot_recurrent_slot(slot_idx)?
+                    .detach()
+                    .force_contiguous()?
+                    .to_device(&Device::Cpu)?;
+                Ok(RecurrentStateSnapshot {
+                    conv_state,
+                    recurrent_state,
+                    state_layout: pool.state_layout(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn validate_host_recurrent_state(
+        &self,
+        sequence_id: usize,
+        slot_idx: usize,
+        snapshots: &[RecurrentStateSnapshot],
+    ) -> Result<()> {
+        self.validate_host_recurrent_slot(sequence_id, slot_idx)?;
+        let pools = self
+            .caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .collect::<Vec<_>>();
+        if snapshots.len() != pools.len() {
+            candle_core::bail!("host recurrent snapshot layer count mismatch");
+        }
+        for (pool, snapshot) in pools.iter().zip(snapshots) {
+            if snapshot.state_layout != pool.state_layout() {
+                candle_core::bail!("host recurrent snapshot layout mismatch");
+            }
+            let mut conv_shape = pool.conv_state.dims().to_vec();
+            conv_shape[0] = 1;
+            let rec_shape = pool.expected_snapshot_recurrent_dims();
+            for (expected_shape, target, source) in [
+                (&conv_shape, &pool.conv_state, &snapshot.conv_state),
+                (&rec_shape, &pool.recurrent_state, &snapshot.recurrent_state),
+            ] {
+                if source.dims() != expected_shape.as_slice()
+                    || source.dtype() != target.dtype()
+                    || !source.device().is_cpu()
+                    || !source.is_contiguous()
+                    || slot_idx >= target.dim(0)?
+                {
+                    candle_core::bail!("invalid host recurrent snapshot tensor");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn restore_host_recurrent_state_in_place(
+        &mut self,
+        sequence_id: usize,
+        slot_idx: usize,
+        snapshots: &[RecurrentStateSnapshot],
+    ) -> Result<()> {
+        self.validate_host_recurrent_state(sequence_id, slot_idx, snapshots)?;
+        let staged_conv = self
+            .caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .zip(snapshots)
+            .map(|(pool, snapshot)| snapshot.conv_state.to_device(pool.device()))
+            .collect::<Result<Vec<_>>>()?;
+        for ((pool, conv), snapshot) in self
+            .caches
+            .iter_mut()
+            .filter_map(HybridLayerCache::as_recurrent_pool_mut)
+            .zip(staged_conv)
+            .zip(snapshots)
+        {
+            pool.conv_state.slice_set(&conv, 0, slot_idx)?;
+            pool.restore_recurrent_slot(slot_idx, &snapshot.recurrent_state)?;
+        }
+        self.initialized_slots[slot_idx] = true;
+        self.pristine_zero_slots[slot_idx] = false;
+        Ok(())
+    }
+
+    pub fn export_swapped_recurrent_state(
+        &self,
+        sequence_id: usize,
+        slot_idx: usize,
+    ) -> Result<Vec<RecurrentStateSnapshot>> {
+        self.ensure_recurrent_slot_owned(slot_idx, RecurrentSlotOwner::Sequence(sequence_id))?;
+        self.ensure_recurrent_slot_initialized(slot_idx)?;
+        let physical_slot = self.active_physical_slot(slot_idx)?;
+        self.caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .map(|pool| {
+                let conv_state = pool
+                    .conv_state
+                    .narrow(0, physical_slot, 1)?
+                    .detach()
+                    .force_contiguous()?
+                    .to_device(&Device::Cpu)?;
+                let recurrent_state = pool
+                    .snapshot_recurrent_slot(physical_slot)?
+                    .detach()
+                    .force_contiguous()?
+                    .to_device(&Device::Cpu)?;
+                Ok(RecurrentStateSnapshot {
+                    conv_state,
+                    recurrent_state,
+                    state_layout: pool.state_layout(),
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn export_swapped_recurrent_state_pinned(
+        &self,
+        sequence_id: usize,
+        slot_idx: usize,
+    ) -> Result<Option<crate::cuda::pinned_arena::PinnedRecurrentSwap>> {
+        use crate::cuda::pinned_arena::{
+            OwnedArenaBuffer, PinnedRecurrentDeviceBatch, PinnedRecurrentLayerMeta,
+            PinnedRecurrentSwap,
+        };
+
+        self.ensure_recurrent_slot_owned(slot_idx, RecurrentSlotOwner::Sequence(sequence_id))?;
+        self.ensure_recurrent_slot_initialized(slot_idx)?;
+        let physical_slot = self.active_physical_slot(slot_idx)?;
+        let pools = self
+            .caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .collect::<Vec<_>>();
+        if pools.is_empty()
+            || !pools.iter().all(|pool| {
+                pool.device().is_cuda()
+                    && pool.conv_state.is_contiguous()
+                    && pool.recurrent_state.is_contiguous()
+            })
+        {
+            return Ok(None);
+        }
+
+        let mut staged_recurrent: Vec<Option<Tensor>> = Vec::with_capacity(pools.len());
+        let mut device_plans: Vec<(Device, Vec<PinnedRecurrentLayerMeta>, usize)> = Vec::new();
+        let mut total_bytes = 0usize;
+        for (rec_layer_idx, pool) in pools.iter().enumerate() {
+            let conv_rows = pool.conv_state.dim(0)?;
+            let rec_rows = pool.recurrent_state.dim(0)?;
+            if physical_slot >= conv_rows || physical_slot >= rec_rows {
+                candle_core::bail!(
+                    "recurrent physical slot {physical_slot} exceeds pool row capacity"
+                );
+            }
+            let conv_bytes = (pool.conv_state.elem_count() / conv_rows)
+                .checked_mul(pool.conv_dtype().size_in_bytes())
+                .ok_or_else(|| candle_core::Error::msg("recurrent conv swap size overflow"))?;
+            let (recurrent_row_dims, recurrent_bytes, staged) = if let Some(lq) = pool.leapquant() {
+                pool.flush_leapquant_slot_if_needed(physical_slot)?;
+                let compact = pool
+                    .recurrent_state
+                    .narrow(0, physical_slot, 1)?
+                    .narrow(2, 0, crate::v100::gdn_leapquant::LEAPQUANT_HEAD_F32_ROWS)?
+                    .contiguous()?;
+                (
+                    lq.compressed_row_dims().to_vec(),
+                    lq.compressed_slot_bytes(),
+                    Some(compact),
+                )
+            } else {
+                let bytes = (pool.recurrent_state.elem_count() / rec_rows)
+                    .checked_mul(pool.recurrent_dtype().size_in_bytes())
+                    .ok_or_else(|| candle_core::Error::msg("recurrent state swap size overflow"))?;
+                (pool.recurrent_state.dims()[1..].to_vec(), bytes, None)
+            };
+            staged_recurrent.push(staged);
+            total_bytes = total_bytes
+                .saturating_add(conv_bytes)
+                .saturating_add(recurrent_bytes);
+
+            let dev_idx = match device_plans
+                .iter()
+                .position(|(dev, _, _)| dev.same_device(pool.device()))
+            {
+                Some(idx) => idx,
+                None => {
+                    device_plans.push((pool.device().clone(), Vec::new(), 0));
+                    device_plans.len() - 1
+                }
+            };
+            let (_, ref mut metas, ref mut cursor) = device_plans[dev_idx];
+            let conv_offset = align_up_recurrent_dma(*cursor);
+            let after_conv = conv_offset
+                .checked_add(conv_bytes)
+                .ok_or_else(|| candle_core::Error::msg("recurrent swap buffer offset overflow"))?;
+            let recurrent_offset = align_up_recurrent_dma(after_conv);
+            *cursor = recurrent_offset
+                .checked_add(recurrent_bytes)
+                .ok_or_else(|| candle_core::Error::msg("recurrent swap buffer offset overflow"))?;
+            metas.push(PinnedRecurrentLayerMeta {
+                rec_layer_idx,
+                state_layout_tag: recurrent_layout_tag(pool.state_layout()),
+                conv_row_dims: pool.conv_state.dims()[1..].to_vec(),
+                conv_dtype: pool.conv_dtype(),
+                conv_offset,
+                conv_bytes,
+                recurrent_row_dims,
+                recurrent_dtype: pool.recurrent_dtype(),
+                recurrent_offset,
+                recurrent_bytes,
+            });
+        }
+
+        let mut devices = Vec::with_capacity(device_plans.len());
+        for (device, layers, buf_bytes) in device_plans {
+            let shared = crate::cuda::pinned_arena::shared_device_dma(&device)?;
+            let mut buf = OwnedArenaBuffer::allocate(&shared.arena, buf_bytes, true)?;
+            let mut dma = shared.stream.lock().expect("shared device dma stream lock");
+            dma.wait_compute(&device)?;
+            for meta in &layers {
+                let pool = pools[meta.rec_layer_idx];
+                let conv_base = crate::cuda::pinned_arena::tensor_device_ptr(&pool.conv_state)?;
+                buf.dtoh_range_async(
+                    meta.conv_offset,
+                    meta.conv_bytes,
+                    conv_base + (physical_slot * meta.conv_bytes) as u64,
+                    &mut dma,
+                )?;
+                let rec_src_ptr = if let Some(staged) = &staged_recurrent[meta.rec_layer_idx] {
+                    crate::cuda::pinned_arena::tensor_device_ptr(staged)?
+                } else {
+                    let rec_base =
+                        crate::cuda::pinned_arena::tensor_device_ptr(&pool.recurrent_state)?;
+                    rec_base + (physical_slot * meta.recurrent_bytes) as u64
+                };
+                buf.dtoh_range_async(
+                    meta.recurrent_offset,
+                    meta.recurrent_bytes,
+                    rec_src_ptr,
+                    &mut dma,
+                )?;
+            }
+            dma.synchronize()?;
+            devices.push(PinnedRecurrentDeviceBatch {
+                device,
+                layers,
+                buf,
+            });
+        }
+        drop(staged_recurrent);
+
+        Ok(Some(PinnedRecurrentSwap {
+            num_recurrent_layers: pools.len(),
+            bytes: total_bytes,
+            devices,
+        }))
+    }
+
     /// Snapshot the recurrent state for a sequence at the given slot index.
     /// Returns one snapshot per recurrent layer, in layer order.
     pub fn snapshot_recurrent_state(
@@ -3939,17 +5406,11 @@ impl HybridCache {
         self.ensure_recurrent_slot_owned(slot_idx, RecurrentSlotOwner::Sequence(sequence_id))?;
         self.ensure_recurrent_slot_initialized(slot_idx)?;
         let physical_slot = self.active_physical_slot(slot_idx)?;
-        let physical_slot = u32::try_from(physical_slot).map_err(|_| {
-            candle_core::Error::msg(format!(
-                "recurrent physical slot {physical_slot} exceeds u32"
-            ))
-        })?;
         let mut snapshots = Vec::new();
         for cache in &self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
-                let idx_tensor = Tensor::from_vec(vec![physical_slot], (1,), pool.device())?;
-                let conv = pool.gather_conv_state(&idx_tensor)?;
-                let recurrent = pool.gather_recurrent_state(&idx_tensor)?;
+                let conv = pool.conv_state.narrow(0, physical_slot, 1)?.copy()?;
+                let recurrent = pool.snapshot_recurrent_slot(physical_slot)?;
                 snapshots.push(RecurrentStateSnapshot {
                     conv_state: conv,
                     recurrent_state: recurrent,
@@ -4006,22 +5467,154 @@ impl HybridCache {
         }
         self.committed_lanes[slot_idx] = 0;
         let physical_slot = self.physical_slot(slot_idx, 0)?;
-        let physical_slot = u32::try_from(physical_slot).map_err(|_| {
-            candle_core::Error::msg(format!(
-                "recurrent physical slot {physical_slot} exceeds u32"
-            ))
-        })?;
         let mut snap_iter = snapshots.iter();
         for cache in &mut self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
                 let snap = snap_iter.next().expect("snapshot count checked above");
-                let conv = snap.conv_state.to_device(pool.device())?;
-                let recurrent = snap.recurrent_state.to_device(pool.device())?;
-                let idx_tensor = Tensor::from_vec(vec![physical_slot], (1,), pool.device())?;
-                pool.scatter_conv_state(&idx_tensor, &conv)?;
-                pool.scatter_recurrent_state(&idx_tensor, &recurrent)?;
+                let conv = snap.conv_state.to_device(pool.device())?.contiguous()?;
+                pool.conv_state.slice_set(&conv, 0, physical_slot)?;
+                pool.restore_recurrent_slot(physical_slot, &snap.recurrent_state)?;
             }
         }
+        self.initialized_slots[slot_idx] = true;
+        self.refresh_current_batch_mapping()
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn restore_swapped_recurrent_state_pinned(
+        &mut self,
+        sequence_id: usize,
+        slot_idx: usize,
+        swap: &crate::cuda::pinned_arena::PinnedRecurrentSwap,
+    ) -> Result<()> {
+        self.ensure_recurrent_slot_owned(slot_idx, RecurrentSlotOwner::Sequence(sequence_id))?;
+        let target_physical_slot = self.physical_slot(slot_idx, 0)?;
+        {
+            let pools = self
+                .caches
+                .iter()
+                .filter_map(HybridLayerCache::as_recurrent_pool)
+                .collect::<Vec<_>>();
+            let total_meta_layers = swap.devices.iter().map(|d| d.layers.len()).sum::<usize>();
+            if swap.num_recurrent_layers != pools.len() || total_meta_layers != pools.len() {
+                candle_core::bail!(
+                    "recurrent snapshot count mismatch: got {}, expected {}",
+                    swap.num_recurrent_layers,
+                    pools.len()
+                );
+            }
+            let mut seen = vec![false; pools.len()];
+            for batch in &swap.devices {
+                for meta in &batch.layers {
+                    if meta.rec_layer_idx >= pools.len()
+                        || std::mem::replace(&mut seen[meta.rec_layer_idx], true)
+                    {
+                        candle_core::bail!(
+                            "invalid recurrent swap layer index {}",
+                            meta.rec_layer_idx
+                        );
+                    }
+                    let pool = pools[meta.rec_layer_idx];
+                    let expected_rec_dims = if let Some(lq) = pool.leapquant() {
+                        lq.compressed_row_dims().to_vec()
+                    } else {
+                        pool.recurrent_state.dims()[1..].to_vec()
+                    };
+                    if !pool.device().same_device(&batch.device)
+                        || recurrent_layout_tag(pool.state_layout()) != meta.state_layout_tag
+                        || pool.conv_dtype() != meta.conv_dtype
+                        || pool.recurrent_dtype() != meta.recurrent_dtype
+                        || &pool.conv_state.dims()[1..] != meta.conv_row_dims.as_slice()
+                        || expected_rec_dims.as_slice() != meta.recurrent_row_dims.as_slice()
+                        || !pool.conv_state.is_contiguous()
+                        || !pool.recurrent_state.is_contiguous()
+                        || target_physical_slot >= pool.conv_state.dim(0)?
+                        || target_physical_slot >= pool.recurrent_state.dim(0)?
+                    {
+                        candle_core::bail!(
+                            "invalid pinned recurrent swap metadata at layer {}",
+                            meta.rec_layer_idx
+                        );
+                    }
+                }
+            }
+        }
+
+        self.initialized_slots[slot_idx] = false;
+        let slot_is_pristine = self.pristine_zero_slots[slot_idx];
+        self.pristine_zero_slots[slot_idx] = false;
+        if !slot_is_pristine {
+            for cache in &mut self.caches {
+                if let HybridLayerCache::Recurrent(pool) = cache {
+                    if pool.checkpoint_lanes() > 1 {
+                        pool.reset_slot(slot_idx)?;
+                    } else {
+                        pool.clear_pending_transition_slot(slot_idx)?;
+                        pool.clear_deferred_state_slot(slot_idx)?;
+                        pool.reset_leapquant_slot(target_physical_slot)?;
+                    }
+                }
+            }
+        }
+        self.committed_lanes[slot_idx] = 0;
+
+        {
+            let pools = self
+                .caches
+                .iter()
+                .filter_map(HybridLayerCache::as_recurrent_pool)
+                .collect::<Vec<_>>();
+            for batch in &swap.devices {
+                let mut staged_restores: Vec<(usize, Tensor)> = Vec::new();
+                for meta in &batch.layers {
+                    let pool = pools[meta.rec_layer_idx];
+                    if let Some(lq) = pool.leapquant() {
+                        let [hv, rows, vdim] = lq.compressed_row_dims();
+                        let stage = Tensor::zeros((1, hv, rows, vdim), DType::F32, &batch.device)?;
+                        staged_restores.push((meta.rec_layer_idx, stage));
+                    }
+                }
+                let shared = crate::cuda::pinned_arena::shared_device_dma(&batch.device)?;
+                let mut dma = shared.stream.lock().expect("shared device dma stream lock");
+                dma.wait_compute(&batch.device)?;
+                for meta in &batch.layers {
+                    let pool = pools[meta.rec_layer_idx];
+                    let conv_base = crate::cuda::pinned_arena::tensor_device_ptr(&pool.conv_state)?;
+                    batch.buf.htod_range_async(
+                        meta.conv_offset,
+                        meta.conv_bytes,
+                        conv_base + (target_physical_slot * meta.conv_bytes) as u64,
+                        &mut dma,
+                    )?;
+                    let rec_dst_ptr = if let Some((_, stage)) = staged_restores
+                        .iter()
+                        .find(|(idx, _)| *idx == meta.rec_layer_idx)
+                    {
+                        crate::cuda::pinned_arena::tensor_device_ptr(stage)?
+                    } else {
+                        let rec_base =
+                            crate::cuda::pinned_arena::tensor_device_ptr(&pool.recurrent_state)?;
+                        rec_base + (target_physical_slot * meta.recurrent_bytes) as u64
+                    };
+                    batch.buf.htod_range_async(
+                        meta.recurrent_offset,
+                        meta.recurrent_bytes,
+                        rec_dst_ptr,
+                        &mut dma,
+                    )?;
+                }
+                dma.synchronize()?;
+                drop(dma);
+                for (rec_layer_idx, stage) in staged_restores {
+                    let pool = pools[rec_layer_idx];
+                    pool.recurrent_state
+                        .narrow(0, target_physical_slot, 1)?
+                        .slice_set(&stage, 2, 0)?;
+                    pool.reset_leapquant_slot(target_physical_slot)?;
+                }
+            }
+        }
+
         self.initialized_slots[slot_idx] = true;
         self.refresh_current_batch_mapping()
     }
@@ -4034,7 +5627,7 @@ impl HybridCache {
         self.ensure_recurrent_slot_initialized(slot_idx)?;
         let committed_lane = self.committed_lane(slot_idx)?;
         let physical_slot = self.physical_slot(slot_idx, committed_lane)?;
-        let physical_slot = u32::try_from(physical_slot).map_err(|_| {
+        let physical_slot_u32 = u32::try_from(physical_slot).map_err(|_| {
             candle_core::Error::msg(format!(
                 "recurrent physical slot {physical_slot} exceeds u32"
             ))
@@ -4042,11 +5635,11 @@ impl HybridCache {
         let mut states = Vec::new();
         for cache in &self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
-                let idx_tensor = Tensor::from_vec(vec![physical_slot], (1,), pool.device())?;
+                let idx_tensor = Tensor::from_vec(vec![physical_slot_u32], (1,), pool.device())?;
                 // Device-resident so the copy returns to the allocator pool instead of fragmenting the host heap
                 states.push(RecurrentStateSnapshot {
                     conv_state: pool.gather_conv_state(&idx_tensor)?,
-                    recurrent_state: pool.gather_recurrent_state(&idx_tensor)?,
+                    recurrent_state: pool.snapshot_recurrent_slot(physical_slot)?,
                     state_layout: pool.state_layout(),
                 });
             }
@@ -4114,7 +5707,7 @@ impl HybridCache {
         }
 
         let physical_slot = self.physical_slot(slot_idx, snapshot.committed_lane)?;
-        let physical_slot = u32::try_from(physical_slot).map_err(|_| {
+        let physical_slot_u32 = u32::try_from(physical_slot).map_err(|_| {
             candle_core::Error::msg(format!(
                 "recurrent physical slot {physical_slot} exceeds u32"
             ))
@@ -4130,11 +5723,10 @@ impl HybridCache {
                 let state = states.next().expect("snapshot count checked above");
                 pool.clear_pending_transition_slot(slot_idx)?;
                 pool.clear_deferred_state_slot(slot_idx)?;
-                let idx_tensor = Tensor::from_vec(vec![physical_slot], (1,), pool.device())?;
+                let idx_tensor = Tensor::from_vec(vec![physical_slot_u32], (1,), pool.device())?;
                 let conv_state = state.conv_state.to_device(pool.device())?;
-                let recurrent_state = state.recurrent_state.to_device(pool.device())?;
                 pool.scatter_conv_state(&idx_tensor, &conv_state)?;
-                pool.scatter_recurrent_state(&idx_tensor, &recurrent_state)?;
+                pool.restore_recurrent_slot(physical_slot, &state.recurrent_state)?;
             }
         }
 

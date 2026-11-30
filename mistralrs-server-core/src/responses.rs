@@ -4,7 +4,7 @@
 //! See: <https://www.openresponses.org/>
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     pin::Pin,
     sync::Arc,
     task::Poll,
@@ -966,6 +966,16 @@ fn record_shell_progress_items(
     }
 }
 
+#[derive(Clone)]
+struct ActiveFunctionCall {
+    item_id: String,
+    call_id: String,
+    name: String,
+    namespace: Option<String>,
+    arguments: String,
+    output_index: usize,
+}
+
 /// OpenResponses streamer that emits proper event types
 pub struct OpenResponsesStreamer {
     /// Receiver for responses from the core
@@ -1004,9 +1014,12 @@ pub struct OpenResponsesStreamer {
     message_output_item: MessageOutputItemState,
     shell_output_items: Vec<OutputItem>,
     function_call_items: Vec<OutputItem>,
+    active_function_calls: BTreeMap<usize, ActiveFunctionCall>,
     pending_shell_calls: PendingShellCalls,
     files: Vec<mistralrs_core::File>,
     outcome: Option<StreamOutcomeHandle>,
+    expected_choices: usize,
+    finished_choices: HashSet<usize>,
 }
 
 impl OpenResponsesStreamer {
@@ -1050,10 +1063,18 @@ impl OpenResponsesStreamer {
             message_output_item: MessageOutputItemState::new(),
             shell_output_items: Vec::new(),
             function_call_items: Vec::new(),
+            active_function_calls: BTreeMap::new(),
             pending_shell_calls: HashMap::new(),
             files: Vec::new(),
             outcome,
+            expected_choices: 1,
+            finished_choices: HashSet::new(),
         }
+    }
+
+    fn with_expected_choices(mut self, expected_choices: usize) -> Self {
+        self.expected_choices = expected_choices.max(1);
+        self
     }
 
     fn reasoning_output_index(&self) -> usize {
@@ -1088,6 +1109,41 @@ impl OpenResponsesStreamer {
                 ItemStatus::Completed,
             ),
         });
+    }
+
+    fn finish_function_call(&mut self, index: usize, events: &mut Vec<OpenResponsesStreamEvent>) {
+        let Some(active) = self.active_function_calls.remove(&index) else {
+            return;
+        };
+        let completed_item = OutputItem::function_call(
+            active.item_id,
+            active.call_id.clone(),
+            active.name,
+            active.namespace,
+            active.arguments.clone(),
+            ItemStatus::Completed,
+        );
+        let seq = self.streaming_state.next_sequence_number();
+        events.push(OpenResponsesStreamEvent::FunctionCallArgumentsDone {
+            sequence_number: seq,
+            output_index: active.output_index,
+            call_id: active.call_id,
+            arguments: active.arguments,
+        });
+        let seq = self.streaming_state.next_sequence_number();
+        events.push(OpenResponsesStreamEvent::OutputItemDone {
+            sequence_number: seq,
+            output_index: active.output_index,
+            item: completed_item.clone(),
+        });
+        self.function_call_items.push(completed_item);
+    }
+
+    fn finish_all_function_calls(&mut self, events: &mut Vec<OpenResponsesStreamEvent>) {
+        let indices: Vec<usize> = self.active_function_calls.keys().copied().collect();
+        for index in indices {
+            self.finish_function_call(index, events);
+        }
     }
 
     /// Build initial response resource
@@ -1134,6 +1190,16 @@ impl OpenResponsesStreamer {
             ));
         }
         resource.output.extend(self.function_call_items.clone());
+        for active in self.active_function_calls.values() {
+            resource.output.push(OutputItem::function_call(
+                active.item_id.clone(),
+                active.call_id.clone(),
+                active.name.clone(),
+                active.namespace.clone(),
+                active.arguments.clone(),
+                ItemStatus::InProgress,
+            ));
+        }
 
         // Build output items from accumulated state
         if !self.accumulated_text.is_empty() {
@@ -1297,8 +1363,15 @@ impl futures::Stream for OpenResponsesStreamer {
                         }
 
                         // Check if all choices are finished
-                        let all_finished =
-                            chat_chunk.choices.iter().all(|c| c.finish_reason.is_some());
+                        let expected_choices = self.expected_choices;
+                        let all_finished = crate::streaming::all_choices_finished(
+                            &mut self.finished_choices,
+                            expected_choices,
+                            chat_chunk
+                                .choices
+                                .iter()
+                                .map(|c| (c.index, c.finish_reason.is_some())),
+                        );
 
                         for choice in &chat_chunk.choices {
                             if let Some(reasoning) = &choice.delta.reasoning_content {
@@ -1378,55 +1451,82 @@ impl futures::Stream for OpenResponsesStreamer {
                                 });
                             }
 
-                            // Tool calls arrive fully parsed, so each one is a complete output item
                             if let Some(tool_calls) = &choice.delta.tool_calls {
                                 for tool_call in tool_calls {
-                                    let output_index =
-                                        message_output_index + 1 + self.function_call_items.len();
-                                    let (name, namespace) = self
-                                        .request_context
-                                        .split_tool_name(&tool_call.function.name);
-                                    let item = OutputItem::function_call(
-                                        format!("fc_{}", Uuid::new_v4()),
-                                        tool_call.id.clone(),
-                                        name,
-                                        namespace,
-                                        tool_call.function.arguments.clone(),
-                                        ItemStatus::Completed,
-                                    );
-                                    let seq = self.streaming_state.next_sequence_number();
-                                    events_to_emit.push(
-                                        OpenResponsesStreamEvent::OutputItemAdded {
-                                            sequence_number: seq,
-                                            output_index,
-                                            item: item.clone(),
-                                        },
-                                    );
-                                    let seq = self.streaming_state.next_sequence_number();
-                                    events_to_emit.push(
-                                        OpenResponsesStreamEvent::FunctionCallArgumentsDelta {
-                                            sequence_number: seq,
-                                            output_index,
-                                            call_id: tool_call.id.clone(),
-                                            delta: tool_call.function.arguments.clone(),
-                                        },
-                                    );
-                                    let seq = self.streaming_state.next_sequence_number();
-                                    events_to_emit.push(
-                                        OpenResponsesStreamEvent::FunctionCallArgumentsDone {
-                                            sequence_number: seq,
-                                            output_index,
-                                            call_id: tool_call.id.clone(),
-                                            arguments: tool_call.function.arguments.clone(),
-                                        },
-                                    );
-                                    let seq = self.streaming_state.next_sequence_number();
-                                    events_to_emit.push(OpenResponsesStreamEvent::OutputItemDone {
-                                        sequence_number: seq,
-                                        output_index,
-                                        item: item.clone(),
-                                    });
-                                    self.function_call_items.push(item);
+                                    let is_continuation = tool_call.id.is_empty()
+                                        && tool_call.function.name.is_empty();
+                                    if !is_continuation {
+                                        self.finish_all_function_calls(&mut events_to_emit);
+                                        let output_index = message_output_index
+                                            + 1
+                                            + self.function_call_items.len()
+                                            + self.active_function_calls.len();
+                                        let (name, namespace) = self
+                                            .request_context
+                                            .split_tool_name(&tool_call.function.name);
+                                        let item_id = format!("fc_{}", Uuid::new_v4());
+                                        let added_item = OutputItem::function_call(
+                                            item_id.clone(),
+                                            tool_call.id.clone(),
+                                            name.clone(),
+                                            namespace.clone(),
+                                            String::new(),
+                                            ItemStatus::InProgress,
+                                        );
+                                        let seq = self.streaming_state.next_sequence_number();
+                                        events_to_emit.push(
+                                            OpenResponsesStreamEvent::OutputItemAdded {
+                                                sequence_number: seq,
+                                                output_index,
+                                                item: added_item,
+                                            },
+                                        );
+                                        let mut arguments = String::new();
+                                        if !tool_call.function.arguments.is_empty() {
+                                            arguments.push_str(&tool_call.function.arguments);
+                                            let seq = self.streaming_state.next_sequence_number();
+                                            events_to_emit.push(
+                                                OpenResponsesStreamEvent::FunctionCallArgumentsDelta {
+                                                    sequence_number: seq,
+                                                    output_index,
+                                                    call_id: tool_call.id.clone(),
+                                                    delta: tool_call.function.arguments.clone(),
+                                                },
+                                            );
+                                        }
+                                        self.active_function_calls.insert(
+                                            tool_call.index,
+                                            ActiveFunctionCall {
+                                                item_id,
+                                                call_id: tool_call.id.clone(),
+                                                name,
+                                                namespace,
+                                                arguments,
+                                                output_index,
+                                            },
+                                        );
+                                    } else if !tool_call.function.arguments.is_empty() {
+                                        let maybe_delta = self
+                                            .active_function_calls
+                                            .get_mut(&tool_call.index)
+                                            .map(|active| {
+                                                active
+                                                    .arguments
+                                                    .push_str(&tool_call.function.arguments);
+                                                (active.output_index, active.call_id.clone())
+                                            });
+                                        if let Some((output_index, call_id)) = maybe_delta {
+                                            let seq = self.streaming_state.next_sequence_number();
+                                            events_to_emit.push(
+                                                OpenResponsesStreamEvent::FunctionCallArgumentsDelta {
+                                                    sequence_number: seq,
+                                                    output_index,
+                                                    call_id,
+                                                    delta: tool_call.function.arguments.clone(),
+                                                },
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1434,6 +1534,7 @@ impl futures::Stream for OpenResponsesStreamer {
                         // If all finished, emit completion events
                         if all_finished {
                             self.finish_reasoning_item(&mut events_to_emit);
+                            self.finish_all_function_calls(&mut events_to_emit);
                             let message_output_index = self.message_output_index();
                             // Emit content_part.done
                             if self.content_part_added {
@@ -1991,6 +2092,7 @@ async fn parse_openresponses_request(
         temperature: oairequest.temperature,
         top_p: oairequest.top_p,
         stream: oairequest.stream,
+        stream_options: None,
         tools: oairequest.tools,
         tool_choice: oairequest.tool_choice,
         response_format,
@@ -2083,6 +2185,7 @@ pub async fn create_response(
     let metadata = oairequest.metadata.clone();
     let store = oairequest.store.unwrap_or(true);
     let background = oairequest.background.unwrap_or(false);
+    let expected_choices = oairequest.n_choices.max(1);
 
     // Extract model_id for routing
     let model_id = if oairequest.model == "default" {
@@ -2123,8 +2226,15 @@ pub async fn create_response(
         let metadata_clone = metadata.clone();
         tokio::spawn(async move {
             let mut rx = rx;
-
-            task_manager.mark_in_progress(&task_id);
+            let Some(mut cancel_rx) = task_manager.subscribe_cancel(&task_id) else {
+                return;
+            };
+            if task_manager.is_cancel_requested(&task_id)
+                || !task_manager.mark_in_progress(&task_id)
+            {
+                task_manager.mark_cancelled(&task_id);
+                return;
+            }
 
             if let Err(e) =
                 send_request_with_model(&state_clone, request, model_id.as_deref()).await
@@ -2139,7 +2249,15 @@ pub async fn create_response(
             let mut pending_shell_calls = HashMap::new();
             let mut files = Vec::new();
             let response = loop {
-                match rx.recv().await {
+                let recv_msg = tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|&cancelled| cancelled) => {
+                        task_manager.mark_cancelled(&task_id);
+                        return;
+                    }
+                    msg = rx.recv() => msg,
+                };
+                match recv_msg {
                     Some(Response::AgenticToolCallProgress {
                         round,
                         tool_name,
@@ -2243,7 +2361,8 @@ pub async fn create_response(
             conversation_history,
             request_context,
             stream_outcome.map(|Extension(handle)| handle),
-        );
+        )
+        .with_expected_choices(expected_choices);
 
         let keep_alive_interval = get_keep_alive_interval();
         let sse = Sse::new(streamer)

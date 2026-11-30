@@ -3,7 +3,7 @@ use std::{
     fmt,
     ptr::NonNull,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
 };
@@ -38,16 +38,21 @@ use crate::pipeline::{
 };
 use crate::speculative::SpeculativeGraphState;
 
+#[cfg(all(test, feature = "v100"))]
+const CUDA_GRAPH_DEBUG_DOT_FLAGS: u32 = 1;
 const CUDA_GRAPH_INSTANTIATE_FLAGS: u64 =
     sys::CUgraphInstantiate_flags_enum::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH.0 as u64;
 // Matches the standard CUDA paged-attention V2 partition size.
 const PAGED_ATTENTION_PARTITION_SIZE: usize = 512;
 const TARGET_CUDA_DECODE_GRAPH_CACHE_DEFAULT_CAPACITY: usize = 64;
+const V100_TARGET_CUDA_DECODE_GRAPH_CACHE_CAPACITY: usize = 24;
 const TARGET_CUDA_DECODE_GRAPH_CACHE_MAX_CAPACITY: usize = 96;
 const TARGET_CUDA_DECODE_GRAPH_CACHE_CAPACITY_QUANTUM: usize = 16;
 const CUDA_GRAPH_BATCH_BUCKET_GRANULARITY: usize = 8;
 const CUDA_GRAPH_COARSE_EXACT_BATCH_BUCKETS: usize = 8;
 const TARGET_SINGLE_TOKEN_EXACT_BATCH_BUCKETS: usize = 16;
+const TARGET_SINGLE_TOKEN_EXTRA_BATCH_BUCKETS: &[usize] = &[20, 24, 32];
+const V100_TARGET_EXTRA_BATCH_BUCKETS: &[usize] = &[4, 8];
 pub(crate) const CUDA_GRAPH_MAX_BATCH_BUCKET: usize = 128;
 pub(crate) const CUDA_GRAPH_PRECAPTURE_MAX_BATCH: usize = CUDA_GRAPH_MAX_BATCH_BUCKET;
 const CUDA_GRAPH_SPEC_STATE_BUDGET_FLOOR_PERCENT: usize = 4;
@@ -333,22 +338,75 @@ pub(crate) fn take_cuda_graph_capacity_eviction<T>(
     (entries.len() >= capacity).then(|| entries.remove(0))
 }
 
+const STEP_TRACE_ENV: &str = "MISTRALRS_V100_STEP_TRACE";
+
+fn trace_hash_u64(values: impl IntoIterator<Item = u64>) -> u64 {
+    let mut hash = 0xcbf29ce484222325;
+    for value in values {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub(crate) fn trace_decode_step(
+    outcome: &'static str,
+    rows: usize,
+    real_batch: usize,
+    state_indices: Option<&[u32]>,
+    context_lens: &[(usize, usize)],
+    seqlen_offsets: &[usize],
+) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !*ENABLED.get_or_init(|| std::env::var_os(STEP_TRACE_ENV).is_some()) {
+        return;
+    }
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let state_hash =
+        state_indices.map(|values| trace_hash_u64(values.iter().map(|&value| u64::from(value))));
+    let context_hash = trace_hash_u64(
+        context_lens
+            .iter()
+            .flat_map(|&(context, query)| [context as u64, query as u64]),
+    );
+    let offset_hash = trace_hash_u64(seqlen_offsets.iter().map(|&value| value as u64));
+    tracing::info!(
+        "[v100] decode step seq={seq} daemon={} rows={rows} real_batch={real_batch} graph={outcome} state_hash={} context_hash={context_hash:016x} offset_hash={offset_hash:016x}",
+        crate::distributed::is_daemon(),
+        state_hash.map_or_else(|| "none".to_string(), |hash| format!("{hash:016x}")),
+    );
+}
+
+fn log_graph_reclaim(requested: usize, reclaimed: usize) {
+    if reclaimed > 0 {
+        tracing::info!(
+            "[v100] CUDA graph memory-pressure reclaim daemon={} requested={requested} reclaimed={reclaimed}",
+            crate::distributed::is_daemon()
+        );
+    }
+}
+
 pub(crate) fn reclaim_cuda_graph_entries(
     max_entries: usize,
+    origin: crate::distributed::GraphReclaimOrigin,
     reclaim_target: impl FnOnce(usize) -> usize,
     reclaim_speculative: impl FnOnce(usize) -> usize,
 ) -> usize {
-    if max_entries == 0 {
+    // Pressure is per rank, so a TP rank evicts only what the master decided for all of them.
+    if max_entries == 0 || !crate::distributed::GraphReclaimPolicy::current().permits(origin) {
         return 0;
     }
     let target = reclaim_target(max_entries);
     debug_assert!(target <= max_entries);
     let remaining = max_entries - target;
     if remaining == 0 {
+        log_graph_reclaim(max_entries, target);
         return target;
     }
     let speculative = reclaim_speculative(remaining);
     debug_assert!(speculative <= remaining);
+    log_graph_reclaim(max_entries, target + speculative);
     target + speculative
 }
 
@@ -393,11 +451,62 @@ struct MemoryPoolScopeState {
     release_threshold: u64,
 }
 
-const fn cuda_graph_exact_batch_buckets(component: CudaGraphComponent, q_len: usize) -> usize {
-    if matches!(component, CudaGraphComponent::Target) && q_len == 1 {
-        TARGET_SINGLE_TOKEN_EXACT_BATCH_BUCKETS
-    } else {
-        CUDA_GRAPH_COARSE_EXACT_BATCH_BUCKETS
+/// Batch sizes with their own graph: exact through `exact`, then the `extra` buckets, then steps of the granularity.
+#[derive(Clone, Copy)]
+struct CudaGraphBucketLadder {
+    exact: usize,
+    extra: &'static [usize],
+}
+
+impl CudaGraphBucketLadder {
+    const COARSE: Self = Self {
+        exact: CUDA_GRAPH_COARSE_EXACT_BATCH_BUCKETS,
+        extra: &[],
+    };
+    const TARGET_SINGLE_TOKEN: Self = Self {
+        exact: TARGET_SINGLE_TOKEN_EXACT_BATCH_BUCKETS,
+        extra: TARGET_SINGLE_TOKEN_EXTRA_BATCH_BUCKETS,
+    };
+    const V100_TARGET: Self = Self {
+        exact: 1,
+        extra: V100_TARGET_EXTRA_BATCH_BUCKETS,
+    };
+
+    fn for_shape(component: CudaGraphComponent, q_len: usize) -> Self {
+        if crate::v100::enabled() && matches!(component, CudaGraphComponent::Target) {
+            Self::V100_TARGET
+        } else if matches!(component, CudaGraphComponent::Target) && q_len == 1 {
+            Self::TARGET_SINGLE_TOKEN
+        } else {
+            Self::COARSE
+        }
+    }
+
+    fn stepped_from(self) -> usize {
+        let top = self.extra.last().copied().unwrap_or(self.exact);
+        (top / CUDA_GRAPH_BATCH_BUCKET_GRANULARITY + 1) * CUDA_GRAPH_BATCH_BUCKET_GRANULARITY
+    }
+
+    fn bucket(self, batch: usize) -> Option<usize> {
+        if batch == 0 {
+            None
+        } else if batch <= self.exact {
+            Some(batch)
+        } else if let Some(extra) = self.extra.iter().copied().find(|extra| *extra >= batch) {
+            Some(extra)
+        } else {
+            let bucket = batch
+                .div_ceil(CUDA_GRAPH_BATCH_BUCKET_GRANULARITY)
+                .saturating_mul(CUDA_GRAPH_BATCH_BUCKET_GRANULARITY);
+            (bucket <= CUDA_GRAPH_MAX_BATCH_BUCKET).then_some(bucket)
+        }
+    }
+
+    fn precapture_batches(self) -> impl Iterator<Item = usize> {
+        (1..=self.exact).chain(self.extra.iter().copied()).chain(
+            (self.stepped_from()..=CUDA_GRAPH_PRECAPTURE_MAX_BATCH)
+                .step_by(CUDA_GRAPH_BATCH_BUCKET_GRANULARITY),
+        )
     }
 }
 
@@ -407,16 +516,7 @@ pub(crate) fn cuda_graph_batch_bucket(
     q_len: usize,
     batch: usize,
 ) -> Option<usize> {
-    if batch == 0 {
-        None
-    } else if batch <= cuda_graph_exact_batch_buckets(component, q_len) {
-        Some(batch)
-    } else {
-        let bucket = batch
-            .div_ceil(CUDA_GRAPH_BATCH_BUCKET_GRANULARITY)
-            .saturating_mul(CUDA_GRAPH_BATCH_BUCKET_GRANULARITY);
-        (bucket <= CUDA_GRAPH_MAX_BATCH_BUCKET).then_some(bucket)
-    }
+    CudaGraphBucketLadder::for_shape(component, q_len).bucket(batch)
 }
 
 pub(crate) fn cuda_graph_precapture_max_batch(
@@ -451,11 +551,7 @@ pub(crate) fn cuda_graph_precapture_batches(
     component: CudaGraphComponent,
     q_len: usize,
 ) -> impl Iterator<Item = usize> {
-    let exact = cuda_graph_exact_batch_buckets(component, q_len);
-    (1..=exact).chain(
-        (exact + CUDA_GRAPH_BATCH_BUCKET_GRANULARITY..=CUDA_GRAPH_PRECAPTURE_MAX_BATCH)
-            .step_by(CUDA_GRAPH_BATCH_BUCKET_GRANULARITY),
-    )
+    CudaGraphBucketLadder::for_shape(component, q_len).precapture_batches()
 }
 
 pub(crate) fn cuda_graph_startup_capture_allowed(q_len: usize) -> bool {
@@ -594,7 +690,10 @@ impl CudaGraphDecodeStep {
         tensor.narrow(0, 0, rows)
     }
 
-    fn one_token_continuation(&self, input_ids: Tensor) -> candle_core::Result<Option<Self>> {
+    pub(crate) fn one_token_continuation(
+        &self,
+        input_ids: Tensor,
+    ) -> candle_core::Result<Option<Self>> {
         let (batch, q_len) = input_ids.dims2()?;
         let Some(rows) = self.metadata.decode_rows.as_ref() else {
             return Ok(None);
@@ -682,6 +781,7 @@ impl CudaGraphDecodeStep {
                 decode_window: rows.decode_window,
                 devices: rows.devices.clone(),
                 num_kv_heads: rows.num_kv_heads,
+                kvmem_forward: rows.kvmem_forward.clone(),
             }
             .padded(batch),
         );
@@ -750,6 +850,7 @@ impl CudaGraphPrecaptureInputs {
             decode_window: 1,
             devices,
             num_kv_heads: ctx.num_kv_heads,
+            kvmem_forward: None,
         });
         let metadata = rows.build_materialized().map_err(candle_core::Error::msg)?;
         let q_len_u32 = u32::try_from(q_len).map_err(candle_core::Error::wrap)?;
@@ -841,10 +942,48 @@ fn copy_state_indices(
     Ok(())
 }
 
+const MAX_TRACKED_CUDA_DEVICES: usize = 64;
+static LIVE_CUDA_GRAPHS: [AtomicUsize; MAX_TRACKED_CUDA_DEVICES] =
+    [const { AtomicUsize::new(0) }; MAX_TRACKED_CUDA_DEVICES];
+static LIVE_CUDA_GRAPHS_OVERFLOW: AtomicUsize = AtomicUsize::new(0);
+
+fn live_graph_slot(cu_device: i32) -> &'static AtomicUsize {
+    if cu_device >= 0 && (cu_device as usize) < MAX_TRACKED_CUDA_DEVICES {
+        &LIVE_CUDA_GRAPHS[cu_device as usize]
+    } else {
+        &LIVE_CUDA_GRAPHS_OVERFLOW
+    }
+}
+
+pub(crate) fn live_cuda_graph_count_by_cu_device(cu_device: i32) -> usize {
+    live_graph_slot(cu_device).load(Ordering::Acquire)
+}
+
+pub(crate) fn live_cuda_graph_count(device: &Device) -> usize {
+    let Device::Cuda(cuda) = device else {
+        return 0;
+    };
+    live_cuda_graph_count_by_cu_device(cuda.cuda_stream().context().cu_device())
+}
+
+pub(crate) fn is_stream_capturing(device: &Device) -> candle_core::Result<bool> {
+    let Device::Cuda(cuda) = device else {
+        return Ok(false);
+    };
+    Ok(cuda
+        .cuda_stream()
+        .capture_status()
+        .map_err(candle_core::Error::wrap)?
+        != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+}
+
 pub(crate) struct CudaGraphHandle {
     graph: sys::CUgraph,
     exec: sys::CUgraphExec,
     stream: Arc<CudaStream>,
+    cu_device: i32,
+    #[cfg(feature = "v100")]
+    _gguf_resources: Option<mistralrs_quant::V100GgufGraphResources>,
 }
 
 unsafe impl Send for CudaGraphHandle {}
@@ -853,7 +992,8 @@ impl Drop for CudaGraphHandle {
     fn drop(&mut self) {
         let _ = self.stream.synchronize();
         let _ = self.stream.context().bind_to_thread();
-        if !self.exec.is_null() {
+        let had_exec = !self.exec.is_null();
+        if had_exec {
             let _ = unsafe { sys::cuGraphExecDestroy(self.exec) };
             self.exec = std::ptr::null_mut();
         }
@@ -861,11 +1001,22 @@ impl Drop for CudaGraphHandle {
             let _ = unsafe { sys::cuGraphDestroy(self.graph) };
             self.graph = std::ptr::null_mut();
         }
+        #[cfg(feature = "v100")]
+        drop(self._gguf_resources.take());
+        if had_exec {
+            live_graph_slot(self.cu_device).fetch_sub(1, Ordering::Release);
+        }
+        // Dropping graph-captured tensors may call cuMemFreeAsync on graph-owned addresses.
+        let _ = self.stream.context().check_err();
     }
 }
 
 impl CudaGraphHandle {
     pub(crate) fn end_capture(stream: &Arc<CudaStream>) -> candle_core::Result<Option<Self>> {
+        stream
+            .context()
+            .bind_to_thread()
+            .map_err(candle_core::Error::wrap)?;
         let mut graph = std::ptr::null_mut();
         let result = unsafe { sys::cuStreamEndCapture(stream.cu_stream(), &mut graph) };
         if result != sys::CUresult::CUDA_SUCCESS {
@@ -882,20 +1033,34 @@ impl CudaGraphHandle {
         };
         if result != sys::CUresult::CUDA_SUCCESS {
             let _ = unsafe { sys::cuGraphDestroy(graph) };
+            let _ = stream.context().check_err();
             return Err(candle_core::Error::msg(format!("{result:?}"))
                 .context("CUDA graph instantiate failed"));
         }
+
+        let cu_device = stream.context().cu_device();
+        live_graph_slot(cu_device).fetch_add(1, Ordering::Release);
 
         Ok(Some(Self {
             graph,
             exec,
             stream: stream.clone(),
+            cu_device,
+            #[cfg(feature = "v100")]
+            _gguf_resources: Some(mistralrs_quant::V100GgufCaptureScope::take_resources(
+                stream,
+            )),
         }))
     }
 
     pub(crate) fn upload(&self) -> candle_core::Result<()> {
+        self.stream
+            .context()
+            .bind_to_thread()
+            .map_err(candle_core::Error::wrap)?;
         let result = unsafe { sys::cuGraphUpload(self.exec, self.stream.cu_stream()) };
         if result != sys::CUresult::CUDA_SUCCESS {
+            let _ = self.stream.context().check_err();
             return Err(
                 candle_core::Error::msg(format!("{result:?}")).context("CUDA graph upload failed")
             );
@@ -905,6 +1070,10 @@ impl CudaGraphHandle {
     }
 
     pub(crate) fn launch(&self) -> candle_core::Result<()> {
+        self.stream
+            .context()
+            .bind_to_thread()
+            .map_err(candle_core::Error::wrap)?;
         let result = unsafe { sys::cuGraphLaunch(self.exec, self.stream.cu_stream()) };
         if result != sys::CUresult::CUDA_SUCCESS {
             return Err(
@@ -913,6 +1082,16 @@ impl CudaGraphHandle {
         }
         let _ = self.stream.context().check_err();
         Ok(())
+    }
+
+    #[cfg(all(test, feature = "v100"))]
+    pub(crate) fn write_debug_dot(&self, path: &std::path::Path) -> candle_core::Result<()> {
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(candle_core::Error::wrap)?;
+        let result = unsafe {
+            sys::cuGraphDebugDotPrint(self.graph, path.as_ptr(), CUDA_GRAPH_DEBUG_DOT_FLAGS)
+        };
+        result.result().map_err(candle_core::Error::wrap)
     }
 
     pub(crate) fn stream(&self) -> &Arc<CudaStream> {
@@ -949,18 +1128,30 @@ type FlashInferDecodeScratchMaps = (
 struct CudaGraphPinnedAllocation<T> {
     allocation: PinnedHostSlice<T>,
     ptr: NonNull<T>,
+    // Cached RAM mirror avoids slow uncached reads when diffing pinned host buffers.
+    shadow: Vec<T>,
 }
 
 // The allocation owns the pointer and all accesses require an exclusive borrow.
 unsafe impl<T: Send> Send for CudaGraphPinnedAllocation<T> {}
 
 impl<T> CudaGraphPinnedAllocation<T> {
-    fn as_mut_slice(&mut self) -> &mut [T] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.allocation.len()) }
-    }
-
     fn as_ptr(&self) -> *const T {
         self.ptr.as_ptr()
+    }
+}
+
+impl<T: Copy + PartialEq> CudaGraphPinnedAllocation<T> {
+    fn stage_if_changed(&mut self, src: &[T], initialized: &mut bool) -> bool {
+        if *initialized && self.shadow.as_slice() == src {
+            return false;
+        }
+        self.shadow.copy_from_slice(src);
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.allocation.len()) };
+        dst.copy_from_slice(src);
+        *initialized = true;
+        true
     }
 }
 
@@ -1497,13 +1688,15 @@ impl CudaDecodeGraphMetadataBuffers {
             paged_context_lens_cpu: metadata.paged_context_lens_cpu.clone(),
             full_paged_context_lens_cpu: metadata.full_paged_context_lens_cpu.clone(),
             slot_mappings: tensor_map_from_var_map(&self.slot_mappings),
-            max_context_len: graph_context_len(
+            max_context_len: captured_context_len(
+                metadata.decode_rows.is_some(),
                 metadata.max_context_len,
                 bucket_context_len_from_vars(&self.block_tables, block_size),
             ),
             full_block_tables: option_tensor_map_from_var_map(&self.full_block_tables),
             full_context_lens: option_tensor_map_from_var_map(&self.full_context_lens),
-            full_max_context_len: graph_context_len(
+            full_max_context_len: captured_context_len(
+                metadata.decode_rows.is_some(),
                 metadata.full_max_context_len,
                 bucket_context_len_from_vars(&self.full_block_tables, block_size),
             ),
@@ -1525,6 +1718,7 @@ impl CudaDecodeGraphMetadataBuffers {
             cu_seqlens_q: metadata.cu_seqlens_q.clone(),
             cu_seqlens_kv: metadata.cu_seqlens_kv.clone(),
             decode_rows: metadata.decode_rows.clone(),
+            kvmem_forward: metadata.kvmem_forward.clone(),
         }
     }
 }
@@ -1891,10 +2085,15 @@ pub(crate) struct CudaDecodeGraphState {
 
 impl Default for CudaDecodeGraphState {
     fn default() -> Self {
+        let capacity = if crate::v100::enabled() {
+            V100_TARGET_CUDA_DECODE_GRAPH_CACHE_CAPACITY
+        } else {
+            TARGET_CUDA_DECODE_GRAPH_CACHE_DEFAULT_CAPACITY
+        };
         Self {
             entries: Vec::new(),
             spec_state_budgets: HashMap::new(),
-            capacity: TARGET_CUDA_DECODE_GRAPH_CACHE_DEFAULT_CAPACITY,
+            capacity,
             disabled: false,
             suspended: false,
             eager_retry_blocked: false,
@@ -1911,7 +2110,11 @@ impl Drop for CudaDecodeGraphState {
 
 impl CudaDecodeGraphState {
     pub(crate) fn ensure_capacity(&mut self, capacity: usize) {
-        self.capacity = self.capacity.max(capacity);
+        if crate::v100::enabled() {
+            self.capacity = V100_TARGET_CUDA_DECODE_GRAPH_CACHE_CAPACITY;
+        } else {
+            self.capacity = self.capacity.max(capacity);
+        }
     }
 
     pub(crate) fn disabled(&self) -> bool {
@@ -1991,6 +2194,19 @@ impl CudaDecodeGraphState {
                 return Ok(None);
             }
         }
+        let outcome = if matches!(&input, CudaDecodeGraphReplayInput::Resident(_)) {
+            "resident"
+        } else {
+            "host"
+        };
+        trace_decode_step(
+            outcome,
+            step.input_ids.elem_count(),
+            step.real_batch,
+            step.state_indices.as_deref(),
+            &step.context_lens,
+            &step.seqlen_offsets,
+        );
         let graph_event =
             CudaGraphEventGuard::new(CudaGraphComponent::Target, CudaGraphEvent::Replay);
         let prelaunch = (|| -> candle_core::Result<_> {
@@ -2296,6 +2512,8 @@ where
     graph_input_ids.device().synchronize()?;
     let stream = cuda_device.cuda_stream();
     let _memory_pool_guard = prepare_cuda_graph_memory_pool(&stream)?;
+    #[cfg(feature = "v100")]
+    let _gguf_scope = mistralrs_quant::V100GgufCaptureScope::new(&stream)?;
     let restore_event_tracking = disable_event_tracking_for_capture(&stream);
     let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
 
@@ -2604,6 +2822,10 @@ pub(crate) fn cuda_graph_memory_pool_scope_active(device: &Device) -> candle_cor
 }
 
 fn trim_cuda_graph_memory_bound(stream: &Arc<CudaStream>) -> candle_core::Result<()> {
+    // Driver 580.x segfaults inside cuDeviceGraphMemTrim while any instantiated graph remains live.
+    if live_cuda_graph_count_by_cu_device(stream.context().cu_device()) > 0 {
+        return Ok(());
+    }
     let result = unsafe { sys::cuDeviceGraphMemTrim(stream.context().cu_device()) };
     if result != sys::CUresult::CUDA_SUCCESS {
         return Err(
@@ -2647,9 +2869,10 @@ pub(crate) fn trim_cuda_graph_memory(stream: &Arc<CudaStream>) -> candle_core::R
     let scopes = scopes
         .lock()
         .expect("CUDA graph memory pool scopes poisoned");
-    if scopes
-        .get(&pool)
-        .is_some_and(|scope| scope.graph_guards != 0)
+    if live_cuda_graph_count_by_cu_device(stream.context().cu_device()) > 0
+        || scopes
+            .get(&pool)
+            .is_some_and(|scope| scope.graph_guards != 0)
     {
         return Ok(());
     }
@@ -2862,6 +3085,7 @@ pub(crate) fn end_cuda_capture_discard(stream: &Arc<CudaStream>) {
         if result == sys::CUresult::CUDA_SUCCESS && !graph.is_null() {
             let _ = unsafe { sys::cuGraphDestroy(graph) };
         }
+        let _ = stream.context().check_err();
     }
 }
 
@@ -3060,6 +3284,19 @@ fn bucket_context_len(
         .map(|blocks| blocks * block_size)
 }
 
+// Decode-row graphs are keyed by block table width alone, so a replay can run at any context the table holds.
+fn captured_context_len(
+    decode_rows: bool,
+    actual: Option<usize>,
+    capacity: Option<usize>,
+) -> Option<usize> {
+    if decode_rows {
+        capacity.or(actual)
+    } else {
+        graph_context_len(actual, capacity)
+    }
+}
+
 fn graph_context_len(actual: Option<usize>, capacity: Option<usize>) -> Option<usize> {
     match (actual, capacity) {
         (Some(actual), Some(capacity)) => Some(
@@ -3130,7 +3367,11 @@ impl CudaGraphPinnedBuffer {
                     .ok_or_else(|| {
                         candle_core::Error::msg("CUDA returned a null pinned pointer")
                     })?;
-                CudaGraphPinnedData::$variant(CudaGraphPinnedAllocation { allocation, ptr })
+                CudaGraphPinnedData::$variant(CudaGraphPinnedAllocation {
+                    allocation,
+                    ptr,
+                    shadow: vec![<$ty>::default(); len],
+                })
             }};
         }
         let data = match dst.dtype() {
@@ -3183,12 +3424,9 @@ impl CudaGraphPinnedBuffer {
                 };
                 let src = src_storage.as_slice::<$ty>()?;
                 let src = &src[src_offset..src_offset + len];
-                let host_slice = host.as_mut_slice();
-                if self.initialized && host_slice == src {
+                if !host.stage_if_changed(src, &mut self.initialized) {
                     return Ok(());
                 }
-                host_slice.copy_from_slice(src);
-                self.initialized = true;
                 let dst = dst_storage.as_cuda_slice::<$ty>()?;
                 let dst = dst.slice(dst_offset..dst_offset + len);
                 let (dst_ptr, _dst_guard) = dst.device_ptr(stream);
@@ -3239,12 +3477,9 @@ impl CudaGraphPinnedBuffer {
         let CudaGraphPinnedData::U32(host) = &mut self.data else {
             candle_core::bail!("CUDA graph host staging state index dtype changed");
         };
-        let host_slice = host.as_mut_slice();
-        if self.initialized && host_slice == src {
+        if !host.stage_if_changed(src, &mut self.initialized) {
             return Ok(());
         }
-        host_slice.copy_from_slice(src);
-        self.initialized = true;
         let dst = dst_storage.as_cuda_slice::<u32>()?;
         let dst_offset = dst_layout.start_offset();
         let dst = dst.slice(dst_offset..dst_offset + src.len());
@@ -3264,7 +3499,7 @@ impl CudaGraphPinnedBuffer {
         Ok(())
     }
 
-    #[cfg(all(feature = "flash-attn", target_family = "unix"))]
+    #[cfg(any(feature = "v100", all(feature = "flash-attn", target_family = "unix")))]
     fn copy_from_f32_slice(
         &mut self,
         src: &[f32],
@@ -3284,12 +3519,9 @@ impl CudaGraphPinnedBuffer {
         let CudaGraphPinnedData::F32(host) = &mut self.data else {
             candle_core::bail!("CUDA graph host staging f32 metadata dtype changed");
         };
-        let host_slice = host.as_mut_slice();
-        if self.initialized && host_slice == src {
+        if !host.stage_if_changed(src, &mut self.initialized) {
             return Ok(());
         }
-        host_slice.copy_from_slice(src);
-        self.initialized = true;
         let dst = dst_storage.as_cuda_slice::<f32>()?;
         let dst_offset = dst_layout.start_offset();
         let dst = dst.slice(dst_offset..dst_offset + src.len());
@@ -3309,7 +3541,6 @@ impl CudaGraphPinnedBuffer {
         Ok(())
     }
 
-    #[cfg(all(feature = "flash-attn", target_family = "unix"))]
     fn copy_from_i64_slice(
         &mut self,
         src: &[i64],
@@ -3329,12 +3560,9 @@ impl CudaGraphPinnedBuffer {
         let CudaGraphPinnedData::I64(host) = &mut self.data else {
             candle_core::bail!("CUDA graph host staging i64 metadata dtype changed");
         };
-        let host_slice = host.as_mut_slice();
-        if self.initialized && host_slice == src {
+        if !host.stage_if_changed(src, &mut self.initialized) {
             return Ok(());
         }
-        host_slice.copy_from_slice(src);
-        self.initialized = true;
         let dst = dst_storage.as_cuda_slice::<i64>()?;
         let dst_offset = dst_layout.start_offset();
         let dst = dst.slice(dst_offset..dst_offset + src.len());
@@ -3391,10 +3619,12 @@ impl CudaGraphHostStaging {
                 completion.active = false;
             }
             if completion.pending {
-                completion
-                    .event
-                    .synchronize()
-                    .map_err(candle_core::Error::wrap)?;
+                if !completion.event.is_complete() {
+                    completion
+                        .event
+                        .synchronize()
+                        .map_err(candle_core::Error::wrap)?;
+                }
                 completion.pending = false;
             }
         }
@@ -3518,7 +3748,7 @@ impl CudaGraphHostStaging {
         buffer.copy_from_u32_slice(src, dst, &stream)
     }
 
-    #[cfg(all(feature = "flash-attn", target_family = "unix"))]
+    #[cfg(any(feature = "v100", all(feature = "flash-attn", target_family = "unix")))]
     pub(crate) fn copy_from_f32_slice(
         &mut self,
         name: &'static str,
@@ -3537,7 +3767,6 @@ impl CudaGraphHostStaging {
         buffer.copy_from_f32_slice(src, dst, &stream)
     }
 
-    #[cfg(all(feature = "flash-attn", target_family = "unix"))]
     pub(crate) fn copy_from_i64_slice(
         &mut self,
         name: &'static str,
@@ -3697,6 +3926,7 @@ fn copy_rope_positions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::distributed::GraphReclaimOrigin;
 
     fn spec_usage(bytes: &[(usize, usize)]) -> CudaGraphSpecStateUsage {
         CudaGraphSpecStateUsage {
@@ -3910,14 +4140,21 @@ mod tests {
                 Some(batch)
             );
         }
-        assert_eq!(
-            cuda_graph_batch_bucket(CudaGraphComponent::Target, 1, 17),
-            Some(24)
-        );
-        assert_eq!(
-            cuda_graph_batch_bucket(CudaGraphComponent::Target, 1, 31),
-            Some(32)
-        );
+        for (batches, bucket) in [
+            (17..=20, 20),
+            (21..=24, 24),
+            (25..=32, 32),
+            (33..=40, 40),
+            (41..=48, 48),
+        ] {
+            for batch in batches {
+                assert_eq!(
+                    cuda_graph_batch_bucket(CudaGraphComponent::Target, 1, batch),
+                    Some(bucket),
+                    "batch {batch}"
+                );
+            }
+        }
         assert_eq!(
             cuda_graph_batch_bucket(CudaGraphComponent::Target, 1, CUDA_GRAPH_MAX_BATCH_BUCKET),
             Some(CUDA_GRAPH_MAX_BATCH_BUCKET)
@@ -3942,7 +4179,29 @@ mod tests {
             assert_eq!(cuda_graph_batch_bucket(component, q_len, 8), Some(8));
             assert_eq!(cuda_graph_batch_bucket(component, q_len, 9), Some(16));
             assert_eq!(cuda_graph_batch_bucket(component, q_len, 17), Some(24));
+            assert_eq!(cuda_graph_batch_bucket(component, q_len, 20), Some(24));
+            assert_eq!(cuda_graph_batch_bucket(component, q_len, 25), Some(32));
         }
+    }
+
+    #[test]
+    fn v100_target_buckets_include_batch_four_before_eight() {
+        let ladder = CudaGraphBucketLadder::V100_TARGET;
+        assert_eq!(ladder.bucket(0), None);
+        assert_eq!(ladder.bucket(1), Some(1));
+        for batch in 2..=4 {
+            assert_eq!(ladder.bucket(batch), Some(4), "batch {batch}");
+        }
+        for batch in 5..=8 {
+            assert_eq!(ladder.bucket(batch), Some(8), "batch {batch}");
+        }
+        for batch in 9..=16 {
+            assert_eq!(ladder.bucket(batch), Some(16), "batch {batch}");
+        }
+        assert_eq!(
+            ladder.precapture_batches().take(5).collect::<Vec<_>>(),
+            vec![1, 4, 8, 16, 24]
+        );
     }
 
     #[test]
@@ -3950,8 +4209,8 @@ mod tests {
         assert_eq!(
             cuda_graph_precapture_batches(CudaGraphComponent::Target, 1).collect::<Vec<_>>(),
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32, 40, 48, 56, 64, 72,
-                80, 88, 96, 104, 112, 120, 128,
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 40, 48, 56, 64,
+                72, 80, 88, 96, 104, 112, 120, 128,
             ]
         );
         assert_eq!(
@@ -3987,6 +4246,14 @@ mod tests {
         );
         assert_eq!(
             cuda_graph_precapture_max_batch(CudaGraphComponent::Target, 1, 17),
+            20
+        );
+        assert_eq!(
+            cuda_graph_precapture_max_batch(CudaGraphComponent::Target, 1, 21),
+            24
+        );
+        assert_eq!(
+            cuda_graph_precapture_max_batch(CudaGraphComponent::Target, 4, 17),
             24
         );
         assert_eq!(
@@ -3998,11 +4265,28 @@ mod tests {
     #[test]
     fn target_single_token_buckets_fit_the_default_cache() {
         let bucket_count = cuda_graph_precapture_batches(CudaGraphComponent::Target, 1).count();
-        assert_eq!(bucket_count, 30);
+        assert_eq!(bucket_count, 31);
         assert_eq!(
             target_cuda_graph_cache_capacity(bucket_count, bucket_count),
             TARGET_CUDA_DECODE_GRAPH_CACHE_DEFAULT_CAPACITY
         );
+    }
+
+    #[test]
+    fn every_batch_pads_to_a_precaptured_bucket() {
+        for (component, q_len) in [
+            (CudaGraphComponent::Target, 1),
+            (CudaGraphComponent::Target, 4),
+            (CudaGraphComponent::DFlash, 8),
+        ] {
+            let precaptured = cuda_graph_precapture_batches(component, q_len).collect::<Vec<_>>();
+            assert!(precaptured.windows(2).all(|pair| pair[0] < pair[1]));
+            for batch in 1..=CUDA_GRAPH_MAX_BATCH_BUCKET {
+                let bucket = cuda_graph_batch_bucket(component, q_len, batch).unwrap();
+                assert!(bucket >= batch);
+                assert!(precaptured.contains(&bucket), "batch {batch} -> {bucket}");
+            }
+        }
     }
 
     #[test]
@@ -4035,6 +4319,19 @@ mod tests {
     }
 
     #[test]
+    fn decode_row_graphs_capture_the_table_capacity() {
+        assert_eq!(
+            captured_context_len(true, Some(196_605), Some(262_144)),
+            Some(262_144)
+        );
+        assert_eq!(captured_context_len(true, Some(513), None), Some(513));
+        assert_eq!(
+            captured_context_len(false, Some(196_605), Some(262_144)),
+            Some(196_608)
+        );
+    }
+
+    #[test]
     fn graph_context_len_preserves_nonstandard_metadata() {
         assert_eq!(graph_context_len(Some(513), None), Some(513));
         assert_eq!(graph_context_len(None, Some(2048)), Some(2048));
@@ -4045,6 +4342,7 @@ mod tests {
     fn decode_row_graph_key_is_independent_of_materialization() {
         let table = vec![1, 2, 3, 4];
         let rows = Arc::new(DecodePagedRows {
+            kvmem_forward: None,
             slot_mappings: vec![vec![127]],
             block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![table], 1),
             context_lens: vec![128],
@@ -4100,6 +4398,7 @@ mod tests {
 
     fn decode_context_rows(batch: usize, context: usize) -> DecodePagedRows {
         DecodePagedRows {
+            kvmem_forward: None,
             slot_mappings: vec![vec![_PAD_SLOT_ID]; batch],
             block_tables: BlockTableSnapshot::from_owned_sequence_tables(
                 vec![vec![0; context.div_ceil(DECODE_CONTEXT_TEST_PAGE_SIZE)]; batch],
@@ -4160,7 +4459,7 @@ mod tests {
                 assert!(startup.contains(&decode_context_key(rows)));
             }
         }
-        assert_eq!(startup.len(), 22);
+        assert_eq!(startup.len(), 23);
         assert!(!startup.contains(&decode_context_key(decode_context_rows(
             32,
             DECODE_CONTEXT_TEST_FLOOR + 1
@@ -4278,6 +4577,7 @@ mod tests {
     fn graph_buffers_share_unsliding_flashinfer_metadata() {
         let table = vec![1, 2, 3, 4];
         let metadata = Arc::new(DecodePagedRows {
+            kvmem_forward: None,
             slot_mappings: vec![vec![127]],
             block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![table], 1),
             context_lens: vec![128],
@@ -4328,6 +4628,7 @@ mod tests {
     fn graph_rope_positions_expand_adjusted_ends_for_verification() {
         let table = vec![1, 2];
         let metadata = Arc::new(DecodePagedRows {
+            kvmem_forward: None,
             slot_mappings: vec![vec![37, 38, 39], vec![37, 38, 39]],
             block_tables: BlockTableSnapshot::from_owned_sequence_tables(
                 vec![table.clone(), table],
@@ -4372,6 +4673,7 @@ mod tests {
         let device = Device::new_cuda(0)?;
         let rows = |table: Vec<usize>, context_len: usize| -> anyhow::Result<_> {
             Ok(Arc::new(DecodePagedRows {
+                kvmem_forward: None,
                 slot_mappings: vec![vec![i64::try_from(context_len - 1)?]],
                 block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![table], 1),
                 context_lens: vec![context_len],
@@ -4786,6 +5088,7 @@ mod tests {
         let mut dflash_entries = 4usize;
         let reclaimed = reclaim_cuda_graph_entries(
             3,
+            GraphReclaimOrigin::LocalPressure,
             |limit| {
                 let reclaimed = target_entries.min(limit);
                 target_entries -= reclaimed;
@@ -4805,6 +5108,7 @@ mod tests {
         assert_eq!(
             reclaim_cuda_graph_entries(
                 2,
+                GraphReclaimOrigin::LocalPressure,
                 |_| 2,
                 |_| {
                     dflash_called = true;
@@ -4819,6 +5123,7 @@ mod tests {
         assert_eq!(
             reclaim_cuda_graph_entries(
                 0,
+                GraphReclaimOrigin::LocalPressure,
                 |_| {
                     target_called = true;
                     0
@@ -4890,6 +5195,7 @@ mod tests {
     fn one_token_continuation_advances_host_decode_state() -> anyhow::Result<()> {
         let rows = Arc::new(
             DecodePagedRows {
+                kvmem_forward: None,
                 slot_mappings: vec![vec![39]],
                 block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![vec![9, 17]], 1),
                 context_lens: vec![4],
@@ -4935,6 +5241,7 @@ mod tests {
     #[test]
     fn one_token_continuation_requires_an_allocated_boundary_slot() -> anyhow::Result<()> {
         let rows = Arc::new(DecodePagedRows {
+            kvmem_forward: None,
             slot_mappings: vec![vec![39]],
             block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![vec![9]], 1),
             context_lens: vec![4],
@@ -4968,6 +5275,7 @@ mod tests {
     fn resident_replay_skips_the_host_input_update() -> anyhow::Result<()> {
         let device = Device::new_cuda(0)?;
         let metadata = Arc::new(DecodePagedRows {
+            kvmem_forward: None,
             slot_mappings: vec![vec![0]],
             block_tables: BlockTableSnapshot::from_owned_sequence_tables(vec![vec![0]], 1),
             context_lens: vec![1],

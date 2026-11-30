@@ -1605,7 +1605,11 @@ impl Qwen2VLRotaryEmbedding {
                 .repeat((3, position_ids.dim(1)?, 1, 1))?;
         let position_ids_expanded = position_ids.unsqueeze(2)?;
         let freqs = inv_freq_expanded
-            .matmul(&position_ids_expanded.to_dtype(inv_freq_expanded.dtype())?)?
+            .matmul(
+                &position_ids_expanded
+                    .to_dtype(inv_freq_expanded.dtype())?
+                    .contiguous()?,
+            )?
             .transpose(2, 3)?;
         let cos = freqs.cos()?;
         let sin = freqs.sin()?;
@@ -1671,12 +1675,19 @@ impl Qwen2VLRotaryEmbedding {
 pub struct Qwen3VLRotaryEmbedding {
     inv_freq: Tensor,
     attention_factor: f32,
+    #[cfg_attr(not(feature = "v100"), allow(dead_code))]
+    mrope_section: [usize; 3],
     /// Precomputed interleave indices for H (dim=1, offset=1) and W (dim=2, offset=2).
     /// Stored as (indices_1d, dim_idx) pairs. Created once at init to avoid CPU->GPU sync per step.
     interleave_indices: Vec<(Tensor, usize)>,
 }
 
 impl Qwen3VLRotaryEmbedding {
+    fn section_array(mrope_section: &[usize]) -> Result<[usize; 3]> {
+        mrope_section
+            .try_into()
+            .map_err(|_| candle_core::Error::Msg("Qwen3 MRoPE requires three sections".into()))
+    }
     fn finish_cos_sin(
         &self,
         mut cos: Tensor,
@@ -1732,11 +1743,13 @@ impl Qwen3VLRotaryEmbedding {
         let inv_freq_len = inv_freq.len();
         let inv_freq = Tensor::from_vec(inv_freq, (inv_freq_len,), device)?.to_dtype(DType::F32)?;
 
+        let section_arr = Self::section_array(&mrope_section)?;
         let interleave_indices = Self::interleave_indices(head_dim, &mrope_section, device)?;
 
         Ok(Self {
             inv_freq,
             attention_factor: 1.0,
+            mrope_section: section_arr,
             interleave_indices,
         })
     }
@@ -1748,11 +1761,13 @@ impl Qwen3VLRotaryEmbedding {
     ) -> Result<Self> {
         let (inv_freq, attention_factor) = yarn_inv_freq_and_attention_factor(cfg, device)?;
         let inv_freq = inv_freq.to_dtype(DType::F32)?;
+        let section_arr = Self::section_array(&mrope_section)?;
         let interleave_indices = Self::interleave_indices(cfg.head_dim, &mrope_section, device)?;
 
         Ok(Self {
             inv_freq,
             attention_factor,
+            mrope_section: section_arr,
             interleave_indices,
         })
     }
@@ -1761,6 +1776,16 @@ impl Qwen3VLRotaryEmbedding {
     /// Applies interleaved MRoPE: starts with temporal freqs, then overwrites
     /// H positions (slice 1::3) and W positions (slice 2::3) within their sections.
     pub fn compute_cos_sin(&self, position_ids: &Tensor, dtype: DType) -> Result<(Tensor, Tensor)> {
+        #[cfg(feature = "v100")]
+        if let Some(pair) = crate::v100::qwen4_spec::qwen3_vl_mrope_sincos(
+            position_ids,
+            &self.inv_freq,
+            self.mrope_section,
+            self.attention_factor,
+            dtype,
+        )? {
+            return Ok(pair);
+        }
         // inv_freq: (head_dim/2,) -> (1, 1, head_dim/2, 1) -> expand to (3, batch, head_dim/2, 1)
         let inv_freq_expanded =
             self.inv_freq
@@ -1771,7 +1796,11 @@ impl Qwen3VLRotaryEmbedding {
         // freqs: (3, batch, head_dim/2, 1) @ (3, batch, 1, seq_len) -> (3, batch, head_dim/2, seq_len)
         // -> transpose -> (3, batch, seq_len, head_dim/2)
         let freqs = inv_freq_expanded
-            .matmul(&position_ids_expanded.to_dtype(inv_freq_expanded.dtype())?)?
+            .matmul(
+                &position_ids_expanded
+                    .to_dtype(inv_freq_expanded.dtype())?
+                    .contiguous()?,
+            )?
             .transpose(2, 3)?;
 
         // Apply interleaved MRoPE: start with temporal, overwrite H and W at interleaved positions
@@ -1916,7 +1945,11 @@ impl Qwen2_5VLRotaryEmbedding {
                 .repeat((3, position_ids.dim(1)?, 1, 1))?;
         let position_ids_expanded = position_ids.unsqueeze(2)?;
         let freqs = inv_freq_expanded
-            .matmul(&position_ids_expanded.to_dtype(inv_freq_expanded.dtype())?)?
+            .matmul(
+                &position_ids_expanded
+                    .to_dtype(inv_freq_expanded.dtype())?
+                    .contiguous()?,
+            )?
             .transpose(2, 3)?;
         let cos = freqs.cos()?;
         let sin = freqs.sin()?;

@@ -1108,6 +1108,10 @@ impl FastExpertsWeights {
             }
             return self.forward_gather_lora(forward, config);
         }
+        #[cfg(feature = "v100")]
+        if let Some(ys) = self.v100_decode(forward, config)? {
+            return Ok(ys);
+        }
         // while collecting, force the gather path; fused kernels never materialize the routed inputs
         #[cfg(feature = "cuda")]
         if self.fused_gate_proj.stats_snapshot().is_none() {
@@ -1256,12 +1260,14 @@ impl FastExpertsWeights {
                 forward
                     .xs_flat
                     .reshape((forward.shape.num_tokens, 1, forward.shape.hidden_dim))?;
-            let gate = self.fused_gate_proj.gather_forward(&xs, forward.topk_ids)?;
-            let up = self.fused_up_proj.gather_forward(&xs, forward.topk_ids)?;
-            let down_in = (up * gate.apply(&config.act)?)?;
-            self.fused_down_proj.process_routed_stats(&down_in, ids)?;
-            self.fused_down_proj
-                .gather_forward(&down_in, forward.topk_ids)?
+            #[cfg(feature = "v100")]
+            let moe = self.v100_moe(&xs, forward.topk_ids, config)?;
+            #[cfg(not(feature = "v100"))]
+            let moe = None;
+            match moe {
+                Some(ys) => ys,
+                None => self.forward_gather_flat(&xs, forward, config)?,
+            }
         } else {
             let xs = forward.xs.reshape((
                 forward.shape.batch_size,
@@ -1291,10 +1297,49 @@ impl FastExpertsWeights {
             ))?
         };
 
+        #[cfg(feature = "v100")]
+        if let Some(out) = mistralrs_quant::v100_weighted_route_sum(&ys, forward.topk_weights)? {
+            return out.to_dtype(forward.original_dtype);
+        }
         ys.to_dtype(DType::F32)?
             .broadcast_mul(&forward.topk_weights.unsqueeze(D::Minus1)?)?
             .sum(D::Minus2)?
             .to_dtype(forward.original_dtype)
+    }
+
+    // Gate, up and the activation (fused where the backend allows), then down, of flattened routes `xs: [tokens, 1, h]`.
+    fn forward_gather_flat(
+        &self,
+        xs: &Tensor,
+        forward: &MoEForward,
+        config: MoEForwardConfig,
+    ) -> Result<Tensor> {
+        #[cfg(feature = "v100")]
+        let fused = self.v100_glu(xs, forward.topk_ids, config)?;
+        #[cfg(not(feature = "v100"))]
+        let fused = None;
+        let down_in = match fused {
+            Some(down_in) => down_in,
+            None => {
+                let gate = self.fused_gate_proj.gather_forward(xs, forward.topk_ids)?;
+                let up = self.fused_up_proj.gather_forward(xs, forward.topk_ids)?;
+                #[cfg(feature = "v100")]
+                let fused = match config.act {
+                    Activation::Silu => mistralrs_quant::v100_silu_mul(&gate, &up)?,
+                    _ => None,
+                };
+                #[cfg(not(feature = "v100"))]
+                let fused = None;
+                match fused {
+                    Some(down_in) => down_in,
+                    None => (up * gate.apply(&config.act)?)?,
+                }
+            }
+        };
+        self.fused_down_proj
+            .process_routed_stats(&down_in, forward.topk_ids)?;
+        self.fused_down_proj
+            .gather_forward(&down_in, forward.topk_ids)
     }
 
     fn forward_gather_lora(

@@ -475,7 +475,7 @@ impl BlockHashToBlockMap {
 
         match self.cache.get(&first_key)? {
             CachedBlocks::Single(id) => is_common(*id).then_some(*id),
-            CachedBlocks::Multiple(map) => map.keys().copied().find(|id| is_common(*id)),
+            CachedBlocks::Multiple(map) => map.keys().copied().filter(|id| is_common(*id)).min(),
         }
     }
 
@@ -556,6 +556,7 @@ pub struct BlockPool {
     block_retention_counts: Vec<u32>,
     num_retained_physical_blocks: usize,
     num_retained_free_blocks: usize,
+    l2_runtime: Option<Arc<super::l2_prefix_cache::PagedL2Runtime>>,
     /// Whether prefix caching is enabled.
     enable_caching: bool,
     /// Total number of real GPU blocks (excludes sentinels and null block).
@@ -564,6 +565,19 @@ pub struct BlockPool {
     null_block_id: usize,
     /// The block size (number of tokens per block) for hash computation.
     hash_block_size: usize,
+}
+
+pub struct L2PromotionInspection {
+    pub missing_hashes: Vec<BlockHash>,
+    pub active_shared_blocks: usize,
+    pub protected_unretained_free_blocks: usize,
+}
+
+pub struct L2PromotedBlockAllocation {
+    pub missing_hashes: Vec<BlockHash>,
+    pub new_block_ids: Vec<usize>,
+    protected_free_block_ids: Vec<usize>,
+    kv_cache_group_ids: Vec<u32>,
 }
 
 impl BlockPool {
@@ -600,6 +614,7 @@ impl BlockPool {
             block_retention_counts: vec![0; total],
             num_retained_physical_blocks: 0,
             num_retained_free_blocks: 0,
+            l2_runtime: None,
             enable_caching,
             num_gpu_blocks,
             null_block_id: 0, // Will be set below
@@ -625,6 +640,25 @@ impl BlockPool {
     /// Get the number of free blocks available for allocation.
     pub fn num_free_blocks(&self) -> usize {
         self.free_queue.num_free_blocks + self.num_retained_free_blocks
+    }
+
+    pub fn num_unretained_free_blocks(&self) -> usize {
+        self.free_queue.num_free_blocks
+    }
+
+    pub(crate) fn sync_retention(&mut self) {
+        self.sync_retention_if_changed();
+    }
+
+    pub(crate) fn attach_l2_runtime(
+        &mut self,
+        runtime: Arc<super::l2_prefix_cache::PagedL2Runtime>,
+    ) {
+        self.l2_runtime = Some(runtime);
+    }
+
+    pub(crate) fn l2_runtime(&self) -> Option<&Arc<super::l2_prefix_cache::PagedL2Runtime>> {
+        self.l2_runtime.as_ref()
     }
 
     pub(crate) fn prefix_block_retention(&self) -> PrefixBlockRetention {
@@ -721,15 +755,17 @@ impl BlockPool {
             .keys()
             .copied()
             .collect::<HashSet<_>>();
-        let removed = self
+        let mut removed = self
             .retained_hashes
             .difference(&next_hashes)
             .copied()
             .collect::<Vec<_>>();
-        let added = next_hashes
+        let mut added = next_hashes
             .difference(&self.retained_hashes)
             .copied()
             .collect::<Vec<_>>();
+        removed.sort_unstable_by_key(BlockHash::value);
+        added.sort_unstable_by_key(BlockHash::value);
 
         for hash in removed {
             if let Some(block_id) = self.retained_hash_to_block.remove(&hash) {
@@ -768,6 +804,25 @@ impl BlockPool {
     }
 
     fn allocate_free_blocks(&mut self, num_blocks: usize) -> Vec<usize> {
+        if self.enable_caching && num_blocks > 0 {
+            if let Some(runtime) = &self.l2_runtime {
+                if !runtime.is_hybrid() {
+                    let mut evicting_hashes = Vec::new();
+                    let mut cur = self.blocks[self.free_queue.fake_head].next_free;
+                    let mut inspected = 0usize;
+                    while cur != self.free_queue.fake_tail && inspected < num_blocks {
+                        for hw in &self.blocks[cur].block_hashes {
+                            evicting_hashes.push(hw.block_hash);
+                        }
+                        cur = self.blocks[cur].next_free;
+                        inspected += 1;
+                    }
+                    if !evicting_hashes.is_empty() {
+                        runtime.demote_pure_prefixes_before_evict(&evicting_hashes);
+                    }
+                }
+            }
+        }
         let mut result = Vec::with_capacity(num_blocks);
         for _ in 0..num_blocks {
             let block_id = self
@@ -994,8 +1049,176 @@ impl BlockPool {
             if self.retained_hashes.contains(&hash_with_group.block_hash) {
                 self.reconcile_retained_hash_block(hash_with_group.block_hash);
             }
+            if let Some(runtime) = &self.l2_runtime {
+                let has_all_groups = self.retention_group_ids.iter().all(|&gid| {
+                    self.blocks[block_id]
+                        .block_hashes
+                        .contains(&BlockHashWithGroupId {
+                            block_hash: hash_with_group.block_hash,
+                            group_id: gid,
+                        })
+                });
+                if has_all_groups {
+                    runtime.record_cached_block(hash_with_group.block_hash, block_id);
+                }
+            }
         }
         self.publish_retained_block_metrics();
+    }
+
+    pub(crate) fn inspect_l2_promotion(
+        &mut self,
+        prefix_hashes: &[BlockHash],
+        kv_cache_group_ids: &[u32],
+    ) -> L2PromotionInspection {
+        self.sync_retention_if_changed();
+        let mut missing_hashes = Vec::new();
+        let mut seen_hashes = HashSet::with_capacity(prefix_hashes.len());
+        let mut seen_existing_blocks = HashSet::new();
+        let mut active_shared_blocks = 0usize;
+        let mut protected_unretained_free_blocks = 0usize;
+
+        for &hash in prefix_hashes {
+            if !seen_hashes.insert(hash) {
+                continue;
+            }
+            if let Some(block_id) = self.get_common_cached_block(hash, kv_cache_group_ids) {
+                if seen_existing_blocks.insert(block_id) {
+                    if self.blocks[block_id].ref_cnt > 0 {
+                        active_shared_blocks += 1;
+                    } else if self.block_retention_counts[block_id] == 0
+                        && !self.blocks[block_id].is_null
+                    {
+                        protected_unretained_free_blocks += 1;
+                    }
+                }
+            } else {
+                missing_hashes.push(hash);
+            }
+        }
+
+        L2PromotionInspection {
+            missing_hashes,
+            active_shared_blocks,
+            protected_unretained_free_blocks,
+        }
+    }
+
+    pub(crate) fn allocate_l2_promotion(
+        &mut self,
+        prefix_hashes: &[BlockHash],
+        kv_cache_group_ids: &[u32],
+    ) -> Option<L2PromotedBlockAllocation> {
+        if !self.enable_caching || kv_cache_group_ids.is_empty() {
+            return None;
+        }
+        self.sync_retention_if_changed();
+        let mut missing_hashes = Vec::new();
+        let mut seen_hashes = HashSet::with_capacity(prefix_hashes.len());
+        let mut seen_protected = HashSet::new();
+        let mut protected_free_block_ids = Vec::new();
+
+        for &hash in prefix_hashes {
+            if !seen_hashes.insert(hash) {
+                continue;
+            }
+            if let Some(block_id) = self.get_common_cached_block(hash, kv_cache_group_ids) {
+                if self.blocks[block_id].ref_cnt == 0
+                    && self.block_retention_counts[block_id] == 0
+                    && !self.blocks[block_id].is_null
+                    && seen_protected.insert(block_id)
+                {
+                    protected_free_block_ids.push(block_id);
+                }
+            } else {
+                missing_hashes.push(hash);
+            }
+        }
+
+        let required_in_free_queue = protected_free_block_ids
+            .len()
+            .checked_add(missing_hashes.len())?;
+        if self.free_queue.num_free_blocks < required_in_free_queue {
+            return None;
+        }
+
+        for &block_id in &protected_free_block_ids {
+            self.free_queue.remove(&mut self.blocks, block_id);
+        }
+        let new_block_ids = self.allocate_free_blocks(missing_hashes.len());
+
+        Some(L2PromotedBlockAllocation {
+            missing_hashes,
+            new_block_ids,
+            protected_free_block_ids,
+            kv_cache_group_ids: kv_cache_group_ids.to_vec(),
+        })
+    }
+
+    fn restore_protected_free_blocks(&mut self, protected_free_block_ids: &[usize]) {
+        for &block_id in protected_free_block_ids {
+            if self.blocks[block_id].ref_cnt == 0
+                && self.block_retention_counts[block_id] == 0
+                && !self.blocks[block_id].is_null
+            {
+                self.free_queue.append(&mut self.blocks, block_id);
+            }
+        }
+    }
+
+    pub(crate) fn commit_l2_promotion(&mut self, alloc: L2PromotedBlockAllocation) {
+        self.restore_protected_free_blocks(&alloc.protected_free_block_ids);
+        self.sync_retention_if_changed();
+
+        for (&block_id, &block_hash) in alloc.new_block_ids.iter().zip(&alloc.missing_hashes) {
+            if self.blocks[block_id].is_null {
+                continue;
+            }
+            for &group_id in &alloc.kv_cache_group_ids {
+                let hash_with_group = BlockHashWithGroupId {
+                    block_hash,
+                    group_id,
+                };
+                if self.blocks[block_id]
+                    .block_hashes
+                    .contains(&hash_with_group)
+                {
+                    continue;
+                }
+                if self.blocks[block_id].block_hashes.is_empty() {
+                    self.num_prefix_cached_physical_blocks += 1;
+                }
+                self.blocks[block_id].block_hashes.push(hash_with_group);
+                self.cached_block_hash_to_block
+                    .insert(hash_with_group, block_id);
+            }
+            if self.retained_hashes.contains(&block_hash) {
+                self.reconcile_retained_hash_block(block_hash);
+            }
+            if let Some(runtime) = &self.l2_runtime {
+                let has_all_groups = self.retention_group_ids.iter().all(|&gid| {
+                    self.blocks[block_id]
+                        .block_hashes
+                        .contains(&BlockHashWithGroupId {
+                            block_hash,
+                            group_id: gid,
+                        })
+                });
+                if has_all_groups {
+                    runtime.record_cached_block(block_hash, block_id);
+                }
+            }
+        }
+
+        let ordered_release: Vec<usize> = alloc.new_block_ids.into_iter().rev().collect();
+        self.free_blocks(&ordered_release);
+    }
+
+    pub(crate) fn rollback_l2_promotion(&mut self, alloc: L2PromotedBlockAllocation) {
+        self.restore_protected_free_blocks(&alloc.protected_free_block_ids);
+        self.sync_retention_if_changed();
+        let ordered_release: Vec<usize> = alloc.new_block_ids.into_iter().rev().collect();
+        self.free_blocks(&ordered_release);
     }
 
     /// Evict a cached block's hash from the cache map and reset its hash.
@@ -1010,6 +1233,9 @@ impl BlockPool {
         }
         for hash in &block_hashes {
             self.cached_block_hash_to_block.pop(hash, block_id);
+            if let Some(runtime) = &self.l2_runtime {
+                runtime.remove_cached_block(hash.block_hash, block_id);
+            }
         }
         if !block_hashes.is_empty() {
             metrics::counter!("mistralrs_prefix_cache_evictions_total")
@@ -1046,6 +1272,9 @@ impl BlockPool {
         self.cached_block_hash_to_block.clear();
         debug_assert!(self.retained_hash_to_block.is_empty());
         self.retained_hash_to_block.clear();
+        if let Some(runtime) = &self.l2_runtime {
+            runtime.clear_cached_blocks();
+        }
         self.num_prefix_cached_physical_blocks = 0;
         for block in &mut self.blocks {
             block.reset_hash();
@@ -1355,6 +1584,135 @@ mod tests {
         assert_eq!(cached[0], cached[1]);
         assert_eq!(cached[0], common);
         assert!(cached[0] == first[0] || cached[0] == second[0]);
+    }
+
+    #[test]
+    fn duplicate_selection_uses_smallest_complete_block_across_insertion_orders() {
+        let hash = hash_block_tokens(None, &[1, 2, 3, 4], None);
+        for group_order in [[0, 1], [1, 0]] {
+            for block_order in [[7, 3, 5, 1], [1, 5, 3, 7]] {
+                let mut cache = BlockHashToBlockMap::new();
+                for group_id in group_order {
+                    for block_id in block_order {
+                        if group_id == 0 || block_id == 5 || block_id == 7 {
+                            cache.insert(
+                                BlockHashWithGroupId {
+                                    block_hash: hash,
+                                    group_id,
+                                },
+                                block_id,
+                            );
+                        }
+                    }
+                }
+                assert_eq!(cache.get_common(hash, &[0]), Some(1));
+                assert_eq!(cache.get_common(hash, &[0, 1]), Some(5));
+                assert_eq!(cache.get_common(hash, &[1, 0]), Some(5));
+                assert_eq!(cache.get_common(hash, &[0, 1, 2]), None);
+                cache.insert(
+                    BlockHashWithGroupId {
+                        block_hash: hash,
+                        group_id: 2,
+                    },
+                    7,
+                );
+                assert_eq!(cache.get_common(hash, &[0, 1, 2]), Some(7));
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_retention_leases_release_blocks_in_hash_order() {
+        const BLOCKS: usize = 8;
+        const POOLS: usize = 16;
+        let hashes = (0..BLOCKS)
+            .map(|index| hash_block_tokens(None, &[index as u32], None))
+            .collect::<Vec<_>>();
+        let mut previous = None;
+        for _ in 0..POOLS {
+            let mut pool = BlockPool::new(BLOCKS + 1, true, 1);
+            let retention = pool.prefix_block_retention();
+            retention.enable();
+            let ids = pool.get_new_blocks(BLOCKS).unwrap();
+            pool.cache_full_blocks(&ids, &hashes, 0, BLOCKS, 0);
+            let lease = retention.retain(&hashes);
+            pool.free_blocks(&ids);
+            assert_eq!(pool.num_retained_physical_blocks(), BLOCKS);
+            assert_eq!(pool.num_retained_free_blocks, BLOCKS);
+            assert_eq!(pool.free_queue.num_free_blocks, 0);
+
+            let mut expected = hashes.iter().copied().zip(ids).collect::<Vec<_>>();
+            expected.sort_unstable_by_key(|(hash, _)| hash.value());
+            let expected = expected.into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+            drop(lease);
+            let allocated = pool.get_new_blocks(BLOCKS).unwrap();
+            assert_eq!(allocated, expected);
+            if let Some(previous) = previous.as_ref() {
+                assert_eq!(&allocated, previous);
+            }
+            previous = Some(allocated.clone());
+            assert_eq!(retention.num_entries(), 0);
+            assert_eq!(retention.num_hashes(), 0);
+            assert_eq!(pool.num_retained_physical_blocks(), 0);
+            assert_eq!(pool.num_retained_free_blocks, 0);
+            assert_eq!(pool.num_free_blocks(), 0);
+            assert_eq!(pool.num_cached_blocks(), 0);
+            assert!(allocated.iter().all(|id| pool.block_ref_cnt(*id) == 1));
+            pool.free_blocks(&allocated);
+            assert_eq!(pool.num_free_blocks(), BLOCKS);
+            assert_eq!(pool.free_queue.num_free_blocks, BLOCKS);
+        }
+    }
+
+    #[test]
+    fn overlapping_retention_pressure_reclaims_every_block_once() {
+        const BLOCKS: usize = 6;
+        let mut pool = BlockPool::new(BLOCKS + 1, true, 1);
+        let retention = pool.prefix_block_retention();
+        retention.enable();
+        let revocations = retention.revocation_monitor();
+        let ids = pool.get_new_blocks(BLOCKS).unwrap();
+        let hashes = (0..BLOCKS)
+            .map(|index| hash_block_tokens(None, &[index as u32], None))
+            .collect::<Vec<_>>();
+        pool.cache_full_blocks(&ids, &hashes, 0, BLOCKS, 0);
+        let first = retention.retain(&hashes[..4]);
+        let second = retention.retain(&hashes[2..]);
+        pool.free_blocks(&ids);
+        assert_eq!(pool.num_retained_physical_blocks(), BLOCKS);
+        assert_eq!(pool.num_retained_free_blocks, BLOCKS);
+
+        let first_allocation = pool.get_new_blocks(2).unwrap();
+        assert_eq!(first_allocation, vec![ids[1], ids[0]]);
+        assert!(!first.is_active());
+        assert!(second.is_active());
+        assert_eq!(retention.num_entries(), 1);
+        assert_eq!(retention.num_hashes(), 4);
+        assert_eq!(pool.num_retained_physical_blocks(), 4);
+        assert_eq!(pool.num_retained_free_blocks, 4);
+        assert_eq!(pool.num_free_blocks(), 4);
+        assert!(revocations.take_pending());
+
+        let second_allocation = pool.get_new_blocks(4).unwrap();
+        assert_eq!(second_allocation, vec![ids[5], ids[4], ids[3], ids[2]]);
+        assert!(!second.is_active());
+        assert_eq!(retention.num_entries(), 0);
+        assert_eq!(retention.num_hashes(), 0);
+        assert_eq!(pool.num_retained_physical_blocks(), 0);
+        assert_eq!(pool.num_retained_free_blocks, 0);
+        assert_eq!(pool.num_free_blocks(), 0);
+        assert_eq!(pool.num_cached_blocks(), 0);
+        assert!(revocations.take_pending());
+        assert!(!revocations.take_pending());
+        let allocated = [first_allocation, second_allocation].concat();
+        assert_eq!(
+            allocated.iter().copied().collect::<HashSet<_>>().len(),
+            BLOCKS
+        );
+        assert!(allocated.iter().all(|id| pool.block_ref_cnt(*id) == 1));
+        pool.free_blocks(&allocated);
+        assert_eq!(pool.num_free_blocks(), BLOCKS);
+        assert_eq!(pool.free_queue.num_free_blocks, BLOCKS);
     }
 
     #[test]

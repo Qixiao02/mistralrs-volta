@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn extracts_calls_without_losing_surrounding_text() {
         let message = r#"before <|tool_call_start|>[search(query="rust")]<|tool_call_end|> after"#;
-        let (calls, content) = extract_model_specific_message(message).unwrap().unwrap();
+        let (calls, content, _) = extract_model_specific_message(message).unwrap().unwrap();
         let parsed: Vec<CalledFunctionParameters> = serde_json::from_str(&calls).unwrap();
 
         assert_eq!(parsed[0].name, "search");

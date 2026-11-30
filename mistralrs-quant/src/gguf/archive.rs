@@ -21,6 +21,11 @@ use candle_core::{
 };
 use half::{bf16, f16};
 use memmap2::{Mmap, MmapOptions};
+#[cfg(any(feature = "v100", test))]
+use rayon::prelude::*;
+
+#[cfg(any(feature = "v100", test))]
+use super::packed::TILE_ROWS;
 
 const DEFAULT_ALIGNMENT: usize = 32;
 const MAX_STRING_LENGTH: u64 = 1 << 30;
@@ -62,6 +67,20 @@ impl GgufVersion {
 pub struct GgufDType(u32);
 
 impl GgufDType {
+    pub const Q4_K: Self = Self(12);
+    pub const Q5_K: Self = Self(13);
+    pub const Q6_K: Self = Self(14);
+    pub const IQ2_XXS: Self = Self(16);
+    pub const IQ2_XS: Self = Self(17);
+    pub const IQ3_XXS: Self = Self(18);
+    pub const IQ1_S: Self = Self(19);
+    pub const IQ3_S: Self = Self(21);
+    pub const IQ2_S: Self = Self(22);
+    pub const IQ4_NL: Self = Self(20);
+    pub const IQ4_XS: Self = Self(23);
+    pub const IQ1_M: Self = Self(29);
+    pub const Q2_0: Self = Self(42);
+
     pub const fn new(raw: u32) -> Self {
         Self(raw)
     }
@@ -106,6 +125,7 @@ impl GgufDType {
             39 => "MXFP4",
             40 => "NVFP4",
             41 => "Q1_0",
+            42 => "Q2_0",
             _ => "UNKNOWN",
         }
     }
@@ -114,7 +134,7 @@ impl GgufDType {
         match self.0 {
             0 | 1 | 24..=28 | 30 => Some(1),
             2 | 3 | 6..=9 | 20 | 39 => Some(32),
-            40 => Some(64),
+            40 | 42 => Some(64),
             41 => Some(128),
             10..=19 | 21..=23 | 29 | 34 | 35 => Some(256),
             _ => None,
@@ -155,6 +175,7 @@ impl GgufDType {
             39 => Some(17),
             40 => Some(36),
             41 => Some(18),
+            42 => Some(18),
             _ => None,
         }
     }
@@ -285,12 +306,267 @@ impl GgufTensorInfo {
     pub fn byte_len(&self) -> Option<usize> {
         self.data_range.as_ref().map(Range::len)
     }
+
+    /// Locates one expert's complete row tiles in the original GGUF shard.
+    #[cfg(any(feature = "v100", test))]
+    pub(crate) fn expert_row_shard(
+        &self,
+        expert: usize,
+        rows: Range<usize>,
+    ) -> Result<GgufExpertRowShard> {
+        let &[experts, expert_rows, columns] = self.shape() else {
+            candle_core::bail!("GGUF tensor `{}` is not an expert stack", self.name);
+        };
+        if !matches!(
+            self.dtype,
+            GgufDType::IQ1_M | GgufDType::IQ2_XXS | GgufDType::IQ2_XS
+        ) {
+            candle_core::bail!("unsupported GGUF expert shard dtype {}", self.dtype.name());
+        }
+        if columns == 0
+            || expert >= experts
+            || rows.is_empty()
+            || rows.end > expert_rows
+            || !rows.len().is_multiple_of(TILE_ROWS)
+        {
+            candle_core::bail!(
+                "invalid GGUF expert {expert} row shard {rows:?} for tensor `{}`",
+                self.name
+            );
+        }
+        let row_bytes =
+            columns / self.dtype.block_size().unwrap() * self.dtype.type_size().unwrap();
+        let origin = self.storage_range.start + expert * expert_rows * row_bytes;
+        Ok(GgufExpertRowShard {
+            file_range: origin + rows.start * row_bytes..origin + rows.end * row_bytes,
+            row_bytes,
+        })
+    }
+}
+
+#[cfg(any(feature = "v100", test))]
+#[derive(Clone, Debug)]
+pub(crate) struct GgufExpertRowShard {
+    file_range: Range<usize>,
+    row_bytes: usize,
+}
+
+#[cfg(any(feature = "v100", test))]
+impl GgufExpertRowShard {
+    /// File-relative bytes in the tensor's shard. The tiled output has the same length.
+    pub(crate) fn file_range(&self) -> Range<usize> {
+        self.file_range.clone()
+    }
+
+    pub(crate) fn row_tiled_into(&self, encoded: &[u8], tiled: &mut [u8]) -> Result<()> {
+        let bytes = self.file_range.len();
+        if encoded.len() != bytes || tiled.len() != bytes {
+            candle_core::bail!("GGUF expert row shard requires {bytes} input and output bytes");
+        }
+        let tile_bytes = TILE_ROWS * self.row_bytes;
+        for (tile, source) in tiled
+            .chunks_exact_mut(tile_bytes)
+            .zip(encoded.chunks_exact(tile_bytes))
+        {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            let vector_columns = pack_expert_tile_sse2(source, tile, self.row_bytes);
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            let vector_columns = 0;
+            for (row, source_row) in source.chunks_exact(self.row_bytes).enumerate() {
+                for (column, &byte) in source_row.iter().enumerate().skip(vector_columns) {
+                    tile[column * TILE_ROWS + row] = byte;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(
+    any(feature = "v100", test),
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+fn pack_expert_tile_sse2(source: &[u8], tile: &mut [u8], row_bytes: usize) -> usize {
+    use std::arch::x86_64::*;
+
+    const VECTOR_ROWS: usize = 16;
+    const _: () = assert!(TILE_ROWS.is_multiple_of(VECTOR_ROWS));
+    let vector_columns = row_bytes / VECTOR_ROWS * VECTOR_ROWS;
+    if vector_columns == 0 {
+        return 0;
+    }
+    debug_assert_eq!(source.len(), TILE_ROWS * row_bytes);
+    debug_assert_eq!(tile.len(), source.len());
+
+    for row_base in (0..TILE_ROWS).step_by(VECTOR_ROWS) {
+        for column_base in (0..vector_columns).step_by(VECTOR_ROWS) {
+            // Each unaligned vector stays inside its source row or destination column.
+            unsafe {
+                let rows: [__m128i; VECTOR_ROWS] = std::array::from_fn(|row| {
+                    let offset = (row_base + row) * row_bytes + column_base;
+                    _mm_loadu_si128(source.as_ptr().add(offset).cast())
+                });
+                let mut pairs = [_mm_setzero_si128(); VECTOR_ROWS];
+                for i in (0..VECTOR_ROWS).step_by(2) {
+                    pairs[i] = _mm_unpacklo_epi8(rows[i], rows[i + 1]);
+                    pairs[i + 1] = _mm_unpackhi_epi8(rows[i], rows[i + 1]);
+                }
+                let mut fours = [_mm_setzero_si128(); VECTOR_ROWS];
+                for base in (0..VECTOR_ROWS).step_by(4) {
+                    for j in 0..2 {
+                        fours[base + 2 * j] =
+                            _mm_unpacklo_epi16(pairs[base + j], pairs[base + 2 + j]);
+                        fours[base + 2 * j + 1] =
+                            _mm_unpackhi_epi16(pairs[base + j], pairs[base + 2 + j]);
+                    }
+                }
+                let mut eights = [_mm_setzero_si128(); VECTOR_ROWS];
+                for base in (0..VECTOR_ROWS).step_by(8) {
+                    for j in 0..4 {
+                        eights[base + 2 * j] =
+                            _mm_unpacklo_epi32(fours[base + j], fours[base + 4 + j]);
+                        eights[base + 2 * j + 1] =
+                            _mm_unpackhi_epi32(fours[base + j], fours[base + 4 + j]);
+                    }
+                }
+                for j in 0..8 {
+                    let offset = (column_base + 2 * j) * TILE_ROWS + row_base;
+                    let dst = tile.as_mut_ptr().add(offset);
+                    _mm_storeu_si128(dst.cast(), _mm_unpacklo_epi64(eights[j], eights[8 + j]));
+                    _mm_storeu_si128(
+                        dst.add(TILE_ROWS).cast(),
+                        _mm_unpackhi_epi64(eights[j], eights[8 + j]),
+                    );
+                }
+            }
+        }
+    }
+    vector_columns
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct GgufTensorData<'a> {
     info: &'a GgufTensorInfo,
     bytes: &'a [u8],
+}
+
+#[cfg(any(feature = "v100", test))]
+pub(crate) struct GgufExpertRows<'a> {
+    pub(crate) data: GgufTensorData<'a>,
+    pub(crate) rows: Range<usize>,
+    first: GgufExpertRowShard,
+}
+
+#[cfg(any(feature = "v100", test))]
+#[derive(Clone, Debug)]
+pub(crate) struct MappedExpertRows {
+    archive: std::sync::Arc<GgufArchive>,
+    shard: usize,
+    start: usize,
+    stride: usize,
+    shape: [usize; 3],
+    row_bytes: usize,
+    dtype: GgufDType,
+}
+
+#[cfg(any(feature = "v100", test))]
+impl MappedExpertRows {
+    pub(crate) fn new(
+        archive: std::sync::Arc<GgufArchive>,
+        name: &str,
+        rows: Range<usize>,
+    ) -> Result<Self> {
+        let info = archive.tensor_info(name)?;
+        let &[experts, total_rows, columns] = info.shape() else {
+            candle_core::bail!("mapped GGUF expert source requires a rank-3 tensor");
+        };
+        let first = info.expert_row_shard(0, rows.clone())?;
+        let last = info.expert_row_shard(experts - 1, rows.clone())?;
+        let stride = total_rows * first.row_bytes;
+        let first_range = first.file_range();
+        let last_range = last.file_range();
+        if last_range.end > archive.mappings[info.shard_index].len()
+            || first_range.len() != rows.len() * first.row_bytes
+        {
+            candle_core::bail!("mapped GGUF expert rows exceed their file");
+        }
+        Ok(Self {
+            shard: info.shard_index,
+            start: first_range.start,
+            stride,
+            shape: [experts, rows.len(), columns],
+            row_bytes: first.row_bytes,
+            dtype: info.dtype(),
+            archive,
+        })
+    }
+
+    pub(crate) fn shape(&self) -> &[usize; 3] {
+        &self.shape
+    }
+    pub(crate) fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+    pub(crate) fn dtype(&self) -> GgufDType {
+        self.dtype
+    }
+
+    pub(crate) fn expert(&self, expert: usize) -> Result<&[u8]> {
+        if expert >= self.shape[0] {
+            candle_core::bail!("mapped GGUF expert id {expert} is outside the source");
+        }
+        let start = self.start + expert * self.stride;
+        let end = start + self.shape[1] * self.row_bytes;
+        Ok(&self.archive.mappings[self.shard][start..end])
+    }
+}
+
+#[cfg(any(feature = "v100", test))]
+impl GgufExpertRows<'_> {
+    #[cfg(feature = "v100")]
+    pub(crate) fn row_bytes(&self) -> usize {
+        self.first.row_bytes
+    }
+
+    pub(crate) fn expert_tiled_len(&self) -> usize {
+        self.first.file_range.len()
+    }
+
+    pub(crate) fn tiled_len(&self) -> usize {
+        self.data.info.shape()[0] * self.expert_tiled_len()
+    }
+
+    pub(crate) fn row_tiled_into(&self, tiled: &mut [u8]) -> Result<()> {
+        self.row_tiled_range_into(0..self.data.info.shape()[0], tiled)
+    }
+
+    pub(crate) fn row_tiled_range_into(
+        &self,
+        experts: Range<usize>,
+        tiled: &mut [u8],
+    ) -> Result<()> {
+        let expert_bytes = self.expert_tiled_len();
+        if experts.start > experts.end
+            || experts.end > self.data.info.shape()[0]
+            || experts.len().checked_mul(expert_bytes) != Some(tiled.len())
+        {
+            candle_core::bail!(
+                "invalid GGUF expert range {experts:?} for {} output bytes",
+                tiled.len()
+            );
+        }
+        tiled
+            .par_chunks_exact_mut(expert_bytes)
+            .enumerate()
+            .try_for_each(|(offset, output)| {
+                self.data.copy_expert_row_shard_tiled_into(
+                    experts.start + offset,
+                    self.rows.clone(),
+                    output,
+                )
+            })
+    }
 }
 
 impl<'a> GgufTensorData<'a> {
@@ -300,6 +576,29 @@ impl<'a> GgufTensorData<'a> {
 
     pub const fn bytes(self) -> &'a [u8] {
         self.bytes
+    }
+
+    #[cfg(any(feature = "v100", test))]
+    pub(crate) fn expert_rows(self, rows: Range<usize>) -> Option<GgufExpertRows<'a>> {
+        let first = self.info.expert_row_shard(0, rows.clone()).ok()?;
+        Some(GgufExpertRows {
+            data: self,
+            rows,
+            first,
+        })
+    }
+
+    #[cfg(any(feature = "v100", test))]
+    pub(crate) fn copy_expert_row_shard_tiled_into(
+        self,
+        expert: usize,
+        rows: Range<usize>,
+        tiled: &mut [u8],
+    ) -> Result<()> {
+        let shard = self.info.expert_row_shard(expert, rows)?;
+        let range = shard.file_range();
+        let origin = self.info.storage_range.start;
+        shard.row_tiled_into(&self.bytes[range.start - origin..range.end - origin], tiled)
     }
 }
 
@@ -550,6 +849,47 @@ impl GgufArchive {
         })
     }
 
+    /// Drops the pages of a tensor from this process's mapping and from the page cache once its bytes have been copied out. They
+    /// stay on disk, so a later read faults them in again; the pages shared with the neighbouring tensors are left alone.
+    #[cfg(unix)]
+    pub fn release_tensor_pages(&self, name: &str) -> Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let info = self.tensor_info(name)?;
+        let Some(range) = info.data_range.as_ref() else {
+            return Ok(());
+        };
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let (start, end) = (range.start.next_multiple_of(page), range.end / page * page);
+        if start >= end {
+            return Ok(());
+        }
+        let mapping = &self.mappings[info.shard_index];
+        // Safety: the span lies inside the read-only file mapping; the kernel refills dropped pages from the file.
+        unsafe {
+            libc::madvise(
+                mapping.as_ptr().add(start) as *mut libc::c_void,
+                end - start,
+                libc::MADV_DONTNEED,
+            );
+        }
+        let file = File::open(self.shards[info.shard_index].path()).map_err(Error::wrap)?;
+        unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                start as libc::off_t,
+                (end - start) as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub fn release_tensor_pages(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
     pub fn tensor_storage_data(&self, name: &str) -> Result<GgufTensorData<'_>> {
         let info = self.tensor_info(name)?;
         Ok(GgufTensorData {
@@ -631,11 +971,42 @@ const fn ggml_dtype_alignment(dtype: GgmlDType) -> usize {
 }
 
 #[derive(Debug)]
-struct RawTensorInfo {
+pub struct GgufHeaderTensor {
     name: String,
     shape: Vec<usize>,
     dtype: GgufDType,
     offset: u64,
+}
+
+impl GgufHeaderTensor {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn dtype(&self) -> GgufDType {
+        self.dtype
+    }
+
+    pub fn relative_offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub fn byte_len(&self) -> Result<Option<usize>> {
+        self.dtype.tensor_byte_len(&self.name, &self.shape)
+    }
+}
+
+#[derive(Debug)]
+pub struct GgufHeader {
+    version: GgufVersion,
+    endian: GgufEndian,
+    metadata: HashMap<String, Value>,
+    tensors: Vec<GgufHeaderTensor>,
+    header_end: usize,
 }
 
 struct ParsedShard {
@@ -644,14 +1015,38 @@ struct ParsedShard {
     version: GgufVersion,
     endian: GgufEndian,
     metadata: HashMap<String, Value>,
-    tensors: Vec<RawTensorInfo>,
+    tensors: Vec<GgufHeaderTensor>,
     header_end: usize,
 }
 
-impl ParsedShard {
-    fn parse(path: PathBuf, mmap: Mmap) -> Result<Self> {
-        let (endian, initial_offset) = parse_magic(&mmap)?;
-        let mut reader = SliceReader::new(&mmap, initial_offset, endian);
+impl GgufHeader {
+    pub fn metadata(&self) -> &HashMap<String, Value> {
+        &self.metadata
+    }
+
+    pub fn tensors(&self) -> &[GgufHeaderTensor] {
+        &self.tensors
+    }
+
+    pub fn version(&self) -> GgufVersion {
+        self.version
+    }
+
+    pub fn endian(&self) -> GgufEndian {
+        self.endian
+    }
+
+    pub fn header_end(&self) -> usize {
+        self.header_end
+    }
+
+    pub fn tensor_data_offset(&self) -> Result<usize> {
+        align_up(self.header_end, header_alignment(&self.metadata)?)
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let (endian, initial_offset) = parse_magic(bytes)?;
+        let mut reader = SliceReader::new(bytes, initial_offset, endian);
         let version = match reader.read_u32()? {
             1 => GgufVersion::V1,
             2 => GgufVersion::V2,
@@ -707,7 +1102,7 @@ impl ParsedShard {
             checked_elem_count(&name, &shape)?;
             let dtype = GgufDType::new(reader.read_u32()?);
             let offset = reader.read_u64()?;
-            tensors.push(RawTensorInfo {
+            tensors.push(GgufHeaderTensor {
                 name,
                 shape,
                 dtype,
@@ -717,13 +1112,26 @@ impl ParsedShard {
 
         let header_end = reader.position();
         Ok(Self {
-            path,
-            mmap,
             version,
             endian,
             metadata,
             tensors,
             header_end,
+        })
+    }
+}
+
+impl ParsedShard {
+    fn parse(path: PathBuf, mmap: Mmap) -> Result<Self> {
+        let header = GgufHeader::parse(&mmap)?;
+        Ok(Self {
+            path,
+            mmap,
+            version: header.version,
+            endian: header.endian,
+            metadata: header.metadata,
+            tensors: header.tensors,
+            header_end: header.header_end,
         })
     }
 
@@ -1163,12 +1571,16 @@ fn validate_and_order_splits(shards: &mut [ParsedShard]) -> Result<()> {
     Ok(())
 }
 
-fn archive_alignment(shards: &[ParsedShard]) -> Result<usize> {
-    let primary =
-        metadata_usize(&shards[0].metadata, GENERAL_ALIGNMENT)?.unwrap_or(DEFAULT_ALIGNMENT);
+fn header_alignment(metadata: &HashMap<String, Value>) -> Result<usize> {
+    let primary = metadata_usize(metadata, GENERAL_ALIGNMENT)?.unwrap_or(DEFAULT_ALIGNMENT);
     if primary == 0 || !primary.is_power_of_two() {
         candle_core::bail!("GGUF alignment {primary} is not a nonzero power of two");
     }
+    Ok(primary)
+}
+
+fn archive_alignment(shards: &[ParsedShard]) -> Result<usize> {
+    let primary = header_alignment(&shards[0].metadata)?;
     for shard in shards.iter().skip(1) {
         if let Some(alignment) = metadata_usize(&shard.metadata, GENERAL_ALIGNMENT)? {
             if alignment != primary {
@@ -1308,6 +1720,7 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::*;
+    use crate::gguf::packed::PackedWeight;
 
     struct TestTensor {
         name: &'static str,
@@ -1475,6 +1888,158 @@ mod tests {
         let tensor = qtensor_from_gguf_data(GgmlDType::Q4_0, data, vec![32], &Device::Cpu)?;
         assert_eq!(tensor.dtype(), GgmlDType::Q4_0);
         assert_eq!(tensor.dequantize(&Device::Cpu)?.dims(), [32]);
+        Ok(())
+    }
+
+    #[test]
+    fn expert_row_shard_matches_full_bank_row_tiling() -> Result<()> {
+        const NAME: &str = "blk.0.ffn_gate_exps.weight";
+        const BATCH: usize = 16;
+        let shape = [BATCH + 3, 2 * TILE_ROWS + 3, 512];
+        for dtype in [GgufDType::IQ1_M, GgufDType::IQ2_XXS, GgufDType::IQ2_XS] {
+            let row_bytes = shape[2] / dtype.block_size().unwrap() * dtype.type_size().unwrap();
+            let bytes = (0..shape[0] * shape[1] * row_bytes)
+                .map(|index| ((index ^ (index >> 8)).wrapping_mul(37)) as u8)
+                .collect();
+            let file = write_test_gguf(
+                &base_metadata(),
+                &[
+                    TestTensor {
+                        name: "prefix.weight",
+                        shape: vec![1],
+                        dtype: 0,
+                        data: vec![0; size_of::<f32>()],
+                        offset: None,
+                    },
+                    TestTensor {
+                        name: NAME,
+                        shape: shape.map(|dim| dim as u64).to_vec(),
+                        dtype: dtype.raw(),
+                        data: bytes,
+                        offset: None,
+                    },
+                ],
+                DEFAULT_ALIGNMENT,
+            );
+            let archive = std::sync::Arc::new(GgufArchive::open_file(file.path())?);
+            let tensor = archive.tensor_data(NAME)?;
+            let file_bytes = fs::read(file.path())?;
+            let data_start = archive.shards()[0].tensor_data_offset() + DEFAULT_ALIGNMENT;
+            for rows in [0..TILE_ROWS, 3..(3 + 2 * TILE_ROWS)] {
+                let mapped = MappedExpertRows::new(archive.clone(), NAME, rows.clone())?;
+                assert_eq!(mapped.shape(), &[shape[0], rows.len(), shape[2]]);
+                assert_eq!(mapped.row_bytes(), row_bytes);
+                assert_eq!(mapped.dtype(), dtype);
+                assert!(mapped.expert(shape[0]).is_err());
+                let legacy = PackedWeight::from_slice_shard(
+                    dtype,
+                    shape.to_vec(),
+                    tensor.bytes(),
+                    (1, rows.start, rows.len()),
+                )?
+                .row_tiled();
+                let direct = tensor.expert_rows(rows.clone()).unwrap();
+                assert_eq!(direct.tiled_len(), legacy.len());
+                let mut bank = vec![0xa5; direct.tiled_len()];
+                assert!(direct.row_tiled_into(&mut bank[1..]).is_err());
+                assert!(bank.iter().all(|&byte| byte == 0xa5));
+                direct.row_tiled_into(&mut bank)?;
+                assert_eq!(bank, legacy);
+                let bytes_per_expert = rows.len() * row_bytes;
+                let boundary = BATCH * bytes_per_expert;
+                bank.fill(0xa5);
+                assert!(direct
+                    .row_tiled_range_into(BATCH..shape[0] + 1, &mut bank[boundary..])
+                    .is_err());
+                assert!(direct
+                    .row_tiled_range_into(BATCH..shape[0], &mut bank[boundary + 1..])
+                    .is_err());
+                assert!(bank.iter().all(|&byte| byte == 0xa5));
+                direct.row_tiled_range_into(0..BATCH, &mut bank[..boundary])?;
+                assert!(bank[boundary..].iter().all(|&byte| byte == 0xa5));
+                direct.row_tiled_range_into(BATCH..shape[0], &mut bank[boundary..])?;
+                assert_eq!(bank, legacy);
+                for expert in 0..shape[0] {
+                    let shard = tensor.info().expert_row_shard(expert, rows.clone())?;
+                    let source_start = (expert * shape[1] + rows.start) * row_bytes;
+                    let start = data_start + source_start;
+                    let range = shard.file_range();
+                    assert_eq!(range, start..start + bytes_per_expert);
+                    let encoded = &file_bytes[range];
+                    assert_eq!(mapped.expert(expert)?, encoded);
+                    assert_eq!(
+                        encoded,
+                        &tensor.bytes()[source_start..source_start + bytes_per_expert]
+                    );
+                    let expected =
+                        &legacy[expert * bytes_per_expert..(expert + 1) * bytes_per_expert];
+                    let mut tiled = vec![0xa5; bytes_per_expert + 2];
+                    shard.row_tiled_into(encoded, &mut tiled[1..=bytes_per_expert])?;
+                    assert_eq!(&tiled[1..=bytes_per_expert], expected);
+                    tiled[1..=bytes_per_expert].fill(0x5a);
+                    tensor.copy_expert_row_shard_tiled_into(
+                        expert,
+                        rows.clone(),
+                        &mut tiled[1..=bytes_per_expert],
+                    )?;
+                    assert_eq!(&tiled[1..=bytes_per_expert], expected);
+                    assert_eq!((tiled[0], tiled[bytes_per_expert + 1]), (0xa5, 0xa5));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expert_row_shard_rejects_invalid_ranges_and_buffers() -> Result<()> {
+        const NAME: &str = "blk.0.ffn_gate_exps.weight";
+        let dtype = GgufDType::IQ2_XXS;
+        let rows = 2 * TILE_ROWS;
+        let row_bytes = dtype.type_size().unwrap();
+        let file = write_test_gguf(
+            &base_metadata(),
+            &[TestTensor {
+                name: NAME,
+                shape: vec![1, rows as u64, dtype.block_size().unwrap() as u64],
+                dtype: dtype.raw(),
+                data: vec![0; rows * row_bytes],
+                offset: None,
+            }],
+            DEFAULT_ALIGNMENT,
+        );
+        let archive = GgufArchive::open_file(file.path())?;
+        let tensor = archive.tensor_data(NAME)?;
+        for (expert, range) in [
+            (1, 0..TILE_ROWS),
+            (0, 0..0),
+            (0, 0..TILE_ROWS - 1),
+            (0, rows - 1..rows + TILE_ROWS - 1),
+            (0, Range { start: 2, end: 1 }),
+        ] {
+            assert!(tensor.info().expert_row_shard(expert, range).is_err());
+        }
+        let mut unsupported = tensor.info().clone();
+        unsupported.dtype = GgufDType::Q4_K;
+        assert!(unsupported.expert_row_shard(0, 0..TILE_ROWS).is_err());
+        unsupported.dtype = dtype;
+        unsupported.shape[2] = 0;
+        assert!(unsupported.expert_row_shard(0, 0..TILE_ROWS).is_err());
+        unsupported.shape.pop();
+        assert!(unsupported.expert_row_shard(0, 0..TILE_ROWS).is_err());
+
+        let shard = tensor.info().expert_row_shard(0, 0..TILE_ROWS)?;
+        let len = TILE_ROWS * row_bytes;
+        let mut tiled = vec![0xa5; len + 1];
+        for encoded in [&tensor.bytes()[..len - 1], &tensor.bytes()[..len + 1]] {
+            assert!(shard.row_tiled_into(encoded, &mut tiled[..len]).is_err());
+        }
+        assert!(shard
+            .row_tiled_into(&tensor.bytes()[..len], &mut tiled)
+            .is_err());
+        assert!(tensor
+            .copy_expert_row_shard_tiled_into(0, 0..TILE_ROWS, &mut tiled[..len - 1])
+            .is_err());
+        assert!(tiled.iter().all(|&byte| byte == 0xa5));
         Ok(())
     }
 

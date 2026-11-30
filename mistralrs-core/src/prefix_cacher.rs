@@ -1,7 +1,11 @@
 use candle_core::{Device, Result};
 use indexmap::IndexMap;
 use itertools::Itertools;
-use std::{any::Any, collections::HashSet, sync::Arc};
+use std::{
+    any::Any,
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 use tracing::info;
 
 use crate::{
@@ -27,6 +31,43 @@ const PAGED_RECURRENT_PREFIX_OWNER_EVICTIONS_METRIC: &str =
     "mistralrs_paged_recurrent_prefix_owner_evictions_total";
 const CAPACITY_EVICTION_REASON: &str = "capacity";
 const BLOCK_PRESSURE_EVICTION_REASON: &str = "block_pressure";
+const BYTE_BUDGET_EVICTION_REASON: &str = "byte_budget";
+const PAGED_RECURRENT_BUDGET_ENV: &str = "MISTRALRS_V100_PREFIX_CHECKPOINTS_MB";
+const PAGED_RECURRENT_FINE_ENV: &str = "MISTRALRS_V100_PREFIX_FINE_CHECKPOINTS";
+const MEBIBYTE: usize = 1024 * 1024;
+pub(crate) const PAGED_RECURRENT_CHECKPOINT_ANCHORS: [usize; 5] =
+    [16 * 1024, 32 * 1024, 64 * 1024, 96 * 1024, 128 * 1024];
+pub(crate) const PAGED_RECURRENT_CHECKPOINTS_PER_OWNER: usize =
+    PAGED_RECURRENT_CHECKPOINT_ANCHORS.len() + 1;
+
+pub(crate) fn paged_recurrent_checkpoint_budget() -> usize {
+    if !crate::v100::enabled() {
+        return 0;
+    }
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| match std::env::var(PAGED_RECURRENT_BUDGET_ENV) {
+        Ok(value) => match value.parse::<usize>().ok().and_then(|mb| mb.checked_mul(MEBIBYTE)) {
+            Some(bytes) => bytes,
+            None => {
+                tracing::warn!("Invalid {PAGED_RECURRENT_BUDGET_ENV} value {value:?}; recurrent grid checkpoints disabled");
+                0
+            }
+        },
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(error) => {
+            tracing::warn!("Invalid {PAGED_RECURRENT_BUDGET_ENV}: {error}; recurrent grid checkpoints disabled");
+            0
+        }
+    })
+}
+
+pub(crate) fn paged_recurrent_fine_checkpoints() -> bool {
+    if paged_recurrent_checkpoint_budget() == 0 {
+        return false;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var(PAGED_RECURRENT_FINE_ENV).as_deref() == Ok("1"))
+}
 
 #[derive(PartialEq, Eq, Debug, Hash)]
 struct Tokens(Vec<u32>);
@@ -178,10 +219,12 @@ fn features_cover_items(
 pub struct PrefixCacheManagerV2 {
     caches: IndexMap<CacheKey, CacheElement>,
     paged_recurrent_caches: IndexMap<Vec<BlockHash>, PagedRecurrentCacheEntry>,
-    paged_recurrent_sequence_keys: IndexMap<BlockHash, Vec<BlockHash>>,
+    paged_recurrent_sequence_keys: IndexMap<BlockHash, Vec<Vec<BlockHash>>>,
     paged_recurrent_bytes: usize,
+    paged_recurrent_budget: usize,
     paged_recurrent_reported: bool,
     paged_block_retention: Option<PrefixBlockRetention>,
+    paged_l2_runtime: Option<Arc<crate::paged_attention::PagedL2Runtime>>,
     n_on_device: usize,
     no_prefix_cache: bool,
     has_paged_attention: bool,
@@ -190,6 +233,14 @@ pub struct PrefixCacheManagerV2 {
 pub trait PagedAuxiliaryPrefixState: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn bytes(&self) -> usize;
+
+    fn to_cpu(&self) -> Result<Option<Arc<dyn PagedAuxiliaryPrefixState>>> {
+        Ok(None)
+    }
+
+    fn to_device(&self, _device: &Device) -> Result<Option<Arc<dyn PagedAuxiliaryPrefixState>>> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone)]
@@ -220,6 +271,20 @@ pub enum MatchingCache {
 
 impl PrefixCacheManagerV2 {
     pub fn new(n_on_device: usize, no_prefix_cache: bool, has_paged_attention: bool) -> Self {
+        Self::with_paged_recurrent_budget(
+            n_on_device,
+            no_prefix_cache,
+            has_paged_attention,
+            paged_recurrent_checkpoint_budget(),
+        )
+    }
+
+    fn with_paged_recurrent_budget(
+        n_on_device: usize,
+        no_prefix_cache: bool,
+        has_paged_attention: bool,
+        paged_recurrent_budget: usize,
+    ) -> Self {
         if !no_prefix_cache && !has_paged_attention {
             info!("Prefix caching enabled (sequence-level, non-paged attention). Expect higher multi-turn throughput for both text and multimodal.");
         }
@@ -228,8 +293,10 @@ impl PrefixCacheManagerV2 {
             paged_recurrent_caches: IndexMap::new(),
             paged_recurrent_sequence_keys: IndexMap::new(),
             paged_recurrent_bytes: 0,
+            paged_recurrent_budget,
             paged_recurrent_reported: false,
             paged_block_retention: None,
+            paged_l2_runtime: None,
             n_on_device,
             no_prefix_cache,
             has_paged_attention,
@@ -266,6 +333,73 @@ impl PrefixCacheManagerV2 {
             retention.enable();
             self.paged_block_retention = Some(retention);
         }
+    }
+
+    pub(crate) fn attach_paged_l2_runtime(
+        &mut self,
+        runtime: Arc<crate::paged_attention::PagedL2Runtime>,
+    ) {
+        assert!(
+            self.paged_recurrent_caches.is_empty(),
+            "paged L2 runtime must be attached before caching prefixes"
+        );
+        if self.accepts_paged_recurrent_prefix() {
+            self.paged_l2_runtime = Some(runtime);
+        }
+    }
+
+    fn maybe_demote_entry_to_l2(&self, key: &[BlockHash], entry: &PagedRecurrentCacheEntry) {
+        let Some(runtime) = &self.paged_l2_runtime else {
+            return;
+        };
+        if entry
+            .retention
+            .as_ref()
+            .is_some_and(|retention| !retention.is_active())
+        {
+            return;
+        }
+        let checkpoint = PagedPrefixCheckpoint {
+            recurrent_snapshots: entry.snapshots.clone(),
+            auxiliary: entry.auxiliary.clone(),
+        };
+        if let Err(err) = runtime.demote_checkpoint(key, &checkpoint) {
+            tracing::warn!("Failed demoting paged recurrent checkpoint to L2: {err}");
+        }
+    }
+
+    pub(crate) fn evict_oldest_paged_recurrent_for_l2(
+        &mut self,
+        protected_hashes: &HashSet<BlockHash>,
+    ) -> bool {
+        self.prune_revoked_paged_recurrent_entries();
+        let candidate_key = self
+            .paged_recurrent_caches
+            .keys()
+            .find(|key| {
+                protected_hashes.is_empty() || key.iter().any(|h| !protected_hashes.contains(h))
+            })
+            .cloned();
+        let Some(key) = candidate_key else {
+            return false;
+        };
+        let previous_owners = self.paged_recurrent_sequence_keys.len();
+        self.remove_paged_recurrent_checkpoint(&key, true);
+        let removed_owners = previous_owners - self.paged_recurrent_sequence_keys.len();
+        metrics::counter!("mistralrs_prefix_cache_evictions_total").increment(1);
+        if removed_owners > 0 {
+            metrics::counter!(
+                PAGED_RECURRENT_PREFIX_OWNER_EVICTIONS_METRIC,
+                "reason" => BLOCK_PRESSURE_EVICTION_REASON
+            )
+            .increment(removed_owners as u64);
+        }
+        self.publish_paged_recurrent_metrics();
+        true
+    }
+
+    pub(crate) fn paged_recurrent_owner_capacity(&self) -> usize {
+        self.paged_recurrent_capacity()
     }
 
     fn paged_recurrent_capacity(&self) -> usize {
@@ -310,26 +444,10 @@ impl PrefixCacheManagerV2 {
         let mut removed_owners = 0;
         let mut removed_entries = 0;
         for key in revoked_keys {
-            let Some(entry) = self.paged_recurrent_caches.shift_remove(&key) else {
-                continue;
-            };
+            let previous_owners = self.paged_recurrent_sequence_keys.len();
+            self.remove_paged_recurrent_checkpoint(&key, false);
             removed_entries += 1;
-            self.paged_recurrent_bytes =
-                self.paged_recurrent_bytes
-                    .saturating_sub(Self::checkpoint_bytes(
-                        &entry.snapshots,
-                        entry.auxiliary.as_deref(),
-                    ));
-            for owner in entry.owners {
-                if self
-                    .paged_recurrent_sequence_keys
-                    .get(&owner)
-                    .is_some_and(|owner_key| owner_key == &key)
-                {
-                    self.paged_recurrent_sequence_keys.shift_remove(&owner);
-                    removed_owners += 1;
-                }
-            }
+            removed_owners += previous_owners - self.paged_recurrent_sequence_keys.len();
         }
         if removed_owners > 0 {
             metrics::counter!("mistralrs_prefix_cache_evictions_total")
@@ -468,6 +586,19 @@ impl PrefixCacheManagerV2 {
         Ok(n_evicted)
     }
 
+    /// Evict GPU-resident recurrent prefix checkpoints without dropping Host L2 entries.
+    pub fn evict_gpu_recurrent_checkpoints(&mut self) -> usize {
+        let count = self.paged_recurrent_sequence_keys.len();
+        self.paged_recurrent_caches.clear();
+        self.paged_recurrent_sequence_keys.clear();
+        self.paged_recurrent_bytes = 0;
+        self.publish_paged_recurrent_metrics();
+        if count > 0 {
+            metrics::counter!("mistralrs_prefix_cache_evictions_total").increment(count as u64);
+        }
+        count
+    }
+
     /// Evict all the caches.
     pub fn evict_all_caches(&mut self) -> Result<usize> {
         // caches is empty under paged attention, where the prefix cache lives in the block pool
@@ -476,6 +607,9 @@ impl PrefixCacheManagerV2 {
         self.paged_recurrent_caches.clear();
         self.paged_recurrent_sequence_keys.clear();
         self.paged_recurrent_bytes = 0;
+        if let Some(runtime) = &self.paged_l2_runtime {
+            runtime.clear_all();
+        }
         self.publish_paged_recurrent_metrics();
         if len > 0 {
             metrics::counter!("mistralrs_prefix_cache_evictions_total").increment(len as u64);
@@ -502,10 +636,21 @@ impl PrefixCacheManagerV2 {
         }
         self.prune_revoked_paged_recurrent_entries();
 
-        if let Some(stale_key) = self.paged_recurrent_sequence_keys.shift_remove(&owner) {
-            if stale_key != key {
-                self.remove_paged_recurrent_owner(owner, &stale_key);
+        let mut owner_keys = self
+            .paged_recurrent_sequence_keys
+            .shift_remove(&owner)
+            .unwrap_or_default();
+        if self.paged_recurrent_budget == 0 {
+            for stale_key in owner_keys.drain(..) {
+                if stale_key != key {
+                    self.remove_paged_recurrent_owner(owner, &stale_key, true);
+                }
             }
+        }
+        owner_keys.retain(|owner_key| owner_key != &key);
+        owner_keys.push(key.clone());
+        while owner_keys.len() > PAGED_RECURRENT_CHECKPOINTS_PER_OWNER {
+            self.remove_paged_recurrent_owner(owner, &owner_keys.remove(0), true);
         }
 
         let previous = self.paged_recurrent_caches.shift_remove(&key);
@@ -541,16 +686,18 @@ impl PrefixCacheManagerV2 {
                 retention,
             },
         );
-        self.paged_recurrent_sequence_keys.insert(owner, key);
+        self.paged_recurrent_sequence_keys.insert(owner, owner_keys);
 
         let mut capacity_evictions = 0;
         while self.paged_recurrent_sequence_keys.len() > self.paged_recurrent_capacity() {
-            let Some((evicted_owner, evicted_key)) =
+            let Some((evicted_owner, evicted_keys)) =
                 self.paged_recurrent_sequence_keys.shift_remove_index(0)
             else {
                 break;
             };
-            self.remove_paged_recurrent_owner(evicted_owner, &evicted_key);
+            for evicted_key in evicted_keys {
+                self.remove_paged_recurrent_owner(evicted_owner, &evicted_key, true);
+            }
             capacity_evictions += 1;
         }
         if capacity_evictions > 0 {
@@ -562,11 +709,38 @@ impl PrefixCacheManagerV2 {
             )
             .increment(capacity_evictions as u64);
         }
+        let mut byte_evictions = 0;
+        let mut byte_owner_evictions = 0;
+        while self.paged_recurrent_budget > 0
+            && self.paged_recurrent_bytes > self.paged_recurrent_budget
+        {
+            let key = self
+                .paged_recurrent_caches
+                .first()
+                .expect("nonzero recurrent bytes require a checkpoint")
+                .0
+                .clone();
+            let previous_owners = self.paged_recurrent_sequence_keys.len();
+            self.remove_paged_recurrent_checkpoint(&key, true);
+            byte_owner_evictions += previous_owners - self.paged_recurrent_sequence_keys.len();
+            byte_evictions += 1;
+        }
+        if byte_evictions > 0 {
+            metrics::counter!("mistralrs_prefix_cache_evictions_total").increment(byte_evictions);
+            metrics::counter!(
+                PAGED_RECURRENT_PREFIX_OWNER_EVICTIONS_METRIC,
+                "reason" => BYTE_BUDGET_EVICTION_REASON
+            )
+            .increment(byte_owner_evictions as u64);
+        }
         self.publish_paged_recurrent_metrics();
 
         debug_assert!(
-            self.paged_recurrent_caches.len() <= self.paged_recurrent_sequence_keys.len()
-                && self.paged_recurrent_caches.len() <= self.paged_recurrent_capacity()
+            self.paged_recurrent_caches.len()
+                <= self.paged_recurrent_sequence_keys.len() * PAGED_RECURRENT_CHECKPOINTS_PER_OWNER
+                && self.paged_recurrent_sequence_keys.len() <= self.paged_recurrent_capacity()
+                && (self.paged_recurrent_budget == 0
+                    || self.paged_recurrent_bytes <= self.paged_recurrent_budget)
         );
 
         if self.paged_recurrent_sequence_keys.len() == self.paged_recurrent_capacity()
@@ -626,7 +800,12 @@ impl PrefixCacheManagerV2 {
             .owners
             .contains(&current_owner)
             .then_some(current_owner)
-            .or_else(|| entry.owners.iter().copied().next());
+            .or_else(|| {
+                self.paged_recurrent_sequence_keys
+                    .keys()
+                    .copied()
+                    .find(|owner| entry.owners.contains(owner))
+            });
         if let Some(promote_owner) = promote_owner {
             if let Some(key) = self
                 .paged_recurrent_sequence_keys
@@ -636,6 +815,9 @@ impl PrefixCacheManagerV2 {
                     .insert(promote_owner, key);
             }
         }
+        if let Some(entry) = self.paged_recurrent_caches.shift_remove(key) {
+            self.paged_recurrent_caches.insert(key.to_vec(), entry);
+        }
     }
 
     pub fn has_paged_recurrent_owner(&mut self, owner: BlockHash) -> bool {
@@ -643,7 +825,12 @@ impl PrefixCacheManagerV2 {
         self.paged_recurrent_sequence_keys.contains_key(&owner)
     }
 
-    fn remove_paged_recurrent_owner(&mut self, owner: BlockHash, key: &[BlockHash]) {
+    fn remove_paged_recurrent_owner(
+        &mut self,
+        owner: BlockHash,
+        key: &[BlockHash],
+        demote_to_l2: bool,
+    ) {
         let remove_entry = self
             .paged_recurrent_caches
             .get_mut(key)
@@ -664,6 +851,30 @@ impl PrefixCacheManagerV2 {
                     &entry.snapshots,
                     entry.auxiliary.as_deref(),
                 ));
+        if demote_to_l2 {
+            self.maybe_demote_entry_to_l2(key, &entry);
+        }
+    }
+
+    fn remove_paged_recurrent_checkpoint(&mut self, key: &[BlockHash], demote_to_l2: bool) {
+        let Some(entry) = self.paged_recurrent_caches.shift_remove(key) else {
+            return;
+        };
+        self.paged_recurrent_bytes -=
+            Self::checkpoint_bytes(&entry.snapshots, entry.auxiliary.as_deref());
+        for owner in &entry.owners {
+            let keys = self
+                .paged_recurrent_sequence_keys
+                .get_mut(owner)
+                .expect("recurrent checkpoint owner is missing");
+            keys.retain(|owner_key| owner_key != key);
+            if keys.is_empty() {
+                self.paged_recurrent_sequence_keys.shift_remove(owner);
+            }
+        }
+        if demote_to_l2 {
+            self.maybe_demote_entry_to_l2(key, &entry);
+        }
     }
 
     pub fn get_longest_paged_recurrent_prefix(
@@ -906,10 +1117,13 @@ mod tests {
 
     use super::{
         CacheElement, CacheKey, CachedRecurrentState, MatchingCache, PagedAuxiliaryPrefixState,
-        PrefixCacheManagerV2,
+        PrefixCacheManagerV2, PAGED_RECURRENT_CHECKPOINTS_PER_OWNER,
     };
     use crate::{
-        kv_cache::{KvCache, RecurrentStateSnapshot, RotatingCache, SingleCache},
+        kv_cache::{
+            HybridCache, HybridCacheConfig, HybridLayerType, KvCache, RecurrentLayerConfig,
+            RecurrentStateSnapshot, RecurrentStateSpec, RotatingCache, SingleCache,
+        },
         paged_attention::block_hash::{
             compute_block_hashes, BlockHash, MultiModalFeature, MultimodalAttentionPolicy,
             MultimodalKind,
@@ -917,6 +1131,10 @@ mod tests {
         paged_attention::block_pool::BlockPool,
         AdapterGenerationId,
     };
+
+    fn legacy_prefix_cacher(n: usize, disabled: bool, paged: bool) -> PrefixCacheManagerV2 {
+        PrefixCacheManagerV2::with_paged_recurrent_budget(n, disabled, paged, 0)
+    }
 
     fn make_cache_tensor(len: usize) -> candle_core::Result<Tensor> {
         Tensor::zeros((1, 1, len, 1), DType::F32, &Device::Cpu)
@@ -947,6 +1165,14 @@ mod tests {
         Ok(RecurrentStateSnapshot {
             conv_state: Tensor::zeros((1, 1, 1), DType::F32, &Device::Cpu)?,
             recurrent_state: Tensor::zeros((1, 1, 1), DType::F32, &Device::Cpu)?,
+            state_layout: crate::kv_cache::RecurrentStateLayout::Opaque,
+        })
+    }
+
+    fn valued_recurrent_snapshot(value: f32) -> candle_core::Result<RecurrentStateSnapshot> {
+        Ok(RecurrentStateSnapshot {
+            conv_state: Tensor::from_vec(vec![value], (1, 1, 1), &Device::Cpu)?,
+            recurrent_state: Tensor::from_vec(vec![value], (1, 1, 1), &Device::Cpu)?,
             state_layout: crate::kv_cache::RecurrentStateLayout::Opaque,
         })
     }
@@ -984,7 +1210,7 @@ mod tests {
 
     #[test]
     fn advancing_paged_recurrent_sequence_replaces_its_checkpoint() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(2, false, true);
+        let mut prefix_cacher = legacy_prefix_cacher(2, false, true);
         let hashes = block_hashes(10, 8);
         let owner = *hashes.last().unwrap();
 
@@ -999,7 +1225,10 @@ mod tests {
 
         assert_eq!(prefix_cacher.paged_recurrent_caches.len(), 1);
         assert_eq!(prefix_cacher.paged_recurrent_sequence_keys.len(), 1);
-        assert_eq!(prefix_cacher.paged_recurrent_sequence_keys[&owner], hashes);
+        assert_eq!(
+            prefix_cacher.paged_recurrent_sequence_keys[&owner],
+            vec![hashes.clone()]
+        );
         assert!(prefix_cacher.paged_recurrent_caches.contains_key(&hashes));
         assert!(prefix_cacher
             .get_paged_recurrent_prefix(&hashes[..6], owner)
@@ -1009,8 +1238,241 @@ mod tests {
     }
 
     #[test]
+    fn grid_checkpoints_restore_longest_shared_prefix_after_slot_reordering(
+    ) -> candle_core::Result<()> {
+        const BLOCK_SIZE: usize = 32;
+        const KIB: usize = 1024;
+        let mut cacher = PrefixCacheManagerV2::with_paged_recurrent_budget(2, false, true, 128);
+        let tokens = vec![7u32; 128 * KIB];
+        let hashes = compute_block_hashes(&tokens, BLOCK_SIZE, &[], &[]);
+        let owner = *hashes.last().unwrap();
+        for (value, boundary) in [
+            16 * KIB,
+            32 * KIB,
+            64 * KIB,
+            96 * KIB,
+            128 * KIB - 96,
+            128 * KIB,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cacher.add_paged_recurrent_prefix(
+                owner,
+                hashes[..boundary / BLOCK_SIZE].to_vec(),
+                vec![valued_recurrent_snapshot(value as f32)?],
+                None,
+            );
+        }
+        assert_eq!(cacher.paged_recurrent_sequence_keys[&owner].len(), 6);
+        assert_eq!(cacher.paged_recurrent_bytes, 48);
+        let mut fork = tokens.clone();
+        fork[96 * KIB..].fill(9);
+        let fork_hashes = compute_block_hashes(&fork, BLOCK_SIZE, &[], &[]);
+        let (blocks, checkpoint) = cacher
+            .get_longest_paged_recurrent_prefix(&fork_hashes, 96 * KIB / BLOCK_SIZE)
+            .unwrap();
+        assert_eq!(blocks * BLOCK_SIZE, 96 * KIB);
+        assert_eq!(
+            cacher
+                .get_longest_paged_recurrent_prefix(&fork_hashes, 40 * KIB / BLOCK_SIZE)
+                .unwrap()
+                .0
+                * BLOCK_SIZE,
+            32 * KIB
+        );
+        let mut cache = HybridCache::new(
+            HybridCacheConfig {
+                layer_types: vec![HybridLayerType::Recurrent],
+                max_seq_len: tokens.len(),
+                recurrent: RecurrentLayerConfig {
+                    conv_dim: 1,
+                    conv_width: 1,
+                    state: RecurrentStateSpec::Opaque { dims: vec![1, 1] },
+                    recurrent_dtype: None,
+                },
+            },
+            DType::F32,
+            &[Device::Cpu],
+        )?;
+        let first = cache.allocate_seq(10)?;
+        let second = cache.allocate_seq(20)?;
+        cache.release_seq(10, first)?;
+        assert_eq!(cache.reserve_seq_uninitialized(30)?, first);
+        cache.restore_recurrent_state(30, first, &checkpoint.recurrent_snapshots)?;
+        cache.install_sequence_state_indices(&[(20, second), (30, first)])?;
+        let restored = cache.snapshot_recurrent_state(30, first)?;
+        assert_eq!(
+            restored[0].recurrent_state.to_vec3::<f32>()?,
+            vec![vec![vec![3.]]]
+        );
+        let untouched = cache.snapshot_recurrent_state(20, second)?;
+        assert_eq!(
+            untouched[0].recurrent_state.to_vec3::<f32>()?,
+            vec![vec![vec![0.]]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn advancing_grid_owner_retains_bounded_earlier_checkpoints() -> candle_core::Result<()> {
+        let mut cacher = PrefixCacheManagerV2::with_paged_recurrent_budget(1, false, true, 128);
+        let hashes = block_hashes(10, 8);
+        let owner = *hashes.last().unwrap();
+        for n in 1..=hashes.len() {
+            cacher.add_paged_recurrent_prefix(
+                owner,
+                hashes[..n].to_vec(),
+                vec![make_recurrent_snapshot()?],
+                None,
+            );
+        }
+        assert_eq!(
+            cacher.paged_recurrent_sequence_keys[&owner].len(),
+            PAGED_RECURRENT_CHECKPOINTS_PER_OWNER
+        );
+        assert_eq!(
+            cacher.paged_recurrent_caches.len(),
+            PAGED_RECURRENT_CHECKPOINTS_PER_OWNER
+        );
+        assert!(cacher.peek_paged_recurrent_prefix(&hashes[..2]).is_none());
+        assert!(cacher.peek_paged_recurrent_prefix(&hashes[..3]).is_some());
+        assert_eq!(
+            cacher.paged_recurrent_bytes,
+            8 * PAGED_RECURRENT_CHECKPOINTS_PER_OWNER
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn grid_checkpoints_share_bytes_and_follow_owner_eviction() -> candle_core::Result<()> {
+        let mut cacher = PrefixCacheManagerV2::with_paged_recurrent_budget(2, false, true, 128);
+        let a = compute_block_hashes(&[1, 2, 3], 1, &[], &[]);
+        let b = compute_block_hashes(&[1, 4, 5], 1, &[], &[]);
+        let c = block_hashes(20, 3);
+        let owner_a = *a.last().unwrap();
+        let owner_b = *b.last().unwrap();
+        for (owner, hashes) in [(owner_a, &a), (owner_b, &b)] {
+            for n in 1..=2 {
+                cacher.add_paged_recurrent_prefix(
+                    owner,
+                    hashes[..n].to_vec(),
+                    vec![make_recurrent_snapshot()?],
+                    None,
+                );
+            }
+        }
+        assert_eq!(cacher.paged_recurrent_caches.len(), 3);
+        assert_eq!(cacher.paged_recurrent_bytes, 24);
+        cacher.add_paged_recurrent_prefix(
+            *c.last().unwrap(),
+            c,
+            vec![make_recurrent_snapshot()?],
+            None,
+        );
+        assert!(!cacher.has_paged_recurrent_owner(owner_a));
+        assert!(cacher.has_paged_recurrent_owner(owner_b));
+        assert!(cacher.peek_paged_recurrent_prefix(&a[..1]).is_some());
+        assert!(cacher.peek_paged_recurrent_prefix(&a[..2]).is_none());
+        assert_eq!(cacher.paged_recurrent_bytes, 24);
+        Ok(())
+    }
+
+    #[test]
+    fn grid_checkpoint_byte_budget_evicts_oldest_entries() -> candle_core::Result<()> {
+        let mut cacher = PrefixCacheManagerV2::with_paged_recurrent_budget(2, false, true, 16);
+        let hashes = block_hashes(10, 3);
+        let owner = *hashes.last().unwrap();
+        for n in 1..=3 {
+            cacher.add_paged_recurrent_prefix(
+                owner,
+                hashes[..n].to_vec(),
+                vec![make_recurrent_snapshot()?],
+                None,
+            );
+        }
+        assert_eq!(cacher.paged_recurrent_bytes, 16);
+        assert_eq!(cacher.paged_recurrent_sequence_keys[&owner].len(), 2);
+        assert!(cacher.peek_paged_recurrent_prefix(&hashes[..1]).is_none());
+        let drops = Arc::new(AtomicUsize::new(0));
+        cacher.add_paged_recurrent_prefix(
+            owner,
+            hashes,
+            vec![make_recurrent_snapshot()?],
+            Some(Arc::new(TestAuxiliaryPrefixState {
+                bytes: 16,
+                drops: drops.clone(),
+            })),
+        );
+        assert_eq!(cacher.paged_recurrent_bytes, 0);
+        assert!(!cacher.has_paged_recurrent_owner(owner));
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn grid_checkpoint_block_pressure_revokes_nested_leases() -> candle_core::Result<()> {
+        let mut pool = BlockPool::new(4, true, 1);
+        let retention = pool.prefix_block_retention();
+        let hashes = block_hashes(10, 2);
+        let ids = pool.get_new_blocks(2).unwrap();
+        pool.cache_full_blocks(&ids, &hashes, 0, 2, 0);
+        let mut cacher = PrefixCacheManagerV2::with_paged_recurrent_budget(1, false, true, 32);
+        cacher.attach_paged_block_retention(retention.clone());
+        let owner = *hashes.last().unwrap();
+        for n in 1..=2 {
+            cacher.add_paged_recurrent_prefix(
+                owner,
+                hashes[..n].to_vec(),
+                vec![make_recurrent_snapshot()?],
+                None,
+            );
+        }
+        assert_eq!(retention.num_entries(), 2);
+        pool.free_blocks(&ids.iter().rev().copied().collect::<Vec<_>>());
+        assert_eq!(pool.get_new_blocks(2).unwrap().len(), 2);
+        assert_eq!(cacher.prune_revoked_paged_recurrent_entries(), 1);
+        assert_eq!(cacher.paged_recurrent_bytes, 0);
+        assert_eq!(retention.num_entries(), 0);
+        assert!(cacher.paged_recurrent_sequence_keys.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_checkpoint_promotion_uses_stable_owner_order() -> candle_core::Result<()> {
+        let mut cacher = PrefixCacheManagerV2::with_paged_recurrent_budget(2, false, true, 32);
+        let a = compute_block_hashes(&[1, 2], 1, &[], &[]);
+        let b = compute_block_hashes(&[1, 3], 1, &[], &[]);
+        let c = compute_block_hashes(&[1, 4], 1, &[], &[]);
+        let owner_a = *a.last().unwrap();
+        let owner_b = *b.last().unwrap();
+        let owner_c = *c.last().unwrap();
+        for owner in [owner_a, owner_b] {
+            cacher.add_paged_recurrent_prefix(
+                owner,
+                a[..1].to_vec(),
+                vec![make_recurrent_snapshot()?],
+                None,
+            );
+        }
+        cacher.promote_paged_recurrent_prefix(&a[..1], owner_c);
+        assert_eq!(
+            cacher
+                .paged_recurrent_sequence_keys
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![owner_b, owner_a]
+        );
+        cacher.add_paged_recurrent_prefix(owner_c, c, vec![make_recurrent_snapshot()?], None);
+        assert!(cacher.has_paged_recurrent_owner(owner_a));
+        assert!(!cacher.has_paged_recurrent_owner(owner_b));
+        Ok(())
+    }
+
+    #[test]
     fn paged_recurrent_capacity_tracks_independent_sequences() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(2, false, true);
+        let mut prefix_cacher = legacy_prefix_cacher(2, false, true);
         let hashes_a = block_hashes(10, 3);
         let hashes_b = block_hashes(20, 3);
         let owner_a = *hashes_a.last().unwrap();
@@ -1044,11 +1506,11 @@ mod tests {
         assert_eq!(prefix_cacher.paged_recurrent_caches.len(), 2);
         assert_eq!(
             prefix_cacher.paged_recurrent_sequence_keys[&owner_a],
-            hashes_a
+            vec![hashes_a.clone()]
         );
         assert_eq!(
             prefix_cacher.paged_recurrent_sequence_keys[&owner_b],
-            hashes_b
+            vec![hashes_b.clone()]
         );
         assert!(prefix_cacher
             .get_paged_recurrent_prefix(&hashes_a, owner_a)
@@ -1064,7 +1526,7 @@ mod tests {
     fn retained_blocks_follow_shared_owner_replacement_and_clear() -> candle_core::Result<()> {
         let pool = BlockPool::new(8, true, 1);
         let retention = pool.prefix_block_retention();
-        let mut prefix_cacher = PrefixCacheManagerV2::new(2, false, true);
+        let mut prefix_cacher = legacy_prefix_cacher(2, false, true);
         prefix_cacher.attach_paged_block_retention(retention.clone());
         let hashes_a = compute_block_hashes(&[10, 11, 12, 13], 1, &[], &[]);
         let hashes_b = compute_block_hashes(&[10, 11, 20, 21], 1, &[], &[]);
@@ -1122,7 +1584,7 @@ mod tests {
         let block_ids = pool.get_new_blocks(hashes.len()).unwrap();
         pool.cache_full_blocks(&block_ids, &hashes, 0, hashes.len(), 0);
 
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, true);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, true);
         prefix_cacher.attach_paged_block_retention(retention.clone());
         let revocations = retention.revocation_monitor();
         let owner = *hashes.last().unwrap();
@@ -1154,7 +1616,7 @@ mod tests {
 
     #[test]
     fn paged_recurrent_owner_metrics_track_logical_occupancy() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(2, false, true);
+        let mut prefix_cacher = legacy_prefix_cacher(2, false, true);
         let hashes_a = compute_block_hashes(&[10, 11, 12, 13], 1, &[], &[]);
         let hashes_b = compute_block_hashes(&[10, 11, 20, 21], 1, &[], &[]);
         let hashes_c = block_hashes(30, 2);
@@ -1202,11 +1664,11 @@ mod tests {
         assert_eq!(prefix_cacher.evict_all_caches()?, 2);
         assert_eq!(prefix_cacher.paged_recurrent_owner_metric_values(), (0, 2));
         assert_eq!(
-            PrefixCacheManagerV2::new(2, true, true).paged_recurrent_owner_metric_values(),
+            legacy_prefix_cacher(2, true, true).paged_recurrent_owner_metric_values(),
             (0, 0)
         );
         assert_eq!(
-            PrefixCacheManagerV2::new(2, false, false).paged_recurrent_owner_metric_values(),
+            legacy_prefix_cacher(2, false, false).paged_recurrent_owner_metric_values(),
             (0, 0)
         );
 
@@ -1215,7 +1677,7 @@ mod tests {
 
     #[test]
     fn identical_paged_recurrent_prefixes_share_one_entry() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(2, false, true);
+        let mut prefix_cacher = legacy_prefix_cacher(2, false, true);
         let hashes_a = compute_block_hashes(&[10, 11, 12, 13, 14, 15], 1, &[], &[]);
         let hashes_b = compute_block_hashes(&[10, 11, 20, 21, 22, 23], 1, &[], &[]);
         let owner_a = *hashes_a.last().unwrap();
@@ -1274,7 +1736,7 @@ mod tests {
             .contains_key(&hashes_a[..4]));
         assert_eq!(
             prefix_cacher.paged_recurrent_sequence_keys[&owner_a],
-            hashes_a
+            vec![hashes_a.clone()]
         );
 
         Ok(())
@@ -1282,7 +1744,7 @@ mod tests {
 
     #[test]
     fn shared_checkpoint_lookup_promotes_only_the_current_owner() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(2, false, true);
+        let mut prefix_cacher = legacy_prefix_cacher(2, false, true);
         let hashes_a = compute_block_hashes(&[10, 11, 12, 13], 1, &[], &[]);
         let hashes_b = compute_block_hashes(&[10, 11, 20, 21], 1, &[], &[]);
         let hashes_c = block_hashes(30, 2);
@@ -1335,7 +1797,7 @@ mod tests {
 
     #[test]
     fn zero_capacity_keeps_no_paged_recurrent_snapshots() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(0, false, true);
+        let mut prefix_cacher = legacy_prefix_cacher(0, false, true);
         let hashes = block_hashes(10, 2);
         let owner = *hashes.last().unwrap();
         prefix_cacher.add_paged_recurrent_prefix(
@@ -1353,14 +1815,14 @@ mod tests {
 
     #[test]
     fn sequence_cache_admission_excludes_paged_attention() {
-        assert!(PrefixCacheManagerV2::new(1, false, false).accepts_sequence_cache());
-        assert!(!PrefixCacheManagerV2::new(1, true, false).accepts_sequence_cache());
-        assert!(!PrefixCacheManagerV2::new(1, false, true).accepts_sequence_cache());
+        assert!(legacy_prefix_cacher(1, false, false).accepts_sequence_cache());
+        assert!(!legacy_prefix_cacher(1, true, false).accepts_sequence_cache());
+        assert!(!legacy_prefix_cacher(1, false, true).accepts_sequence_cache());
     }
 
     #[test]
     fn auxiliary_checkpoint_bytes_and_lifetime_follow_lru_entries() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, true);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, true);
         let hashes_a = block_hashes(10, 2);
         let hashes_b = block_hashes(20, 2);
         let owner_a = *hashes_a.last().unwrap();
@@ -1412,7 +1874,7 @@ mod tests {
 
     #[test]
     fn adapter_generations_do_not_cross_hit() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, false);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, false);
         let generation_a = generation(1);
         let generation_b = generation(2);
 
@@ -1443,7 +1905,7 @@ mod tests {
 
     #[test]
     fn skips_rolled_over_rotating_candidate_that_cannot_rewind() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, false);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, false);
 
         prefix_cacher.caches.insert(
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10].into(),
@@ -1488,7 +1950,7 @@ mod tests {
 
     #[test]
     fn allows_exact_extension_from_rolled_over_rotating_cache() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, false);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, false);
 
         prefix_cacher.caches.insert(
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10].into(),
@@ -1523,7 +1985,7 @@ mod tests {
 
     #[test]
     fn hybrid_snapshot_only_matches_its_exact_boundary() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, false);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, false);
         prefix_cacher.caches.insert(
             vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
             CacheElement {
@@ -1593,7 +2055,7 @@ mod tests {
 
     #[test]
     fn normal_multimodal_hit_clamps_and_retains_boundary_items() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, false);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, false);
         prefix_cacher.caches.insert(
             vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
             CacheElement {
@@ -1664,7 +2126,7 @@ mod tests {
 
     #[test]
     fn normal_multimodal_hit_reuses_text_before_a_hash_mismatch() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, false);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, false);
         prefix_cacher.caches.insert(
             vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
             CacheElement {
@@ -1724,7 +2186,7 @@ mod tests {
 
     #[test]
     fn normal_prefix_cache_rejects_video_hits() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, false);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, false);
         prefix_cacher.caches.insert(
             vec![1, 2, 3].into(),
             CacheElement {
@@ -1748,7 +2210,7 @@ mod tests {
 
     #[test]
     fn normal_multimodal_hit_rejects_empty_layout() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, false);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, false);
         prefix_cacher.caches.insert(
             vec![1, 2, 3].into(),
             CacheElement {
@@ -1769,7 +2231,7 @@ mod tests {
 
     #[test]
     fn normal_multimodal_hit_rejects_incomplete_layout() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, false);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, false);
         prefix_cacher.caches.insert(
             vec![1, 2, 3, 4].into(),
             CacheElement {
@@ -1827,7 +2289,7 @@ mod tests {
 
     #[test]
     fn normal_multimodal_hit_without_hashes_stops_before_first_item() -> candle_core::Result<()> {
-        let mut prefix_cacher = PrefixCacheManagerV2::new(1, false, false);
+        let mut prefix_cacher = legacy_prefix_cacher(1, false, false);
         prefix_cacher.caches.insert(
             vec![1, 2, 3].into(),
             CacheElement {

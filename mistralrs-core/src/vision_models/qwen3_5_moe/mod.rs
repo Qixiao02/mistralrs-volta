@@ -18,6 +18,7 @@ use crate::{
     paged_attention::{
         encoder_cache::{CacheModality, EncoderCacheManager},
         AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
+        PrefixPrefillAttentionFeatures,
     },
     pipeline::{
         EitherCache, IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata,
@@ -513,7 +514,11 @@ impl MultimodalModel for Qwen3_5MoeModel {
                     .map(|ty| matches!(ty, config::LayerType::FullAttention))
                     .collect(),
             )
-            .with_uniform_prefix_prefill_attention_features(Default::default()),
+            .with_v100_int8_paged_kv()
+            .with_uniform_prefix_prefill_attention_features(PrefixPrefillAttentionFeatures {
+                maskless_later_chunks: true,
+                ..Default::default()
+            }),
         )
     }
     fn default_model_specific_args(&self, input_ids: &Tensor) -> Box<dyn Any> {

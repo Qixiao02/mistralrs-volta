@@ -1,0 +1,36 @@
+{
+ "hidden": 32,
+ "llm": 40,
+ "cases": [
+  {
+   "n_h": 5,
+   "n_w": 7,
+   "rows": 2,
+   "cols": 3,
+   "patches": "case0_patches.bin",
+   "vit": "case0_vit.bin",
+   "aligner": "case0_aligner.bin",
+   "span": "case0_span.bin"
+  },
+  {
+   "n_h": 6,
+   "n_w": 9,
+   "rows": 2,
+   "cols": 3,
+   "patches": "case1_patches.bin",
+   "vit": "case1_vit.bin",
+   "aligner": "case1_aligner.bin",
+   "span": "case1_span.bin"
+  },
+  {
+   "n_h": 1,
+   "n_w": 1,
+   "rows": 1,
+   "cols": 1,
+   "patches": "case2_patches.bin",
+   "vit": "case2_vit.bin",
+   "aligner": "case2_aligner.bin",
+   "span": "case2_span.bin"
+  }
+ ]
+}

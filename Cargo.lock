@@ -3690,6 +3690,7 @@ dependencies = [
  "libc",
  "llguidance",
  "lrtable",
+ "memmap2",
  "metrics",
  "mime_guess",
  "minijinja",
@@ -3858,6 +3859,7 @@ dependencies = [
  "candle-core",
  "candle-metal-kernels",
  "candle-nn",
+ "clap",
  "cudaforge",
  "cutile",
  "dispatch2",
@@ -3880,6 +3882,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "sha2",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.18",
@@ -4983,6 +4986,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
  "getrandom 0.3.4",
+ "serde",
 ]
 
 [[package]]
@@ -5012,6 +5016,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3382fc9f0aad4f2e2a56b53d9133c8c810b4dbf21e7e370e24346161a5b2c7bd"
 dependencies = [
  "rand_core 0.9.5",
+ "serde",
 ]
 
 [[package]]

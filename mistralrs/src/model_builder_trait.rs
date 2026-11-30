@@ -317,7 +317,7 @@ impl MultiModelBuilder {
         }
         // Otherwise, the first model is already the default (set by MistralRs::new)
 
-        if mistralrs_core::distributed::is_daemon() {
+        if mistralrs_core::distributed::follows_replica_stream() {
             mistralrs.run_daemon_replicator_forever();
         }
 

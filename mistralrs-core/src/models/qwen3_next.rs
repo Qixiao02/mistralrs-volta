@@ -928,8 +928,24 @@ impl Model {
             })
             .collect::<Vec<_>>();
 
+        let recurrent_overrides = layers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, layer)| match &layer.layer_impl {
+                LayerImpl::LinearAttention(gdn) => {
+                    Some((idx, gdn.recurrent_cache_config(cfg.mamba_ssm_dtype.dtype())))
+                }
+                LayerImpl::FullAttention(_) => None,
+            })
+            .collect();
         let pipeline_cache = Arc::new(Mutex::new(
-            HybridCache::new(hybrid_cache_config, vb_m.dtype(), &layer_devices).map_err(|e| {
+            HybridCache::new_with_recurrent_overrides(
+                hybrid_cache_config,
+                vb_m.dtype(),
+                &layer_devices,
+                &recurrent_overrides,
+            )
+            .map_err(|e| {
                 candle_core::Error::Msg(format!("Failed to create hybrid cache: {}", e))
             })?,
         ));

@@ -107,6 +107,10 @@ impl ModelConfigLike for Qwen4ExpPagedConfig {
     }
     // Token-major rows keep sparse gathers coalesced; decode never runs FlashInfer's group-limited kernels
     fn kv_cache_layout(&self) -> crate::paged_attention::KvCacheLayout {
+        // Below sm80 the HND write/gather kernels are stubs; the QSA kernels also read the split-x layout
+        if !crate::v100::policy::flashinfer_allowed_by_hardware() {
+            return self.inner.kv_cache_layout();
+        }
         if cfg!(feature = "cuda") {
             crate::paged_attention::KvCacheLayout::FlashInferHnd
         } else {
@@ -114,6 +118,9 @@ impl ModelConfigLike for Qwen4ExpPagedConfig {
         }
     }
     fn kv_cache_layout_for_layer(&self, layer_idx: usize) -> crate::paged_attention::KvCacheLayout {
+        if !crate::v100::policy::flashinfer_allowed_by_hardware() {
+            return self.inner.kv_cache_layout_for_layer(layer_idx);
+        }
         if cfg!(feature = "cuda") {
             crate::paged_attention::KvCacheLayout::FlashInferHnd
         } else {
@@ -155,6 +162,26 @@ pub struct Qwen4ExpModel {
     vision_start_token_id: u32,
     vision_end_token_id: u32,
     encoder_cache: Arc<Mutex<EncoderCacheManager>>,
+}
+
+pub(crate) fn prepared_mrope_position_ids(
+    input_ids: &Tensor,
+    prompt_position_ids: Option<&Tensor>,
+    has_media_history: bool,
+    ctx: &ModelForwardContext<'_>,
+) -> Result<Option<Tensor>> {
+    if let Some(position_ids) = prompt_position_ids {
+        return Ok(Some(position_ids.clone()));
+    }
+    if has_media_history {
+        return Ok(None);
+    }
+    match crate::vision_models::text_decode_mrope_position_ids_from_context(input_ids, ctx)? {
+        Some(position_ids) => Ok(Some(position_ids)),
+        None => {
+            crate::vision_models::text_mrope_position_ids(input_ids, ctx.seqlen_offsets()).map(Some)
+        }
+    }
 }
 
 impl Qwen4ExpModel {
@@ -352,19 +379,12 @@ impl Qwen4ExpModel {
             }
         }
 
-        let position_ids = if rope_img_grid_thw.is_none() && rope_vid_grid_thw.is_none() {
-            // Text-only rows use plain positions on all three MRoPE planes; no host round trip needed
-            match crate::vision_models::text_decode_mrope_position_ids_from_context(input_ids, ctx)?
-            {
-                Some(position_ids) => Some(position_ids),
-                None => Some(crate::vision_models::text_mrope_position_ids(
-                    input_ids,
-                    seqlen_offsets,
-                )?),
-            }
-        } else {
-            None
-        };
+        let position_ids = prepared_mrope_position_ids(
+            input_ids,
+            prompt_position_ids,
+            rope_img_grid_thw.is_some() || rope_vid_grid_thw.is_some(),
+            ctx,
+        )?;
         let position_ids = match position_ids {
             Some(position_ids) => position_ids,
             None => {
@@ -552,3 +572,144 @@ impl IsqModel for Qwen4ExpModel {
 }
 
 impl AnyMoeBaseModelMixin for Qwen4ExpModel {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{text_models_inputs_processor::FlashParams, RecurrentBatchKind};
+    use candle_core::{DType, IndexOp};
+
+    const IMAGE_TOKEN: u32 = 100;
+    const VIDEO_TOKEN: u32 = 101;
+    const VISION_START: u32 = 102;
+    const VISION_END: u32 = 103;
+
+    fn assert_nonpacked_prepared_mrope(device: &Device) -> Result<()> {
+        let image_tokens = |count| {
+            [
+                vec![VISION_START],
+                vec![IMAGE_TOKEN; count],
+                vec![VISION_END],
+            ]
+            .concat()
+        };
+        let first = image_tokens(625);
+        let second = image_tokens(475);
+        let rows = [first.clone(), second.clone(), vec![10, 11, 12]];
+        let grids = [
+            Some(Tensor::new(&[[1u32, 50, 50], [1, 16, 22]], device)?),
+            Some(Tensor::new(&[[1u32, 38, 50]], device)?),
+            None,
+        ];
+        let padded_len = first.len();
+        let mut padded_tokens = Vec::new();
+        let mut masks = Vec::new();
+        let mut prepared_rows = Vec::new();
+        for (row, grid) in rows.iter().zip(&grids) {
+            let ids = Tensor::new(row.as_slice(), device)?.unsqueeze(0)?;
+            let (positions, _) = super::super::qwen3_vl::get_rope_index(
+                &ids,
+                grid.as_ref(),
+                None,
+                &AttentionMask::None,
+                2,
+                IMAGE_TOKEN,
+                VIDEO_TOKEN,
+                VISION_START,
+                VISION_END,
+            )?;
+            let positions = positions.i((.., 0, ..))?;
+            let positions = if row.len() == padded_len {
+                positions
+            } else {
+                Tensor::cat(
+                    &[
+                        positions,
+                        Tensor::ones((3, padded_len - row.len()), DType::I64, device)?,
+                    ],
+                    1,
+                )?
+            };
+            prepared_rows.push(positions);
+            let mut padded = row.clone();
+            padded.resize(padded_len, 0);
+            padded_tokens.extend(padded);
+            let mut mask = vec![1f32; row.len()];
+            mask.resize(padded_len, 0.0);
+            masks.extend(mask);
+        }
+        let input_ids = Tensor::from_vec(padded_tokens, (rows.len(), padded_len), device)?;
+        let mask =
+            AttentionMask::Custom(Tensor::from_vec(masks, (rows.len(), padded_len), device)?);
+        let all_grids = Tensor::cat(&[grids[0].as_ref().unwrap(), grids[1].as_ref().unwrap()], 0)?;
+        let error = super::super::qwen3_vl::get_rope_index(
+            &input_ids,
+            Some(&all_grids),
+            None,
+            &mask,
+            2,
+            IMAGE_TOKEN,
+            VIDEO_TOKEN,
+            VISION_START,
+            VISION_END,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Placeholder token count 475 does not match expected 88"));
+
+        let prepared = Tensor::stack(&prepared_rows, 1)?;
+        let offsets = [0; 3];
+        let context_lens = rows
+            .iter()
+            .map(|row| (row.len() - 1, 1))
+            .collect::<Vec<_>>();
+        let position_ends = rows.iter().map(Vec::len).collect::<Vec<_>>();
+        let flash = FlashParams::empty(true);
+        let ctx = ModelForwardContext::new(&offsets, &context_lens, &position_ends, None, &flash)
+            .with_recurrent_batch_kind(RecurrentBatchKind::Prefill);
+        for has_media in [true, false] {
+            let actual = prepared_mrope_position_ids(&input_ids, Some(&prepared), has_media, &ctx)?
+                .expect("prepared prompt positions must bypass grid reconstruction");
+            assert_eq!(actual.to_vec3::<i64>()?, prepared.to_vec3::<i64>()?);
+            assert_eq!(actual.dims(), &[3, rows.len(), padded_len]);
+            assert_eq!(actual.dtype(), DType::I64);
+            assert!(actual.device().same_device(device));
+        }
+        assert!(prepared_mrope_position_ids(&input_ids, None, true, &ctx)?.is_none());
+
+        let text_ids = Tensor::new(&[[7u32, 8], [9, 10]], device)?;
+        let offsets = [3, 7];
+        let context_lens = [(1, 1); 2];
+        let position_ends = [20, 30];
+        let prefill =
+            ModelForwardContext::new(&offsets, &context_lens, &position_ends, None, &flash)
+                .with_recurrent_batch_kind(RecurrentBatchKind::Prefill);
+        let text = prepared_mrope_position_ids(&text_ids, None, false, &prefill)?.unwrap();
+        assert_eq!(
+            text.i((0, .., ..))?.to_vec2::<i64>()?,
+            vec![vec![3, 4], vec![7, 8]]
+        );
+        let decode =
+            ModelForwardContext::new(&offsets, &context_lens, &position_ends, None, &flash)
+                .with_recurrent_batch_kind(RecurrentBatchKind::SpeculativeDecode);
+        let text = prepared_mrope_position_ids(&text_ids, None, false, &decode)?.unwrap();
+        assert_eq!(
+            text.i((0, .., ..))?.to_vec2::<i64>()?,
+            vec![vec![18, 19], vec![28, 29]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nonpacked_prepared_mrope_cpu() -> Result<()> {
+        assert_nonpacked_prepared_mrope(&Device::Cpu)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn nonpacked_prepared_mrope_cuda() -> Result<()> {
+        assert_nonpacked_prepared_mrope(&Device::new_cuda(0)?)
+    }
+}

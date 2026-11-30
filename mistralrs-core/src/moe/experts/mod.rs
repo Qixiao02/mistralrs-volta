@@ -11,6 +11,8 @@ mod checkpoint;
 pub(crate) use checkpoint::{expert_stack_available, rebuild_expert_projection};
 mod config;
 mod forward;
+#[cfg(feature = "v100")]
+mod v100;
 
 use candle_core::{Device, Result, Tensor};
 use mistralrs_quant::{
@@ -46,6 +48,8 @@ pub struct MoEExperts {
     num_experts_per_tok: usize,
     all_reduce: SumAllReduce,
     world_size: usize,
+    #[cfg(feature = "v100")]
+    defer_all_reduce: bool,
 }
 
 enum MoEExpertsBackendImpl {
@@ -165,7 +169,14 @@ impl MoEExperts {
                 )?)
             }
             MoEExpertsBackend::Fast => {
-                if experts_are_prequantized(quantization_config, &experts_vb) {
+                #[cfg(feature = "v100")]
+                let tp_nvfp4 =
+                    FastExpertsWeights::load_prequantized_tp(cfg, &vb, quantization_config, comm)?;
+                #[cfg(not(feature = "v100"))]
+                let tp_nvfp4 = None;
+                if let Some(weights) = tp_nvfp4 {
+                    MoEExpertsBackendImpl::Fast(weights)
+                } else if experts_are_prequantized(quantization_config, &experts_vb) {
                     MoEExpertsBackendImpl::Fast(FastExpertsWeights::load_prequantized(
                         cfg,
                         vb,
@@ -275,6 +286,8 @@ impl MoEExperts {
             num_experts_per_tok: cfg.num_experts_per_tok,
             all_reduce: SumAllReduce::new(comm),
             world_size: comm.world_size(),
+            #[cfg(feature = "v100")]
+            defer_all_reduce: false,
         }
     }
 
@@ -361,6 +374,8 @@ impl MoEExperts {
             MoEExpertsBackendImpl::Fast(w) => w.sharded,
             _ => true,
         };
+        #[cfg(feature = "v100")]
+        let sharded = sharded && !self.defer_all_reduce;
         if self.world_size > 1 && sharded {
             ys = self.all_reduce.sum_all_reduce(&ys)?;
         }

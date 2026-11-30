@@ -1,0 +1,1129 @@
+[
+{
+"name": "random_thinking_0",
+"thinking_mode": "thinking",
+"text": "\u5148\u60f3\u4e00\u60f3\u3002</think>emoji \ud83d\ude00 and \u2705\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "emoji \ud83d\ude00 and \u2705",
+"reasoning_content": "\u5148\u60f3\u4e00\u60f3\u3002",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_1",
+"thinking_mode": "thinking",
+"text": "Let me think.</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">false</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"true\">text</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">2.5</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"true\"></\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "Let me think.",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": -7, \"a1\": \"multi\\nline\", \"a2\": null}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": false, \"a1\": {\"k\": \"v\", \"n\": [1, 2]}, \"a2\": \"text\"}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": 2.5, \"a1\": \"\", \"a2\": -7}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_2",
+"thinking_mode": "thinking",
+"text": "Let me think.</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">text</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">false</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"true\">\u4f60\u597d</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a3\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "Let me think.",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": \"text\", \"a1\": false, \"a2\": \"\u4f60\u597d\", \"a3\": -7}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_3",
+"thinking_mode": "thinking",
+"text": "\u5148\u60f3\u4e00\u60f3\u3002</think>\u4f60\u597d\uff0c\u8bf7\u7528\u4e2d\u6587\u56de\u7b54\u3002\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">true</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "\u4f60\u597d\uff0c\u8bf7\u7528\u4e2d\u6587\u56de\u7b54\u3002",
+"reasoning_content": "\u5148\u60f3\u4e00\u60f3\u3002",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": [1, \"a\", null], \"a1\": -7, \"a2\": true}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_4",
+"thinking_mode": "thinking",
+"text": "\u5148\u60f3\u4e00\u60f3\u3002</think>tab\tseparated\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"true\">\u4f60\u597d</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"true\"></\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "tab\tseparated",
+"reasoning_content": "\u5148\u60f3\u4e00\u60f3\u3002",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": [1, \"a\", null], \"a1\": \"\u4f60\u597d\", \"a2\": \"multi\\nline\"}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": \"multi\\nline\", \"a1\": \"\"}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_5",
+"thinking_mode": "thinking",
+"text": "\u5148\u60f3\u4e00\u60f3\u3002</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "\u5148\u60f3\u4e00\u60f3\u3002",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": {\"k\": \"v\", \"n\": [1, 2]}, \"a1\": null}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_6",
+"thinking_mode": "thinking",
+"text": "First, 2+2=4.\n\nSo the answer is 4.</think>emoji \ud83d\ude00 and \u2705<\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "emoji \ud83d\ude00 and \u2705",
+"reasoning_content": "First, 2+2=4.\n\nSo the answer is 4.",
+"tool_calls": []
+}
+},
+{
+"name": "random_thinking_7",
+"thinking_mode": "thinking",
+"text": "Let me think.</think>tab\tseparated\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">true</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">3</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a3\" string=\"false\">false</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "tab\tseparated",
+"reasoning_content": "Let me think.",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": true}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": \"multi\\nline\", \"a1\": null}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": \"multi\\nline\", \"a1\": 3, \"a2\": [1, \"a\", null], \"a3\": false}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_8",
+"thinking_mode": "thinking",
+"text": "First, 2+2=4.\n\nSo the answer is 4.</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\"></\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">false</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"true\">\u4f60\u597d</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">3</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a3\" string=\"false\">3</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">text</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "First, 2+2=4.\n\nSo the answer is 4.",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": \"\", \"a1\": {\"k\": \"v\", \"n\": [1, 2]}}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": false, \"a1\": \"\u4f60\u597d\", \"a2\": 3, \"a3\": 3}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": \"text\"}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_9",
+"thinking_mode": "thinking",
+"text": "First, 2+2=4.\n\nSo the answer is 4.</think>tab\tseparated\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">true</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">\u4f60\u597d</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "tab\tseparated",
+"reasoning_content": "First, 2+2=4.\n\nSo the answer is 4.",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": {\"k\": \"v\", \"n\": [1, 2]}, \"a1\": true}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": \"\u4f60\u597d\", \"a1\": [1, \"a\", null]}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_10",
+"thinking_mode": "thinking",
+"text": "</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_11",
+"thinking_mode": "thinking",
+"text": "</think><think>not a real think block</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">true</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">false</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": null
+},
+{
+"name": "random_thinking_12",
+"thinking_mode": "thinking",
+"text": "</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": [1, \"a\", null]}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": \"multi\\nline\"}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_13",
+"thinking_mode": "thinking",
+"text": "Let me think.</think><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "Let me think.",
+"tool_calls": []
+}
+},
+{
+"name": "random_thinking_14",
+"thinking_mode": "thinking",
+"text": "\u5148\u60f3\u4e00\u60f3\u3002</think>Hello<\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "Hello",
+"reasoning_content": "\u5148\u60f3\u4e00\u60f3\u3002",
+"tool_calls": []
+}
+},
+{
+"name": "random_thinking_15",
+"thinking_mode": "thinking",
+"text": "</think>{\"json\": [1, 2, {\"a\": null}]}<\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "{\"json\": [1, 2, {\"a\": null}]}",
+"reasoning_content": "",
+"tool_calls": []
+}
+},
+{
+"name": "random_thinking_16",
+"thinking_mode": "thinking",
+"text": "First, 2+2=4.\n\nSo the answer is 4.</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "First, 2+2=4.\n\nSo the answer is 4.",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_17",
+"thinking_mode": "thinking",
+"text": "First, 2+2=4.\n\nSo the answer is 4.</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">2.5</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "First, 2+2=4.\n\nSo the answer is 4.",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": 2.5}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_18",
+"thinking_mode": "thinking",
+"text": "\u5148\u60f3\u4e00\u60f3\u3002</think>  leading and trailing  \n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"true\"></\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"true\">text</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "  leading and trailing  ",
+"reasoning_content": "\u5148\u60f3\u4e00\u60f3\u3002",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": null, \"a1\": \"\"}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": null, \"a1\": \"multi\\nline\", \"a2\": \"text\"}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_19",
+"thinking_mode": "thinking",
+"text": "First, 2+2=4.\n\nSo the answer is 4.</think>tab\tseparated\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "tab\tseparated",
+"reasoning_content": "First, 2+2=4.\n\nSo the answer is 4.",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_20",
+"thinking_mode": "thinking",
+"text": "\u5148\u60f3\u4e00\u60f3\u3002</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">text</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">text</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "\u5148\u60f3\u4e00\u60f3\u3002",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": \"text\"}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": \"text\"}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": null}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_21",
+"thinking_mode": "thinking",
+"text": "</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a3\" string=\"true\">\u4f60\u597d</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": null, \"a1\": -7, \"a2\": [1, \"a\", null], \"a3\": \"\u4f60\u597d\"}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_22",
+"thinking_mode": "thinking",
+"text": "</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">3</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\"></\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">3</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": 3, \"a1\": -7}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": \"multi\\nline\", \"a1\": \"multi\\nline\"}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": \"\", \"a1\": 3}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_23",
+"thinking_mode": "thinking",
+"text": "Let me think.</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">text</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a3\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "Let me think.",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": \"text\", \"a1\": {\"k\": \"v\", \"n\": [1, 2]}, \"a2\": -7, \"a3\": {\"k\": \"v\", \"n\": [1, 2]}}"
+}
+}
+]
+}
+},
+{
+"name": "random_thinking_24",
+"thinking_mode": "thinking",
+"text": "\u5148\u60f3\u4e00\u60f3\u3002</think><\uff5cUser\uff5c>literal special\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">2.5</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "<\uff5cUser\uff5c>literal special",
+"reasoning_content": "\u5148\u60f3\u4e00\u60f3\u3002",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": \"multi\\nline\", \"a1\": -7}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": {\"k\": \"v\", \"n\": [1, 2]}, \"a1\": -7, \"a2\": null}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": 2.5, \"a1\": [1, \"a\", null], \"a2\": null}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_0",
+"thinking_mode": "chat",
+"text": "What is 2+2?\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">3</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">true</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">false</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a3\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "What is 2+2?",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": -7}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": 3, \"a1\": true, \"a2\": false, \"a3\": -7}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_1",
+"thinking_mode": "chat",
+"text": "Explain quantum computing in simple terms.\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a3\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "Explain quantum computing in simple terms.",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": null, \"a1\": [1, \"a\", null], \"a2\": -7, \"a3\": \"multi\\nline\"}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_2",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": {\"k\": \"v\", \"n\": [1, 2]}, \"a1\": [1, \"a\", null]}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_3",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": {\"k\": \"v\", \"n\": [1, 2]}}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_4",
+"thinking_mode": "chat",
+"text": "{\"json\": [1, 2, {\"a\": null}]}\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">true</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"true\">text</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a3\" string=\"false\">false</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "{\"json\": [1, 2, {\"a\": null}]}",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": \"multi\\nline\", \"a1\": true, \"a2\": \"text\", \"a3\": false}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_5",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_6",
+"thinking_mode": "chat",
+"text": "<\uff5cUser\uff5c>literal special<\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "<\uff5cUser\uff5c>literal special",
+"reasoning_content": "",
+"tool_calls": []
+}
+},
+{
+"name": "random_chat_7",
+"thinking_mode": "chat",
+"text": "line one\nline two\n\nline four<\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "line one\nline two\n\nline four",
+"reasoning_content": "",
+"tool_calls": []
+}
+},
+{
+"name": "random_chat_8",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">2.5</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a3\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">text</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": \"multi\\nline\", \"a1\": null, \"a2\": 2.5, \"a3\": \"multi\\nline\"}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": \"text\", \"a1\": {\"k\": \"v\", \"n\": [1, 2]}}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_9",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": {\"k\": \"v\", \"n\": [1, 2]}}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": \"multi\\nline\"}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_10",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_11",
+"thinking_mode": "chat",
+"text": "  leading and trailing  \n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\"></\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "  leading and trailing  ",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": \"\", \"a1\": null}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_12",
+"thinking_mode": "chat",
+"text": "Hello<\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "Hello",
+"reasoning_content": "",
+"tool_calls": []
+}
+},
+{
+"name": "random_chat_13",
+"thinking_mode": "chat",
+"text": "\u4f60\u597d\uff0c\u8bf7\u7528\u4e2d\u6587\u56de\u7b54\u3002\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">true</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">false</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">{\"k\": \"v\", \"n\": [1, 2]}</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "\u4f60\u597d\uff0c\u8bf7\u7528\u4e2d\u6587\u56de\u7b54\u3002",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": true, \"a1\": false, \"a2\": \"multi\\nline\"}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": {\"k\": \"v\", \"n\": [1, 2]}, \"a1\": null}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_14",
+"thinking_mode": "chat",
+"text": "line one\nline two\n\nline four\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "line one\nline two\n\nline four",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": [1, \"a\", null]}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": -7, \"a1\": -7}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_15",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">\u4f60\u597d</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">true</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a3\" string=\"false\">false</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">true</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": \"\u4f60\u597d\", \"a1\": true, \"a2\": -7, \"a3\": false}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": true}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_16",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_17",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_18",
+"thinking_mode": "chat",
+"text": "line one\nline two\n\nline four<\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "line one\nline two\n\nline four",
+"reasoning_content": "",
+"tool_calls": []
+}
+},
+{
+"name": "random_chat_19",
+"thinking_mode": "chat",
+"text": "Hello<\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "Hello",
+"reasoning_content": "",
+"tool_calls": []
+}
+},
+{
+"name": "random_chat_20",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">3</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\">multi\nline</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": null, \"a1\": 3, \"a2\": \"multi\\nline\"}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": \"multi\\nline\", \"a1\": [1, \"a\", null]}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_21",
+"thinking_mode": "chat",
+"text": "tab\tseparated\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">true</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "tab\tseparated",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": true}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_22",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": [1, \"a\", null]}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_23",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"true\"></\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"true\"></\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">-7</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a3\" string=\"false\">3</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_1\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">3</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"true\">text</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": \"\", \"a1\": \"\", \"a2\": -7, \"a3\": 3}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_1",
+"arguments": "{\"a0\": [1, \"a\", null], \"a1\": 3, \"a2\": \"text\"}"
+}
+}
+]
+}
+},
+{
+"name": "random_chat_24",
+"thinking_mode": "chat",
+"text": "  leading and trailing  \n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"tool_0\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">false</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"false\">2.5</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"tool_2\">\n<\uff5cDSML\uff5c parameter name=\"a0\" string=\"false\">[1, \"a\", null]</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a1\" string=\"false\">null</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"a2\" string=\"true\">text</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": {
+"role": "assistant",
+"content": "  leading and trailing  ",
+"reasoning_content": "",
+"tool_calls": [
+{
+"type": "function",
+"function": {
+"name": "tool_0",
+"arguments": "{\"a0\": false, \"a1\": [1, \"a\", null], \"a2\": 2.5}"
+}
+},
+{
+"type": "function",
+"function": {
+"name": "tool_2",
+"arguments": "{\"a0\": [1, \"a\", null], \"a1\": null, \"a2\": \"text\"}"
+}
+}
+]
+}
+},
+{
+"name": "missing_eos",
+"thinking_mode": "chat",
+"text": "answer",
+"parsed": null
+},
+{
+"name": "missing_think_close",
+"thinking_mode": "thinking",
+"text": "reasoning only",
+"parsed": null
+},
+{
+"name": "trailing_after_eos",
+"thinking_mode": "chat",
+"text": "answer<\uff5cend\u2581of\u2581sentence\uff5c>tail",
+"parsed": null
+},
+{
+"name": "bad_param_attr",
+"thinking_mode": "chat",
+"text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"f\">\n<\uff5cDSML\uff5c parameter name=\"x\">1</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls><\uff5cend\u2581of\u2581sentence\uff5c>",
+"parsed": null
+}
+]

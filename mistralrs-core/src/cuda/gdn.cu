@@ -2813,12 +2813,15 @@ __global__ void gdn_rmsnorm_gated_warp_kernel(
                       (size_t)outer_2 * gate_stride_2;
   T *out_row = output + (size_t)row * HIDDEN_DIM;
 
-  float values[HIDDEN_DIM / 32];
+  constexpr int WARP_SIZE = 32;
+  static_assert(HIDDEN_DIM % WARP_SIZE == 0, "each lane takes the same count");
+  constexpr int VALUES_PER_LANE = HIDDEN_DIM / WARP_SIZE;
+  float values[VALUES_PER_LANE];
   float sum = 0.0f;
 #pragma unroll
-  for (int i = lane; i < HIDDEN_DIM; i += 32) {
-    const float value = (float)x_row[i];
-    values[i / 32] = value;
+  for (int j = 0; j < VALUES_PER_LANE; ++j) {
+    const float value = (float)x_row[lane + WARP_SIZE * j];
+    values[j] = value;
     sum = __fmaf_rn(value, value, sum);
   }
 #pragma unroll
@@ -2829,8 +2832,9 @@ __global__ void gdn_rmsnorm_gated_warp_kernel(
       rsqrtf(__shfl_sync(0xffffffff, sum, 0) / (float)HIDDEN_DIM + eps);
 
 #pragma unroll
-  for (int i = lane; i < HIDDEN_DIM; i += 32) {
-    out_row[i] = (T)(values[i / 32] * inv_rms * (float)weight[i] *
+  for (int j = 0; j < VALUES_PER_LANE; ++j) {
+    const int i = lane + WARP_SIZE * j;
+    out_row[i] = (T)(values[j] * inv_rms * (float)weight[i] *
                      gdn_gate_act((float)gate_row[i], sigmoid_gate));
   }
 }
@@ -2865,12 +2869,16 @@ __global__ void gdn_rmsnorm_gated_quantized_warp_kernel(
                                   (size_t)outer_1 * gate_stride_1 +
                                   (size_t)outer_2 * gate_stride_2;
 
-  float values[HIDDEN_DIM / 32];
+  constexpr int WARP_SIZE = 32;
+  static_assert(HIDDEN_DIM % WARP_SIZE == 0, "each lane takes the same count");
+  constexpr int VALUES_PER_LANE = HIDDEN_DIM / WARP_SIZE;
+  float values[VALUES_PER_LANE];
   float sum = 0.0f;
 #pragma unroll
-  for (int i = lane; i < HIDDEN_DIM; i += 32) {
+  for (int j = 0; j < VALUES_PER_LANE; ++j) {
+    const int i = lane + WARP_SIZE * j;
     const float value = (float)x_row[(size_t)i * x_stride_3];
-    values[i / 32] = value;
+    values[j] = value;
     sum = __fmaf_rn(value, value, sum);
   }
 #pragma unroll
@@ -2880,14 +2888,15 @@ __global__ void gdn_rmsnorm_gated_quantized_warp_kernel(
   const float inv_rms =
       rsqrtf(__shfl_sync(0xffffffff, sum, 0) / (float)HIDDEN_DIM + eps);
 
-  __nv_bfloat16 rounded[HIDDEN_DIM / 32];
+  __nv_bfloat16 rounded[VALUES_PER_LANE];
   float maximum = 0.0f;
 #pragma unroll
-  for (int i = lane; i < HIDDEN_DIM; i += 32) {
-    rounded[i / 32] = __float2bfloat16_rn(
-        values[i / 32] * inv_rms * (float)weight[i] *
+  for (int j = 0; j < VALUES_PER_LANE; ++j) {
+    const int i = lane + WARP_SIZE * j;
+    rounded[j] = __float2bfloat16_rn(
+        values[j] * inv_rms * (float)weight[i] *
         gdn_gate_act((float)gate_row[(size_t)i * gate_stride_3], sigmoid_gate));
-    maximum = fmaxf(maximum, fabsf((float)rounded[i / 32]));
+    maximum = fmaxf(maximum, fabsf((float)rounded[j]));
   }
   maximum = gdn_warp_max(maximum);
   float quant_scale;
@@ -2900,9 +2909,9 @@ __global__ void gdn_rmsnorm_gated_quantized_warp_kernel(
   }
   gdn_fp8_e4m3 *out_row = output + (size_t)row * HIDDEN_DIM;
 #pragma unroll
-  for (int i = lane; i < HIDDEN_DIM; i += 32) {
-    out_row[i] = gdn_fp8_quantize((float)rounded[i / 32], quant_scale,
-                                  inverse_quant_scale, scale_layout);
+  for (int j = 0; j < VALUES_PER_LANE; ++j) {
+    out_row[lane + WARP_SIZE * j] = gdn_fp8_quantize(
+        (float)rounded[j], quant_scale, inverse_quant_scale, scale_layout);
   }
 }
 

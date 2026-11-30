@@ -1,5 +1,6 @@
 use std::{fmt::Debug, sync::Arc};
 
+use crate::pipeline_parallel::PipelineStage;
 use crate::TryIntoDType;
 use candle_core::{DType, Device, Result, Tensor};
 use mistralrs_quant::ShardedVarBuilder;
@@ -23,6 +24,68 @@ pub trait DeviceMapper: Debug {
     fn get_comm_for(&self, layer_idx: usize) -> Result<Arc<mistralrs_quant::Comm>>;
 
     fn get_min_dtype(&self, dtype: &dyn TryIntoDType) -> Result<DType>;
+
+    /// The pipeline stage this process runs; `None` when the whole model runs here.
+    fn pipeline_stage(&self) -> Option<&PipelineStage> {
+        None
+    }
+}
+
+/// Another mapper that also knows which pipeline stage it serves.
+#[derive(Debug)]
+pub struct StagedMapper {
+    inner: Box<dyn DeviceMapper + Send + Sync>,
+    stage: PipelineStage,
+}
+
+impl StagedMapper {
+    pub fn new(inner: Box<dyn DeviceMapper + Send + Sync>, stage: PipelineStage) -> Result<Self> {
+        if inner.get_unique_devices().len() > 1 {
+            candle_core::bail!(
+                "pipeline stage {} needs every layer on one device per rank; got a layer-split device map",
+                stage.index()
+            );
+        }
+        Ok(Self { inner, stage })
+    }
+}
+
+impl DeviceMapper for StagedMapper {
+    fn map(&self, input: Tensor, layer: usize) -> Result<Tensor> {
+        self.inner.map(input, layer)
+    }
+    fn set_device(
+        &self,
+        layer: usize,
+        varbuilder: ShardedVarBuilder,
+        loading_isq: bool,
+    ) -> ShardedVarBuilder {
+        self.inner.set_device(layer, varbuilder, loading_isq)
+    }
+    fn device_for(&self, layer: usize, loading_isq: bool) -> Option<&Device> {
+        self.inner.device_for(layer, loading_isq)
+    }
+    fn get_unique_devices(&self) -> Vec<Device> {
+        self.inner.get_unique_devices()
+    }
+    fn cast_nm_device(&self, x: &Tensor, loading_isq: bool) -> Result<Tensor> {
+        self.inner.cast_nm_device(x, loading_isq)
+    }
+    fn set_nm_device(&self, varbuilder: ShardedVarBuilder, loading_isq: bool) -> ShardedVarBuilder {
+        self.inner.set_nm_device(varbuilder, loading_isq)
+    }
+    fn num_device_mapping_layers(&self) -> usize {
+        self.inner.num_device_mapping_layers()
+    }
+    fn get_comm_for(&self, layer_idx: usize) -> Result<Arc<mistralrs_quant::Comm>> {
+        self.inner.get_comm_for(layer_idx)
+    }
+    fn get_min_dtype(&self, dtype: &dyn TryIntoDType) -> Result<DType> {
+        self.inner.get_min_dtype(dtype)
+    }
+    fn pipeline_stage(&self) -> Option<&PipelineStage> {
+        Some(&self.stage)
+    }
 }
 
 #[derive(Debug)]

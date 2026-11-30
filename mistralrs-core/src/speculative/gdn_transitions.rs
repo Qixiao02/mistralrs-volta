@@ -237,7 +237,7 @@ impl GdnTransitionLayers<'_> {
                         )
                     })?
             } else {
-                active_slots.to_device(&group.device)?
+                crate::v100::ordered_to_device(&active_slots, &group.device)?
             };
             for layer_indices in group.layers.chunks(GDN_PENDING_APPLY_MAX_LAYERS) {
                 let mut layers = Vec::with_capacity(layer_indices.len());

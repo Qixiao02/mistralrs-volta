@@ -215,7 +215,11 @@ pub fn gather_kv_cache(
             Storage::Cuda(s) => s,
             _ => candle_core::bail!("block_table must be a cuda tensor"),
         };
-        let (bt_ptr, _bt_guard) = slice_ptr(bt_s.as_cuda_slice::<u32>()?, bt_l.start_offset());
+        let (bt_ptr, _bt_guard) = if block_table.dtype() == DType::I32 {
+            slice_ptr(bt_s.as_cuda_slice::<i32>()?, bt_l.start_offset())
+        } else {
+            slice_ptr(bt_s.as_cuda_slice::<u32>()?, bt_l.start_offset())
+        };
 
         let (cu_s, cu_l) = cu_seq_lens.storage_and_layout();
         let cu_s = match &*cu_s {

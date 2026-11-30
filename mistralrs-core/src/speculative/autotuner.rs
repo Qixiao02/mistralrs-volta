@@ -48,7 +48,7 @@ pub(crate) fn note_interruption() {
 }
 
 /// Depths a drafter left on automatic depth chooses between; the last is its maximum.
-pub const AUTO_DEPTHS: [usize; 4] = [2, 3, 4, 6];
+pub const AUTO_DEPTHS: [usize; 4] = [2, 3, 4, 5];
 pub const AUTO_MAX_DEPTH: usize = AUTO_DEPTHS[AUTO_DEPTHS.len() - 1];
 // Depths other than a drafter's primary one are graphed up to this batch; larger batches run them eagerly
 const AUTO_EXTRA_DEPTH_GRAPH_MAX_BATCH: usize = 8;
@@ -838,9 +838,9 @@ mod tests {
         let mut t = tuner(&AUTO_DEPTHS);
         let ids = (0..8).collect::<Vec<_>>();
         t.set_positions(&[0.9; AUTO_MAX_DEPTH]);
-        t.set_costs(8, &[(4, 0.20), (6, 0.21)]);
-        assert_eq!(t.choose(&ids, AUTO_MAX_DEPTH), 6);
-        let costs = [(2, 0.13), (3, 0.10), (4, 0.20), (6, 0.21)];
+        t.set_costs(8, &[(4, 0.20), (AUTO_MAX_DEPTH, 0.21)]);
+        assert_eq!(t.choose(&ids, AUTO_MAX_DEPTH), AUTO_MAX_DEPTH);
+        let costs = [(2, 0.13), (3, 0.10), (4, 0.20), (AUTO_MAX_DEPTH, 0.21)];
         let bound =
             WARMUP_PROBE_INTERVAL * u64::from(WARMUP_SAMPLES + 1) * AUTO_DEPTHS.len() as u64;
         for _ in 0..bound {
@@ -865,14 +865,14 @@ mod tests {
         let mut t = tuner(&AUTO_DEPTHS);
         let ids = (0..8).collect::<Vec<_>>();
         t.set_positions(&[0.9; AUTO_MAX_DEPTH]);
-        t.set_costs(8, &[(4, 0.20), (6, 0.21)]);
-        t.step_cost.get_mut(&(8, 6)).unwrap().samples = WARMUP_SAMPLES - 1;
+        t.set_costs(8, &[(4, 0.20), (AUTO_MAX_DEPTH, 0.21)]);
+        t.step_cost.get_mut(&(8, AUTO_MAX_DEPTH)).unwrap().samples = WARMUP_SAMPLES - 1;
         let decisions = (0..WARMUP_PROBE_INTERVAL)
             .map(|_| t.choose(&ids, AUTO_MAX_DEPTH))
             .collect::<Vec<_>>();
         assert!(decisions[..decisions.len() - 1]
             .iter()
-            .all(|depth| *depth == 6));
+            .all(|depth| *depth == AUTO_MAX_DEPTH));
         assert_eq!(decisions[decisions.len() - 1], 3);
     }
 

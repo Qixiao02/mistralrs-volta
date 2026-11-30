@@ -134,6 +134,11 @@ impl QuantMethod for UnquantLinear {
         // Batch matrix multiplication
         maybe_init_cublas_lt_wrapper(a.device().clone());
 
+        #[cfg(feature = "v100")]
+        if let Some(output) = crate::v100::gemv::forward(a, &self.w, self.b.as_ref())? {
+            return Ok(output);
+        }
+
         // Try custom GEMV for single-token decode (batch_size=1)
         #[cfg(feature = "cuda")]
         if crate::gemv::should_use_gemv(a, &self.w) {

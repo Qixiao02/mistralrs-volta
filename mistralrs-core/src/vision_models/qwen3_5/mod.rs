@@ -18,6 +18,7 @@ use crate::{
     paged_attention::{
         encoder_cache::{CacheModality, EncoderCacheManager},
         AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
+        PrefixPrefillAttentionFeatures,
     },
     pipeline::{
         EitherCache, IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata,
@@ -37,11 +38,19 @@ pub(crate) mod packed_gdn;
 pub(crate) mod packed_visual;
 mod speculative;
 mod text;
+mod vocab_tp;
 
 pub(crate) use config::{Config, TextConfig};
 use packed_visual::{PackedVisualEncoder, PackedVisualInput};
 // Re-export the processor from qwen3_vl since the input processing is identical
 pub(crate) use crate::vision_models::qwen3_vl::Qwen3VLProcessor as Qwen3_5Processor;
+
+pub(crate) fn paged_kv_config(
+    base: ModelConfigMetadata,
+    paged_layers: Vec<bool>,
+) -> HybridPagedKvCacheConfig {
+    HybridPagedKvCacheConfig::new(base, paged_layers).with_v100_int8_paged_kv()
+}
 
 pub struct Qwen3_5Model {
     pub(super) text: Qwen3_5TextModel,
@@ -518,8 +527,11 @@ impl MultimodalModel for Qwen3_5Model {
     }
     fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         Arc::new(
-            HybridPagedKvCacheConfig::new(self.text.cfg.clone(), self.text.paged_kv_layers())
-                .with_uniform_prefix_prefill_attention_features(Default::default()),
+            paged_kv_config(self.text.cfg.clone(), self.text.paged_kv_layers())
+                .with_uniform_prefix_prefill_attention_features(PrefixPrefillAttentionFeatures {
+                    maskless_later_chunks: true,
+                    ..Default::default()
+                }),
         )
     }
     fn default_model_specific_args(&self, input_ids: &Tensor) -> Box<dyn Any> {

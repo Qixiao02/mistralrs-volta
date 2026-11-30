@@ -618,6 +618,7 @@ impl AnthropicMessagesRequest {
             temperature: self.temperature,
             top_p: self.top_p,
             stream: self.stream,
+            stream_options: None,
             tools,
             tool_choice,
             response_format,
@@ -1225,6 +1226,7 @@ struct AnthropicStreamState {
     message_started: bool,
     thinking_block_index: Option<usize>,
     text_block_index: Option<usize>,
+    tool_block: Option<(usize, usize)>,
     next_content_index: usize,
     omit_thinking: bool,
 }
@@ -1237,6 +1239,7 @@ impl AnthropicStreamState {
             message_started: false,
             thinking_block_index: None,
             text_block_index: None,
+            tool_block: None,
             next_content_index: 0,
             omit_thinking,
         }
@@ -1277,6 +1280,7 @@ impl AnthropicStreamState {
             return index;
         }
         self.stop_thinking_block();
+        self.stop_tool_block();
         let index = self.next_content_index;
         self.next_content_index += 1;
         self.text_block_index = Some(index);
@@ -1296,6 +1300,7 @@ impl AnthropicStreamState {
             return index;
         }
         self.stop_text_block();
+        self.stop_tool_block();
         let index = self.next_content_index;
         self.next_content_index += 1;
         self.thinking_block_index = Some(index);
@@ -1344,6 +1349,19 @@ impl AnthropicStreamState {
         );
     }
 
+    fn stop_tool_block(&mut self) {
+        let Some((_, index)) = self.tool_block.take() else {
+            return;
+        };
+        self.enqueue_json(
+            "content_block_stop",
+            json!({
+                "type": "content_block_stop",
+                "index": index,
+            }),
+        );
+    }
+
     fn enqueue_thinking_delta(&mut self, thinking: &str) {
         if thinking.is_empty() {
             return;
@@ -1378,10 +1396,31 @@ impl AnthropicStreamState {
     }
 
     fn enqueue_tool_use(&mut self, tool_call: &mistralrs_core::ToolCallResponse) {
+        let is_continuation = tool_call.id.is_empty() && tool_call.function.name.is_empty();
+        if let Some((open_idx, block_idx)) = self.tool_block {
+            if is_continuation && open_idx == tool_call.index {
+                if !tool_call.function.arguments.is_empty() {
+                    self.enqueue_json(
+                        "content_block_delta",
+                        json!({
+                            "type": "content_block_delta",
+                            "index": block_idx,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": tool_call.function.arguments,
+                            },
+                        }),
+                    );
+                }
+                return;
+            }
+            self.stop_tool_block();
+        }
         self.stop_thinking_block();
         self.stop_text_block();
         let index = self.next_content_index;
         self.next_content_index += 1;
+        self.tool_block = Some((tool_call.index, index));
         self.enqueue_json(
             "content_block_start",
             json!({
@@ -1408,13 +1447,6 @@ impl AnthropicStreamState {
                 }),
             );
         }
-        self.enqueue_json(
-            "content_block_stop",
-            json!({
-                "type": "content_block_stop",
-                "index": index,
-            }),
-        );
     }
 
     fn finish_message(
@@ -1425,6 +1457,7 @@ impl AnthropicStreamState {
     ) {
         self.stop_thinking_block();
         self.stop_text_block();
+        self.stop_tool_block();
         self.enqueue_json(
             "message_delta",
             json!({
@@ -2088,6 +2121,7 @@ mod tests {
             system_fingerprint: "local".to_string(),
             object: "chat.completion.chunk".to_string(),
             usage,
+            live_usage: None,
             adapter_generation: None,
             session_id: None,
         }
@@ -2804,5 +2838,73 @@ mod tests {
         .unwrap();
 
         assert!(req.into_chat_completion_request().is_err());
+    }
+
+    #[test]
+    fn streams_incremental_tool_call_deltas_in_single_tool_use_block() {
+        let mut stream = AnthropicStreamState::new(false);
+        stream.handle_chunk(stream_chunk(
+            None,
+            None,
+            Some(vec![ToolCallResponse {
+                index: 0,
+                id: "call-1".to_string(),
+                tp: ToolCallType::Function,
+                function: CalledFunction {
+                    name: "Write".to_string(),
+                    arguments: r#"{"file_path":"#.to_string(),
+                },
+            }]),
+            None,
+            None,
+            None,
+        ));
+        stream.handle_chunk(stream_chunk(
+            None,
+            None,
+            Some(vec![ToolCallResponse {
+                index: 0,
+                id: String::new(),
+                tp: ToolCallType::Function,
+                function: CalledFunction {
+                    name: String::new(),
+                    arguments: r#""src/lib.rs"}"#.to_string(),
+                },
+            }]),
+            None,
+            None,
+            None,
+        ));
+        stream.handle_chunk(stream_chunk(
+            None,
+            None,
+            None,
+            Some("tool_calls"),
+            None,
+            Some(test_usage(10, 0, 5)),
+        ));
+
+        let events = stream
+            .pending
+            .into_iter()
+            .map(|event| (event.name, event.payload))
+            .collect::<Vec<_>>();
+        let names = events.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        assert_eq!(events[1].1["content_block"]["name"], "Write");
+        assert_eq!(events[2].1["delta"]["partial_json"], r#"{"file_path":"#);
+        assert_eq!(events[3].1["delta"]["partial_json"], r#""src/lib.rs"}"#);
+        assert_eq!(events[5].1["delta"]["stop_reason"], "tool_use");
     }
 }

@@ -172,6 +172,41 @@ pub trait PagedPrefixCacheValidator {
     ) -> candle_core::Result<bool> {
         Ok(false)
     }
+
+    fn needs_recurrent_slot(&self) -> bool {
+        false
+    }
+
+    fn has_free_recurrent_slot(&self) -> bool {
+        true
+    }
+
+    fn ensure_recurrent_slot(&mut self, _sequence_id: usize) -> candle_core::Result<Option<usize>> {
+        Ok(None)
+    }
+
+    fn swap_out_sequence(
+        &mut self,
+        _seq: &mut Sequence,
+        _block_ids: &[usize],
+        _was_completion: bool,
+    ) -> candle_core::Result<bool> {
+        Ok(false)
+    }
+
+    fn swapped_sequence_tokens(&self, _sequence_id: usize) -> Option<(usize, bool)> {
+        None
+    }
+
+    fn swap_in_sequence(
+        &mut self,
+        _seq: &mut Sequence,
+        _block_ids: &[usize],
+    ) -> candle_core::Result<bool> {
+        Ok(false)
+    }
+
+    fn drop_swapped_sequence(&mut self, _sequence_id: usize) {}
 }
 
 pub trait Scheduler: Send + Sync {
@@ -182,8 +217,14 @@ pub trait Scheduler: Send + Sync {
     ) -> SchedulerOutput<'_>;
     fn waiting_len(&self) -> usize;
     fn running_len(&self) -> usize;
+    fn logical_sequence_len(&self) -> usize {
+        self.waiting_len() + self.running_len()
+    }
     fn add_seq(&mut self, seq: Sequence);
-    fn cancel_closed_response_groups(&mut self);
+    /// Mark every sequence whose client vanished as cancelled; a TP master ships these ids to its daemons.
+    fn cancel_closed_response_groups(&mut self) -> Vec<usize>;
+    /// Cancel exactly the master-issued sequence ids; returns the ids this rank does not hold.
+    fn cancel_sequence_ids(&mut self, sequence_ids: &[usize]) -> Vec<usize>;
     /// This may do nothing. It depends on the implementation
     fn free_finished_sequence_groups(&mut self);
     /// Get recurrent state pool indices of finished sequences for freeing.
@@ -207,6 +248,55 @@ pub trait Scheduler: Send + Sync {
     fn set_requires_uniform_media_batch(&mut self, _required: bool) {}
 
     fn set_supports_packed_prefill(&mut self, _supported: bool) {}
+
+    fn set_supports_ragged_default_decode(&mut self, _supported: bool) {}
+
+    fn set_supports_default_prefill_quantum(&mut self, _supported: bool) {}
+
+    fn enable_active_ram(&mut self) -> bool {
+        false
+    }
+
+    fn active_ram_park_candidate(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    fn active_ram_parked_id(&self) -> Option<usize> {
+        None
+    }
+
+    fn cancel_all_active_ram_sequences(&mut self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    fn active_ram_resume_candidate(&self) -> Option<usize> {
+        None
+    }
+
+    /// A rank with no local candidate still enters the shared vote with `None`.
+    fn park_active_ram(
+        &mut self,
+        _id: usize,
+        vote: &mut dyn FnMut(Option<&Sequence>) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        assert!(
+            !vote(None)?,
+            "unsupported scheduler accepted active RAM park"
+        );
+        Ok(false)
+    }
+
+    fn resume_active_ram(
+        &mut self,
+        _id: usize,
+        vote: &mut dyn FnMut(Option<&Sequence>) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        assert!(
+            !vote(None)?,
+            "unsupported scheduler accepted active RAM resume"
+        );
+        Ok(false)
+    }
 
     fn set_prefill_has_per_sequence_state(&mut self, _enabled: bool) {}
 
@@ -242,6 +332,36 @@ mod tests {
             cache_type: PagedCacheType::Auto,
             kv_cache_group_ids: vec![0, 1],
         }
+    }
+
+    #[test]
+    fn unsupported_scheduler_casts_one_negative_vote_per_active_ram_command() -> anyhow::Result<()>
+    {
+        let scheduler = SchedulerConfig::PagedAttentionMeta {
+            max_num_seqs: 1,
+            max_num_batched_tokens: DEFAULT_MAX_NUM_BATCHED_TOKENS,
+            max_prefill_chunk_tokens: DEFAULT_MAX_PREFILL_CHUNK_TOKENS,
+            max_decode_steps_before_prefill: DEFAULT_MAX_DECODE_STEPS_BEFORE_PREFILL,
+            config: cache_config(16),
+        }
+        .into_scheduler();
+        let mut scheduler = scheduler.try_lock()?;
+        assert!(!scheduler.enable_active_ram());
+        assert_eq!(scheduler.active_ram_park_candidate(), None);
+        assert_eq!(scheduler.active_ram_parked_id(), None);
+        assert_eq!(scheduler.active_ram_resume_candidate(), None);
+        assert_eq!(scheduler.logical_sequence_len(), 0);
+
+        let mut calls = 0;
+        let mut vote = |sequence: Option<&Sequence>| {
+            assert!(sequence.is_none());
+            calls += 1;
+            Ok(false)
+        };
+        assert!(!scheduler.park_active_ram(1, &mut vote)?);
+        assert!(!scheduler.resume_active_ram(1, &mut vote)?);
+        assert_eq!(calls, 2);
+        Ok(())
     }
 
     #[test]

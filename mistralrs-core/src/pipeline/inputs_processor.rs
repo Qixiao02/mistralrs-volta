@@ -89,7 +89,12 @@ pub trait InputsProcessor {
 // ========================= Test models input processor
 
 pub mod text_models_inputs_processor {
-    use std::{any::Any, collections::HashMap, fmt::Debug, sync::Arc};
+    use std::{
+        any::Any,
+        collections::HashMap,
+        fmt::Debug,
+        sync::{atomic::AtomicBool, Arc},
+    };
 
     use anyhow::Result;
     use candle_core::{DType, Device, DeviceLocation, Tensor, WithDType};
@@ -121,6 +126,54 @@ pub mod text_models_inputs_processor {
 
     const CUDA_GRAPH_CONTEXT_BUCKET_MIN_TOKENS: usize = 512;
     const CUDA_GRAPH_DECODE_CONTEXT_FLOOR_TOKENS: usize = 2048;
+    const V100_CUDA_GRAPH_CONTEXT_BUCKET_MIN_TOKENS: usize = 65_536;
+
+    #[derive(Clone)]
+    pub struct KvmemForwardContext {
+        pub manager: Arc<tokio::sync::Mutex<KVCacheManager>>,
+        pub request_ids: Vec<usize>,
+        pub logical_block_ids: Vec<Vec<u64>>,
+        pub prepared: Arc<AtomicBool>,
+    }
+
+    impl std::fmt::Debug for KvmemForwardContext {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("KvmemForwardContext")
+                .field("request_ids", &self.request_ids)
+                .field("logical_block_ids", &self.logical_block_ids)
+                .finish()
+        }
+    }
+
+    fn make_kvmem_forward_context(
+        paged_attn_metadata: &PagedAttentionMeta,
+        request_ids: &[usize],
+    ) -> Option<Arc<KvmemForwardContext>> {
+        if std::env::var("MISTRALRS_V100_KVMEM_FORWARD").as_deref() != Ok("1") {
+            return None;
+        }
+        let manager = Arc::clone(&paged_attn_metadata.kv_cache_manager);
+        let guard = get_mut_arcmutex!(manager);
+        if !guard.kvmem_enabled() {
+            return None;
+        }
+        let logical_block_ids = request_ids
+            .iter()
+            .map(|request_id| {
+                guard
+                    .kvmem_logical_block_ids(*request_id)
+                    .unwrap_or_default()
+                    .to_vec()
+            })
+            .collect();
+        drop(guard);
+        Some(Arc::new(KvmemForwardContext {
+            manager,
+            request_ids: request_ids.to_vec(),
+            logical_block_ids,
+            prepared: Arc::new(AtomicBool::new(false)),
+        }))
+    }
 
     fn cuda_graph_context_bucket_tokens(
         required_tokens: usize,
@@ -211,11 +264,14 @@ pub mod text_models_inputs_processor {
         pub prefill_head_dim: usize,
         pub kv_cache_manager: Arc<tokio::sync::Mutex<KVCacheManager>>,
         pub prompt_chunk_size: Option<usize>,
+        pub(crate) prompt_chunk_margin: crate::pipeline::prompt_chunks::CheckpointMargin,
         pub(crate) scheduled_prompt_chunks:
             Option<Vec<crate::pipeline::prompt_chunks::PromptChunkPlan>>,
         pub prompt_chunk_attention_policy: MultimodalAttentionPolicy,
         pub has_noncausal_mm_context: bool,
         pub prefix_gather_workspace_limit: Option<usize>,
+        /// True for prompt steps whose chunk starts past the beginning of the prompt.
+        pub is_later_prompt_chunk: bool,
         pub mm_prefix_ranges_by_seq_id: HashMap<usize, Vec<(usize, usize)>>,
         pub full_mm_prefix_ranges_by_seq_id: HashMap<usize, Vec<(usize, usize)>>,
         pub(crate) enable_packed_prefill: bool,
@@ -301,6 +357,8 @@ pub mod text_models_inputs_processor {
         pub cu_seqlens_kv: Option<HashMap<DeviceLocation, Tensor>>,
         /// Host rows this decode metadata was built from (decode steps only).
         pub decode_rows: Option<Arc<DecodePagedRows>>,
+        /// Opt-in KVMem planner state. None keeps the legacy path byte-for-byte unchanged.
+        pub kvmem_forward: Option<Arc<KvmemForwardContext>>,
     }
 
     impl PagedAttentionInputMetadata {
@@ -358,6 +416,7 @@ pub mod text_models_inputs_processor {
                 cu_seqlens_q: None,
                 cu_seqlens_kv: None,
                 decode_rows: None,
+                kvmem_forward: None,
             })
         }
 
@@ -610,6 +669,7 @@ pub mod text_models_inputs_processor {
                 cu_seqlens_q: Some(cu_q_map),
                 cu_seqlens_kv: Some(cu_kv_map),
                 decode_rows: None,
+                kvmem_forward: self.kvmem_forward.clone(),
             })
         }
     }
@@ -1039,6 +1099,7 @@ pub mod text_models_inputs_processor {
         let input = Tensor::cat(&seqs_tensors, input_concat_dim).unwrap();
 
         let paged_attn_meta = if let Some(paged_attn_metadata) = &paged_attn_metadata {
+            let kvmem_forward = make_kvmem_forward_context(paged_attn_metadata, seq_ids);
             // Create paged attention tensors on CPU first (see comment above about CUDA contexts)
             let prefill_query_lens = slot_mappings.iter().map(Vec::len).collect::<Vec<_>>();
             let slot_mappings = if packed_prefill {
@@ -1483,6 +1544,7 @@ pub mod text_models_inputs_processor {
                     None
                 },
                 decode_rows: None,
+                kvmem_forward,
             })
         } else {
             None
@@ -1680,6 +1742,10 @@ pub mod text_models_inputs_processor {
         };
 
         let paged_attn_meta = if let Some(paged_attn_input) = &paged_attn_metadata {
+            let kvmem_request_ids = input_seqs.iter().map(|seq| *seq.id()).collect::<Vec<_>>();
+            let kvmem_forward = paged_attn_metadata
+                .as_ref()
+                .and_then(|metadata| make_kvmem_forward_context(metadata, &kvmem_request_ids));
             let query_len = context_lens.first().map_or(1, |(_, q)| *q);
             let block_tables = BlockTableSnapshot::from_sequence_tables(
                 sequence_block_tables.expect("paged block tables were snapshotted"),
@@ -1699,6 +1765,7 @@ pub mod text_models_inputs_processor {
                 decode_window,
                 devices: mapper.unwrap().get_unique_devices(),
                 num_kv_heads: paged_attn_input.prefill_key_value_heads,
+                kvmem_forward,
             });
             Some(rows.build()?)
         } else {
@@ -1756,6 +1823,7 @@ pub mod text_models_inputs_processor {
         pub decode_window: usize,
         pub devices: Vec<Device>,
         pub num_kv_heads: usize,
+        pub kvmem_forward: Option<Arc<KvmemForwardContext>>,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1951,10 +2019,16 @@ pub mod text_models_inputs_processor {
             live_context_len: usize,
             capacity: Option<usize>,
         ) -> usize {
-            let minimum_blocks = if crate::perf_flags::cuda_graphs_enabled()
-                && !self.use_standard_metadata
-                && self.query_len == 1
-                && self.decode_window == 1
+            let minimum_blocks = if !crate::perf_flags::cuda_graphs_enabled() {
+                0
+            } else if crate::v100::enabled() {
+                let floor_tokens = V100_CUDA_GRAPH_CONTEXT_BUCKET_MIN_TOKENS
+                    .min(self.max_paged_context_len.max(self.block_size));
+                capacity
+                    .unwrap_or(floor_tokens)
+                    .min(floor_tokens)
+                    .div_ceil(self.block_size)
+            } else if !self.use_standard_metadata && self.query_len == 1 && self.decode_window == 1
             {
                 capacity
                     .unwrap_or(CUDA_GRAPH_DECODE_CONTEXT_FLOOR_TOKENS)
@@ -2091,6 +2165,7 @@ pub mod text_models_inputs_processor {
                 cu_seqlens_q: None,
                 cu_seqlens_kv: None,
                 decode_rows: Some(self.clone()),
+                kvmem_forward: self.kvmem_forward.clone(),
             })
         }
 
@@ -2379,6 +2454,7 @@ pub mod text_models_inputs_processor {
                 cu_seqlens_q: None,
                 cu_seqlens_kv: None,
                 decode_rows: Some(self.clone()),
+                kvmem_forward: self.kvmem_forward.clone(),
             })
         }
     }
@@ -2876,6 +2952,7 @@ pub mod text_models_inputs_processor {
                 decode_window: 1,
                 devices: vec![Device::Cpu],
                 num_kv_heads: 4,
+                kvmem_forward: None,
             })
             .build()
             .unwrap();
@@ -2903,6 +2980,7 @@ pub mod text_models_inputs_processor {
                 decode_window: 1,
                 devices: vec![Device::Cpu],
                 num_kv_heads: 4,
+                kvmem_forward: None,
             });
             let metadata = rows
                 .build_graph_update(PagedDecodeMetadataRequirements::graph(
@@ -2938,6 +3016,7 @@ pub mod text_models_inputs_processor {
                 decode_window: 1,
                 devices: vec![Device::Cpu],
                 num_kv_heads: 4,
+                kvmem_forward: None,
             };
             let padded = rows.padded(4);
             assert_eq!(padded.batch_size(), 4);
@@ -2978,6 +3057,7 @@ pub mod text_models_inputs_processor {
                 decode_window: 1,
                 devices: vec![Device::Cpu],
                 num_kv_heads: 1,
+                kvmem_forward: None,
             });
 
             assert_eq!(rows.block_tables.unique_table_count(), 2);
@@ -3026,6 +3106,7 @@ pub mod text_models_inputs_processor {
                 decode_window: 1,
                 devices: vec![Device::Cpu],
                 num_kv_heads: 1,
+                kvmem_forward: None,
             });
 
             assert_eq!(

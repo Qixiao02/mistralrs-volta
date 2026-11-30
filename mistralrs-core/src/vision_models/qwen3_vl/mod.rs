@@ -1154,6 +1154,61 @@ mod tests {
     }
 
     #[test]
+    fn mrope_positions_and_delta_agree_between_a_prefix_and_the_whole_prompt() -> Result<()> {
+        const VISION_START: u32 = 1;
+        const IMAGE_PAD: u32 = 2;
+        const VISION_END: u32 = 3;
+        const VIDEO_PAD: u32 = 4;
+        const TEXT: u32 = 10;
+        let mut ids = vec![
+            VISION_START,
+            IMAGE_PAD,
+            IMAGE_PAD,
+            IMAGE_PAD,
+            IMAGE_PAD,
+            VISION_END,
+        ];
+        ids.extend(std::iter::repeat_n(TEXT, 12));
+        let grid = Tensor::from_vec(vec![1u32, 4, 4], (1, 3), &Device::Cpu)?;
+        let full = Tensor::from_vec(ids.clone(), (1, ids.len()), &Device::Cpu)?;
+        let prefix_len = 10;
+        let prefix = Tensor::from_vec(ids[..prefix_len].to_vec(), (1, prefix_len), &Device::Cpu)?;
+
+        let (full_positions, full_deltas) = get_rope_index(
+            &full,
+            Some(&grid),
+            None,
+            &AttentionMask::None,
+            2,
+            IMAGE_PAD,
+            VIDEO_PAD,
+            VISION_START,
+            VISION_END,
+        )?;
+        let (prefix_positions, prefix_deltas) = get_rope_index(
+            &prefix,
+            Some(&grid),
+            None,
+            &AttentionMask::None,
+            2,
+            IMAGE_PAD,
+            VIDEO_PAD,
+            VISION_START,
+            VISION_END,
+        )?;
+
+        assert_eq!(
+            full_deltas.to_vec2::<i64>()?,
+            prefix_deltas.to_vec2::<i64>()?
+        );
+        assert_eq!(
+            full_positions.i((.., 0, 0..prefix_len))?.to_vec2::<i64>()?,
+            prefix_positions.i((.., 0, ..))?.to_vec2::<i64>()?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn visual_encoder_row_validation_rejects_main_and_deepstack_mismatches() -> Result<()> {
         let pixels = Tensor::zeros((6, 2), DType::F32, &Device::Cpu)?;
         validate_visual_input_rows(&pixels, 6)?;

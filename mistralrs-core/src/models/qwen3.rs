@@ -358,7 +358,9 @@ impl DecoderLayer {
 
 pub struct Model {
     embed_tokens: Arc<dyn QuantMethod>,
+    /// Only the layers of this pipeline stage, or all of them; `owned_layers` gives their global numbers.
     layers: Vec<DecoderLayer>,
+    owned_layers: std::ops::Range<usize>,
     norm: RmsNorm,
     lm_head: Arc<dyn QuantMethod>,
     dtype: DType,
@@ -419,8 +421,14 @@ impl Model {
         )?;
 
         let head_dim = cfg.head_dim();
+        let owned_layers = match mapper.pipeline_stage() {
+            Some(stage) => stage
+                .layers(cfg.num_hidden_layers)
+                .map_err(candle_core::Error::wrap)?,
+            None => 0..cfg.num_hidden_layers,
+        };
         let mut ropes = HashMap::new();
-        for layer_idx in 0..cfg.num_hidden_layers {
+        for layer_idx in owned_layers.clone() {
             let device = mapper
                 .device_for(layer_idx, false)
                 .unwrap_or(&normal_loading_metadata.real_device);
@@ -439,7 +447,7 @@ impl Model {
 
         let vb_l = vb_m.pp("layers");
         let layers = NiceProgressBar::<_, 'b'>(
-            0..cfg.num_hidden_layers,
+            owned_layers.clone(),
             "Loading repeating layers",
             &normal_loading_metadata.multi_progress,
         )
@@ -497,6 +505,7 @@ impl Model {
         Ok(Self {
             embed_tokens,
             layers,
+            owned_layers,
             norm,
             lm_head,
             dtype,
@@ -525,11 +534,19 @@ impl Model {
         input_ids: &Tensor,
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        self.forward_embeds(
-            input_ids,
-            self.embed_tokens.embedding_forward(input_ids, self.dtype)?,
-            ctx,
-        )
+        // Pipeline stages after the first start from the previous stage's hidden states instead of embeddings.
+        let rows = input_ids.elem_count();
+        let received = match ctx.stage().filter(|stage| !stage.embeds()) {
+            Some(stage) => Some(stage.receive(rows)?.swap_remove(0)),
+            None => None,
+        };
+        let embeds = match received {
+            Some(hidden) => {
+                hidden.reshape((input_ids.dim(0)?, input_ids.dim(1)?, self.cfg.hidden_size))?
+            }
+            None => self.embed_tokens.embedding_forward(input_ids, self.dtype)?,
+        };
+        self.forward_embeds(input_ids, embeds, ctx)
     }
 
     pub fn forward_embeds(
@@ -557,11 +574,21 @@ impl Model {
             AttentionMask::None
         };
         let attention_mask = DeviceMappedMask::new(attention_mask, &*self.mapper)?;
-        for (i, layer) in self.layers.iter().enumerate() {
+        for (offset, layer) in self.layers.iter().enumerate() {
+            let i = self.owned_layers.start + offset;
             xs = self.mapper.map(xs, i)?;
             xs = layer.forward(&xs, &attention_mask.get(xs.device()), &mut cache[i], ctx, i)?;
         }
         let xs = xs.to_device(&self.device)?;
+        if let Some(stage) = ctx.stage().filter(|stage| !stage.produces_logits()) {
+            let rows = xs.elem_count() / self.cfg.hidden_size;
+            stage.hand_off(rows, &[&xs.reshape((rows, self.cfg.hidden_size))?])?;
+            // the stages after this one produce the logits; the engine only needs a tensor of the right rank
+            let selected = ctx.logits(&xs)?;
+            let mut dims = selected.dims().to_vec();
+            *dims.last_mut().expect("hidden states have a feature axis") = 1;
+            return Tensor::zeros(dims, xs.dtype(), xs.device());
+        }
         let xs = xs.apply(&self.norm)?;
         let xs = ctx.logits(&xs)?;
         ctx.lm_head(&*self.lm_head, &xs)
@@ -576,8 +603,8 @@ impl IsqModel for Model {
         uvb_m.pp("embed_tokens").add(&self.embed_tokens);
         uvb_m.pp("norm").add(&self.norm);
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let uvb_l = uvb_m.pp("layers").pp(layer_idx);
+        for (offset, layer) in self.layers.iter().enumerate() {
+            let uvb_l = uvb_m.pp("layers").pp(self.owned_layers.start + offset);
             uvb_l.pp("input_layernorm").add(&layer.input_layernorm);
             uvb_l
                 .pp("post_attention_layernorm")
@@ -599,6 +626,9 @@ impl IsqModel for Model {
 impl crate::speculative::SpeculativeTargetMixin for Model {}
 
 impl NormalModel for Model {
+    fn stage_handoff_spec(&self) -> Option<crate::pipeline_parallel::HandoffSpec> {
+        crate::pipeline_parallel::HandoffSpec::hidden(self.dtype, self.cfg.hidden_size).ok()
+    }
     fn forward(
         &self,
         input_ids: &Tensor,

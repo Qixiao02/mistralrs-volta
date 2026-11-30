@@ -77,6 +77,10 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         Arc::new(self.config().clone())
     }
+    /// What this model hands from one pipeline stage to the next, per row; `None` when it cannot run in stages.
+    fn stage_handoff_spec(&self) -> Option<crate::pipeline_parallel::HandoffSpec> {
+        None
+    }
 }
 
 /// Metadata for loading a model with ISQ or device mapping.

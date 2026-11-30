@@ -5,6 +5,7 @@
 
 pub(crate) mod atem;
 mod deepseek;
+pub(crate) mod dsml;
 mod gemma4;
 mod gemma4_strict;
 pub(crate) mod harmony;
@@ -12,7 +13,8 @@ mod hunyuan;
 mod liquid;
 mod llama;
 mod mistral_nemo;
-mod qwen;
+pub(crate) mod qwen;
+pub(crate) mod qwen_stream;
 
 use candle_core::Result;
 use llguidance::api::TopLevelGrammar;
@@ -20,8 +22,15 @@ use llguidance::api::TopLevelGrammar;
 use crate::Tool;
 
 const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
+    "</think>",
+    "<channel|>",
+    "<unused95>",
     "<tool_call>",
     "</tool_call>",
+    "<arg_key>",
+    "</arg_key>",
+    "<arg_value>",
+    "</arg_value>",
     "<|python_tag|>",
     "[TOOL_CALLS]",
     "<tool_calls>",
@@ -30,6 +39,9 @@ const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     "<|eom|>",
     "<|start|>",
 ];
+
+/// Control tokens a grammar can only name by id.
+const REQUIRED_TOOL_CALL_ID_TOKENS: &[&str] = &[dsml::DSML_TOKEN];
 
 /// Identifies the detected tool call format so that the correct grammar
 /// can be constructed for mid-stream constrained decoding.
@@ -49,6 +61,8 @@ pub enum ToolCallFormat {
     Hunyuan,
     /// Multi-line with ` ```json` fence and `<｜tool▁call▁end｜>` delimiter
     DeepSeek,
+    /// DeepSeek-V4.1 DSML blocks: `<DSML calls>` with one `<DSML invoke name="...">` per call.
+    Dsml,
     /// `<|tool_call>call:NAME{key:<|"|>value<|"|>}<tool_call|>` (non-JSON)
     Gemma4,
     /// Harmony commentary channel tool call with `to=...` recipient.
@@ -106,6 +120,7 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
             Box::new(hunyuan::HunyuanParser),
             Box::new(mistral_nemo::MistralNemoParser),
             Box::new(deepseek::DeepSeekParser),
+            Box::new(dsml::DsmlParser),
         ]
     });
 
@@ -124,6 +139,10 @@ pub fn build_tool_call_grammar(text: &str, tools: &[Tool]) -> Option<TopLevelGra
             // DeepSeek: wait until the JSON fence is present so we don't
             // activate grammar before the function name is complete.
             if parser.format() == ToolCallFormat::DeepSeek && !text.contains("```json\n") {
+                return None;
+            }
+            // DSML: the tag token has no name a grammar can use, only the required path knows its id
+            if parser.format() == ToolCallFormat::Dsml {
                 return None;
             }
             return Some(parser.tool_call_grammar(tools, text));
@@ -151,6 +170,28 @@ pub fn build_required_tool_call_grammar(
     qwen::QwenParser.required_tool_call_grammar(tools)
 }
 
+pub fn prepend_reasoning_close_to_grammar(grammar: &mut TopLevelGrammar, close_tag: &str) {
+    let Some(lark) = grammar
+        .grammars
+        .first_mut()
+        .and_then(|g| g.lark_grammar.as_mut())
+    else {
+        return;
+    };
+    let escaped = close_tag
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let renamed = if let Some(rest) = lark.strip_prefix("start:") {
+        format!("_required_tool_start:{rest}")
+    } else if lark.contains("\nstart:") {
+        lark.replacen("\nstart:", "\n_required_tool_start:", 1)
+    } else {
+        return;
+    };
+    *lark = format!("start: \"{escaped}\" \"\\n\"? _required_tool_start\n{renamed}");
+}
+
 pub fn specialize_required_tool_call_grammar(
     grammar: &mut TopLevelGrammar,
     tok_trie: &toktrie::TokTrie,
@@ -168,6 +209,11 @@ pub fn specialize_required_tool_call_grammar(
             *lark = lark.replace(&format!(r#""{token}""#), token);
         }
     }
+    for token in REQUIRED_TOOL_CALL_ID_TOKENS {
+        if let Some(id) = tok_trie.get_special_token(token) {
+            *lark = lark.replace(&format!(r#""{token}""#), &format!("<[{id}]>"));
+        }
+    }
 }
 
 /// Try each parser in order to extract tool calls from `message`.
@@ -181,11 +227,13 @@ pub fn process_model_specific_message(message: &str) -> Result<String> {
     Ok(message.to_string())
 }
 
-pub fn extract_model_specific_message(message: &str) -> Result<Option<(String, String)>> {
+pub fn extract_model_specific_message(
+    message: &str,
+) -> Result<Option<(String, String, ToolCallFormat)>> {
     for parser in PARSERS.iter() {
         if let Some(json) = parser.parse(message)? {
             let text = strip_tool_call_segments(message, parser.format());
-            return Ok(Some((json, text)));
+            return Ok(Some((json, text, parser.format())));
         }
     }
     Ok(None)
@@ -198,6 +246,7 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
         ToolCallFormat::DeepSeek => {
             strip_delimited_segments(message, "<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>")
         }
+        ToolCallFormat::Dsml => dsml::strip_dsml_calls(message),
         ToolCallFormat::MistralNemo => strip_from_first(message, "[TOOL_CALLS]"),
         ToolCallFormat::Hunyuan => {
             strip_delimited_segments(message, "<tool_calls>", "</tool_calls>")
@@ -219,7 +268,7 @@ fn strip_from_first(message: &str, start: &str) -> String {
         .map_or_else(|| message.to_string(), |pos| message[..pos].to_string())
 }
 
-fn strip_delimited_segments(message: &str, start: &str, end: &str) -> String {
+pub(crate) fn strip_delimited_segments(message: &str, start: &str, end: &str) -> String {
     let mut rest = message;
     let mut out = String::new();
     while let Some(start_pos) = rest.find(start) {
@@ -232,4 +281,41 @@ fn strip_delimited_segments(message: &str, start: &str, end: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_required_tool_call_grammar, prepend_reasoning_close_to_grammar};
+    use crate::reasoning_parsers::{ReasoningParser, TagReasoningContext};
+    use crate::{Function, Tool, ToolType};
+
+    #[test]
+    fn prepend_reasoning_close_wraps_required_tool_start() {
+        let tool = Tool {
+            tp: ToolType::Function,
+            function: Function {
+                description: Some("Get weather".to_string()),
+                name: "get_weather".to_string(),
+                parameters: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "type": "object",
+                        "properties": { "city": { "type": "string" } },
+                        "required": ["city"]
+                    }))
+                    .unwrap(),
+                ),
+                strict: None,
+            },
+        };
+        let mut grm = build_required_tool_call_grammar(None, std::slice::from_ref(&tool));
+        let mut ctx = TagReasoningContext::new_in_think_block();
+        assert_eq!(ctx.open_block_close_tag(), Some("</think>"));
+        prepend_reasoning_close_to_grammar(&mut grm, "</think>");
+        let lark = grm.grammars[0].lark_grammar.as_deref().unwrap();
+        assert!(lark.starts_with(r#"start: "</think>" "\n"? _required_tool_start"#));
+        assert!(lark.contains("\n_required_tool_start: \"<tool_call>\""));
+
+        ctx.process_bytes(b"let me think</think>");
+        assert_eq!(ctx.open_block_close_tag(), None);
+    }
 }

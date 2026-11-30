@@ -15,6 +15,7 @@ use super::{
 pub enum SpeculativePrefixReplay {
     #[default]
     NotRequired,
+    NextTokenLookahead,
     Suffix(usize),
     Full,
 }
@@ -22,10 +23,21 @@ pub enum SpeculativePrefixReplay {
 impl SpeculativePrefixReplay {
     pub fn replay_tokens(self, cached_tokens: usize) -> usize {
         match self {
-            Self::NotRequired => 0,
+            Self::NotRequired | Self::NextTokenLookahead => 0,
             Self::Suffix(tokens) => tokens.min(cached_tokens),
             Self::Full => cached_tokens,
         }
+    }
+
+    pub const fn block_hash_lookahead(self) -> usize {
+        match self {
+            Self::NextTokenLookahead => 1,
+            Self::NotRequired | Self::Suffix(_) | Self::Full => 0,
+        }
+    }
+
+    pub const fn preserves_grid(self) -> bool {
+        matches!(self, Self::NotRequired | Self::NextTokenLookahead)
     }
 }
 
@@ -55,6 +67,10 @@ impl SpeculativePrefixCheckpointPolicy {
         self.fallback_replay
     }
 
+    pub const fn block_hash_lookahead(self) -> usize {
+        self.fallback_replay.block_hash_lookahead()
+    }
+
     pub fn uses_auxiliary_state(self, modality_signature: u8) -> bool {
         self.text_auxiliary_state && modality_signature == 0
     }
@@ -66,7 +82,9 @@ pub(crate) fn clamp_speculative_prefix_cache_hit(
     replay: SpeculativePrefixReplay,
 ) -> usize {
     let retained = match replay {
-        SpeculativePrefixReplay::NotRequired => return cached_tokens,
+        SpeculativePrefixReplay::NotRequired | SpeculativePrefixReplay::NextTokenLookahead => {
+            return cached_tokens
+        }
         SpeculativePrefixReplay::Suffix(tokens) => cached_tokens.saturating_sub(tokens),
         SpeculativePrefixReplay::Full => 0,
     };

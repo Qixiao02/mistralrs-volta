@@ -13,12 +13,17 @@ mod config;
 pub mod encoder_cache;
 /// KV Cache Manager: high-level block allocation, prefix cache lookups, per-request tracking.
 pub mod kv_cache_manager;
+pub mod kvmem;
+pub mod l2_prefix_cache;
 mod layers;
 pub(crate) mod mm_prefix;
-#[cfg(any(all(feature = "cuda", target_family = "unix"), feature = "metal"))]
+#[cfg(any(test, all(feature = "cuda", target_family = "unix"), feature = "metal"))]
 pub(crate) mod plan;
+#[cfg(any(test, all(feature = "cuda", target_family = "unix"), feature = "metal"))]
+mod qsa_workspace;
 mod scales;
 mod scheduler;
+pub mod session_snapshot;
 #[cfg(any(
     test,
     all(feature = "cuda", feature = "flash-attn", target_family = "unix")
@@ -27,15 +32,31 @@ pub(crate) mod windowed_pool;
 pub const _PAD_SLOT_ID: i64 = -1;
 
 pub use attention_backend::AttentionBackendKind;
-pub use cache_engine::{CacheConfig, CacheEngine, PagedCacheType};
+#[cfg(feature = "v100")]
+pub(crate) use cache_engine::{coalesce_block_runs, copy_tensor_to_le_bytes, tensor_from_le_bytes};
+pub use cache_engine::{
+    CacheConfig, CacheEngine, HostKvSessionSnapshot, KvSessionLayerLayout, KvSessionLayout,
+    KvSessionPlan, PagedCacheType,
+};
 use candle_core::{DType, Device};
 pub use config::{
     HybridPagedKvCacheConfig, KvCacheLayout, KvCacheTopology, ModelConfigLike, ModelConfigMetadata,
     PrefixPrefillAttentionFeatures,
 };
+#[allow(unused_imports)]
+pub use config::{QsaPagedChunkRead, QsaPagedIndexer, QsaPagedPrefillFeatures};
 pub use kv_cache_manager::KVCacheManager;
+pub use l2_prefix_cache::{
+    CompactAuxBlockPayload, L2PrefixCache, PagedKvAuxiliaryBlockStore, PagedL2Io, PagedL2KvSource,
+    PagedL2Runtime,
+};
+#[cfg(feature = "v100")]
+pub use l2_prefix_cache::{
+    CompactAuxLayerSpec, CompactAuxLayout, SwappedAuxTailLayer, SwappedAuxTailState,
+};
 pub use layers::PagedAttention;
 pub use scales::{load_fp8_attention_scales, Fp8AttentionScales};
+pub(crate) use scheduler::WaitingL2Candidate;
 pub use scheduler::{
     PagedAttentionScheduler, PagedAttentionSchedulerConfig, PagedAttentionSchedulerOutput,
 };
@@ -361,22 +382,10 @@ fn trim_cuda_mempool(device: &Device) -> candle_core::Result<()> {
 
 const SIZE_IN_MB: usize = 1024 * 1024;
 
-macro_rules! mb_to_blocks {
-    ($mb_size:expr, $dtype_size:expr, $block_size:expr, $config:expr) => {
-        $mb_size / $dtype_size / $block_size / $config.total_kv_cache_elements_per_token()
-    };
-}
-
-fn context_cache_size_mb(
-    context_len: usize,
-    dtype_size: usize,
-    block_size: usize,
-    config: &dyn ModelConfigLike,
-) -> usize {
+fn context_cache_size_mb(context_len: usize, bytes_per_token: usize, block_size: usize) -> usize {
     // Block zero is reserved by the block pool and cannot hold tokens.
     let blocks = context_len.div_ceil(block_size) + 1;
-    (blocks * block_size * dtype_size * config.total_kv_cache_elements_per_token())
-        .div_ceil(SIZE_IN_MB)
+    (blocks * block_size * bytes_per_token).div_ceil(SIZE_IN_MB)
 }
 
 fn fit_post_load_cache_budget(
@@ -443,9 +452,14 @@ pub fn calculate_cache_config(
     cache_type
         .validate(dtype, config, device, layer_devices)
         .map_err(anyhow::Error::msg)?;
+    if cache_type == PagedCacheType::I8G64
+        && block_size != crate::paged_attention::config::INT8_KV_BLOCK_SIZE
+    {
+        anyhow::bail!("I8G64 KV requires block size 32");
+    }
     let model_dtype = dtype;
+    let bytes_per_token = cache_type.bytes_per_token(dtype, config);
     let dtype = cache_type.to_dtype(dtype);
-    let dtype_size = dtype.size_in_bytes();
 
     let mut cache_devices = Vec::new();
     for layer_device in layer_devices {
@@ -544,7 +558,7 @@ pub fn calculate_cache_config(
             }
             MemoryGpuConfig::ContextSize(toks) => {
                 // ContextSize is demand-driven (bytes needed for N tokens), not a memory budget, so model weight does not apply here.
-                context_cache_size_mb(toks, dtype_size, block_size, config)
+                context_cache_size_mb(toks, bytes_per_token, block_size)
             }
         };
         if let Some(memory) = post_load_memory {
@@ -580,7 +594,7 @@ pub fn calculate_cache_config(
         } else {
             max_num_tokens.unwrap_or(config.max_seq_len())
         };
-        let mem_for_tokens = context_cache_size_mb(max_tokens, dtype_size, block_size, config);
+        let mem_for_tokens = context_cache_size_mb(max_tokens, bytes_per_token, block_size);
         if mem_for_tokens < mem_gpu {
             if !silent {
                 info!(
@@ -592,7 +606,7 @@ pub fn calculate_cache_config(
         }
     }
 
-    let num_gpu_blocks = mb_to_blocks!(mem_gpu * SIZE_IN_MB, dtype_size, block_size, config);
+    let num_gpu_blocks = mem_gpu * SIZE_IN_MB / block_size / bytes_per_token;
     if num_gpu_blocks <= 1 {
         anyhow::bail!("PagedAttention KV cache has no usable token blocks after reserving block zero. Increase --pa-memory-mb, free memory, choose a smaller model or quantization, or disable PagedAttention with --paged-attn off.");
     }
@@ -600,7 +614,7 @@ pub fn calculate_cache_config(
     if !silent {
         let available_context_tokens = num_gpu_blocks.saturating_sub(1) * block_size;
         info!("Allocating {mem_gpu} MB for PagedAttention KV cache per GPU");
-        info!("PagedAttention KV cache type is {dtype:?}");
+        info!("PagedAttention KV cache type is {cache_type:?}, storage={dtype:?}, bytes_per_token={bytes_per_token}");
         info!("Using PagedAttention with block size {block_size} and {num_gpu_blocks} GPU blocks: available context length is {available_context_tokens} tokens");
     }
     Ok(CacheConfig {
@@ -609,4 +623,40 @@ pub fn calculate_cache_config(
         cache_type,
         kv_cache_group_ids: config.kv_cache_group_ids(),
     })
+}
+
+/// Collective under NCCL tensor parallelism and across pipeline stages: every rank sizes its pool from its own free
+/// memory but schedules the same replicated requests on it, so all ranks keep the smallest block count or their
+/// admissions and preemptions diverge.
+pub(crate) fn agree_cache_config_across_ranks(
+    mut cache_config: CacheConfig,
+    tp_comm: Option<&std::sync::Arc<mistralrs_quant::Comm>>,
+    device: &Device,
+    silent: bool,
+) -> anyhow::Result<CacheConfig> {
+    let group = tp_comm.filter(|comm| comm.world_size() > 1);
+    let local = i32::try_from(cache_config.num_gpu_blocks)?;
+    let mut agreed = local;
+    if let Some(comm) = group {
+        if !silent {
+            info!("Waiting for every tensor-parallel rank to finish loading before allocating the KV cache.");
+        }
+        let blocks = mistralrs_quant::distributed::AllGather::new(comm, 0)
+            .all_gather(&candle_core::Tensor::new(&[local], device)?)?
+            .to_vec1::<i32>()?;
+        agreed = blocks.iter().copied().min().unwrap_or(local);
+    }
+    let across_stages = crate::pipeline_parallel::agree::agree_blocks_across_stages(
+        usize::try_from(agreed)?,
+        group,
+        device,
+    )?;
+    agreed = i32::try_from(across_stages)?;
+    if agreed != local && !silent {
+        info!(
+            "Ranks keep {agreed} KV blocks, the smallest pool of any rank or stage (this rank sized {local})."
+        );
+    }
+    cache_config.num_gpu_blocks = usize::try_from(agreed)?;
+    Ok(cache_config)
 }

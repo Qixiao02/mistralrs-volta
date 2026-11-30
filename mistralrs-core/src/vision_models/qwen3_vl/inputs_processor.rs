@@ -102,6 +102,16 @@ impl Qwen3VLImageProcessor {
                 .unwrap_or(Self::DEFAULT_MAX_PIXELS)
         })
     }
+
+    /// `--max-edge` bounds the picture area at max_edge^2 (no padding): ViT attention cost follows the patch count.
+    fn image_max_pixels(&self, config: &PreProcessorConfig) -> usize {
+        let max_pixels = Self::max_pixels(config);
+        self.max_edge.map_or(max_pixels, |edge| {
+            max_pixels
+                .min((edge as usize).pow(2))
+                .max(Self::min_pixels(config))
+        })
+    }
 }
 // Processor
 pub struct Qwen3VLProcessor {
@@ -676,6 +686,32 @@ fn qwen3_prompt_mrope(
     if input_seqs.len() != query_ranges.len() {
         anyhow::bail!("Qwen MRoPE query count does not match sequence count");
     }
+    let all_text_only = input_seqs.iter().all(|seq| {
+        seq.multimodal.rope_img_grid_thw.is_none() && seq.multimodal.rope_vid_grid_thw.is_none()
+    });
+    if all_text_only && !packed {
+        let mut rows = Vec::with_capacity(input_seqs.len());
+        for (seq, query) in input_seqs.iter_mut().zip(query_ranges) {
+            if query.end > seq.prompt_position_source_toks().len() {
+                anyhow::bail!("Qwen MRoPE query range exceeds the sequence position source");
+            }
+            seq.multimodal.mrope_position_delta = Some(0);
+            let q_len = query.len();
+            if q_len > padded_len {
+                anyhow::bail!("Qwen MRoPE query is longer than the padded input");
+            }
+            let mut host_row = Vec::with_capacity(padded_len);
+            host_row.extend((query.start as i64)..(query.end as i64));
+            host_row.resize(padded_len, 1);
+            rows.push(Tensor::from_vec(host_row, (1, padded_len), device)?);
+        }
+        let stacked = if rows.len() == 1 {
+            rows.pop().expect("non-empty MRoPE rows").unsqueeze(0)?
+        } else {
+            Tensor::cat(&rows, 0)?.unsqueeze(0)?
+        };
+        return Ok(stacked.repeat((3, 1, 1))?);
+    }
     let mut sources = Vec::with_capacity(input_seqs.len());
     for seq in input_seqs.iter_mut() {
         let source = qwen3_mrope_position_source(
@@ -768,6 +804,21 @@ fn qwen3_decode_args(input_ids: &Tensor, seqlens: Vec<usize>) -> Qwen3VLVisionSp
     }
 }
 
+/// A later chunk may reuse the whole-prompt render only when no media falls in this chunk's rows.
+fn chunk_render_is_reusable(
+    prompt_is_multimodal: bool,
+    chunk_has_media: bool,
+    is_later_prompt_chunk: bool,
+    all_media_seqs_rendered: bool,
+    all_media_seqs_have_mrope_delta: bool,
+) -> bool {
+    prompt_is_multimodal
+        && !chunk_has_media
+        && is_later_prompt_chunk
+        && all_media_seqs_rendered
+        && all_media_seqs_have_mrope_delta
+}
+
 impl InputsProcessor for Qwen3VLImageProcessor {
     fn get_type(&self) -> InputsProcessorType {
         InputsProcessorType::Vision
@@ -795,6 +846,17 @@ impl InputsProcessor for Qwen3VLImageProcessor {
         {
             return Ok(());
         }
+        // Opt-in: env default off, so a release default keeps the old re-render behavior.
+        if crate::engine::prefill_trace::switch("MISTRALRS_W1_MM_CHUNK_REUSE", false)
+            && paged_attn_metadata
+                .as_deref()
+                .is_some_and(|metadata| metadata.is_later_prompt_chunk)
+            && input_seqs.iter().all(|seq| {
+                !(seq.has_images() || seq.has_videos()) || seq.multimodal.has_changed_prompt
+            })
+        {
+            return Ok(());
+        }
 
         let resize_factor = if config.do_resize.is_none_or(|resize| resize) {
             Self::patch_size(config)
@@ -810,10 +872,7 @@ impl InputsProcessor for Qwen3VLImageProcessor {
             .then_some(1);
         for seq in input_seqs.iter() {
             if let Some(images) = seq.images() {
-                validate_qwen_media_dimensions(
-                    images,
-                    resize_factor.filter(|_| self.max_edge.is_none()),
-                )?;
+                validate_qwen_media_dimensions(images, resize_factor)?;
             }
             if let Some(videos) = seq.videos() {
                 if videos.iter().any(|video| video.frames.is_empty()) {
@@ -828,15 +887,17 @@ impl InputsProcessor for Qwen3VLImageProcessor {
             }
         }
 
-        let mut detok_seqs = tokenizer
-            .decode_batch(
-                &input_seqs
-                    .iter()
-                    .map(|seq| seq.get_toks())
-                    .collect::<Vec<_>>(),
-                false,
-            )
-            .expect("Detokenization failed!");
+        let mut detok_seqs = crate::engine::prefill_trace::timed("mm_detok", || {
+            tokenizer
+                .decode_batch(
+                    &input_seqs
+                        .iter()
+                        .map(|seq| seq.get_toks())
+                        .collect::<Vec<_>>(),
+                    false,
+                )
+                .expect("Detokenization failed!")
+        });
         let mut image_grid_thw_accum = Vec::new();
         let mut video_grid_thw_accum = Vec::new();
         for seq in input_seqs.iter_mut() {
@@ -965,9 +1026,11 @@ impl InputsProcessor for Qwen3VLImageProcessor {
             if seq.multimodal.has_changed_prompt {
                 continue;
             }
-            let toks = tokenizer
-                .encode_fast(detok.clone(), false)
-                .expect("Detokenization failed!");
+            let toks = crate::engine::prefill_trace::timed("mm_encode", || {
+                tokenizer
+                    .encode_fast(detok.clone(), false)
+                    .expect("Detokenization failed!")
+            });
             let ids = toks.get_ids().to_vec();
             seq.set_initial_prompt(detok);
 
@@ -1100,6 +1163,11 @@ impl InputsProcessor for Qwen3VLImageProcessor {
         let has_media = input_seqs
             .iter()
             .any(|seq| seq.has_images() || seq.has_videos());
+        // Diagnostic only: separates "the GPU has not finished the previous chunk yet" from CPU
+        // work in the buckets that follow. Enabled with MISTRALRS_W1_TTFT_TRACE.
+        if crate::engine::prefill_trace::enabled() {
+            let _ = crate::engine::prefill_trace::timed("sync_wait", || device.synchronize());
+        }
         if is_prompt {
             for seq in input_seqs.iter_mut() {
                 if seq.multimodal.rope_img_grid_thw.is_none()
@@ -1111,6 +1179,57 @@ impl InputsProcessor for Qwen3VLImageProcessor {
         }
         let mut image_item_counts = vec![0usize; input_seqs.len()];
         let mut video_item_counts = vec![0usize; input_seqs.len()];
+        // Images are taken out of the sequence by the first chunk's vision path, so a later chunk's
+        // media markers are the multimodal features and the RoPE grids, not `has_images`.
+        let prompt_is_multimodal = input_seqs.iter().any(|seq| {
+            !seq.mm_features().is_empty()
+                || seq.has_images()
+                || seq.has_videos()
+                || seq.multimodal.rope_img_grid_thw.is_some()
+                || seq.multimodal.rope_vid_grid_thw.is_some()
+        });
+        let chunk_has_media = input_seqs.iter().any(|seq| {
+            seq.active_multimodal_item_range(MultimodalKind::Image)
+                .is_some()
+                || seq
+                    .active_multimodal_item_range(MultimodalKind::Video)
+                    .is_some()
+        });
+        let is_later_prompt_chunk = paged_attn_metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.is_later_prompt_chunk);
+        let all_media_seqs_rendered = input_seqs.iter().all(|seq| {
+            seq.multimodal.has_changed_prompt
+                || (seq.mm_features().is_empty() && !seq.has_images() && !seq.has_videos())
+        });
+        let all_media_seqs_have_mrope_delta = input_seqs.iter().all(|seq| {
+            seq.mm_features().is_empty() || seq.multimodal.mrope_position_delta.is_some()
+        });
+        // Later paged-prefill chunks of an already rendered prompt reuse the cached ids: the media
+        // placeholders are behind the query rows, so re-tokenizing and re-running the whole-prompt
+        // MRoPE source buys nothing.
+        let reuse_chunk_render =
+            crate::engine::prefill_trace::switch("MISTRALRS_W1_MM_CHUNK_REUSE", false)
+                && chunk_render_is_reusable(
+                    prompt_is_multimodal,
+                    chunk_has_media,
+                    is_later_prompt_chunk,
+                    all_media_seqs_rendered,
+                    all_media_seqs_have_mrope_delta,
+                );
+        if crate::engine::prefill_trace::enabled() {
+            tracing::info!(
+                "[w1] mm_reuse seq={} has_media={} prompt_mm={} chunk_media={} later={} rendered={} delta={} reuse={}",
+                input_seqs.first().map_or(0, |seq| *seq.id()),
+                has_media,
+                prompt_is_multimodal,
+                chunk_has_media,
+                is_later_prompt_chunk,
+                all_media_seqs_rendered,
+                all_media_seqs_have_mrope_delta,
+                reuse_chunk_render
+            );
+        }
 
         let (
             new_input,
@@ -1126,15 +1245,21 @@ impl InputsProcessor for Qwen3VLImageProcessor {
             let mut image_grid_thw_accum = Vec::new();
             let mut video_grid_thw_accum = Vec::new();
 
-            let mut detok_seqs = tokenizer
-                .decode_batch(
-                    &input_seqs
-                        .iter()
-                        .map(|seq| seq.get_toks())
-                        .collect::<Vec<_>>(),
-                    false,
-                )
-                .expect("Detokenization failed!");
+            let mut detok_seqs = if reuse_chunk_render {
+                Vec::new()
+            } else {
+                crate::engine::prefill_trace::timed("mm_detok", || {
+                    tokenizer
+                        .decode_batch(
+                            &input_seqs
+                                .iter()
+                                .map(|seq| seq.get_toks())
+                                .collect::<Vec<_>>(),
+                            false,
+                        )
+                        .expect("Detokenization failed!")
+                })
+            };
 
             for (seq_idx, seq) in input_seqs.iter_mut().enumerate() {
                 if !seq.has_images() && !seq.has_videos() {
@@ -1225,7 +1350,7 @@ impl InputsProcessor for Qwen3VLImageProcessor {
                 video_grid_thw_accum.push(video_grid_thw);
             }
 
-            if is_prompt {
+            if is_prompt && !reuse_chunk_render {
                 let merge_length = Qwen3VLImageProcessor::merge_size(config).pow(2);
                 let video_config = config.video.as_deref().unwrap_or(config);
                 let video_merge_length = Qwen3VLImageProcessor::merge_size(video_config).pow(2);
@@ -1278,69 +1403,86 @@ impl InputsProcessor for Qwen3VLImageProcessor {
             let mut all_ids = Vec::new();
             let mut all_continuous_img_pad = Vec::new();
             let mut all_continuous_vid_pad = Vec::new();
-            for (detok, seq) in detok_seqs.into_iter().zip(input_seqs.iter_mut()) {
-                let toks = tokenizer
-                    .encode_fast(detok.clone(), false)
-                    .expect("Detokenization failed!");
-                let ids = toks.get_ids().to_vec();
-
-                if !seq.multimodal.has_changed_prompt {
-                    seq.set_initial_prompt(detok.clone());
-
-                    let mut features = Vec::new();
-                    if seq.mm_features().is_empty() {
-                        let start_id = tokenizer
-                            .token_to_id(Qwen3VLProcessor::VISION_START)
-                            .context("Qwen tokenizer is missing vision start token")?;
-                        let end_id = tokenizer
-                            .token_to_id(Qwen3VLProcessor::VISION_END)
-                            .context("Qwen tokenizer is missing vision end token")?;
-                        let img_pad_id = tokenizer
-                            .token_to_id(Qwen3VLProcessor::IMAGE_PAD)
-                            .context("Qwen tokenizer is missing image pad token")?;
-                        let image_ranges =
-                            find_placeholder_delimited_ranges(&ids, img_pad_id, start_id, end_id);
-                        features.extend(validated_mm_features(
-                            &image_ranges,
-                            seq.image_hashes().unwrap_or_default(),
-                            MultimodalKind::Image,
-                        )?);
-                        let vid_pad_id = tokenizer
-                            .token_to_id(Qwen3VLProcessor::VIDEO_PAD)
-                            .context("Qwen tokenizer is missing video pad token")?;
-                        let video_ranges =
-                            find_placeholder_delimited_ranges(&ids, vid_pad_id, start_id, end_id);
-                        let video_ranges = group_video_feature_ranges(
-                            &video_ranges,
-                            seq.multimodal.rope_vid_grid_thw.as_ref(),
-                        )?;
-                        let hashes = video_hashes(seq);
-                        features.extend(validated_mm_features(
-                            &video_ranges,
-                            &hashes,
-                            MultimodalKind::Video,
-                        )?);
-                        if !features.is_empty() {
-                            seq.set_mm_features(features);
-                        }
-                    }
-
-                    seq.set_toks_and_reallocate(ids.clone(), paged_attn_metadata.as_mut());
-                    seq.multimodal.has_changed_prompt = true;
+            if reuse_chunk_render {
+                for seq in input_seqs.iter() {
+                    let len = seq.get_toks().len().min(seq.full_prompt_toks().len());
+                    all_ids.push(seq.full_prompt_toks()[..len].to_vec());
+                    all_continuous_img_pad.push(Vec::new());
+                    all_continuous_vid_pad.push(Vec::new());
                 }
-                all_ids.push(ids.clone());
+            } else {
+                for (detok, seq) in detok_seqs.into_iter().zip(input_seqs.iter_mut()) {
+                    let toks = crate::engine::prefill_trace::timed("mm_encode", || {
+                        tokenizer
+                            .encode_fast(detok.clone(), false)
+                            .expect("Detokenization failed!")
+                    });
+                    let ids = toks.get_ids().to_vec();
 
-                let img_pad = tokenizer
-                    .token_to_id(Qwen3VLProcessor::IMAGE_PAD)
-                    .context("Qwen tokenizer is missing image pad token")?;
-                let continuous_img_pad = find_sequences(&ids, img_pad);
-                all_continuous_img_pad.push(continuous_img_pad);
+                    if !seq.multimodal.has_changed_prompt {
+                        seq.set_initial_prompt(detok.clone());
 
-                let vid_pad = tokenizer
-                    .token_to_id(Qwen3VLProcessor::VIDEO_PAD)
-                    .context("Qwen tokenizer is missing video pad token")?;
-                let continuous_vid_pad = find_sequences(&ids, vid_pad);
-                all_continuous_vid_pad.push(continuous_vid_pad);
+                        let mut features = Vec::new();
+                        if seq.mm_features().is_empty() {
+                            let start_id = tokenizer
+                                .token_to_id(Qwen3VLProcessor::VISION_START)
+                                .context("Qwen tokenizer is missing vision start token")?;
+                            let end_id = tokenizer
+                                .token_to_id(Qwen3VLProcessor::VISION_END)
+                                .context("Qwen tokenizer is missing vision end token")?;
+                            let img_pad_id = tokenizer
+                                .token_to_id(Qwen3VLProcessor::IMAGE_PAD)
+                                .context("Qwen tokenizer is missing image pad token")?;
+                            let image_ranges = find_placeholder_delimited_ranges(
+                                &ids, img_pad_id, start_id, end_id,
+                            );
+                            features.extend(validated_mm_features(
+                                &image_ranges,
+                                seq.image_hashes().unwrap_or_default(),
+                                MultimodalKind::Image,
+                            )?);
+                            let vid_pad_id = tokenizer
+                                .token_to_id(Qwen3VLProcessor::VIDEO_PAD)
+                                .context("Qwen tokenizer is missing video pad token")?;
+                            let video_ranges = find_placeholder_delimited_ranges(
+                                &ids, vid_pad_id, start_id, end_id,
+                            );
+                            let video_ranges = group_video_feature_ranges(
+                                &video_ranges,
+                                seq.multimodal.rope_vid_grid_thw.as_ref(),
+                            )?;
+                            let hashes = video_hashes(seq);
+                            features.extend(validated_mm_features(
+                                &video_ranges,
+                                &hashes,
+                                MultimodalKind::Video,
+                            )?);
+                            if !features.is_empty() {
+                                seq.set_mm_features(features);
+                            }
+                        }
+
+                        seq.set_toks_and_reallocate(ids.clone(), paged_attn_metadata.as_mut());
+                        seq.multimodal.has_changed_prompt = true;
+                    }
+                    all_ids.push(ids.clone());
+
+                    let img_pad = tokenizer
+                        .token_to_id(Qwen3VLProcessor::IMAGE_PAD)
+                        .context("Qwen tokenizer is missing image pad token")?;
+                    let continuous_img_pad = crate::engine::prefill_trace::timed("mm_scan", || {
+                        find_sequences(&ids, img_pad)
+                    });
+                    all_continuous_img_pad.push(continuous_img_pad);
+
+                    let vid_pad = tokenizer
+                        .token_to_id(Qwen3VLProcessor::VIDEO_PAD)
+                        .context("Qwen tokenizer is missing video pad token")?;
+                    let continuous_vid_pad = crate::engine::prefill_trace::timed("mm_scan", || {
+                        find_sequences(&ids, vid_pad)
+                    });
+                    all_continuous_vid_pad.push(continuous_vid_pad);
+                }
             }
 
             let mut all_ids_new = Vec::new();
@@ -1436,12 +1578,15 @@ impl InputsProcessor for Qwen3VLImageProcessor {
         };
 
         let needs_full_mrope_input = is_prompt
+            && !reuse_chunk_render
             && (flash_meta.packed
                 || input_seqs.iter().any(|seq| {
                     seq.multimodal.rope_img_grid_thw.is_some()
                         || seq.multimodal.rope_vid_grid_thw.is_some()
                 }));
-        let full_input_from_seq = if needs_full_mrope_input {
+        // The model still needs the whole prompt prefix for its own RoPE-index lookup even when the
+        // processor-side MRoPE source is reused.
+        let full_input_from_seq = if needs_full_mrope_input || reuse_chunk_render {
             let max_len = input_seqs
                 .iter()
                 .map(|seq| seq.get_toks().len())
@@ -1449,7 +1594,12 @@ impl InputsProcessor for Qwen3VLImageProcessor {
                 .unwrap_or(0);
             let mut rows = Vec::with_capacity(input_seqs.len());
             for seq in input_seqs.iter() {
-                let mut ids = seq.get_toks().to_vec();
+                let mut ids = if reuse_chunk_render {
+                    let len = seq.get_toks().len().min(seq.full_prompt_toks().len());
+                    seq.full_prompt_toks()[..len].to_vec()
+                } else {
+                    seq.get_toks().to_vec()
+                };
                 ids.resize(max_len, 0);
                 rows.push(Tensor::new(ids, device).unwrap());
             }
@@ -1608,20 +1758,22 @@ impl InputsProcessor for Qwen3VLImageProcessor {
                     })
                 })
                 .collect::<Vec<_>>();
-            Some(qwen3_prompt_mrope(
-                input_seqs,
-                &query_ranges,
-                flash_meta.packed,
-                input.dim(1)?,
-                &QwenMropeConfig {
-                    spatial_merge_size: Self::merge_size(config),
-                    image_token_id,
-                    video_token_id,
-                    vision_start_token_id,
-                    vision_end_token_id,
-                },
-                device,
-            )?)
+            Some(crate::engine::prefill_trace::timed("mm_mrope", || {
+                qwen3_prompt_mrope(
+                    input_seqs,
+                    &query_ranges,
+                    flash_meta.packed,
+                    input.dim(1)?,
+                    &QwenMropeConfig {
+                        spatial_merge_size: Self::merge_size(config),
+                        image_token_id,
+                        video_token_id,
+                        vision_start_token_id,
+                        vision_end_token_id,
+                    },
+                    device,
+                )
+            })?)
         } else {
             None
         };
@@ -1790,7 +1942,7 @@ impl Qwen3VLImageProcessor {
                         width as usize,
                         Self::patch_size(config) * Self::merge_size(config),
                         Self::min_pixels(config),
-                        Self::max_pixels(config),
+                        self.image_max_pixels(config),
                     )?,
                 };
                 height = resized_height as u32;
@@ -1884,7 +2036,7 @@ impl ImagePreProcessor for Qwen3VLImageProcessor {
 
     fn preprocess(
         &self,
-        mut images: Vec<DynamicImage>,
+        images: Vec<DynamicImage>,
         videos: Vec<Vec<DynamicImage>>,
         config: &PreProcessorConfig,
         device: &Device,
@@ -1894,10 +2046,6 @@ impl ImagePreProcessor for Qwen3VLImageProcessor {
         let mut vision_grid_thw = Vec::new();
 
         if !images.is_empty() {
-            if let Some(max_edge) = self.max_edge {
-                images = mistralrs_vision::pad_to_max_edge(&images, max_edge);
-            }
-
             for image in images {
                 let (w, h) = image.dimensions();
                 let (patches, (t, gh, gw)) =
@@ -1978,6 +2126,239 @@ impl ImagePreProcessor for Qwen3VLImageProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mrope_test_sequence(tokens: Vec<u32>, grid: Tensor) -> Sequence {
+        use crate::sampler::Sampler;
+        use crate::sequence::{SeqStepType, SequenceGroup, SequenceRecognizer};
+        use std::collections::HashMap;
+        use tokio::sync::Mutex;
+
+        let (sender, _) = tokio::sync::mpsc::channel(1);
+        let sampler = Sampler::new(
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            32,
+            1.0,
+            0.0,
+            HashMap::new(),
+            vec![],
+        )
+        .unwrap();
+        let mut seq = Sequence::new_waiting(
+            tokens,
+            String::new(),
+            0,
+            0,
+            0,
+            sender,
+            sampler,
+            vec![],
+            vec![],
+            None,
+            false,
+            false,
+            Arc::new(Mutex::new(SequenceGroup::new(1, false, true, None))),
+            0,
+            0,
+            SequenceRecognizer::None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            SeqStepType::PromptAndDecode,
+            None,
+            None,
+            None,
+            false,
+            false,
+            vec![],
+            None,
+        );
+        seq.multimodal.rope_img_grid_thw = Some(grid);
+        seq
+    }
+
+    #[test]
+    fn padded_prompt_mrope_keeps_future_image_grids_with_their_sequence() -> Result<()> {
+        assert_padded_prompt_mrope(&Device::Cpu)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn padded_prompt_mrope_cuda() -> Result<()> {
+        assert_padded_prompt_mrope(&Device::new_cuda(0)?)
+    }
+
+    fn assert_padded_prompt_mrope(device: &Device) -> Result<()> {
+        let config = QwenMropeConfig {
+            spatial_merge_size: 2,
+            image_token_id: 100,
+            video_token_id: 101,
+            vision_start_token_id: 102,
+            vision_end_token_id: 103,
+        };
+        let image_tokens = |count| [vec![102], vec![100; count], vec![103]].concat();
+        let first_image = image_tokens(625);
+        let future_image = image_tokens(88);
+        let second_image = image_tokens(475);
+        let first_grid = Tensor::new(&[[1u32, 50, 50], [1, 16, 22]], device)?;
+        let second_grid = Tensor::new(&[[1u32, 38, 50]], device)?;
+        let all_grids = Tensor::cat(&[&first_grid, &second_grid], 0)?;
+        let mut first =
+            mrope_test_sequence([first_image.clone(), future_image].concat(), first_grid);
+        let mut second = mrope_test_sequence(second_image.clone(), second_grid);
+        first.set_prefill_toks(first_image.clone());
+        let padded_len = first_image.len();
+        let mut padded_second = second_image.clone();
+        padded_second.resize(padded_len, 0);
+        let batched_ids = Tensor::from_vec(
+            [first_image.clone(), padded_second].concat(),
+            (2, padded_len),
+            device,
+        )?;
+        let mut second_mask = vec![1f32; second_image.len()];
+        second_mask.resize(padded_len, 0.0);
+        let mask = AttentionMask::Custom(Tensor::from_vec(
+            [vec![1f32; padded_len], second_mask].concat(),
+            (2, padded_len),
+            device,
+        )?);
+        let error = super::super::get_rope_index(
+            &batched_ids,
+            Some(&all_grids),
+            None,
+            &mask,
+            2,
+            100,
+            101,
+            102,
+            103,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Placeholder token count 475 does not match expected 88"));
+
+        let expected = qwen3_mrope_position_source(
+            &second_image,
+            second.multimodal.rope_img_grid_thw.as_ref(),
+            None,
+            &config,
+            device,
+        )?;
+        let positions = qwen3_prompt_mrope(
+            &mut [&mut first, &mut second],
+            &[0..first_image.len(), 0..second_image.len()],
+            false,
+            padded_len,
+            &config,
+            device,
+        )?;
+        assert_eq!(positions.dims(), &[3, 2, padded_len]);
+        assert_eq!(positions.dtype(), DType::I64);
+        assert!(positions.device().same_device(device));
+        assert_eq!(
+            positions
+                .i((.., 1, ..second_image.len()))?
+                .to_vec2::<i64>()?,
+            expected.position_ids.i((.., 0, ..))?.to_vec2::<i64>()?
+        );
+        assert_eq!(second.multimodal.mrope_position_delta, Some(expected.delta));
+        Ok(())
+    }
+
+    #[test]
+    fn suffix_prompt_mrope_uses_full_history_for_later_images() -> Result<()> {
+        assert_suffix_prompt_mrope(&Device::Cpu)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn suffix_prompt_mrope_cuda() -> Result<()> {
+        assert_suffix_prompt_mrope(&Device::new_cuda(0)?)
+    }
+
+    fn assert_suffix_prompt_mrope(device: &Device) -> Result<()> {
+        let config = QwenMropeConfig {
+            spatial_merge_size: 2,
+            image_token_id: 100,
+            video_token_id: 101,
+            vision_start_token_id: 102,
+            vision_end_token_id: 103,
+        };
+        let prefix = [vec![102], vec![100; 625], vec![103, 11]].concat();
+        let suffix = [vec![102], vec![100; 88], vec![103, 12]].concat();
+        let tokens = [prefix.clone(), suffix.clone()].concat();
+        let grid = Tensor::new(&[[1u32, 50, 50], [1, 16, 22]], device)?;
+        let expected = qwen3_mrope_position_source(&tokens, Some(&grid), None, &config, device)?;
+        let error =
+            qwen3_mrope_position_source(&suffix, Some(&grid), None, &config, device).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Placeholder token count 88 does not match expected 625"));
+
+        let mut seq = mrope_test_sequence(tokens.clone(), grid).prefill_v2_normal(
+            vec![],
+            suffix.clone(),
+            prefix.len(),
+        );
+        let range = seq.active_prompt_query_range().unwrap();
+        assert_eq!(range, prefix.len()..tokens.len());
+        let positions = qwen3_prompt_mrope(
+            &mut [&mut seq],
+            &[range],
+            false,
+            suffix.len(),
+            &config,
+            device,
+        )?;
+        assert_eq!(positions.dims(), &[3, 1, suffix.len()]);
+        assert_eq!(positions.dtype(), DType::I64);
+        assert!(positions.device().same_device(device));
+        assert_eq!(
+            positions.to_vec3::<i64>()?,
+            expected
+                .position_ids
+                .i((.., .., prefix.len()..tokens.len()))?
+                .to_vec3::<i64>()?
+        );
+        assert_eq!(seq.multimodal.mrope_position_delta, Some(expected.delta));
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_render_reuse_requires_a_media_free_later_chunk() {
+        assert!(chunk_render_is_reusable(true, false, true, true, true));
+        // Media inside a later chunk, including a span crossing a chunk boundary, keeps the full render.
+        assert!(!chunk_render_is_reusable(true, true, true, true, true));
+        // The first chunk renders the prompt.
+        assert!(!chunk_render_is_reusable(true, false, false, true, true));
+        // A pure-text request has nothing to reuse.
+        assert!(!chunk_render_is_reusable(false, false, true, true, true));
+        // Media that was never rendered needs the full path.
+        assert!(!chunk_render_is_reusable(true, false, true, false, true));
+        // Decode steps reuse the MRoPE delta, so keep the full path until it exists.
+        assert!(!chunk_render_is_reusable(true, false, true, true, false));
+        // The vision path takes the images out of the sequence after the first chunk, so the media
+        // marker for later chunks is the multimodal feature list, not `has_images`.
+        let prompt_is_multimodal = true;
+        assert!(chunk_render_is_reusable(
+            prompt_is_multimodal,
+            false,
+            true,
+            true,
+            true
+        ));
+    }
 
     #[test]
     fn separates_flat_image_and_video_patch_rows() -> Result<()> {
@@ -2193,6 +2574,38 @@ mod tests {
 
         let mut split = vec![(0, 2), (4, 6), (10, 12)];
         assert!(shift_video_pad_runs(&mut split, Some(&grid), 5).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn max_edge_caps_the_image_area_without_padding() -> candle_core::Result<()> {
+        // Swift's preprocessor_config.json: 16.7M px allowed, far beyond what eager ViT attention fits on 32 GB
+        let config = PreProcessorConfig {
+            size: Some(std::collections::HashMap::from([
+                ("longest_edge".to_string(), 16_777_216),
+                ("shortest_edge".to_string(), 65_536),
+            ])),
+            ..Default::default()
+        };
+        let uncapped = Qwen3VLImageProcessor { max_edge: None };
+        let capped = Qwen3VLImageProcessor {
+            max_edge: Some(1024),
+        };
+        let tiny = Qwen3VLImageProcessor {
+            max_edge: Some(128),
+        };
+        assert_eq!(uncapped.image_max_pixels(&config), 16_777_216);
+        assert_eq!(capped.image_max_pixels(&config), 1024 * 1024);
+        assert_eq!(tiny.image_max_pixels(&config), 65_536);
+
+        // a 4000x3000 photo lands near 1024^2 with its aspect ratio; a 448 px one is left alone
+        let (h, w) =
+            capped.smart_resize(3000, 4000, 32, 65_536, capped.image_max_pixels(&config))?;
+        assert_eq!((h, w), (864, 1152));
+        assert_eq!(
+            capped.smart_resize(448, 448, 32, 65_536, capped.image_max_pixels(&config))?,
+            (448, 448)
+        );
         Ok(())
     }
 

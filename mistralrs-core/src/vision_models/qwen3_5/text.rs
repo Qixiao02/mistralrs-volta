@@ -1,5 +1,7 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
+mod activation_audit;
+
 use std::{
     collections::HashMap,
     sync::{
@@ -14,6 +16,9 @@ use mistralrs_quant::{
     QuantMethod, QuantizedActivation, QuantizedConfig, ReplicatedLayer, RowParallelLayer,
     ShardedVarBuilder,
 };
+
+#[cfg(feature = "cuda")]
+use crate::pipeline::cuda_graph::CudaPhaseTimer;
 
 use super::{
     config::{LayerType, TextConfig},
@@ -358,6 +363,12 @@ impl FullAttention {
         )?;
 
         // Standard attention
+        #[cfg(feature = "cuda")]
+        let attention_timer = if self.paged_attn.is_some() && q.device().is_cuda() {
+            CudaPhaseTimer::start(&q.device().as_cuda_device()?.cuda_stream())?
+        } else {
+            None
+        };
         let mut y = match &self.paged_attn {
             Some(paged_attn) => match metadata {
                 Some(((key_cache, value_cache), input_metadata)) => paged_attn.forward(
@@ -402,6 +413,10 @@ impl FullAttention {
                 )?
             }
         };
+        #[cfg(feature = "cuda")]
+        if let Some(timer) = attention_timer {
+            timer.finish("qwen_attention", b_sz, seq_len)?;
+        }
 
         y = if !matches!(attention_mask, AttentionMask::None) {
             y.transpose(1, 2)?.reshape((b_sz, seq_len, ()))?
@@ -723,6 +738,13 @@ impl DecoderLayer {
                 (&normalized_storage, None)
             }
         };
+        GatedDeltaNet::record_activation_audit(normalized_x, 1, "normalized_input")?;
+        #[cfg(feature = "cuda")]
+        let gdn_timer = if normalized_x.device().is_cuda() {
+            CudaPhaseTimer::start(&normalized_x.device().as_cuda_device()?.cuda_stream())?
+        } else {
+            None
+        };
         let gdn_out = if let Some(layout) = packed_layout {
             forward_packed_gdn(gdn, normalized_x, cache, batch_kind, layout)?
         } else if let Some(quantized_x) = quantized_x {
@@ -735,6 +757,7 @@ impl DecoderLayer {
                     checkpoint_lanes,
                     transition_checkpoints,
                     stash_out,
+                    defer_output_reduce: false,
                 },
             )?
             .expect("prepared quantized GDN input must match its projection")
@@ -747,14 +770,22 @@ impl DecoderLayer {
                     checkpoint_lanes,
                     transition_checkpoints,
                     stash_out,
+                    defer_output_reduce: false,
                 },
             )?
         };
+        GatedDeltaNet::record_activation_audit(&gdn_out, 1, "gdn_out_proj_output")?;
+        #[cfg(feature = "cuda")]
+        if let Some(timer) = gdn_timer {
+            timer.finish("qwen_gdn", x.dim(0)?, x.dim(1)?)?;
+        }
         let (x, ffn_out) = self.mlp.forward_with_add_rms_norm(
             &gdn_out,
             residual,
             &self.post_attention_layernorm,
         )?;
+        GatedDeltaNet::record_activation_audit(&x, 1, "post_attention_residual")?;
+        GatedDeltaNet::record_activation_audit(&ffn_out, 1, "mlp_output")?;
         Ok(DecoderLayerOutput {
             branch: ffn_out,
             residual: x,
@@ -778,6 +809,9 @@ pub struct Qwen3_5TextModel {
     pub(super) layer_types: Vec<LayerType>,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
     lm_head: Arc<dyn QuantMethod>,
+    /// Gathers the logits of the vocabulary-parallel head; `None` for a replicated head.
+    #[cfg(all(feature = "v100", feature = "nccl"))]
+    lm_head_gather: Option<mistralrs_quant::distributed::AllGather>,
     pub(super) cache: EitherCache,
     pub(super) cfg: ModelConfigMetadata,
     pub(super) device: Device,
@@ -806,6 +840,8 @@ impl Qwen3_5TextModel {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Self> {
         cfg.validate()?;
+        #[cfg(all(feature = "v100", feature = "nccl"))]
+        let has_mtp = mtp;
         let yarn_rope_config = cfg.yarn_rope_config()?;
         if let Some(yarn) = &yarn_rope_config {
             tracing::info!(
@@ -968,16 +1004,60 @@ impl Qwen3_5TextModel {
             cfg.rms_norm_eps,
             mapper.set_nm_device(vb_m.pp("norm"), false),
         )?;
-        let lm_head = if !tie {
+        let lm_head_vb =
+            mapper.set_nm_device(vb.pp("lm_head"), normal_loading_metadata.loading_isq);
+        #[cfg(all(feature = "v100", feature = "nccl"))]
+        let lm_head_comm = mapper.get_comm_for(0)?;
+        #[cfg(all(feature = "v100", feature = "nccl"))]
+        let lm_head_gather = {
+            let qualified = super::vocab_tp::qualify(
+                &lm_head_vb,
+                &lm_head_comm,
+                normal_loading_metadata.loading_isq,
+                tie,
+                has_mtp,
+            )
+            .vocab_parallel(cfg.vocab_size)
+                && mapper
+                    .device_for(0, false)
+                    .is_none_or(|device| device.same_device(lm_head_vb.device()));
+            if lm_head_comm.world_size() > 1 {
+                tracing::info!(
+                    "[v100] Qwen3.5 vocab-parallel head enabled={qualified} rank={} world={}",
+                    lm_head_comm.rank(),
+                    lm_head_comm.world_size()
+                );
+            }
+            qualified.then(|| {
+                mistralrs_quant::distributed::AllGather::new(
+                    &lm_head_comm,
+                    super::vocab_tp::LOGITS_VOCAB_DIM,
+                )
+            })
+        };
+        let lm_head = if tie {
+            embed_tokens.clone()
+        } else {
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            if lm_head_gather.is_some() {
+                super::vocab_tp::load_vocab_shard(cfg, lm_head_vb, &lm_head_comm)?
+            } else {
+                ReplicatedLayer::new(
+                    cfg.hidden_size,
+                    cfg.vocab_size,
+                    &cfg.quantization_config,
+                    false,
+                    lm_head_vb,
+                )?
+            }
+            #[cfg(not(all(feature = "v100", feature = "nccl")))]
             ReplicatedLayer::new(
                 cfg.hidden_size,
                 cfg.vocab_size,
                 &cfg.quantization_config,
                 false,
-                mapper.set_nm_device(vb.pp("lm_head"), normal_loading_metadata.loading_isq),
+                lm_head_vb,
             )?
-        } else {
-            embed_tokens.clone()
         };
 
         // Create pipeline hybrid cache
@@ -1012,8 +1092,24 @@ impl Qwen3_5TextModel {
             })
             .collect::<Vec<_>>();
 
+        let recurrent_overrides = layers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, layer)| match &layer.layer_impl {
+                LayerImpl::LinearAttention(gdn) => {
+                    Some((idx, gdn.recurrent_cache_config(cfg.mamba_ssm_dtype.dtype())))
+                }
+                LayerImpl::FullAttention(_) => None,
+            })
+            .collect();
         let pipeline_cache = Arc::new(Mutex::new(
-            HybridCache::new(hybrid_cache_config, vb_m.dtype(), &layer_devices).map_err(|e| {
+            HybridCache::new_with_recurrent_overrides(
+                hybrid_cache_config,
+                vb_m.dtype(),
+                &layer_devices,
+                &recurrent_overrides,
+            )
+            .map_err(|e| {
                 candle_core::Error::Msg(format!("Failed to create hybrid cache: {}", e))
             })?,
         ));
@@ -1024,6 +1120,8 @@ impl Qwen3_5TextModel {
             layers,
             layer_types: layer_types.clone(),
             lm_head,
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            lm_head_gather,
             cache: EitherCache::Hybrid(pipeline_cache),
             max_seq_len: cfg.max_position_embeddings,
             cfg: ModelConfigMetadata {
@@ -1386,6 +1484,14 @@ impl Qwen3_5TextModel {
         &self.lm_head
     }
 
+    /// Whether the head holds only this rank's vocabulary rows, so its outputs are partial logits.
+    pub(super) fn lm_head_is_sharded(&self) -> bool {
+        #[cfg(all(feature = "v100", feature = "nccl"))]
+        return self.lm_head_gather.is_some();
+        #[cfg(not(all(feature = "v100", feature = "nccl")))]
+        false
+    }
+
     pub(super) fn token_embedding(&self) -> &Arc<dyn QuantMethod> {
         &self.embed_tokens
     }
@@ -1416,6 +1522,10 @@ impl Qwen3_5TextModel {
         visual_pos_masks: Option<&Tensor>,
         deepstack_visual_embeds: Option<&[Tensor]>,
     ) -> Result<Tensor> {
+        let activation_audit = activation_audit::begin(ctx, position_ids)?;
+        if let Some(audit) = &activation_audit {
+            audit.record(ctx, &xs, "embedding", None)?;
+        }
         let mut hybrid_cache = self.cache.hybrid();
         let checkpoint_lanes = hybrid_cache.checkpoint_lanes();
         let batch_size = xs.dim(0)?;
@@ -1570,6 +1680,9 @@ impl Qwen3_5TextModel {
                     normalized_x = None;
                 }
 
+                let _activation_detail_scope = activation_audit
+                    .as_ref()
+                    .and_then(|audit| audit.detail_scope(i));
                 let layer_output = match &self.layer_types[i] {
                     LayerType::FullAttention => {
                         let Some(HybridLayerCache::Attention(kv_cache)) = hybrid_cache.get_mut(i)
@@ -1705,6 +1818,9 @@ impl Qwen3_5TextModel {
                         normalized_x = None;
                     }
                 }
+                if let Some(audit) = &activation_audit {
+                    audit.record(ctx, &xs, "residual", Some(i))?;
+                }
                 if capture_taps && tap_layers.contains(&i) {
                     taps_all.push(xs.to_device(&self.device)?);
                 }
@@ -1719,6 +1835,9 @@ impl Qwen3_5TextModel {
                     .clone(),
                 _ => xs.to_device(&self.device)?.apply(&self.norm)?,
             };
+            if let Some(audit) = &activation_audit {
+                audit.record(ctx, &xs, "final_norm", None)?;
+            }
             let store_spec = self.store_spec_hidden.load(Ordering::Relaxed);
             if store_spec {
                 let full_capture = if recurrent_metadata
@@ -1767,7 +1886,22 @@ impl Qwen3_5TextModel {
                     taps,
                 });
             }
-            ctx.lm_head(&*self.lm_head, &xs)
+            #[cfg(feature = "cuda")]
+            let lm_head_timer = if xs.device().is_cuda() {
+                CudaPhaseTimer::start(&xs.device().as_cuda_device()?.cuda_stream())?
+            } else {
+                None
+            };
+            let logits = ctx.lm_head(&*self.lm_head, &xs)?;
+            #[cfg(feature = "cuda")]
+            if let Some(timer) = lm_head_timer {
+                timer.finish("qwen_lm_head", xs.dim(0)?, xs.dim(1)?)?;
+            }
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            if let (Some(gather), true) = (&self.lm_head_gather, ctx.needs_logits()) {
+                return gather.all_gather(&logits);
+            }
+            Ok(logits)
         })();
         forward_result
     }

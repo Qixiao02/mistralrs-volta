@@ -4,8 +4,8 @@ use engine::Engine;
 pub use engine::{
     agentic_session::{AgenticSessionStore, SerializedSession, SerializedVideo},
     get_engine_terminate_flag, reset_engine_terminate_flag, should_terminate_engine_sequences,
-    EngineInstruction, IntervalLogger, SearchEmbeddingModel, DEFAULT_MAX_TOOL_ROUNDS,
-    ENGINE_INSTRUCTIONS, TERMINATE_ALL_NEXT_STEP,
+    EngineInstruction, EnginePhase, EngineStall, IntervalLogger, SearchEmbeddingModel,
+    DEFAULT_MAX_TOOL_ROUNDS, ENGINE_INSTRUCTIONS, TERMINATE_ALL_NEXT_STEP,
 };
 use hf_hub::Cache;
 pub use lora::Ordering;
@@ -27,7 +27,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc::{channel, Sender};
+use tokio::sync::mpsc::{channel, Sender, UnboundedSender};
 use tracing::{debug, info, warn};
 
 fn build_engine_runtime() -> Runtime {
@@ -57,6 +57,7 @@ mod metal;
 pub use metal::warmup_metal_kernels;
 mod model_loader;
 mod moe;
+mod multimodal_serde;
 mod ops;
 mod video_input;
 pub use model_loader::{
@@ -67,7 +68,15 @@ pub use video_input::{
 };
 mod embedding_models;
 mod flashinfer;
+#[cfg(feature = "host-session-validation")]
+#[path = "paged_attention/session_snapshot/model_validation.rs"]
+mod host_session_model_validation;
 mod kv_cache;
+
+#[cfg(feature = "host-session-validation")]
+pub fn run_host_session_validation() -> anyhow::Result<()> {
+    host_session_model_validation::run()
+}
 mod search;
 
 mod model_selected;
@@ -93,6 +102,7 @@ mod models;
 mod paged_attention;
 mod perf_flags;
 mod pipeline;
+pub mod pipeline_parallel;
 mod prefix_cacher;
 pub mod reasoning_parsers;
 pub mod remote_fetch;
@@ -109,8 +119,35 @@ mod toml_selector;
 mod tools;
 mod topology;
 mod utils;
+mod v100;
 mod vision_models;
 mod xlora_models;
+
+pub use pipeline::{
+    deepseek41_hf_options, set_deepseek41_hf_options, Deepseek41HfOptions, Deepseek41HfOptionsError,
+};
+pub use pipeline::{
+    deepseek41_options, set_deepseek41_options, Deepseek41Backend, Deepseek41Decode,
+    Deepseek41HostCache, Deepseek41Memory, Deepseek41Options, OptionsParseError,
+};
+pub use pipeline::{
+    glm5_next_options, set_glm5_next_options, Glm5NextDecode, Glm5NextDrafterExec, Glm5NextHandoff,
+    Glm5NextHead, Glm5NextMicrobatches, Glm5NextOptions, Glm5NextOptionsError,
+};
+pub use pipeline_parallel::{set_pipeline_stage, PipelineStage};
+#[cfg(feature = "v100")]
+#[doc(hidden)]
+pub use v100::dsv41_idx;
+#[doc(hidden)]
+pub use v100::dsv41_idx_ref;
+#[cfg(feature = "v100")]
+#[doc(hidden)]
+pub use v100::dsv41_mhc;
+pub use v100::enabled as v100_enabled;
+#[cfg(feature = "v100")]
+pub use v100::set_enabled as set_v100_enabled;
+pub use vision_models::deepseek41_processor;
+pub use vision_models::deepseek41_vit;
 
 pub use diagnostics::{
     check_hf_gated_access, collect_system_info, run_doctor, BuildInfo, CpuInfo, DeviceInfo,
@@ -186,11 +223,11 @@ pub use pipeline::{
 pub use request::{
     resolve_reasoning_controls, ApproximateUserLocation, CalibrationAction, CalibrationRequest,
     Constraint, DetokenizationRequest, ImageGenerationResponseFormat, LlguidanceGrammar,
-    MessageContent, NormalRequest, ReasoningControlError, ReasoningEffort,
+    MessageContent, NormalRequest, ReasoningBudget, ReasoningControlError, ReasoningEffort,
     ReasoningEffortParseError, Request, RequestMessage, ResolvedReasoningControls,
     SearchContextSize, TokenizationRequest, WebSearchContentType, WebSearchFilters,
     WebSearchImageSettings, WebSearchOptions, WebSearchReturnTokenBudget, WebSearchUserLocation,
-    DEFAULT_ENABLE_THINKING,
+    DEFAULT_ENABLE_THINKING, MAX_REASONING_BUDGET, MIN_REASONING_BUDGET,
 };
 pub use resource_plan::{
     plan_paged_kv, PagedKvModelRequest, PagedKvPlan, PagedKvPolicy, RuntimeResourcePlanOptions,
@@ -380,6 +417,7 @@ pub struct UnloadedModelState {
 /// Internal structure to hold per-engine state
 struct EngineInstance {
     sender: Sender<Request>,
+    replica_steps_tx: UnboundedSender<distributed::ReplicaMessage>,
     engine_handler: Option<JoinHandle<()>>,
     reboot_state: RebootState,
     adapter_runtime: Option<Arc<DynamicLoraRuntime>>,
@@ -390,6 +428,8 @@ struct EngineInstance {
     session_store: Arc<std::sync::Mutex<engine::agentic_session::AgenticSessionStore>>,
     /// Shared with the engine for fetch-by-id from the SDK/HTTP layer.
     pub(crate) file_store: files::FileStore,
+    progress: Arc<engine::EngineProgress>,
+    stall_policy: engine::StallPolicy,
 }
 
 impl Drop for EngineInstance {
@@ -1205,6 +1245,8 @@ impl MistralRs {
         info!("Pipeline input modalities are {:?}", &modalities.input);
         info!("Pipeline output modalities are {:?}", &modalities.output);
 
+        #[cfg(feature = "v100")]
+        let engine_context = v100::thread_context::ThreadContext::of(&device);
         let mistralrs_config = MistralRsConfig {
             kind,
             device,
@@ -1224,9 +1266,18 @@ impl MistralRs {
         let file_store_for_engine = file_store.clone();
 
         let tx_for_engine = tx.clone();
+        let progress = Arc::new(engine::EngineProgress::default());
+        let progress_for_engine = progress.clone();
+        let stall_policy = engine::StallPolicy::from_env();
+        let (replica_steps_tx, replica_steps_rx) = tokio::sync::mpsc::unbounded_channel();
         // Propagate Engine::new's outcome so a creation failure is a clean load error, not a zombie-engine panic.
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let engine_handler = thread::spawn(move || {
+            let _panic_guard = distributed::EnginePanicGuard;
+            #[cfg(feature = "v100")]
+            if let Err(err) = engine_context.bind() {
+                warn!("[v100] engine thread could not bind its device's CUDA context: {err}");
+            }
             candle_core::utils::init_global_threadpool();
             #[cfg(feature = "metal")]
             objc::rc::autoreleasepool(move || {
@@ -1254,6 +1305,8 @@ impl MistralRs {
                         logger_for_engine,
                         session_store_for_engine,
                         file_store_for_engine,
+                        replica_steps_rx,
+                        progress_for_engine,
                     ) {
                         Ok(engine) => {
                             let _ = ready_tx.send(Ok(()));
@@ -1294,6 +1347,8 @@ impl MistralRs {
                         logger_for_engine,
                         session_store_for_engine,
                         file_store_for_engine,
+                        replica_steps_rx,
+                        progress_for_engine,
                     ) {
                         Ok(engine) => {
                             let _ = ready_tx.send(Ok(()));
@@ -1316,9 +1371,11 @@ impl MistralRs {
             Ok(Err(e)) => return Err(format!("Engine creation failed: {e}")),
             Err(_) => return Err("Engine thread exited before reporting readiness".to_string()),
         }
+        engine::spawn_stall_monitor(&progress, stall_policy);
 
         Ok(EngineInstance {
             sender: tx,
+            replica_steps_tx,
             engine_handler: Some(engine_handler),
             reboot_state,
             adapter_runtime,
@@ -1327,6 +1384,8 @@ impl MistralRs {
             logger,
             session_store,
             file_store,
+            progress,
+            stall_policy,
         })
     }
 
@@ -1602,19 +1661,19 @@ impl MistralRs {
             None => (pipeline_name.clone(), HashMap::new()),
         };
 
-        if distributed::is_daemon() && !defer_daemon_start {
-            let request_sender = engine_instance.sender.clone();
-
+        if distributed::follows_replica_stream() && !defer_daemon_start {
             if cfg!(feature = "ring") {
                 // Ring daemon replicator
-                distributed::ring_daemon_replicator(request_sender);
+                distributed::ring_daemon_replicator(engine_instance.sender.clone());
             } else {
-                // NCCL daemon replicator
-                distributed::nccl_daemon_replicator(request_sender);
+                // NCCL daemon or pipeline stage replicator
+                distributed::spawn_replicator(engine_instance.replica_steps_tx.clone());
             }
 
-            #[allow(clippy::empty_loop)]
-            loop {}
+            // the replicator thread runs the daemon from here on
+            loop {
+                std::thread::park();
+            }
         }
 
         // Determine if the current runtime is multi-threaded, as blocking operations are not allowed in single-threaded mode
@@ -1625,7 +1684,7 @@ impl MistralRs {
         let loaded_for_uqff_write = get_mut_arcmutex!(pipeline)
             .get_metadata()
             .loaded_for_uqff_write;
-        if !distributed::is_daemon()
+        if !distributed::follows_replica_stream()
             && is_multi_threaded
             && !loaded_for_uqff_write
             && matches!(
@@ -2368,6 +2427,14 @@ impl MistralRs {
     }
 
     /// List all available model IDs
+    /// The first engine past its stall report limit; health checks answer with it.
+    pub fn stalled_engine(&self) -> Option<EngineStall> {
+        let engines = self.engines.read().ok()?;
+        engines.iter().find_map(|(id, engine)| {
+            engine::engine_stall(id, &engine.progress, engine.stall_policy)
+        })
+    }
+
     pub fn list_models(&self) -> Result<Vec<String>, String> {
         let engines = self
             .engines
@@ -2433,11 +2500,24 @@ impl MistralRs {
         if cfg!(feature = "ring") {
             distributed::ring_daemon_replicator_mistralrs(self);
         } else {
-            distributed::nccl_daemon_replicator_mistralrs(self);
+            distributed::spawn_replicator(
+                self.replica_steps_sender()
+                    .expect("a daemon always has its default engine"),
+            );
         }
 
-        #[allow(clippy::empty_loop)]
-        loop {}
+        // the replicator thread runs the daemon from here on
+        loop {
+            std::thread::park();
+        }
+    }
+
+    fn replica_steps_sender(&self) -> Option<UnboundedSender<distributed::ReplicaMessage>> {
+        let engines = self.engines.read().ok()?;
+        let default_engine_id = self.default_engine_id.read().ok()?;
+        engines
+            .get(default_engine_id.as_deref()?)
+            .map(|engine| engine.replica_steps_tx.clone())
     }
 
     pub fn maybe_log_request(this: Arc<Self>, repr: String) {

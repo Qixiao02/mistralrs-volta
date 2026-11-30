@@ -412,7 +412,16 @@ impl Qwen4ExpTextModel {
                     .clone()
             })
             .collect::<Vec<_>>();
-        let mut overrides = HashMap::new();
+        let mut overrides = layers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, layer)| match &layer.mixer {
+                Mixer::Linear(gdn) => {
+                    Some((idx, gdn.recurrent_cache_config(cfg.mamba_ssm_dtype.dtype())))
+                }
+                Mixer::Attention(_) => None,
+            })
+            .collect::<HashMap<_, _>>();
         if let Some(ple_cfg) = &ple {
             hybrid_layer_types.push(HybridLayerType::Recurrent);
             layer_devices.push(layer_devices[ple_cfg.layer_idx].clone());
@@ -908,7 +917,7 @@ impl Qwen4ExpTextModel {
                 let mut conv_inputs = None;
                 res = ple.forward(
                     &res,
-                    &input_ids.to_device(res.device())?,
+                    &crate::v100::ordered_to_device(input_ids, res.device())?,
                     &state,
                     &PleBatch {
                         seqs: &spans,
@@ -918,7 +927,9 @@ impl Qwen4ExpTextModel {
                     pre_state.as_ref().map(|_| &mut conv_inputs),
                 )?;
                 if let (Some((conv, history)), Some(conv_inputs)) = (pre_state, conv_inputs) {
-                    let tokens = (input_ids.to_device(res.device())?.to_dtype(DType::F32)? + 1.0)?;
+                    let tokens = (crate::v100::ordered_to_device(input_ids, res.device())?
+                        .to_dtype(DType::F32)?
+                        + 1.0)?;
                     ple_stash = Some(PleStash {
                         slots: stash_slots(),
                         conv,
@@ -1038,7 +1049,7 @@ impl Qwen4ExpTextModel {
             res = next_res;
             pending_norm = xn;
         }
-        let res = res.to_device(&self.device)?;
+        let res = crate::v100::ordered_to_device(&res, &self.device)?;
         if store_spec {
             *self.gdn_replay_stash.lock().expect("gdn stash poisoned") = gdn_stash;
             *self.ple_stash.lock().expect("ple stash poisoned") = ple_stash;

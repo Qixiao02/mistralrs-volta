@@ -42,6 +42,10 @@ fn resident_bytes(rows: usize, head_dim: usize, bits: usize) -> usize {
 /// Device bytes of the resident n-gram table at the precision the device map plans for.
 #[cfg(feature = "cuda")]
 pub(crate) fn planned_resident_table_bytes(cfg: &TextConfig, ple: &PleConfig) -> usize {
+    #[cfg(feature = "v100")]
+    if crate::v100::models::qwen4_exp::table_in_host_memory(cfg.ple_embedding_dtype.as_deref()) {
+        return 0;
+    }
     let rows = PleHash::new(cfg, ple, 0).vocab_sizes.iter().sum::<u64>() as usize;
     resident_bytes(rows, ple.head_dim(), PLANNED_RESIDENT_BITS)
 }

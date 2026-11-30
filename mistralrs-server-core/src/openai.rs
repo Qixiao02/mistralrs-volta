@@ -18,6 +18,17 @@ use utoipa::{
     PartialSchema, ToSchema,
 };
 
+pub const MAX_TOP_LOGPROBS: usize = 20;
+
+pub fn validate_top_logprobs(field: &str, top_logprobs: Option<usize>) -> Result<()> {
+    if let Some(limit) = top_logprobs {
+        if limit > MAX_TOP_LOGPROBS {
+            bail!("{field} must be at most {MAX_TOP_LOGPROBS}.");
+        }
+    }
+    Ok(())
+}
+
 /// Inner content structure for messages that can be either a string or key-value pairs
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MessageInnerContent(
@@ -316,6 +327,7 @@ pub struct ToolCall {
 /// };
 /// ```
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+#[serde(from = "MessageWire")]
 pub struct Message {
     /// The message content
     pub content: Option<MessageContent>,
@@ -328,8 +340,35 @@ pub struct Message {
     /// Tool call ID this message is responding to (for tool messages)
     pub tool_call_id: Option<String>,
     /// Reasoning emitted with an assistant message (`reasoning` is the OpenAI-compatible alias).
-    #[serde(default, alias = "reasoning", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+}
+
+// Clients that echo a response back send both spellings of the reasoning field, which an alias rejects as a duplicate.
+#[derive(Deserialize)]
+struct MessageWire {
+    content: Option<MessageContent>,
+    role: String,
+    name: Option<String>,
+    tool_calls: Option<Vec<ToolCall>>,
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+}
+
+impl From<MessageWire> for Message {
+    fn from(wire: MessageWire) -> Self {
+        Self {
+            content: wire.content,
+            role: wire.role,
+            name: wire.name,
+            tool_calls: wire.tool_calls,
+            tool_call_id: wire.tool_call_id,
+            reasoning_content: wire.reasoning_content.or(wire.reasoning),
+        }
+    }
 }
 
 /// Stop token configuration for generation
@@ -649,9 +688,68 @@ pub enum OpenAiNamespaceToolType {
     Namespace,
 }
 
+/// The `namespace` of a function tool, as DeepSeek-V4.1's encoder takes it: a name, or a name with a description.
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum OpenAiFunctionNamespace {
+    Name(String),
+    Described {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+}
+
+/// A function tool with a `namespace`; the model sees it as `<namespace>::<name>`.
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct OpenAiNamespacedFunctionTool {
+    #[serde(rename = "type")]
+    pub tp: ToolType,
+    pub function: mistralrs_core::Function,
+    pub namespace: OpenAiFunctionNamespace,
+}
+
+const NAMESPACE_SEPARATOR: &str = "::";
+
+impl OpenAiNamespacedFunctionTool {
+    /// Qualified name and description the way the official encoder composes them.
+    fn into_core_tool(self) -> Result<Tool> {
+        let (namespace, namespace_description) = match self.namespace {
+            OpenAiFunctionNamespace::Name(name) => (name, None),
+            OpenAiFunctionNamespace::Described { name, description } => (name, description),
+        };
+        let mut function = self.function;
+        if namespace.contains(NAMESPACE_SEPARATOR) {
+            bail!("Tool namespace must not contain '{NAMESPACE_SEPARATOR}': {namespace}");
+        }
+        let bare = match function.name.split_once(NAMESPACE_SEPARATOR) {
+            Some((prefix, _)) if prefix != namespace => {
+                bail!("Conflicting tool namespaces: {namespace} != {prefix}")
+            }
+            Some((_, bare)) => bare.to_string(),
+            None => function.name.clone(),
+        };
+        if bare.contains(NAMESPACE_SEPARATOR) {
+            bail!("Tool name must not contain '{NAMESPACE_SEPARATOR}': {bare}");
+        }
+        function.name = format!("{namespace}{NAMESPACE_SEPARATOR}{bare}");
+        if let Some(namespace_description) = namespace_description.filter(|text| !text.is_empty()) {
+            function.description = Some(format!(
+                "{namespace_description}\n{}",
+                function.description.as_deref().unwrap_or_default()
+            ));
+        }
+        Ok(Tool {
+            tp: self.tp,
+            function,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 #[serde(untagged)]
 pub enum OpenAiTool {
+    NamespacedFunction(OpenAiNamespacedFunctionTool),
     Function(Tool),
     ResponsesFunction(OpenAiResponsesFunctionTool),
     WebSearch(OpenAiWebSearchTool),
@@ -1055,6 +1153,7 @@ fn normalize_openai_tools(
 
     for tool in tools.unwrap_or_default() {
         match tool {
+            OpenAiTool::NamespacedFunction(tool) => function_tools.push(tool.into_core_tool()?),
             OpenAiTool::Function(tool) => function_tools.push(tool),
             OpenAiTool::ResponsesFunction(tool) => function_tools.push(tool.into_core_tool()),
             OpenAiTool::WebSearch(tool) => {
@@ -1122,7 +1221,35 @@ fn normalize_openai_tools(
     })
 }
 
+/// Reads a string, or an integer as its decimal string.
+fn string_or_integer<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrInteger {
+        String(String),
+        Integer(i64),
+    }
+
+    Ok(
+        Option::<StringOrInteger>::deserialize(deserializer)?.map(|value| match value {
+            StringOrInteger::String(text) => text,
+            StringOrInteger::Integer(number) => number.to_string(),
+        }),
+    )
+}
+
 /// Chat completion request following OpenAI's specification
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ToSchema)]
+pub struct ChatStreamOptions {
+    #[serde(default)]
+    pub include_usage: Option<bool>,
+    #[serde(default)]
+    pub continuous_usage_stats: Option<bool>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 pub struct ChatCompletionRequest {
     /// The conversation so far, or a single raw prompt string.
@@ -1187,6 +1314,10 @@ pub struct ChatCompletionRequest {
     /// Stream the response as server-sent events.
     #[schema(example = true)]
     pub stream: Option<bool>,
+    /// Streaming usage reporting options (`include_usage`, `continuous_usage_stats`).
+    #[serde(default)]
+    #[schema(example = json!(Option::None::<ChatStreamOptions>))]
+    pub stream_options: Option<ChatStreamOptions>,
     /// Tools the model may call.
     #[schema(example = json!(Option::None::<Vec<OpenAiTool>>))]
     pub tools: Option<Vec<OpenAiTool>>,
@@ -1246,10 +1377,12 @@ pub struct ChatCompletionRequest {
     #[schema(example = json!(Option::None::<bool>))]
     pub enable_thinking: Option<bool>,
     /// Reasoning effort level for models and templates that support it.
-    /// Valid values are "off", "low", "medium", "high", and "xhigh".
+    /// Valid values are "off", "low", "medium", "high", and "xhigh", or an integer from 1 to 100
+    /// (as a string or a number) for templates with a numeric budget such as DeepSeek-V4.1.
     /// "none" is accepted as an alias for "off".
     #[schema(value_type = Option<ReasoningEffort>)]
     #[schema(example = json!(Option::None::<String>))]
+    #[serde(default, deserialize_with = "string_or_integer")]
     pub reasoning_effort: Option<String>,
     /// vLLM-style template variables; `enable_thinking` and `reasoning_effort` map onto the fields above.
     #[schema(example = json!(Option::None::<HashMap<String, Value>>))]
@@ -2175,6 +2308,14 @@ mod tests {
     }
 
     #[test]
+    fn top_logprobs_exceeding_max_is_rejected() {
+        assert!(validate_top_logprobs("top_logprobs", None).is_ok());
+        assert!(validate_top_logprobs("top_logprobs", Some(MAX_TOP_LOGPROBS)).is_ok());
+        let err = validate_top_logprobs("top_logprobs", Some(MAX_TOP_LOGPROBS + 1)).unwrap_err();
+        assert!(err.to_string().contains("at most 20"));
+    }
+
+    #[test]
     fn chat_response_format_accepts_json_object() {
         let format: ResponseFormat = serde_json::from_value(json!({
             "type": "json_object"
@@ -2182,6 +2323,71 @@ mod tests {
         .unwrap();
 
         assert!(matches!(format, ResponseFormat::JsonObject));
+    }
+
+    fn normalized_names(tools: Value) -> Result<Vec<(String, Option<String>)>> {
+        let tools: Vec<OpenAiTool> = serde_json::from_value(tools).unwrap();
+        let normalized = normalize_chat_completion_tools(Some(tools), None)?;
+        Ok(normalized
+            .tools
+            .unwrap_or_default()
+            .into_iter()
+            .map(|tool| (tool.function.name, tool.function.description))
+            .collect())
+    }
+
+    #[test]
+    fn function_tools_with_a_namespace_get_a_qualified_name() {
+        let function =
+            |name: &str| serde_json::json!({"name": name, "description": "d", "parameters": {}});
+        let tools = serde_json::json!([
+            {"type": "function", "function": function("f"), "namespace": "ns"},
+            {"type": "function", "function": function("ns::g"), "namespace": "ns"},
+            {"type": "function", "function": function("h"), "namespace": {"name": "ns2", "description": "Docs"}},
+            {"type": "function", "function": {"name": "k"}, "namespace": {"name": "ns3", "description": "Docs"}},
+            {"type": "function", "function": function("plain")},
+        ]);
+        assert_eq!(
+            normalized_names(tools).unwrap(),
+            [
+                ("ns::f".to_string(), Some("d".to_string())),
+                ("ns::g".to_string(), Some("d".to_string())),
+                ("ns2::h".to_string(), Some("Docs\nd".to_string())),
+                ("ns3::k".to_string(), Some("Docs\n".to_string())),
+                ("plain".to_string(), Some("d".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn conflicting_or_malformed_namespaces_are_rejected() {
+        for (name, namespace) in [("a::f", "b"), ("a::b::f", "a"), ("f", "a::b")] {
+            let tools = serde_json::json!([
+                {"type": "function", "function": {"name": name}, "namespace": namespace}
+            ]);
+            assert!(normalized_names(tools).is_err(), "{name} in {namespace}");
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_field_reads_strings_and_integers() {
+        #[derive(Deserialize)]
+        struct Probe {
+            #[serde(default, deserialize_with = "string_or_integer")]
+            effort: Option<String>,
+        }
+
+        for (json, expected) in [
+            (r#"{"effort": "high"}"#, Some("high")),
+            (r#"{"effort": "50"}"#, Some("50")),
+            (r#"{"effort": 50}"#, Some("50")),
+            (r#"{"effort": null}"#, None),
+            ("{}", None),
+        ] {
+            let probe: Probe = serde_json::from_str(json).unwrap();
+            assert_eq!(probe.effort.as_deref(), expected, "{json}");
+        }
+        assert!(serde_json::from_str::<Probe>(r#"{"effort": 2.5}"#).is_err());
     }
 
     #[test]
@@ -2669,5 +2875,89 @@ mod tests {
             serde_json::from_value(json!([{ "type": "web_search" }])).unwrap();
 
         assert!(normalize_chat_completion_tools(Some(tools), None).is_err());
+    }
+
+    #[test]
+    fn a_message_takes_either_or_both_spellings_of_its_reasoning() {
+        let reasoning_of = |message: serde_json::Value| {
+            serde_json::from_value::<Message>(message)
+                .unwrap()
+                .reasoning_content
+        };
+        let base = json!({ "role": "assistant", "content": "hi" });
+        let with = |fields: serde_json::Value| {
+            let mut message = base.clone();
+            message
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            message
+        };
+
+        assert_eq!(reasoning_of(base.clone()), None);
+        assert_eq!(
+            reasoning_of(with(json!({ "reasoning_content": "a" }))),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            reasoning_of(with(json!({ "reasoning": "b" }))),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            reasoning_of(with(json!({ "reasoning": "b", "reasoning_content": "a" }))),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            reasoning_of(with(json!({ "reasoning": "b", "reasoning_content": null }))),
+            Some("b".to_string())
+        );
+    }
+
+    #[test]
+    fn a_chat_request_that_echoes_both_reasoning_fields_parses() {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "default",
+            "messages": [
+                { "role": "user", "content": "hello" },
+                {
+                    "role": "assistant",
+                    "content": "one moment",
+                    "reasoning": "think",
+                    "reasoning_content": "think",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "lookup", "arguments": "{\"q\":\"x\"}" }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "{\"ok\":true}" }
+            ]
+        }))
+        .unwrap();
+        let Either::Left(messages) = request.messages else {
+            panic!("the messages did not parse as a list");
+        };
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].reasoning_content.as_deref(), Some("think"));
+        let echoed = serde_json::to_value(&messages[1]).unwrap();
+        assert_eq!(echoed["reasoning_content"], "think");
+        assert!(echoed.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn chat_request_stream_options_parse_continuous_usage_stats() {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "default",
+            "messages": [{ "role": "user", "content": "hello" }],
+            "stream": true,
+            "stream_options": {
+                "include_usage": true,
+                "continuous_usage_stats": true
+            }
+        }))
+        .unwrap();
+        let opts = request.stream_options.expect("stream_options parsed");
+        assert_eq!(opts.include_usage, Some(true));
+        assert_eq!(opts.continuous_usage_stats, Some(true));
     }
 }

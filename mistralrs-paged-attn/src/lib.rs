@@ -1,3 +1,5 @@
+pub mod int8_kv;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KvCacheScales {
     pub k: f32,

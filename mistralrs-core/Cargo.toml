@@ -99,6 +99,7 @@ parking_lot.workspace = true
 ahash.workspace = true
 num-traits.workspace = true
 libc.workspace = true
+memmap2.workspace = true
 bm25.workspace = true
 rubato.workspace = true
 rustfft.workspace = true
@@ -119,6 +120,7 @@ objc2-metal = { workspace = true, optional = true }
 candle-metal-kernels = { workspace = true, optional = true }
 
 [features]
+host-session-validation = ["rand_isaac/serde"]
 pyo3_macros = ["pyo3", "mistralrs-mcp/pyo3_macros"]
 cuda = [
     "candle-core/cuda",
@@ -130,6 +132,7 @@ cuda = [
 ]
 cudnn = ["candle-core/cudnn"]
 cutile = ["cuda", "mistralrs-quant/cutile"]
+v100 = ["cuda", "dep:mistralrs-paged-attn", "mistralrs-paged-attn/v100", "mistralrs-quant/v100"]
 metal = [
     "candle-core/metal",
     "candle-nn/metal",

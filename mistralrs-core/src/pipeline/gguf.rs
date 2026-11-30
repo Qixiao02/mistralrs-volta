@@ -126,6 +126,20 @@ fn requires_multimodal_projector(architecture: &str) -> bool {
         .any(|candidate| candidate.eq_ignore_ascii_case(architecture))
 }
 
+fn projector_archives_for_assets(
+    architecture: Option<&str>,
+    vision_enabled: bool,
+    paths: &[PathBuf],
+) -> Result<Vec<mistralrs_quant::GgufArchive>> {
+    if !vision_enabled
+        && architecture
+            .is_some_and(|name| name.eq_ignore_ascii_case(crate::gguf::deepseek41::ARCHITECTURE))
+    {
+        return Ok(Vec::new());
+    }
+    Ok(mistralrs_quant::GgufArchive::open_components(paths)?)
+}
+
 enum Model {
     XLoraLlama(XLoraQLlama),
     XLoraPhi3(XLoraQPhi3),
@@ -601,6 +615,35 @@ impl GGUFLoader {
                 &[],
             );
         }
+        if architecture.eq_ignore_ascii_case(crate::gguf::deepseek41::ARCHITECTURE) {
+            return self.load_native_deepseek41(
+                archive,
+                NativeNormalLoadArgs {
+                    paths,
+                    dtype,
+                    device,
+                    silent,
+                    mapper,
+                    in_situ_quant,
+                    paged_attn_config,
+                },
+                &[],
+            );
+        }
+        if crate::gguf::glm5_next::is_glm5_next_gguf_arch(architecture) {
+            return self.load_native_glm5_next(
+                archive,
+                NativeNormalLoadArgs {
+                    paths,
+                    dtype,
+                    device,
+                    silent,
+                    mapper,
+                    in_situ_quant,
+                    paged_attn_config,
+                },
+            );
+        }
         if architecture.eq_ignore_ascii_case("gemma3") {
             return self.load_native_gemma3_text(
                 archive,
@@ -772,6 +815,136 @@ impl GGUFLoader {
         )
     }
 
+    /// DeepSeek-V4.1 runs through its own pipeline around the layer-segmented model; each rank loads only its share.
+    fn load_native_deepseek41(
+        &self,
+        archive: Arc<mistralrs_quant::GgufArchive>,
+        args: NativeNormalLoadArgs<'_>,
+        mmproj_files: &[PathBuf],
+    ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
+        let paths = args.paths;
+        let external_config = read_external_config(paths)?;
+        let config = crate::models::deepseek41::config::Deepseek41Config::from_json(
+            &crate::gguf::deepseek41::prepare_deepseek41_config(
+                external_config.as_deref(),
+                &archive,
+            )?,
+        )?;
+        let bindings = crate::gguf::deepseek41::build_deepseek41_bindings(&archive)?;
+        let tokenizer = self.resolve_tokenizer(paths, archive.metadata())?;
+        let generation_config = self.resolve_generation_config(paths, &tokenizer);
+        let gguf_chat_template =
+            if paths.get_template_filename().is_none() && self.chat_template.is_none() {
+                get_gguf_chat_template_from_metadata(archive.metadata())?
+            } else {
+                None
+            };
+        let chat_template_explicit = paths
+            .get_chat_template_explicit()
+            .as_ref()
+            .map(|x| x.to_string_lossy().to_string());
+        let mut chat_template = get_chat_template(
+            paths,
+            self.jinja_explicit.as_ref(),
+            chat_template_explicit.as_ref(),
+            self.chat_template.as_ref(),
+            gguf_chat_template,
+        );
+        let GgufTokenizerConversion {
+            tokenizer,
+            bos,
+            eos,
+            unk,
+        } = tokenizer.conversion;
+        for (slot, token) in [
+            (&mut chat_template.bos_token, bos),
+            (&mut chat_template.eos_token, eos),
+            (&mut chat_template.unk_token, unk),
+        ] {
+            if slot.is_none() {
+                *slot = token.map(|token| BeginEndUnkPadTok(Either::Left(token)));
+            }
+        }
+        super::deepseek41::load_pipeline(
+            super::deepseek41::LoadArgs {
+                archive,
+                model_files: paths.get_weight_filenames(),
+                mmproj_files,
+                config,
+                bindings,
+                tokenizer,
+                chat_template,
+                generation_config,
+                model_id: self.quantized_model_id.clone(),
+                kind: self.kind.clone(),
+                max_model_len: self.config.max_model_len,
+                options: super::deepseek41_options(),
+            },
+            args.device,
+        )
+    }
+
+    fn load_native_glm5_next(
+        &self,
+        archive: Arc<mistralrs_quant::GgufArchive>,
+        args: NativeNormalLoadArgs<'_>,
+    ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
+        let paths = args.paths;
+        let external_config = read_external_config(paths)?;
+        let config =
+            crate::gguf::glm5_next::prepare_glm5_next_config(external_config.as_deref(), &archive)?;
+        let bindings = crate::gguf::glm5_next::build_glm5_next_gguf_bindings(&*archive, &config)?;
+        let tokenizer = self.resolve_tokenizer(paths, archive.metadata())?;
+        let generation_config = self.resolve_generation_config(paths, &tokenizer);
+        let gguf_chat_template =
+            if paths.get_template_filename().is_none() && self.chat_template.is_none() {
+                get_gguf_chat_template_from_metadata(archive.metadata())?
+            } else {
+                None
+            };
+        let chat_template_explicit = paths
+            .get_chat_template_explicit()
+            .as_ref()
+            .map(|x| x.to_string_lossy().to_string());
+        let mut chat_template = get_chat_template(
+            paths,
+            self.jinja_explicit.as_ref(),
+            chat_template_explicit.as_ref(),
+            self.chat_template.as_ref(),
+            gguf_chat_template,
+        );
+        let GgufTokenizerConversion {
+            tokenizer,
+            bos,
+            eos,
+            unk,
+        } = tokenizer.conversion;
+        for (slot, token) in [
+            (&mut chat_template.bos_token, bos),
+            (&mut chat_template.eos_token, eos),
+            (&mut chat_template.unk_token, unk),
+        ] {
+            if slot.is_none() {
+                *slot = token.map(|token| BeginEndUnkPadTok(Either::Left(token)));
+            }
+        }
+        super::glm5_next::load_pipeline(
+            super::glm5_next::LoadArgs {
+                archive,
+                model_files: paths.get_weight_filenames(),
+                config,
+                bindings,
+                tokenizer,
+                chat_template,
+                generation_config,
+                model_id: self.quantized_model_id.clone(),
+                kind: self.kind.clone(),
+                max_model_len: self.config.max_model_len,
+            },
+            args.device,
+        )
+    }
+
     fn load_native_qwen4exp(
         &self,
         archive: Arc<mistralrs_quant::GgufArchive>,
@@ -905,6 +1078,21 @@ impl GGUFLoader {
             }
             None => bail!("GGUF metadata is missing `general.architecture`"),
         };
+        if architecture.eq_ignore_ascii_case(crate::gguf::deepseek41::ARCHITECTURE) {
+            return self.load_native_deepseek41(
+                Arc::new(archive),
+                NativeNormalLoadArgs {
+                    paths,
+                    dtype,
+                    device,
+                    silent,
+                    mapper,
+                    in_situ_quant,
+                    paged_attn_config,
+                },
+                mmproj_paths,
+            );
+        }
         let mmproj = mistralrs_quant::GgufArchive::open_components(mmproj_paths)?;
         archive.merge_components(mmproj)?;
         let archive = Arc::new(archive);
@@ -1055,10 +1243,20 @@ impl GGUFLoader {
             model_archive.metadata_value("general.architecture"),
             Some(candle_core::quantized::gguf_file::Value::String(architecture))
                 if architecture.eq_ignore_ascii_case(crate::gguf::qwen4exp::ARCHITECTURE)
+                    || architecture.eq_ignore_ascii_case(crate::gguf::deepseek41::ARCHITECTURE)
+                    || crate::gguf::glm5_next::is_glm5_next_gguf_arch(architecture)
         );
         let config_missing =
             paths.get_config_filename().as_os_str().is_empty() && !synthesizes_config;
-        let projector_archives = mistralrs_quant::GgufArchive::open_components(mmproj_paths)?;
+        let architecture = match model_archive.metadata_value("general.architecture") {
+            Some(candle_core::quantized::gguf_file::Value::String(value)) => Some(value.as_str()),
+            _ => None,
+        };
+        let projector_archives = projector_archives_for_assets(
+            architecture,
+            super::deepseek41_options().vision.is_some(),
+            mmproj_paths,
+        )?;
         let projector_labels = projector_archives
             .iter()
             .enumerate()
@@ -1695,10 +1893,10 @@ fn read_external_config(paths: &dyn ModelPaths) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        preferred_hf_config, prepare_native_multimodal_config, requires_multimodal_projector,
-        resolve_tokenizer_candidate, validate_legacy_gguf_adapter_qk_layout,
-        validate_native_dynamic_lora, DynamicLoraConfig, GGUFSpecificConfig,
-        GgufTokenizerConversion, TokenizerFallback,
+        preferred_hf_config, prepare_native_multimodal_config, projector_archives_for_assets,
+        requires_multimodal_projector, resolve_tokenizer_candidate,
+        validate_legacy_gguf_adapter_qk_layout, validate_native_dynamic_lora, DynamicLoraConfig,
+        GGUFSpecificConfig, GgufTokenizerConversion, TokenizerFallback,
     };
     use crate::{
         gdn::GDN_V_HEAD_LAYOUT_CONFIG_KEY,
@@ -1715,6 +1913,34 @@ mod tests {
             eos: Some(marker.to_string()),
             unk: None,
         }
+    }
+
+    #[test]
+    fn text_only_deepseek_asset_inference_skips_discovered_projector_reads() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("mmproj.gguf");
+        let paths = [path.clone()];
+        for malformed in [false, true] {
+            if malformed {
+                std::fs::write(&path, b"not a GGUF projector")?;
+            }
+            assert!(projector_archives_for_assets(
+                Some(crate::gguf::deepseek41::ARCHITECTURE),
+                false,
+                &paths
+            )?
+            .is_empty());
+            assert!(projector_archives_for_assets(Some("DEEPSEEK41"), false, &paths)?.is_empty());
+            assert!(projector_archives_for_assets(
+                Some(crate::gguf::deepseek41::ARCHITECTURE),
+                true,
+                &paths
+            )
+            .is_err());
+            assert!(projector_archives_for_assets(Some("qwen3vl"), false, &paths).is_err());
+            assert!(projector_archives_for_assets(None, false, &paths).is_err());
+        }
+        Ok(())
     }
 
     #[test]

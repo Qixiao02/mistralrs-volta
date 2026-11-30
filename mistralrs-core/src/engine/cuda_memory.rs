@@ -217,6 +217,28 @@ fn maintenance_failure_outcome() -> MaintenanceOutcome {
     }
 }
 
+impl From<PromptMemoryStatus> for crate::distributed::PromptMemoryFrame {
+    fn from(value: PromptMemoryStatus) -> Self {
+        Self {
+            graph_pressure: value.graph_pressure,
+            transient_pressure: value.transient_pressure,
+            insufficient_total_capacity: value.insufficient_total_capacity,
+            maintenance_failed: value.maintenance_failed,
+        }
+    }
+}
+
+impl From<crate::distributed::PromptMemoryFrame> for PromptMemoryStatus {
+    fn from(value: crate::distributed::PromptMemoryFrame) -> Self {
+        Self {
+            graph_pressure: value.graph_pressure,
+            transient_pressure: value.transient_pressure,
+            insufficient_total_capacity: value.insufficient_total_capacity,
+            maintenance_failed: value.maintenance_failed,
+        }
+    }
+}
+
 impl From<MaintenanceOutcome> for PromptMemoryStatus {
     fn from(value: MaintenanceOutcome) -> Self {
         Self {
@@ -258,7 +280,8 @@ fn maintain_device(
         .async_pool
         .map(|pool| pool.current.cached())
         .unwrap_or(0);
-    let hard_pressure = snapshot.available < thresholds.hard_free;
+    let effective_available = snapshot.available.saturating_add(cached);
+    let hard_pressure = effective_available < thresholds.hard_free;
     let required_free = thresholds.required_available(transient_bytes, cached);
     let transient_required = thresholds.transient_required_available(transient_bytes, cached);
     metrics::gauge!(
@@ -270,8 +293,7 @@ fn maintain_device(
     let preflight_pressure = point == MaintenancePoint::PromptPreflight
         && transient_required > 0
         && snapshot.available < transient_required;
-    let capture_active =
-        crate::pipeline::cuda_graph::cuda_graph_memory_pool_scope_active(&maintained.device)?;
+    let capture_active = crate::pipeline::cuda_graph::is_stream_capturing(&maintained.device)?;
     if capture_active {
         maintained.capture_deferred = true;
         record_pending(&maintained.device, true);
@@ -289,16 +311,20 @@ fn maintain_device(
     if capture_deferred {
         record_pending(&maintained.device, false);
     }
-    let force_barrier = hard_pressure
-        || preflight_pressure
-        || point == MaintenancePoint::GraphReclaimed
-        || (capture_deferred && point == MaintenancePoint::Idle);
+    let live_graphs = crate::pipeline::cuda_graph::live_cuda_graph_count(&maintained.device);
+    let force_barrier = should_force_barrier(
+        point,
+        hard_pressure,
+        preflight_pressure,
+        capture_deferred,
+        live_graphs,
+    );
+    if hard_pressure {
+        record_pressure(&maintained.device, "hard");
+    } else if preflight_pressure {
+        record_pressure(&maintained.device, "transient");
+    }
     if force_barrier {
-        if hard_pressure {
-            record_pressure(&maintained.device, "hard");
-        } else if preflight_pressure {
-            record_pressure(&maintained.device, "transient");
-        }
         synchronize_context(&maintained.device)?;
         record_maintenance(&maintained.device, point, "barrier", "success");
         snapshot = MemoryUsage
@@ -315,7 +341,10 @@ fn maintain_device(
     let cooldown_elapsed = maintained
         .last_trim
         .is_none_or(|last| last.elapsed() >= TRIM_COOLDOWN);
-    let should_trim = if force_barrier || point == MaintenancePoint::GraphReclaimed {
+    // Trimming an async pool while instantiated graphs remain live crashes driver 580.x.
+    let should_trim = if live_graphs > 0 {
+        false
+    } else if force_barrier || point == MaintenancePoint::GraphReclaimed {
         cached > thresholds.warm_cache
     } else {
         match point {
@@ -339,19 +368,28 @@ fn maintain_device(
     };
 
     if should_trim {
+        if !force_barrier {
+            synchronize_context(&maintained.device)?;
+            snapshot = MemoryUsage
+                .query_cuda_allocator(&maintained.device)?
+                .expect("CUDA device disappeared during memory maintenance");
+            record_allocator_metrics(&maintained.device, snapshot);
+        }
         let pool = snapshot
             .async_pool
             .expect("reclaimable CUDA pool bytes require an async pool");
         let target = pool.current.used.saturating_add(thresholds.warm_cache);
         let before = pool.current.reserved;
-        MemoryUsage.trim_cuda_memory_pool(&maintained.device, target)?;
-        let after = MemoryUsage
-            .query_cuda_allocator(&maintained.device)?
-            .expect("CUDA device disappeared during memory maintenance");
-        record_allocator_metrics(&maintained.device, after);
-        record_reclaimed(&maintained.device, point, before, after);
-        maintained.last_trim = Some(Instant::now());
-        snapshot = after;
+        if pool.current.cached() > thresholds.warm_cache {
+            MemoryUsage.trim_cuda_memory_pool(&maintained.device, target)?;
+            let after = MemoryUsage
+                .query_cuda_allocator(&maintained.device)?
+                .expect("CUDA device disappeared during memory maintenance");
+            record_allocator_metrics(&maintained.device, after);
+            record_reclaimed(&maintained.device, point, before, after);
+            maintained.last_trim = Some(Instant::now());
+            snapshot = after;
+        }
     } else {
         record_maintenance(&maintained.device, point, "observe", "success");
     }
@@ -421,6 +459,23 @@ impl PressureThresholds {
                 .saturating_sub(cached_bytes)
         }
     }
+}
+
+fn should_force_barrier(
+    point: MaintenancePoint,
+    hard_pressure: bool,
+    preflight_pressure: bool,
+    capture_deferred: bool,
+    live_graphs: usize,
+) -> bool {
+    if live_graphs > 0 {
+        return (point == MaintenancePoint::PromptPreflight && preflight_pressure)
+            || point == MaintenancePoint::GraphReclaimed;
+    }
+    hard_pressure
+        || preflight_pressure
+        || point == MaintenancePoint::GraphReclaimed
+        || (capture_deferred && point == MaintenancePoint::Idle)
 }
 
 fn synchronize_context(device: &Device) -> candle_core::Result<()> {
@@ -772,5 +827,56 @@ mod tests {
             prompt_batch_memory_action(1, false),
             PromptBatchMemoryAction::Proceed
         );
+    }
+
+    #[test]
+    fn prompt_memory_status_roundtrips_through_frame() {
+        for bits in 0u8..16 {
+            let status = PromptMemoryStatus {
+                graph_pressure: bits & 1 != 0,
+                transient_pressure: bits & 2 != 0,
+                insufficient_total_capacity: bits & 4 != 0,
+                maintenance_failed: bits & 8 != 0,
+            };
+            let frame = crate::distributed::PromptMemoryFrame::from(status);
+            assert_eq!(PromptMemoryStatus::from(frame), status);
+            let json = serde_json::to_string(&frame).unwrap();
+            let decoded: crate::distributed::PromptMemoryFrame =
+                serde_json::from_str(&json).unwrap();
+            assert_eq!(PromptMemoryStatus::from(decoded), status);
+        }
+    }
+
+    #[test]
+    fn live_graphs_skip_periodic_sync_barriers_outside_emergency_preflight() {
+        for point in [
+            MaintenancePoint::DecodeBoundary,
+            MaintenancePoint::PromptBoundary,
+            MaintenancePoint::Idle,
+        ] {
+            assert!(!should_force_barrier(point, true, false, true, 1));
+            assert!(should_force_barrier(point, true, false, false, 0));
+        }
+        assert!(!should_force_barrier(
+            MaintenancePoint::PromptPreflight,
+            true,
+            false,
+            false,
+            2
+        ));
+        assert!(should_force_barrier(
+            MaintenancePoint::PromptPreflight,
+            false,
+            true,
+            false,
+            2
+        ));
+        assert!(should_force_barrier(
+            MaintenancePoint::GraphReclaimed,
+            false,
+            false,
+            false,
+            2
+        ));
     }
 }

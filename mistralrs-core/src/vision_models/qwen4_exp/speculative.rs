@@ -17,6 +17,8 @@ use crate::speculative::{
     SpeculativeTargetMixin,
 };
 
+const MTP_MULTI_BATCH_MAX_DEPTH: usize = 4;
+
 #[cfg(feature = "cuda")]
 const GROUPED_VERIFY_GRAPH_DEPTHS: [usize; 2] = [3, 4];
 #[cfg(feature = "cuda")]
@@ -177,9 +179,17 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
         self.text.flush_recurrent_transitions_for_sequences(seq_ids)
     }
 
-    fn speculative_plan(&self, _batch_size: usize) -> Option<SpeculativeBatchPlan> {
+    fn speculative_plan(&self, batch_size: usize) -> Option<SpeculativeBatchPlan> {
         let n = self.mtp_n_predict();
-        (n > 0).then(|| SpeculativeBatchPlan::new(n))
+        if n == 0 {
+            return None;
+        }
+        let depth = if n > MTP_MULTI_BATCH_MAX_DEPTH && batch_size > 1 {
+            MTP_MULTI_BATCH_MAX_DEPTH
+        } else {
+            n
+        };
+        Some(SpeculativeBatchPlan::new(depth))
     }
 
     fn speculative_depth_candidates(&self) -> Vec<usize> {
@@ -196,15 +206,21 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
             return Vec::new();
         }
         let depths = match self.speculative_depth_candidates() {
+            depths if depths.is_empty() && n > MTP_MULTI_BATCH_MAX_DEPTH => {
+                vec![n, MTP_MULTI_BATCH_MAX_DEPTH]
+            }
             depths if depths.is_empty() => vec![n],
             depths => depths,
         };
         depths
             .into_iter()
             .map(|depth| {
-                // Limit retained graph buffers on unified memory, including the compact grouped MoE shape.
                 #[cfg(feature = "cuda")]
-                let max_batch = Some(max_verify_graph_batch(depth));
+                let max_batch = Some(if depth > MTP_MULTI_BATCH_MAX_DEPTH {
+                    1
+                } else {
+                    max_verify_graph_batch(depth)
+                });
                 #[cfg(not(feature = "cuda"))]
                 let max_batch = None;
                 SpeculativeGraphPlan::new(depth, max_batch)

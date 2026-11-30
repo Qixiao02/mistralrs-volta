@@ -8,7 +8,11 @@ use candle_core::{
 pub(crate) const PLE_MAX_NGRAM: usize = 8;
 pub(crate) const PLE_MAX_HEADS: usize = 64;
 pub(crate) const QSA_HEAD_DIM: usize = 128;
+pub(crate) const QSA_RAW_TAIL_RATIO: usize = 4;
+pub(crate) const QSA_RAW_TAIL_TOKENS: usize = QSA_RAW_TAIL_RATIO - 1;
 pub(crate) const QSA_MAX_INDEX_HEADS: usize = 8;
+// The block selection reads score rows as float4.
+const QSA_SCORE_STRIDE_ALIGN: usize = 4;
 pub(crate) const ATTN_HEAD_DIM: usize = 256;
 const ATTN_TARGET_CTAS: usize = 256;
 const ATTN_MIN_ITEMS_PER_SPLIT: usize = 64;
@@ -37,6 +41,20 @@ pub(crate) struct Q4Paged {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(crate) struct Q4RawTail {
+    raw_key: u64,
+    cos: u64,
+    sin: u64,
+    tail_raw: u64,
+    tail_rope: u64,
+    slots: u64,
+    block_keys: u64,
+    norm_weight: u64,
+    slot_mapping: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct Q4PleHashParams {
     pub multipliers: [u64; PLE_MAX_NGRAM],
     pub vocab_sizes: [u64; PLE_MAX_HEADS],
@@ -48,7 +66,7 @@ pub(crate) struct Q4PleHashParams {
 }
 
 mod ffi {
-    use super::{Q4Paged, Q4PleHashParams, Q4Tokens};
+    use super::{Q4Paged, Q4PleHashParams, Q4RawTail, Q4Tokens};
     use core::ffi::c_void;
 
     extern "C" {
@@ -70,6 +88,19 @@ mod ffi {
             tokens: i32,
             hc: i32,
             hidden: i32,
+            dtype: i32,
+            stream: i64,
+        );
+        pub(super) fn qwen4_mtp_add_hc_norm(
+            hidden_in: *const c_void,
+            embeds: *const c_void,
+            weight: *const f32,
+            res_out: *mut c_void,
+            xn_out: *mut c_void,
+            rows: i32,
+            hc: i32,
+            hidden: i32,
+            eps: f32,
             dtype: i32,
             stream: i64,
         );
@@ -125,7 +156,7 @@ mod ffi {
             out: *mut c_void,
             stream: i64,
         );
-        #[cfg(feature = "cutile")]
+        #[cfg(any(feature = "cutile", all(test, feature = "v100")))]
         pub(super) fn qwen4_qsa_topk(
             scores: *const f32,
             score_stride: i32,
@@ -195,6 +226,25 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
+        pub(super) fn qwen4_qsa_raw_tail(
+            args: Q4RawTail,
+            layout: Q4Tokens,
+            paged: Q4Paged,
+            half_rot: i32,
+            eps: f32,
+            dtype: i32,
+            stream: i64,
+        );
+        pub(super) fn qwen4_embed_shard(
+            ids: *const u32,
+            weight: *const c_void,
+            out: *mut c_void,
+            tokens: i32,
+            hidden_vecs: i32,
+            start: i64,
+            rows: i64,
+            stream: i64,
+        );
         pub(super) fn qwen4_qsa_select(
             q: *const c_void,
             block_keys: *const c_void,
@@ -225,6 +275,7 @@ mod ffi {
             n_kv_heads: i32,
             splits: i32,
             items_per_split: i32,
+            interleaved: i32,
             scale: f32,
             flashinfer_layout: i32,
             out: *mut c_void,
@@ -307,8 +358,17 @@ pub(crate) struct TokenLayout {
     pub n_seqs: usize,
     // Tokens per sequence of the rectangular (tensor-free) layout
     pub q_len: usize,
+    pub raw_tail: Option<std::sync::Arc<QsaTailLayout>>,
     #[cfg(feature = "cutile")]
     pub cutile: Option<CutileTokens>,
+}
+
+pub(crate) struct QsaTailLayout {
+    pub owners: Vec<(usize, u32)>,
+    pub spans: Vec<(usize, usize)>,
+    pub kv_lens: Vec<usize>,
+    pub capacity: usize,
+    pub slots: Tensor,
 }
 
 /// Prefill metadata of the cuTile QSA kernels: score tiles `[n, 4]` (first token, sequence, tokens,
@@ -366,6 +426,7 @@ impl TokenLayout {
             n_tokens: n_seqs * q_len,
             n_seqs,
             q_len,
+            raw_tail: None,
             #[cfg(feature = "cutile")]
             cutile: None,
         }
@@ -401,12 +462,13 @@ impl TokenLayout {
             n_tokens,
             n_seqs: seqs.len(),
             q_len: 1,
+            raw_tail: None,
             #[cfg(feature = "cutile")]
             cutile: Some(CutileTokens::from_host(seqs, kv_lens, n_tokens, device)?),
         })
     }
 
-    fn ffi(&self) -> Result<Q4Tokens> {
+    pub(crate) fn ffi(&self) -> Result<Q4Tokens> {
         Ok(Q4Tokens {
             tok_seq: opt_ptr(self.tok_seq.as_ref())?,
             tok_local: opt_ptr(self.tok_local.as_ref())?,
@@ -427,7 +489,7 @@ pub(crate) struct PagedView<'a> {
 }
 
 impl PagedView<'_> {
-    fn ffi(&self) -> Result<Q4Paged> {
+    pub(crate) fn ffi(&self) -> Result<Q4Paged> {
         Ok(Q4Paged {
             block_tables: dev_ptr(self.block_tables)?,
             kv_lens: dev_ptr(self.kv_lens)?,
@@ -457,6 +519,38 @@ pub(crate) fn hc_norm(x: &Tensor, weight: &Tensor, hc: usize, eps: f64) -> Resul
         );
     }
     Ok(out)
+}
+
+pub(crate) fn mtp_add_hc_norm(
+    hidden_in: &Tensor,
+    embeds: &Tensor,
+    weight: &Tensor,
+    hc: usize,
+    eps: f64,
+    out_shape: &[usize],
+) -> Result<(Tensor, Tensor)> {
+    let hidden_in = hidden_in.contiguous()?;
+    let embeds = embeds.contiguous()?;
+    let hidden = embeds.dim(candle_core::D::Minus1)?;
+    let rows = hidden_in.elem_count() / hidden;
+    let res = empty(out_shape, hidden_in.dtype(), hidden_in.device())?;
+    let xn = empty(out_shape, hidden_in.dtype(), hidden_in.device())?;
+    unsafe {
+        ffi::qwen4_mtp_add_hc_norm(
+            dev_ptr(&hidden_in)? as *const _,
+            dev_ptr(&embeds)? as *const _,
+            dev_ptr(weight)? as *const f32,
+            dev_ptr(&res)? as *mut _,
+            dev_ptr(&xn)? as *mut _,
+            rows as i32,
+            hc as i32,
+            hidden as i32,
+            eps as f32,
+            dtype_code(hidden_in.dtype())?,
+            stream(hidden_in.device())?,
+        );
+    }
+    Ok((res, xn))
 }
 
 /// Mean over streams of `xn * sigmoid(gate)`: `[.., hc * hidden] -> [.., hidden]`.
@@ -703,6 +797,33 @@ pub(crate) fn ple_conv(args: PleConvArgs<'_>) -> Result<Tensor> {
     Ok(out)
 }
 
+/// Embeddings of `ids` from the rows `[start, start + rows)` of the table; other tokens give zero rows.
+pub(crate) fn embed_shard(ids: &Tensor, weight: &Tensor, start: usize) -> Result<Tensor> {
+    const VEC_HALVES: usize = 8;
+    let (rows, hidden) = weight.dims2()?;
+    if !hidden.is_multiple_of(VEC_HALVES) || !matches!(weight.dtype(), DType::F16 | DType::BF16) {
+        candle_core::bail!("vocab-sharded embedding needs a f16 or bf16 table with 16-byte rows");
+    }
+    let weight = weight.contiguous()?;
+    let ids = ids.to_dtype(DType::U32)?.contiguous()?;
+    let mut shape = ids.dims().to_vec();
+    shape.push(hidden);
+    let out = empty(&shape, weight.dtype(), weight.device())?;
+    unsafe {
+        ffi::qwen4_embed_shard(
+            dev_ptr(&ids)? as *const u32,
+            dev_ptr(&weight)? as *const _,
+            dev_ptr(&out)? as *mut _,
+            ids.elem_count() as i32,
+            (hidden / VEC_HALVES) as i32,
+            start as i64,
+            rows as i64,
+            stream(weight.device())?,
+        );
+    }
+    Ok(out)
+}
+
 /// Store `[raw key | cos | sin]` of every token at its slot of the aux cache.
 pub(crate) fn qsa_aux_write(
     raw_key: &Tensor,
@@ -759,6 +880,66 @@ pub(crate) struct QsaFinalizeArgs<'a> {
     pub eps: f64,
 }
 
+pub(crate) struct QsaRawTailArgs<'a> {
+    pub raw_key: &'a Tensor,
+    pub cos: &'a Tensor,
+    pub sin: &'a Tensor,
+    pub tail_raw: &'a Tensor,
+    pub tail_rope: &'a Tensor,
+    pub slots: &'a Tensor,
+    /// Negative entries mark padding rows that must leave the tail and block keys alone.
+    pub slot_mapping: Option<&'a Tensor>,
+    pub block_keys: &'a Tensor,
+    pub layout: &'a TokenLayout,
+    pub paged: &'a PagedView<'a>,
+    pub norm_weight: &'a Tensor,
+    pub shape: &'a QsaShape,
+    pub eps: f64,
+}
+
+pub(crate) fn qsa_raw_tail(args: QsaRawTailArgs<'_>) -> Result<()> {
+    let raw_key = args.raw_key.contiguous()?;
+    let cos = args.cos.contiguous()?;
+    let sin = args.sin.contiguous()?;
+    let half_rot = args.shape.half_rot;
+    if args.shape.ratio != QSA_RAW_TAIL_RATIO
+        || half_rot == 0
+        || half_rot > QSA_HEAD_DIM / 2
+        || !half_rot.is_multiple_of(4)
+        || args.tail_raw.dims() != [args.tail_rope.dim(0)?, QSA_RAW_TAIL_TOKENS, QSA_HEAD_DIM]
+        || args.tail_rope.dim(1)? != 2 * half_rot
+        || args.slots.elem_count() != args.layout.n_seqs
+        || args.slots.dtype() != DType::U32
+        || raw_key.elem_count() != args.layout.n_tokens * QSA_HEAD_DIM
+        || cos.elem_count() != args.layout.n_tokens * half_rot
+        || sin.elem_count() != args.layout.n_tokens * half_rot
+    {
+        candle_core::bail!("invalid QSA raw-tail shape");
+    }
+    unsafe {
+        ffi::qwen4_qsa_raw_tail(
+            Q4RawTail {
+                raw_key: dev_ptr(&raw_key)?,
+                cos: dev_ptr(&cos)?,
+                sin: dev_ptr(&sin)?,
+                tail_raw: dev_ptr(args.tail_raw)?,
+                tail_rope: dev_ptr(args.tail_rope)?,
+                slots: dev_ptr(args.slots)?,
+                block_keys: dev_ptr(args.block_keys)?,
+                norm_weight: dev_ptr(args.norm_weight)?,
+                slot_mapping: args.slot_mapping.map_or(Ok(0), dev_ptr)?,
+            },
+            args.layout.ffi()?,
+            args.paged.ffi()?,
+            half_rot as i32,
+            args.eps as f32,
+            half_dtype_code(raw_key.dtype())?,
+            stream(raw_key.device())?,
+        );
+    }
+    Ok(())
+}
+
 /// Pool, normalize and rotate the key of every compressed block this step completes.
 pub(crate) fn qsa_finalize(args: QsaFinalizeArgs<'_>) -> Result<()> {
     let QsaFinalizeArgs {
@@ -805,7 +986,9 @@ pub(crate) fn qsa_select(
     let q = q.contiguous()?;
     let device = q.device();
     let n_tokens = layout.n_tokens;
-    let score_stride = max_blocks.max(shape.topk + 1);
+    let score_stride = max_blocks
+        .max(shape.topk + 1)
+        .next_multiple_of(QSA_SCORE_STRIDE_ALIGN);
     let scores = empty(&[n_tokens, score_stride], DType::F32, device)?;
     let selected = empty(&[n_tokens, shape.topk], DType::I32, device)?;
     let n_selected = empty(&[n_tokens], DType::I32, device)?;
@@ -959,6 +1142,15 @@ pub(crate) struct QsaAttentionArgs<'a> {
 
 /// Attention of `q: [tokens, q_heads, 256]` over each query's selected blocks plus its tail.
 pub(crate) fn qsa_attention(args: QsaAttentionArgs<'_>) -> Result<Tensor> {
+    #[cfg(feature = "v100")]
+    if let Some(y) = crate::v100::qsa_backend::AttnBackend::from_env().attention(&args)? {
+        return Ok(y);
+    }
+    qsa_attention_scalar(args)
+}
+
+/// The per-query scalar kernel behind [`qsa_attention`].
+pub(crate) fn qsa_attention_scalar(args: QsaAttentionArgs<'_>) -> Result<Tensor> {
     let q = args.q.contiguous()?;
     let (n_tokens, n_q_heads, head_dim) = q.dims3()?;
     if head_dim != ATTN_HEAD_DIM {
@@ -998,6 +1190,9 @@ pub(crate) fn qsa_attention(args: QsaAttentionArgs<'_>) -> Result<Tensor> {
             args.n_kv_heads as i32,
             splits as i32,
             items_per_split as i32,
+            // Splits sized for the full budget leave short decode contexts on one or two CTAs; V100 deals items
+            // round-robin.
+            i32::from(crate::v100::enabled()),
             args.scale,
             i32::from(flashinfer_layout),
             dev_ptr(&out)? as *mut _,
@@ -1010,6 +1205,10 @@ pub(crate) fn qsa_attention(args: QsaAttentionArgs<'_>) -> Result<Tensor> {
     Ok(out)
 }
 
+#[cfg(all(test, feature = "v100"))]
+#[path = "qwen4_exp_selection_tests.rs"]
+mod selection_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,6 +1219,602 @@ mod tests {
     const TOKENS: usize = 8;
     const SLOTS: usize = 12;
     const REPLACED_TOKENS: usize = 2;
+
+    #[test]
+    fn embed_shards_sum_to_the_full_table_lookup() -> Result<()> {
+        const VOCAB: usize = 64;
+        const HIDDEN: usize = 24;
+        const WORLD: usize = 4;
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        for dtype in [DType::F16, DType::BF16] {
+            let table = Tensor::from_vec(
+                (0..VOCAB * HIDDEN)
+                    .map(|i| (i as f32 * 0.37).sin())
+                    .collect::<Vec<_>>(),
+                (VOCAB, HIDDEN),
+                &Device::Cpu,
+            )?
+            .to_dtype(dtype)?;
+            let ids = Tensor::from_vec(
+                vec![0u32, 15, 16, 31, 32, 47, 48, 63, 5, 5],
+                (2, 5),
+                &Device::Cpu,
+            )?;
+            let want = table
+                .index_select(&ids.flatten_all()?, 0)?
+                .reshape((2, 5, HIDDEN))?
+                .to_dtype(DType::F32)?
+                .to_vec3::<f32>()?;
+            let ids = ids.to_device(&device)?;
+            let rows = VOCAB / WORLD;
+            let mut sum: Option<Tensor> = None;
+            for rank in 0..WORLD {
+                let shard = table.narrow(0, rank * rows, rows)?.to_device(&device)?;
+                let owned = embed_shard(&ids, &shard, rank * rows)?;
+                assert_eq!(owned.dims(), [2, 5, HIDDEN]);
+                let owned = owned.to_dtype(DType::F32)?;
+                sum = Some(match sum {
+                    Some(sum) => (sum + owned)?,
+                    None => owned,
+                });
+            }
+            assert_eq!(
+                sum.unwrap().to_device(&Device::Cpu)?.to_vec3::<f32>()?,
+                want
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "v100")]
+    mod block_rope {
+        use super::*;
+
+        const PAGE_SIZE: usize = 8;
+        const PAGE_COUNT: usize = 6;
+        const SEQ_LENS: [usize; 3] = [13, 9, 7];
+        const CHUNKS: [[usize; 3]; 3] = [[3, 5, 2], [4, 1, 3], [6, 3, 2]];
+        const PAGE_TABLES: [[u32; 2]; 3] = [[4, 1], [0, 5], [3, 2]];
+        const COMPACT_ROPE: usize = 2 * HALF_ROT / RATIO;
+        const ROLLBACK_START: usize = 5;
+
+        struct Caches {
+            aux: [Tensor; 2],
+            keys: [Tensor; 2],
+            tables: Tensor,
+            weight: Tensor,
+            shape: QsaShape,
+        }
+
+        struct Step<'a> {
+            raw: &'a Tensor,
+            cos: &'a Tensor,
+            sin: &'a Tensor,
+            indices: &'a [u32],
+            slots: &'a [i64],
+            seqs: &'a [(usize, usize)],
+            kv_lens: &'a [usize],
+        }
+
+        impl Caches {
+            fn new(dtype: DType, device: &Device) -> Result<Self> {
+                let slots = PAGE_SIZE * PAGE_COUNT;
+                let make_aux = |rope| {
+                    Tensor::zeros((slots, QSA_HEAD_DIM + rope), dtype, &Device::Cpu)?
+                        .to_device(device)
+                };
+                let make_keys = || {
+                    Tensor::zeros((slots / RATIO, QSA_HEAD_DIM), dtype, &Device::Cpu)?
+                        .to_device(device)
+                };
+                Ok(Self {
+                    aux: [make_aux(2 * HALF_ROT)?, make_aux(COMPACT_ROPE)?],
+                    keys: [make_keys()?, make_keys()?],
+                    tables: Tensor::new(&PAGE_TABLES, device)?,
+                    weight: Tensor::ones(QSA_HEAD_DIM, DType::F32, device)?,
+                    shape: QsaShape {
+                        ratio: RATIO,
+                        topk: 1,
+                        half_rot: HALF_ROT,
+                        n_index_heads: 1,
+                    },
+                })
+            }
+
+            fn write_step(&self, step: Step<'_>) -> Result<()> {
+                let device = self.aux[0].device();
+                let n_tokens = step.indices.len();
+                let indices = Tensor::new(step.indices, &Device::Cpu)?;
+                let raw = step.raw.index_select(&indices, 0)?.to_device(device)?;
+                let cos = step.cos.index_select(&indices, 0)?.to_device(device)?;
+                let sin = step.sin.index_select(&indices, 0)?.to_device(device)?;
+                let slots = Tensor::new(step.slots, device)?;
+                let kv_lens = Tensor::new(
+                    step.kv_lens
+                        .iter()
+                        .map(|&len| len as u32)
+                        .collect::<Vec<_>>(),
+                    device,
+                )?;
+                let layout = TokenLayout::from_host(step.seqs, step.kv_lens, n_tokens, device)?;
+                let paged = PagedView {
+                    block_tables: &self.tables,
+                    kv_lens: &kv_lens,
+                    block_size: PAGE_SIZE,
+                };
+                for (aux, keys) in self.aux.iter().zip(&self.keys) {
+                    qsa_aux_write(&raw, &cos, &sin, &slots, aux)?;
+                    let before = aux
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .to_vec2::<f32>()?;
+                    qsa_finalize(QsaFinalizeArgs {
+                        aux,
+                        block_keys: keys,
+                        layout: &layout,
+                        paged: &paged,
+                        norm_weight: &self.weight,
+                        shape: &self.shape,
+                        eps: 1e-6,
+                    })?;
+                    assert_eq!(
+                        aux.to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?
+                            .to_vec2::<f32>()?,
+                        before
+                    );
+                }
+                let dense = self.aux[0]
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .to_vec2::<f32>()?;
+                let compact = self.aux[1]
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .to_vec2::<f32>()?;
+                for (old, new) in dense.iter().zip(&compact) {
+                    assert_eq!(&old[..QSA_HEAD_DIM], &new[..QSA_HEAD_DIM]);
+                }
+                for start in (0..PAGE_SIZE * PAGE_COUNT).step_by(RATIO) {
+                    let rope = compact[start..start + RATIO]
+                        .iter()
+                        .flat_map(|row| row[QSA_HEAD_DIM..].iter().copied())
+                        .collect::<Vec<_>>();
+                    assert_eq!(&dense[start][QSA_HEAD_DIM..], rope.as_slice());
+                }
+                assert_eq!(
+                    self.keys[0]
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .to_vec2::<f32>()?,
+                    self.keys[1]
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .to_vec2::<f32>()?
+                );
+                Ok(())
+            }
+
+            fn compare_selection(&self, raw: &Tensor) -> Result<()> {
+                let total = SEQ_LENS.iter().sum::<usize>();
+                let device = self.aux[0].device();
+                let q = raw.to_device(device)?.reshape((total, 1, QSA_HEAD_DIM))?;
+                let seqs = full_seqs();
+                let layout = TokenLayout::from_host(&seqs, &SEQ_LENS, total, device)?;
+                let kv_lens = Tensor::new(SEQ_LENS.map(|len| len as u32).as_slice(), device)?;
+                let paged = PagedView {
+                    block_tables: &self.tables,
+                    kv_lens: &kv_lens,
+                    block_size: PAGE_SIZE,
+                };
+                let select =
+                    |keys| qsa_select(&q, keys, &layout, &paged, &self.shape, SEQ_LENS[0] / RATIO);
+                let (old_indices, old_counts) = select(&self.keys[0])?;
+                let (new_indices, new_counts) = select(&self.keys[1])?;
+                let counts = old_counts.to_vec1::<i32>()?;
+                assert_eq!(counts, new_counts.to_vec1::<i32>()?);
+                let old_indices = old_indices.to_vec2::<i32>()?;
+                let new_indices = new_indices.to_vec2::<i32>()?;
+                for ((old, new), count) in old_indices.iter().zip(&new_indices).zip(counts) {
+                    let count =
+                        usize::try_from(count).expect("selection count must be nonnegative");
+                    assert!(count <= self.shape.topk);
+                    assert!(count <= old.len() && count <= new.len());
+                    assert_eq!(&old[..count], &new[..count]);
+                }
+                Ok(())
+            }
+        }
+
+        fn full_seqs() -> Vec<(usize, usize)> {
+            let mut start = 0;
+            SEQ_LENS
+                .into_iter()
+                .map(|len| {
+                    let seq = (start, len);
+                    start += len;
+                    seq
+                })
+                .collect()
+        }
+
+        fn slot(seq: usize, pos: usize) -> i64 {
+            i64::from(PAGE_TABLES[seq][pos / PAGE_SIZE]) * PAGE_SIZE as i64
+                + (pos % PAGE_SIZE) as i64
+        }
+
+        #[test]
+        #[ignore = "requires a CUDA device"]
+        fn qsa_raw_tail_ragged_fragments_reordering_and_slot_reuse_match_dense() -> Result<()> {
+            let device = Device::new_cuda(0)?;
+            let total = SEQ_LENS.iter().sum::<usize>() + SEQ_LENS.len();
+            let full = full_seqs();
+            const TAIL_CAPACITY: usize = 5;
+            const STATE_SLOTS: [u32; 3] = [3, 0, 4];
+            for dtype in [DType::F16, DType::BF16] {
+                eprintln!("raw_tail dtype={dtype:?} start");
+                let tensor = |width: usize, scale: f32| {
+                    Tensor::from_vec(
+                        (0..total * width)
+                            .map(|i| (i as f32 * scale).sin())
+                            .collect::<Vec<_>>(),
+                        (total, width),
+                        &Device::Cpu,
+                    )?
+                    .to_dtype(dtype)
+                };
+                let raw = tensor(QSA_HEAD_DIM, 0.019)?;
+                let cos = tensor(HALF_ROT, 0.031)?;
+                let sin = tensor(HALF_ROT, 0.053)?;
+                let zeros =
+                    |dims: &[usize]| Tensor::zeros(dims, dtype, &Device::Cpu)?.to_device(&device);
+                let aux = zeros(&[PAGE_COUNT * PAGE_SIZE, QSA_HEAD_DIM + 2 * HALF_ROT])?;
+                let dense_keys = zeros(&[PAGE_COUNT * PAGE_SIZE / RATIO, QSA_HEAD_DIM])?;
+                let tail_keys = zeros(dense_keys.dims())?;
+                let mut tail_raw = zeros(&[TAIL_CAPACITY, QSA_RAW_TAIL_TOKENS, QSA_HEAD_DIM])?;
+                let mut tail_rope = zeros(&[TAIL_CAPACITY, 2 * HALF_ROT])?;
+                let weight = Tensor::from_vec(
+                    (0..QSA_HEAD_DIM)
+                        .map(|i| 1.0 + i as f32 * 0.001)
+                        .collect::<Vec<_>>(),
+                    QSA_HEAD_DIM,
+                    &device,
+                )?;
+                let shape = QsaShape {
+                    ratio: RATIO,
+                    topk: 1,
+                    half_rot: HALF_ROT,
+                    n_index_heads: 1,
+                };
+                let mut seen = [0; SEQ_LENS.len()];
+                let run = |order: &[usize], lens: &[usize], starts: &[usize]| -> Result<()> {
+                    let decode = order.iter().all(|&seq| lens[seq] == 1);
+                    let mut indices = if decode { Vec::new() } else { vec![0u32] };
+                    let mut physical_slots = if decode { Vec::new() } else { vec![-1i64] };
+                    let mut spans = Vec::new();
+                    let mut kv = Vec::new();
+                    let mut table_rows = Vec::new();
+                    let mut state_slots = Vec::new();
+                    for &seq in order {
+                        let len = lens[seq];
+                        let start = starts[seq];
+                        spans.push((indices.len(), len));
+                        kv.push(start + len);
+                        table_rows.push(PAGE_TABLES[seq]);
+                        state_slots.push(STATE_SLOTS[seq]);
+                        for pos in start..start + len {
+                            indices.push((full[seq].0 + pos) as u32);
+                            physical_slots.push(slot(seq, pos));
+                        }
+                        if !decode {
+                            indices.push(0);
+                            physical_slots.push(-1);
+                        }
+                    }
+                    let indices = Tensor::new(indices.as_slice(), &Device::Cpu)?;
+                    let raw = raw.index_select(&indices, 0)?.to_device(&device)?;
+                    let cos = cos.index_select(&indices, 0)?.to_device(&device)?;
+                    let sin = sin.index_select(&indices, 0)?.to_device(&device)?;
+                    let tables = Tensor::from_vec(
+                        table_rows.iter().flatten().copied().collect::<Vec<_>>(),
+                        (table_rows.len(), PAGE_TABLES[0].len()),
+                        &device,
+                    )?;
+                    let kv_gpu = Tensor::new(
+                        kv.iter().map(|&len| len as u32).collect::<Vec<_>>(),
+                        &device,
+                    )?;
+                    let slots = Tensor::new(state_slots.as_slice(), &device)?;
+                    let layout = if decode {
+                        TokenLayout::rectangular(order.len(), 1)
+                    } else {
+                        TokenLayout::from_host(&spans, &kv, raw.dim(0)?, &device)?
+                    };
+                    let paged = PagedView {
+                        block_tables: &tables,
+                        kv_lens: &kv_gpu,
+                        block_size: PAGE_SIZE,
+                    };
+                    qsa_aux_write(
+                        &raw,
+                        &cos,
+                        &sin,
+                        &Tensor::new(physical_slots.as_slice(), &device)?,
+                        &aux,
+                    )?;
+                    qsa_finalize(QsaFinalizeArgs {
+                        aux: &aux,
+                        block_keys: &dense_keys,
+                        layout: &layout,
+                        paged: &paged,
+                        norm_weight: &weight,
+                        shape: &shape,
+                        eps: 1e-6,
+                    })?;
+                    qsa_raw_tail(QsaRawTailArgs {
+                        raw_key: &raw,
+                        cos: &cos,
+                        sin: &sin,
+                        tail_raw: &tail_raw,
+                        tail_rope: &tail_rope,
+                        slots: &slots,
+                        slot_mapping: None,
+                        block_keys: &tail_keys,
+                        layout: &layout,
+                        paged: &paged,
+                        norm_weight: &weight,
+                        shape: &shape,
+                        eps: 1e-6,
+                    })?;
+                    assert_eq!(
+                        dense_keys
+                            .to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?
+                            .to_vec2::<f32>()?,
+                        tail_keys
+                            .to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?
+                            .to_vec2::<f32>()?
+                    );
+                    let raw_rows = tail_raw
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .to_vec3::<f32>()?;
+                    let rope_rows = tail_rope
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .to_vec2::<f32>()?;
+                    let source_raw = raw
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .to_vec2::<f32>()?;
+                    let source_cos = cos
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .to_vec2::<f32>()?;
+                    let source_sin = sin
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .to_vec2::<f32>()?;
+                    for (row, &seq) in order.iter().enumerate() {
+                        let end = kv[row];
+                        let group_start = end - end % RATIO;
+                        for pos in group_start.max(starts[seq])..end {
+                            assert_eq!(
+                                raw_rows[STATE_SLOTS[seq] as usize][pos % RATIO],
+                                source_raw[spans[row].0 + pos - starts[seq]]
+                            );
+                        }
+                        if starts[seq] == 0 {
+                            for row in end % RATIO..QSA_RAW_TAIL_TOKENS {
+                                assert!(raw_rows[STATE_SLOTS[seq] as usize][row]
+                                    .iter()
+                                    .all(|&value| value == 0.0));
+                            }
+                        }
+                        if end % RATIO != 0 && group_start >= starts[seq] {
+                            let first = spans[row].0 + group_start - starts[seq];
+                            assert_eq!(
+                                &rope_rows[STATE_SLOTS[seq] as usize][..HALF_ROT],
+                                source_cos[first].as_slice()
+                            );
+                            assert_eq!(
+                                &rope_rows[STATE_SLOTS[seq] as usize][HALF_ROT..],
+                                source_sin[first].as_slice()
+                            );
+                        }
+                    }
+                    let q = raw.reshape((layout.n_tokens, 1, QSA_HEAD_DIM))?;
+                    let select =
+                        |keys| qsa_select(&q, keys, &layout, &paged, &shape, SEQ_LENS[0] / RATIO);
+                    let (old, old_counts) = select(&dense_keys)?;
+                    let (new, new_counts) = select(&tail_keys)?;
+                    let counts = old_counts.to_vec1::<i32>()?;
+                    assert_eq!(counts, new_counts.to_vec1::<i32>()?);
+                    let old = old.to_vec2::<i32>()?;
+                    let new = new.to_vec2::<i32>()?;
+                    for ((old, new), count) in old.iter().zip(&new).zip(counts) {
+                        let count = usize::try_from(count).expect("nonnegative selection count");
+                        assert!(count <= shape.topk);
+                        assert_eq!(&old[..count], &new[..count]);
+                    }
+                    Ok(())
+                };
+                for (chunk, lens) in CHUNKS.iter().enumerate() {
+                    let order = if chunk == 1 { [2, 0, 1] } else { [0, 1, 2] };
+                    run(&order, lens, &seen)?;
+                    for (seen, len) in seen.iter_mut().zip(lens) {
+                        *seen += len;
+                    }
+                }
+                run(&[1, 2, 0], &[1; 3], &seen)?;
+                run(&[2], &[0, 0, 1], &[0; 3])?;
+                let raw_extra = zeros(&[2, QSA_RAW_TAIL_TOKENS, QSA_HEAD_DIM])?;
+                let rope_extra = zeros(&[2, 2 * HALF_ROT])?;
+                let before_raw = tail_raw
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .to_vec3::<f32>()?;
+                let before_rope = tail_rope
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .to_vec2::<f32>()?;
+                tail_raw = Tensor::cat(
+                    &[
+                        tail_raw.to_device(&Device::Cpu)?,
+                        raw_extra.to_device(&Device::Cpu)?,
+                    ],
+                    0,
+                )?
+                .to_device(&device)?;
+                tail_rope = Tensor::cat(
+                    &[
+                        tail_rope.to_device(&Device::Cpu)?,
+                        rope_extra.to_device(&Device::Cpu)?,
+                    ],
+                    0,
+                )?
+                .to_device(&device)?;
+                assert_eq!(
+                    &tail_raw
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .to_vec3::<f32>()?[..TAIL_CAPACITY],
+                    before_raw.as_slice()
+                );
+                assert_eq!(
+                    &tail_rope
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .to_vec2::<f32>()?[..TAIL_CAPACITY],
+                    before_rope.as_slice()
+                );
+                eprintln!("raw_tail dtype={dtype:?} passed");
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires a CUDA device"]
+        fn qsa_block_rope_ragged_fragments_and_rollback_match_dense() -> Result<()> {
+            let device = Device::new_cuda(0)?;
+            let total = SEQ_LENS.iter().sum::<usize>();
+            let seqs = full_seqs();
+            for dtype in [DType::F16, DType::BF16] {
+                eprintln!("block_rope dtype={dtype:?} start");
+                let mut raw_values = (0..total * QSA_HEAD_DIM)
+                    .map(|i| (i as f32 / QSA_HEAD_DIM as f32).sin())
+                    .collect::<Vec<_>>();
+                let mut cos_values = (0..total * HALF_ROT)
+                    .map(|i| (i as f32 / HALF_ROT as f32).cos())
+                    .collect::<Vec<_>>();
+                let mut sin_values = (0..total * HALF_ROT)
+                    .map(|i| (i as f32 / HALF_ROT as f32).sin())
+                    .collect::<Vec<_>>();
+                let tensors = |raw: &[f32], cos: &[f32], sin: &[f32]| {
+                    Ok::<_, candle_core::Error>((
+                        Tensor::new(raw, &Device::Cpu)?
+                            .reshape((total, QSA_HEAD_DIM))?
+                            .to_dtype(dtype)?,
+                        Tensor::new(cos, &Device::Cpu)?
+                            .reshape((total, HALF_ROT))?
+                            .to_dtype(dtype)?,
+                        Tensor::new(sin, &Device::Cpu)?
+                            .reshape((total, HALF_ROT))?
+                            .to_dtype(dtype)?,
+                    ))
+                };
+                let (raw, cos, sin) = tensors(&raw_values, &cos_values, &sin_values)?;
+                let caches = Caches::new(dtype, &device)?;
+                let mut seen = [0; SEQ_LENS.len()];
+                for lengths in CHUNKS {
+                    let mut indices = vec![0];
+                    let mut slots = vec![-1];
+                    let mut ranges = Vec::new();
+                    for (seq, &len) in lengths.iter().enumerate() {
+                        ranges.push((indices.len(), len));
+                        for pos in seen[seq]..seen[seq] + len {
+                            indices.push((seqs[seq].0 + pos) as u32);
+                            slots.push(slot(seq, pos));
+                        }
+                        seen[seq] += len;
+                        indices.push(0);
+                        slots.push(-1);
+                    }
+                    caches.write_step(Step {
+                        raw: &raw,
+                        cos: &cos,
+                        sin: &sin,
+                        indices: &indices,
+                        slots: &slots,
+                        seqs: &ranges,
+                        kv_lens: &seen,
+                    })?;
+                }
+                assert_eq!(seen, SEQ_LENS);
+                caches.compare_selection(&raw)?;
+                for pos in ROLLBACK_START..SEQ_LENS[0] {
+                    for value in &mut raw_values[pos * QSA_HEAD_DIM..(pos + 1) * QSA_HEAD_DIM] {
+                        *value = -*value;
+                    }
+                    for value in &mut cos_values[pos * HALF_ROT..(pos + 1) * HALF_ROT] {
+                        *value = -*value;
+                    }
+                    for value in &mut sin_values[pos * HALF_ROT..(pos + 1) * HALF_ROT] {
+                        *value = -*value;
+                    }
+                }
+                let (raw, cos, sin) = tensors(&raw_values, &cos_values, &sin_values)?;
+                let indices = (ROLLBACK_START..SEQ_LENS[0])
+                    .map(|pos| pos as u32)
+                    .collect::<Vec<_>>();
+                let slots = (ROLLBACK_START..SEQ_LENS[0])
+                    .map(|pos| slot(0, pos))
+                    .collect::<Vec<_>>();
+                let ranges = [(0, indices.len()), (indices.len(), 0), (indices.len(), 0)];
+                caches.write_step(Step {
+                    raw: &raw,
+                    cos: &cos,
+                    sin: &sin,
+                    indices: &indices,
+                    slots: &slots,
+                    seqs: &ranges,
+                    kv_lens: &SEQ_LENS,
+                })?;
+                let fresh = Caches::new(dtype, &device)?;
+                let indices = (0..total as u32).collect::<Vec<_>>();
+                let slots = SEQ_LENS
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(seq, &len)| (0..len).map(move |pos| slot(seq, pos)))
+                    .collect::<Vec<_>>();
+                fresh.write_step(Step {
+                    raw: &raw,
+                    cos: &cos,
+                    sin: &sin,
+                    indices: &indices,
+                    slots: &slots,
+                    seqs: &seqs,
+                    kv_lens: &SEQ_LENS,
+                })?;
+                for (old, new) in caches.keys.iter().zip(&fresh.keys) {
+                    assert_eq!(
+                        old.to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?
+                            .to_vec2::<f32>()?,
+                        new.to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?
+                            .to_vec2::<f32>()?
+                    );
+                }
+                caches.compare_selection(&raw)?;
+                eprintln!("block_rope dtype={dtype:?} passed");
+            }
+            Ok(())
+        }
+    }
 
     #[test]
     #[ignore = "requires a CUDA device"]

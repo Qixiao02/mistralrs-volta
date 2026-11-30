@@ -149,7 +149,9 @@ mod speculative_graph_tensor_metadata_tests {
         .is_err());
     }
 }
-use crate::paged_attention::{calculate_cache_config, AttentionImplementation, CacheEngine};
+use crate::paged_attention::{
+    agree_cache_config_across_ranks, calculate_cache_config, AttentionImplementation, CacheEngine,
+};
 use crate::pipeline::chat_template::{
     calculate_eos_tokens, BeginEndUnkPadTok, ChatTemplateValue, GenerationConfig,
 };
@@ -213,6 +215,10 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
 
+const PAGED_ADMISSION_MAX_CHUNK: usize = 2048;
+const PAGED_ADMISSION_BYTES_PER_TOKEN: usize = 64 * 1024;
+const PAGED_ADMISSION_MIN_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+
 pub struct MultimodalPipeline {
     model: Box<dyn MultimodalModel + Send + Sync>,
     tokenizer: Arc<Tokenizer>,
@@ -237,6 +243,8 @@ pub struct MultimodalPipeline {
     source_weight_files: Vec<std::path::PathBuf>,
     source_weight_source: Option<Arc<dyn mistralrs_quant::QuantizedWeightSource>>,
     dynamic_lora: Option<Arc<DynamicLoraRuntime>>,
+    paged_aux_store: Option<Arc<dyn crate::paged_attention::PagedKvAuxiliaryBlockStore>>,
+    tp_comm: Option<Arc<mistralrs_quant::Comm>>,
 }
 
 /// A loader for a multimodal (non-quantized) model.
@@ -1052,7 +1060,9 @@ impl Loader for MultimodalLoader {
             .message("model")
         );
 
-        let (model, tracker, dynamic_lora) = if use_distributed {
+        // the rank's communicator, before the NCCL mapper moves into the model
+        let mut tp_comm = None;
+        let (mut model, tracker, dynamic_lora) = if use_distributed {
             let distributed_weights = match self.prepared_source.as_ref() {
                 Some(source) => {
                     distributed::DistributedWeightSource::Prepared(source.weights.clone())
@@ -1074,6 +1084,7 @@ impl Loader for MultimodalLoader {
                     model: &*self.inner,
                     weights: distributed_weights,
                 })?;
+            tp_comm = Some(mapper.get_comm_for(0)?);
             let sharded_vb = if let Some(reader) = uqff_reader.clone() {
                 sharded_vb.with_uqff_reader(reader)
             } else {
@@ -1433,7 +1444,24 @@ impl Loader for MultimodalLoader {
                 module.ct.resolve()?;
             }
         }
+        let paged_aux_store = if let Some(config) = paged_attn_config {
+            let (res, captured) =
+                super::capture_paged_kv_auxiliary_block_store(|| model.configure_paged_aux(config));
+            res?;
+            captured
+        } else {
+            None
+        };
         let model_metadata = model.model_config();
+        let paged_attn_config = paged_attn_config.map(|mut config| {
+            config.cache_type = config.cache_type.resolve_for_model(
+                dtype,
+                model_metadata.as_ref(),
+                &device,
+                &layer_devices,
+            );
+            config
+        });
         // Layers past the mapped stack (e.g. an MTP head) live on the non-mapped device.
         while layer_devices.len() < model_metadata.num_layers() {
             layer_devices.push(Some(device.clone()));
@@ -1490,6 +1518,8 @@ impl Loader for MultimodalLoader {
                 None,
                 max_kv_tokens,
             )?;
+            let cache_config =
+                agree_cache_config_across_ranks(cache_config, tp_comm.as_ref(), &device, silent)?;
             let cache_engine = CacheEngine::new(
                 model_metadata.as_ref(),
                 &cache_config,
@@ -1497,6 +1527,9 @@ impl Loader for MultimodalLoader {
                 &device,
                 layer_devices,
             )?;
+            if let Some(store) = &paged_aux_store {
+                store.configure_pool(cache_config.num_gpu_blocks, cache_config.block_size);
+            }
             (Some(cache_config), Some(cache_engine))
         } else {
             (None, None)
@@ -1567,6 +1600,8 @@ impl Loader for MultimodalLoader {
             source_weight_source: weight_source,
             mapper: pipeline_mapper,
             dynamic_lora,
+            paged_aux_store,
+            tp_comm,
         })))
     }
 
@@ -1720,6 +1755,7 @@ impl MetadataMixin for MultimodalPipeline {
                 .lock()
                 .expect("CUDA graph mutex poisoned")
                 .clear();
+            let _ = self.model.evict_speculative_cuda_graphs(usize::MAX);
             if self.model.cache().is_hybrid() {
                 if let Err(err) = self.model.cache().hybrid().release_graph_pad_slot() {
                     tracing::error!("Failed to release CUDA graph recurrent pad slot: {err}");
@@ -1727,11 +1763,16 @@ impl MetadataMixin for MultimodalPipeline {
             }
         }
     }
-    fn reclaim_cuda_graph_memory(&self, max_entries: usize) -> usize {
+    fn reclaim_cuda_graph_memory(
+        &self,
+        max_entries: usize,
+        origin: crate::distributed::GraphReclaimOrigin,
+    ) -> usize {
         #[cfg(feature = "cuda")]
         {
             crate::pipeline::cuda_graph::reclaim_cuda_graph_entries(
                 max_entries,
+                origin,
                 |limit| {
                     self.cuda_decode_graph
                         .lock()
@@ -1743,7 +1784,7 @@ impl MetadataMixin for MultimodalPipeline {
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = max_entries;
+            let _ = (max_entries, origin);
             0
         }
     }
@@ -1751,6 +1792,7 @@ impl MetadataMixin for MultimodalPipeline {
         #[cfg(feature = "cuda")]
         {
             if let Err(err) = self.precapture_cuda_decode_graphs_impl(ctx) {
+                crate::distributed::stop_group_on_precapture_failure("CUDA decode graph", &err);
                 self.cuda_decode_graph
                     .lock()
                     .expect("CUDA graph mutex poisoned")
@@ -1758,6 +1800,10 @@ impl MetadataMixin for MultimodalPipeline {
                 warn!("CUDA decode graph precapture failed, graphs will be captured lazily: {err}");
             }
             if let Err(err) = self.model.precapture_speculative_cuda_graphs() {
+                crate::distributed::stop_group_on_precapture_failure(
+                    "speculative CUDA graph",
+                    &err,
+                );
                 warn!("Speculative CUDA graph precapture failed, graphs will be captured lazily: {err}");
             }
         }
@@ -1971,6 +2017,16 @@ impl MultimodalPipeline {
             recurrent_batch_kind,
         } = input;
         if !cuda_decode_graphs_enabled() {
+            if input_ids.dim(1)? == 1 {
+                crate::pipeline::cuda_graph::trace_decode_step(
+                    "disabled",
+                    input_ids.elem_count(),
+                    input_ids.dim(0)?,
+                    None,
+                    context_lens,
+                    seqlen_offsets,
+                );
+            }
             record_cuda_graph_dispatch(
                 CudaGraphComponent::Target,
                 CudaGraphDispatchMode::Skipped,
@@ -2080,6 +2136,14 @@ impl MultimodalPipeline {
             .lock()
             .expect("CUDA graph mutex poisoned");
         if state.disabled() {
+            crate::pipeline::cuda_graph::trace_decode_step(
+                "disabled",
+                input_ids.elem_count(),
+                input_ids.dim(0)?,
+                None,
+                context_lens,
+                seqlen_offsets,
+            );
             record_cuda_graph_dispatch(
                 CudaGraphComponent::Target,
                 CudaGraphDispatchMode::Eager,
@@ -2134,6 +2198,14 @@ impl MultimodalPipeline {
         }
 
         if !crate::pipeline::cuda_graph::cuda_graph_capture_headroom(step.input_ids.device())? {
+            crate::pipeline::cuda_graph::trace_decode_step(
+                "eager-pressure",
+                step.input_ids.elem_count(),
+                step.real_batch,
+                step.state_indices.as_deref(),
+                &step.context_lens,
+                &step.seqlen_offsets,
+            );
             record_cuda_graph_dispatch(
                 CudaGraphComponent::Target,
                 CudaGraphDispatchMode::Eager,
@@ -2208,7 +2280,11 @@ impl MultimodalPipeline {
             .into_iter()
             .filter(|plan| cuda_graph_startup_capture_allowed(1 + plan.proposal_len))
             .collect::<Vec<_>>();
-        let mut widths = vec![(1usize, usize::MAX)];
+        let mut widths = if crate::v100::enabled() && speculative && !graph_plans.is_empty() {
+            Vec::new()
+        } else {
+            vec![(1usize, usize::MAX)]
+        };
         for plan in graph_plans {
             if plan.proposal_len > 0 {
                 widths.push((
@@ -2620,14 +2696,178 @@ impl MultimodalPipeline {
                 );
             }
         }
-        eager_retry_allowed
+        // a device fault hits one rank: retrying eagerly would leave it out of step with the ranks still on graphs
+        eager_retry_allowed && crate::distributed::group_stopping_device_error(err).is_none()
     }
 }
 
 #[async_trait::async_trait]
 impl Pipeline for MultimodalPipeline {
+    fn pause_host_session<'a>(
+        &'a mut self,
+        sequence: &'a mut Sequence,
+        kv_manager: &'a crate::paged_attention::KVCacheManager,
+    ) -> candle_core::Result<crate::paged_attention::session_snapshot::PausedHostSession<'a>> {
+        use crate::paged_attention::{
+            session_snapshot::{
+                validate_synchronous_pause, HostSessionContext, HostSessionPauseInputs,
+                PausedHostSession,
+            },
+            KvCacheLayout, KvSessionLayerLayout, KvSessionLayout, KvSessionPlan,
+        };
+
+        #[cfg(feature = "cuda")]
+        let graphs_enabled = cuda_decode_graphs_enabled();
+        #[cfg(not(feature = "cuda"))]
+        let graphs_enabled = false;
+        validate_synchronous_pause(self.model.device().is_cuda(), graphs_enabled)?;
+        if self.model.has_speculative_proposer()
+            || !self.model.cache().is_hybrid()
+            || self.metadata.sliding_window.is_some()
+        {
+            candle_core::bail!(
+                "host session snapshots require a non-speculative hybrid paged model"
+            );
+        }
+        sequence.validate_host_session_pause()?;
+        let auxiliary = self.model.host_session_auxiliary_owner().ok_or_else(|| {
+            candle_core::Error::msg(
+                "model has no complete host session auxiliary state implementation",
+            )
+        })?;
+        let cache = self.metadata.cache_engine.as_ref().ok_or_else(|| {
+            candle_core::Error::msg("host session snapshots require paged KV storage")
+        })?;
+        let config = self.metadata.cache_config.as_ref().ok_or_else(|| {
+            candle_core::Error::msg("host session snapshots require paged KV geometry")
+        })?;
+        let model_config = self.metadata.model_metadata.as_ref().ok_or_else(|| {
+            candle_core::Error::msg("host session snapshots require model cache metadata")
+        })?;
+        if model_config.has_kv_cache_sharing() {
+            candle_core::bail!("host session snapshots require owned KV layers");
+        }
+        let computed_tokens = sequence.num_computed_tokens();
+        let pages = computed_tokens.div_ceil(config.block_size);
+        let block_ids = kv_manager
+            .get_block_ids(*sequence.id())
+            .and_then(|blocks| blocks.get(..pages))
+            .ok_or_else(|| candle_core::Error::msg("host session KV allocation is incomplete"))?
+            .to_vec();
+        let layers = {
+            let caches = cache.get_kv_cache();
+            (0..model_config.num_layers())
+                .filter(|&layer| model_config.layer_has_paged_kv_cache(layer))
+                .map(|layer| {
+                    let (key, _) = caches.get(layer).ok_or_else(|| {
+                        candle_core::Error::msg("host session KV layer is missing")
+                    })?;
+                    let layout = if key.dtype() == DType::U8 {
+                        KvSessionLayout::I8G64
+                    } else {
+                        match model_config.kv_cache_layout_for_layer(layer) {
+                            KvCacheLayout::Standard | KvCacheLayout::StandardNoFlashInfer => {
+                                KvSessionLayout::Standard
+                            }
+                            KvCacheLayout::FlashInferHnd if key.device().is_cuda() => {
+                                KvSessionLayout::Hnd
+                            }
+                            KvCacheLayout::FlashInferHnd => KvSessionLayout::Standard,
+                            _ => candle_core::bail!("unsupported host session KV layout"),
+                        }
+                    };
+                    Ok(KvSessionLayerLayout { layer, layout })
+                })
+                .collect::<candle_core::Result<Vec<_>>>()?
+        };
+        let context = HostSessionContext {
+            sequence_id: *sequence.id(),
+            slot_idx: sequence
+                .recurrent_state_idx()
+                .ok_or_else(|| candle_core::Error::msg("host session recurrent slot is missing"))?,
+            kv: KvSessionPlan {
+                block_size: config.block_size,
+                computed_tokens,
+                block_ids,
+                layers,
+            },
+        };
+        PausedHostSession::capture(HostSessionPauseInputs {
+            sequence,
+            context,
+            kv_cache: cache,
+            kv_manager,
+            recurrent: self.model.cache().hybrid(),
+            auxiliary,
+        })
+    }
+
     fn requires_uniform_prompt_batch(&self) -> bool {
         !self.supports_packed_prefill()
+    }
+
+    fn replicates_prompts(&self) -> bool {
+        true
+    }
+
+    fn supports_cluster_vram_maintenance(&self) -> bool {
+        self.model.device().is_cuda()
+    }
+
+    fn probe_cluster_vram_health(&mut self) -> anyhow::Result<Option<super::ClusterVramHealth>> {
+        crate::utils::cuda_oom_ctx::probe_cuda_cluster_vram_health(
+            &self.execution_devices(),
+            self.tp_comm.as_deref(),
+            0,
+        )
+    }
+
+    fn wash_idle_cluster_memory(&mut self) -> anyhow::Result<super::ClusterWashReport> {
+        self.cleanup_cuda_graphs();
+        let mut pool_trimmed = false;
+        for dev in self.execution_devices() {
+            crate::v100::purge_all_v100_scratchpads(&dev);
+            let trimmed = crate::utils::cuda_oom_ctx::trim_cuda_mempool(&dev, 0);
+            #[cfg(feature = "cuda")]
+            if !trimmed {
+                let live = crate::pipeline::cuda_graph::live_cuda_graph_count(&dev);
+                if live > 0 {
+                    tracing::warn!(
+                        live_cuda_graphs = live,
+                        "idle cluster wash skipped pool trim while CUDA graphs remained live"
+                    );
+                }
+            }
+            pool_trimmed |= trimmed;
+        }
+        let health_after = self.probe_cluster_vram_health()?;
+        Ok(super::ClusterWashReport {
+            cleared_free_states: 0,
+            reaped_orphan_states: 0,
+            demoted_l1_blocks: 0,
+            pool_trimmed,
+            health_after,
+        })
+    }
+
+    fn estimate_request_vram(
+        &self,
+        prompt_tokens_est: usize,
+        _max_gen_tokens: usize,
+        _n_choices: usize,
+    ) -> Option<super::VramAdmissionEstimate> {
+        if !self.model.device().is_cuda() {
+            return None;
+        }
+        // PagedAttention pre-allocates KV blocks; only the transient chunk peak consumes free VRAM.
+        let chunk_tokens = prompt_tokens_est.clamp(1, PAGED_ADMISSION_MAX_CHUNK);
+        let transient_prefill_bytes = chunk_tokens
+            .saturating_mul(PAGED_ADMISSION_BYTES_PER_TOKEN)
+            .max(PAGED_ADMISSION_MIN_SCRATCH_BYTES);
+        Some(super::VramAdmissionEstimate {
+            persistent_kv_bytes: 0,
+            transient_prefill_bytes,
+        })
     }
 
     fn requires_uniform_completion_batch(&self) -> bool {
@@ -3089,6 +3329,12 @@ impl Pipeline for MultimodalPipeline {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     )> {
         self.model.encoder_cache_counters()
+    }
+
+    fn paged_kv_auxiliary_block_store(
+        &self,
+    ) -> Option<Arc<dyn crate::paged_attention::PagedKvAuxiliaryBlockStore>> {
+        self.paged_aux_store.clone()
     }
 }
 

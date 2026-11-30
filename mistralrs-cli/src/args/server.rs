@@ -17,6 +17,11 @@ pub struct ServerOptions {
     #[serde(default = "default_host")]
     pub host: String,
 
+    /// Public model name reported by /v1/models and accepted by requests.
+    #[arg(long, visible_alias = "model-name")]
+    #[serde(default)]
+    pub served_model_name: Option<String>,
+
     /// Disable the built-in web UI (served at /ui by default).
     #[arg(long)]
     #[serde(default)]
@@ -70,6 +75,7 @@ impl Default for ServerOptions {
         Self {
             port: 1234,
             host: "0.0.0.0".to_string(),
+            served_model_name: None,
             no_ui: false,
             mcp_port: None,
             max_tool_rounds: None,

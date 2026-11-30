@@ -1,6 +1,7 @@
 //! SSE streaming utilities.
 
 use std::{
+    collections::HashSet,
     env,
     sync::{Arc, Mutex},
     time::Instant,
@@ -63,7 +64,7 @@ impl StreamOutcomeHandle {
         let mut state = self.0.lock().expect("stream outcome poisoned");
         match response {
             Response::Chunk(chunk) => {
-                if let Some(usage) = &chunk.usage {
+                if let Some(usage) = chunk.usage.as_ref().or(chunk.live_usage.as_ref()) {
                     state.usage = Some(usage.clone());
                 }
             }
@@ -156,6 +157,37 @@ pub struct BaseStreamer<R, C, D> {
     pub on_done: Option<D>,
     /// Where usage and errors are reported for the end-of-stream access log
     pub outcome: Option<StreamOutcomeHandle>,
+    /// Number of choices expected before closing the SSE stream
+    pub expected_choices: usize,
+    /// Choice indices that have emitted a finish_reason
+    pub finished_choices: HashSet<usize>,
+}
+
+impl<R, C, D> BaseStreamer<R, C, D> {
+    pub(crate) fn with_expected_choices(mut self, expected_choices: usize) -> Self {
+        self.expected_choices = expected_choices.max(1);
+        self
+    }
+
+    pub(crate) fn record_choice_finishes<'a>(
+        &mut self,
+        statuses: impl IntoIterator<Item = (usize, bool)> + 'a,
+    ) -> bool {
+        all_choices_finished(&mut self.finished_choices, self.expected_choices, statuses)
+    }
+}
+
+pub(crate) fn all_choices_finished(
+    finished_choices: &mut HashSet<usize>,
+    expected_choices: usize,
+    statuses: impl IntoIterator<Item = (usize, bool)>,
+) -> bool {
+    for (index, finished) in statuses {
+        if finished {
+            finished_choices.insert(index);
+        }
+    }
+    !finished_choices.is_empty() && finished_choices.len() >= expected_choices.max(1)
 }
 
 /// Generic function to create a SSE streamer with optional callbacks.
@@ -177,6 +209,8 @@ pub(crate) fn base_create_streamer<R, C, D>(
         on_chunk,
         on_done,
         outcome,
+        expected_choices: 1,
+        finished_choices: HashSet::new(),
     }
 }
 
@@ -190,4 +224,21 @@ pub fn get_keep_alive_interval() -> u64 {
             })
         })
         .unwrap_or(DEFAULT_KEEP_ALIVE_INTERVAL_MS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn n_choices_waits_for_every_finished_choice() {
+        let mut finished = HashSet::new();
+        assert!(!all_choices_finished(
+            &mut finished,
+            2,
+            [(0, true), (1, false)]
+        ));
+        assert!(!all_choices_finished(&mut finished, 2, [(0, true)]));
+        assert!(all_choices_finished(&mut finished, 2, [(1, true)]));
+    }
 }
