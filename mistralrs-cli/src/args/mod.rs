@@ -555,7 +555,7 @@ pub enum ModelType {
 /// Global options that apply to all commands
 #[derive(clap::Args, Clone, Deserialize)]
 pub struct GlobalOptions {
-    /// Random seed for reproducibility
+    /// Initial accelerator RNG seed, skipped by CPU/NCCL coordinators. Token sampling uses request seeds.
     #[arg(long, global = true)]
     #[serde(default)]
     pub seed: Option<u64>,
@@ -575,6 +575,47 @@ pub struct GlobalOptions {
     #[arg(short = 'v', long, global = true, action = clap::ArgAction::Count)]
     #[serde(default)]
     pub verbose: u8,
+
+    /// Run the V100 (SM70) optimized paths, or `off` for the upstream ones. Defaults to `MISTRALRS_V100`, else on.
+    #[cfg(feature = "v100")]
+    #[arg(long, global = true, value_enum)]
+    #[serde(default)]
+    pub v100: Option<V100Mode>,
+
+    /// Run one stage of a pipeline of tensor-parallel groups: `INDEX/COUNT[:BOUNDARY,...][@SESSION]`, for example
+    /// `1/2:20@dsv41` for the second of two stages starting at layer 20. Start every stage with the same model
+    /// arguments, each on its own devices; only stage 0 serves requests.
+    #[arg(long, global = true, value_parser = clap::value_parser!(mistralrs_core::PipelineStage))]
+    #[serde(skip)]
+    pub pipeline_stage: Option<mistralrs_core::PipelineStage>,
+
+    /// DeepSeek-V4.1 loader options as KEY=VALUE pairs: `layers=N` loads only the first N layers (a shadow model for
+    /// testing the serving chain), `chunk=N` sets the prefill chunk, `vision=none|f16|f32` disables vision or sets its
+    /// precision,
+    /// `attention=reference|fast,ffn=reference|fast` selects compute backends; `decode=graph` captures fast decode.
+    #[arg(long, global = true, value_parser = clap::value_parser!(mistralrs_core::Deepseek41Options))]
+    #[serde(skip)]
+    pub deepseek41: Option<mistralrs_core::Deepseek41Options>,
+
+    /// GLM-5.3 NVFP4 loader options as KEY=VALUE pairs: `kv=i8g64|f16` sets the MLA cache format, `handoff=sliced|whole`
+    /// how a long pass crosses between pipeline stages, `depth=N` the mailbox slots, `chunk=N` the rows of one prefill
+    /// pass (`chunk_shared=N` while other sequences decode), `head=auto|logits` the last stage's output,
+    /// `decode=graph|eager` the decode path, `microbatches=auto|1|2` the staged batched-decode microbatching,
+    /// `kv_tokens=auto|N` the KV positions all sequences may reserve, `headroom=MIB` the device memory the KV pool
+    /// leaves free, `gpu_cache=auto|MIB` the Tier-1 GPU prefix cache pool, `ram_cache=MIB` the Tier-2 Host RAM offload
+    /// budget, `drafter=PATH|none` the DFlash2 drafter directory, `spec_k=1..=7` the speculative draft block and
+    /// `drafter_exec=eager|graph` the drafter execution mode.
+    #[arg(long, global = true, value_parser = clap::value_parser!(mistralrs_core::Glm5NextOptions))]
+    #[serde(skip)]
+    pub glm5_next: Option<mistralrs_core::Glm5NextOptions>,
+}
+
+#[cfg(feature = "v100")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum V100Mode {
+    On,
+    Off,
 }
 
 /// Runtime options for inference
@@ -590,10 +631,10 @@ pub struct RuntimeOptions {
     #[serde(default = "default_max_num_batched_tokens")]
     pub max_num_batched_tokens: NonZeroUsize,
 
-    /// CUDA prompt-token quantum used while decode is resident and for recurrent prefill batching
-    #[arg(long, default_value_t = default_max_prefill_chunk_tokens())]
-    #[serde(default = "default_max_prefill_chunk_tokens")]
-    pub max_prefill_chunk_tokens: NonZeroUsize,
+    /// CUDA prompt-token quantum while decode is resident and for recurrent prefill [default: 512; 4096 with V100 on]
+    #[arg(long)]
+    #[serde(default)]
+    pub max_prefill_chunk_tokens: Option<NonZeroUsize>,
 
     /// Maximum decode steps before a waiting prefill batch is admitted
     #[arg(long, default_value_t = default_max_decode_steps_before_prefill())]
@@ -979,6 +1020,11 @@ impl Default for GlobalOptions {
             log: None,
             token_source: TokenSource::CacheToken,
             verbose: 0,
+            #[cfg(feature = "v100")]
+            v100: None,
+            pipeline_stage: None,
+            deepseek41: None,
+            glm5_next: None,
         }
     }
 }
@@ -988,7 +1034,7 @@ impl Default for RuntimeOptions {
         Self {
             max_seqs: 32,
             max_num_batched_tokens: default_max_num_batched_tokens(),
-            max_prefill_chunk_tokens: default_max_prefill_chunk_tokens(),
+            max_prefill_chunk_tokens: None,
             max_decode_steps_before_prefill: default_max_decode_steps_before_prefill(),
             no_kv_cache: false,
             prefix_cache_n: 16,
@@ -1043,8 +1089,21 @@ fn default_max_num_batched_tokens() -> NonZeroUsize {
     NonZeroUsize::new(DEFAULT_MAX_NUM_BATCHED_TOKENS).unwrap()
 }
 
-fn default_max_prefill_chunk_tokens() -> NonZeroUsize {
-    NonZeroUsize::new(DEFAULT_MAX_PREFILL_CHUNK_TOKENS).unwrap()
+// SM70 prefill runs about 35% slower on 512-token chunks than on 4096 (measured on the 4x V100 TP4 setup).
+const V100_DEFAULT_MAX_PREFILL_CHUNK_TOKENS: usize = 4096;
+
+impl RuntimeOptions {
+    /// The explicit chunk size, else the default for the V100 switch, which `main` decides before any command runs.
+    pub fn prefill_chunk_tokens(&self) -> NonZeroUsize {
+        self.max_prefill_chunk_tokens.unwrap_or_else(|| {
+            let tokens = if mistralrs_core::v100_enabled() {
+                V100_DEFAULT_MAX_PREFILL_CHUNK_TOKENS
+            } else {
+                DEFAULT_MAX_PREFILL_CHUNK_TOKENS
+            };
+            NonZeroUsize::new(tokens).unwrap()
+        })
+    }
 }
 
 fn default_max_decode_steps_before_prefill() -> NonZeroUsize {

@@ -79,10 +79,11 @@ impl PastKvLenCache for Vec<Option<(Tensor, Tensor)>> {
 impl CausalMasker {
     fn make_mask(&self, tgt_len: usize, past_kv_len: usize, device: &Device) -> Result<Tensor> {
         let offset = tgt_len + past_kv_len;
-        let mask: Vec<_> = (0..tgt_len)
-            .flat_map(|i| (0..offset).map(move |j| u8::from(j + tgt_len > i + offset)))
-            .collect();
-        Tensor::from_slice(&mask, (tgt_len, offset), device)
+        // Key j is masked past query i (j > i + past_kv_len). Compared on the device: as a host table a 3k-token
+        // prefill builds and uploads 9 MB before layer 0.
+        let queries = Tensor::arange(past_kv_len as u32, offset as u32, device)?;
+        let keys = Tensor::arange(0u32, offset as u32, device)?;
+        keys.unsqueeze(0)?.broadcast_gt(&queries.unsqueeze(1)?)
     }
 
     fn make_mask_chunked(
@@ -224,6 +225,11 @@ impl CausalMasker {
             )?
         };
 
+        #[cfg(all(feature = "v100", target_family = "unix"))]
+        if !cfg.force_custom {
+            crate::v100::flash_prefill::register_causal_mask(&mask, cfg.sliding_window);
+        }
+
         Ok(crate::attention::AttentionMask::Custom(mask))
     }
 
@@ -355,6 +361,25 @@ mod tests {
                 vec![false, false, false, true, true],
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn causal_mask_masks_keys_past_each_query() -> Result<()> {
+        for (tgt_len, past_kv_len) in [(1, 0), (2, 0), (5, 3), (7, 0), (3, 9)] {
+            let offset = tgt_len + past_kv_len;
+            let got = CausalMasker
+                .make_mask(tgt_len, past_kv_len, &Device::Cpu)?
+                .to_vec2::<u8>()?;
+            let want: Vec<Vec<u8>> = (0..tgt_len)
+                .map(|i| {
+                    (0..offset)
+                        .map(|j| u8::from(j + tgt_len > i + offset))
+                        .collect()
+                })
+                .collect();
+            assert_eq!(got, want, "tgt_len {tgt_len}, past {past_kv_len}");
+        }
         Ok(())
     }
 }

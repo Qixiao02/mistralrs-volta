@@ -225,8 +225,8 @@ impl QsaAttention {
         let k = k.reshape((b_sz, seq_len, self.num_kv_heads, self.head_dim))?;
         let v = v.reshape((b_sz, seq_len, self.num_kv_heads, self.head_dim))?;
         let cos_sin = (
-            cos_sin.0.to_device(x.device())?,
-            cos_sin.1.to_device(x.device())?,
+            crate::v100::ordered_to_device(&cos_sin.0, x.device())?,
+            crate::v100::ordered_to_device(&cos_sin.1, x.device())?,
         );
         let (q, k) = self.rotary_emb.forward_qk_norm(
             &cos_sin,

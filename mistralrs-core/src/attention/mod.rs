@@ -268,6 +268,13 @@ impl Sdpa {
             candle_core::bail!("packed prefill requires causal varlen attention support");
         }
 
+        #[cfg(all(feature = "v100", target_family = "unix"))]
+        if let Some(out) =
+            crate::v100::flash_prefill::try_run(q, k, v, mask, flash_params, sdpa_params)?
+        {
+            return Ok(out);
+        }
+
         // If sinks are present, dispatch to the sinks backend
         if let Some(sinks) = &sdpa_params.sinks {
             let mask_tensor = match mask {

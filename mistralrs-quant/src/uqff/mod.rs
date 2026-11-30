@@ -346,6 +346,7 @@ pub struct ShardedVarBuilder {
     lora_registry: Option<Arc<crate::LoraLayerRegistry>>,
     raw_safetensors: Option<Arc<crate::safetensors::MmapedSafetensors>>,
     raw_gguf: Option<Arc<crate::GgufArchive>>,
+    dense_fake_quant: Option<Arc<crate::DenseFakeQuant>>,
 }
 
 impl ShardedVarBuilder {
@@ -358,6 +359,7 @@ impl ShardedVarBuilder {
             lora_registry: None,
             raw_safetensors: None,
             raw_gguf: None,
+            dense_fake_quant: None,
         }
     }
 
@@ -416,7 +418,31 @@ impl ShardedVarBuilder {
             lora_registry: self.lora_registry.clone(),
             raw_safetensors: self.raw_safetensors.clone(),
             raw_gguf: self.raw_gguf.clone(),
+            dense_fake_quant: self.dense_fake_quant.clone(),
         }
+    }
+
+    /// Install the load-time INT8 fake quantisation of the dense weights this builder and its descendants read.
+    pub fn with_dense_fake_quant(mut self, policy: Arc<crate::DenseFakeQuant>) -> Self {
+        self.dense_fake_quant = Some(policy);
+        self
+    }
+
+    pub fn dense_fake_quant(&self) -> Option<&Arc<crate::DenseFakeQuant>> {
+        self.dense_fake_quant.as_ref()
+    }
+
+    fn after_load(&self, name: &str, tensor: Tensor) -> Result<Tensor> {
+        let Some(policy) = &self.dense_fake_quant else {
+            return Ok(tensor);
+        };
+        let prefix = self.base.prefix();
+        let path = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        policy.apply(&path, tensor)
     }
 
     /// Returns the prefix of the `VarBuilder`.
@@ -474,22 +500,22 @@ impl ShardedVarBuilder {
         name: &str,
         hints: <ShardedSafeTensors as Backend>::Hints,
     ) -> Result<Tensor> {
-        self.base.get_with_hints(s, name, hints)
+        self.after_load(name, self.base.get_with_hints(s, name, hints)?)
     }
 
     /// Retrieve the tensor associated with the given name at the current path.
     pub fn get<S: Into<Shape>>(&self, s: S, name: &str) -> Result<Tensor> {
-        self.base.get(s, name)
+        self.after_load(name, self.base.get(s, name)?)
     }
 
     /// Retrieve the tensor associated with the given name at the current path.
     pub fn get_unchecked(&self, name: &str) -> Result<Tensor> {
-        self.base.get_unchecked(name)
+        self.after_load(name, self.base.get_unchecked(name)?)
     }
 
     /// Retrieve the tensor associated with the given name & dtype at the current path.
     pub fn get_unchecked_dtype(&self, name: &str, dtype: DType) -> Result<Tensor> {
-        self.base.get_unchecked_dtype(name, dtype)
+        self.after_load(name, self.base.get_unchecked_dtype(name, dtype)?)
     }
 
     /// Retrieve the tensor associated with the given name & dtype at the current path.
@@ -500,7 +526,7 @@ impl ShardedVarBuilder {
         hints: <ShardedSafeTensors as Backend>::Hints,
         dtype: DType,
     ) -> Result<Tensor> {
-        self.base.get_with_hints_dtype(s, name, hints, dtype)
+        self.after_load(name, self.base.get_with_hints_dtype(s, name, hints, dtype)?)
     }
 
     /// Set the device of the VarBuilder.

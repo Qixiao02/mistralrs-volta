@@ -145,7 +145,8 @@ class ChatCompletionRequest:
     See [agent permissions](/guides/agents/permissions-and-approvals/)
     for the shared CLI, HTTP, Python, and Rust behavior.
 
-    `reasoning_effort` accepts `off`, `low`, `medium`, `high`, and `xhigh`; `none`
+    `reasoning_effort` accepts `off`, `low`, `medium`, `high`, and `xhigh`, or an
+    integer string from `"1"` to `"100"` for templates with a numeric budget; `none`
     aliases `off`. Values are trimmed and case-insensitive. If both reasoning controls
     are omitted, thinking is enabled with no selected effort. Contradictory
     `enable_thinking` and `reasoning_effort` values raise `ValueError`.

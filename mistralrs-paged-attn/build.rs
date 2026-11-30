@@ -16,6 +16,10 @@ const FA3_SOURCES: [&str; 4] = [
 ];
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 const CUDA_BUILD_ROOT_ENV: &str = "MISTRALRS_CUDA_BUILD_ROOT";
+#[cfg(all(feature = "cuda", target_family = "unix"))]
+const V100_COMPUTE_CAP: usize = 70;
+#[cfg(all(feature = "cuda", target_family = "unix"))]
+const V100_SOURCES: [&str; 2] = ["src/cuda/v100/flash_prefill.cu", "src/cuda/v100/int8_kv.cu"];
 
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 fn cuda_build_dir(out_dir: &std::path::Path, component: &str) -> std::path::PathBuf {
@@ -97,6 +101,7 @@ fn main() -> Result<()> {
     // Declare expected cfg values for check-cfg lint
     println!("cargo::rustc-check-cfg=cfg(has_fp8)");
     println!("cargo::rustc-check-cfg=cfg(has_fa3_fp8_paged)");
+    println!("cargo::rustc-check-cfg=cfg(has_v100)");
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CUDA_NVCC_FLAGS");
@@ -107,9 +112,13 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/cuda/gather_mla_cache_kernel.cu");
     println!("cargo:rerun-if-changed=src/cuda/gather_kv_cache_kernel.cu");
     println!("cargo:rerun-if-changed=src/cuda/flashinfer_decode.cu");
+    println!("cargo:rerun-if-changed=src/cuda/flashinfer_decode_v100_stub.cu");
     println!("cargo:rerun-if-changed=src/cuda/flashinfer_mla_decode.cu");
     println!("cargo:rerun-if-changed=src/cuda/update_kvscales.cu");
     println!("cargo:rerun-if-changed=src/cuda/flash_attn_sinks.cu");
+    for source in V100_SOURCES {
+        println!("cargo:rerun-if-changed={source}");
+    }
     println!("cargo:rerun-if-changed=src/cuda/flashinfer/cp_async.cuh");
     println!("cargo:rerun-if-changed=src/cuda/flashinfer/exception.h");
     println!("cargo:rerun-if-changed=src/cuda/flashinfer/fastdiv.cuh");
@@ -158,6 +167,24 @@ fn main() -> Result<()> {
         .arg(&header_hash_arg);
 
     let compute_cap = builder.get_compute_cap().unwrap_or(80);
+
+    // flashinfer_decode.cu needs sm80 and takes tens of minutes to instantiate for Volta,
+    // while the backend policy never selects FlashInfer below sm80. Swap in the stub there.
+    if compute_cap < 80 {
+        println!("cargo:warning=compute capability {compute_cap} < 80: building the FlashInfer decode stub instead of flashinfer_decode.cu");
+        builder = builder
+            .exclude(&["flashinfer_decode.cu"])
+            .source_files(["src/cuda/flashinfer_decode_v100_stub.cu"]);
+    } else {
+        builder = builder.exclude(&["flashinfer_decode_v100_stub.cu"]);
+    }
+
+    // The src/cuda glob is not recursive, so the Volta-only kernels are added explicitly.
+    let using_v100 = cfg!(feature = "v100") && compute_cap == V100_COMPUTE_CAP;
+    if using_v100 {
+        builder = builder.source_files(V100_SOURCES);
+    }
+
     // Enable FP8 if compute capability >= 8.0 (Ampere and newer)
     let using_fp8 = if compute_cap >= 80 {
         builder = builder.arg("-DENABLE_FP8");
@@ -252,6 +279,10 @@ fn main() -> Result<()> {
     if using_fp8 {
         println!("cargo:rustc-cfg=has_fp8");
     }
+
+    if using_v100 {
+        println!("cargo:rustc-cfg=has_v100");
+    }
     Ok(())
 }
 
@@ -260,6 +291,7 @@ fn main() -> Result<(), String> {
     // Declare expected cfg values for check-cfg lint
     println!("cargo::rustc-check-cfg=cfg(has_fp8)");
     println!("cargo::rustc-check-cfg=cfg(has_fa3_fp8_paged)");
+    println!("cargo::rustc-check-cfg=cfg(has_v100)");
 
     mistralrs_metal_compile::compile_metallibs(&PAGED_ATTENTION_METAL_SOURCE_SET)
 }
@@ -269,5 +301,6 @@ fn main() -> Result<()> {
     // Declare expected cfg values for check-cfg lint
     println!("cargo::rustc-check-cfg=cfg(has_fp8)");
     println!("cargo::rustc-check-cfg=cfg(has_fa3_fp8_paged)");
+    println!("cargo::rustc-check-cfg=cfg(has_v100)");
     Ok(())
 }

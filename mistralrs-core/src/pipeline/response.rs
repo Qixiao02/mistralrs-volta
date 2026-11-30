@@ -56,7 +56,7 @@ pub async fn send_image_responses(
         seq.add_image_choice_to_group(choice);
 
         let group = seq.get_mut_group();
-        group
+        if group
             .maybe_send_image_gen_response(
                 ImageGenerationResponse {
                     created: seq.creation_time() as u128,
@@ -65,7 +65,13 @@ pub async fn send_image_responses(
                 seq.responder(),
             )
             .await
-            .map_err(candle_core::Error::msg)?;
+            .is_err()
+        {
+            tracing::debug!(
+                sequence_id = *seq.id(),
+                "Client disconnected before receiving image response"
+            );
+        }
 
         seq.set_state(SequenceState::Done(StopReason::GeneratedImage));
     }
@@ -94,10 +100,16 @@ pub async fn send_speech_responses(
         seq.add_speech_pcm_to_group(pcm.clone(), *rate, *channel);
 
         let group = seq.get_mut_group();
-        group
+        if group
             .maybe_send_speech_response(seq.responder())
             .await
-            .map_err(candle_core::Error::msg)?;
+            .is_err()
+        {
+            tracing::debug!(
+                sequence_id = *seq.id(),
+                "Client disconnected before receiving speech response"
+            );
+        }
 
         seq.set_state(SequenceState::Done(StopReason::GeneratedSpeech));
     }
@@ -121,10 +133,16 @@ pub async fn send_raw_responses(
     seq.add_raw_choice_to_group(logits_chunks);
 
     let group = seq.get_mut_group();
-    group
+    if group
         .maybe_send_raw_done_response(seq.responder())
         .await
-        .map_err(candle_core::Error::msg)?;
+        .is_err()
+    {
+        tracing::debug!(
+            sequence_id = *seq.id(),
+            "Client disconnected before receiving raw response"
+        );
+    }
 
     seq.set_state(SequenceState::Done(StopReason::Length(0)));
 
@@ -143,10 +161,16 @@ pub async fn send_embedding_responses(
         seq.add_embedding_choice_to_group(embeddings);
 
         let group = seq.get_mut_group();
-        group
+        if group
             .maybe_send_embedding_done_response(seq.responder())
             .await
-            .map_err(candle_core::Error::msg)?;
+            .is_err()
+        {
+            tracing::debug!(
+                sequence_id = *seq.id(),
+                "Client disconnected before receiving embedding response"
+            );
+        }
 
         seq.set_state(SequenceState::Done(StopReason::Length(0)));
     }

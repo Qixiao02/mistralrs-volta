@@ -37,8 +37,9 @@ unsafe impl Sync for CudaBlasLT {}
 impl CudaBlasLT {
     /// Creates a new cublasLt handle.
     pub fn new(stream: Arc<CudaStream>) -> Result<Self, CublasError> {
-        let handle = result::create_handle()?;
+        // cublasLtCreate goes through the runtime, so the stream's context must be current first (Workspace binds it).
         let workspace = Workspace::new(stream.clone()).unwrap();
+        let handle = result::create_handle()?;
 
         Ok(Self {
             handle,

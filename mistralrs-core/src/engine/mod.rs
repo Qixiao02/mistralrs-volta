@@ -1,13 +1,19 @@
 use crate::{
     distributed,
     paged_attention::{
-        block_hash::{adapter_generation_key, compute_block_hashes, BlockHash},
+        block_hash::{
+            adapter_generation_key, clamp_prefix_cache_hit_len,
+            compute_block_hashes_with_lookahead, BlockHash, MultiModalFeature,
+        },
         block_pool::PrefixBlockRetentionRevocationMonitor,
+        kv_cache_manager::SwappedPagedStore,
+        KVCacheManager, L2PrefixCache, PagedAttentionScheduler, PagedAttentionSchedulerConfig,
+        PagedL2Io, PagedL2KvSource, PagedL2Runtime, WaitingL2Candidate,
     },
     pipeline::{
         execution::StepSubmissionKind,
         llg::{constraint_from_llg_grammar, llg_grammar_from_constraint},
-        prompt_chunks::effective_recurrent_prefix_boundary,
+        prompt_chunks::{effective_recurrent_prefix_boundary, CheckpointMargin},
         text_models_inputs_processor::PagedAttentionMeta,
         CacheBackendMetadata, CacheInstruction, DecodeGraphPrecaptureCtx, StepLookahead,
         StepSubmission, RECURRENT_GRAPH_PAD_SLOTS,
@@ -18,18 +24,18 @@ use crate::{
         PagedPrefixCacheValidator, Scheduler, SchedulerOutput,
     },
     search::{self, rag::SearchPipeline},
-    sequence::{SeqStepType, StopReason},
+    sequence::{clamp_prefix_cache_len_for_mm_features, SeqStepType, StopReason},
+    speculative::{SpeculativePrefixCheckpointPolicy, SpeculativePrefixReplay},
     tools, SchedulerConfig, DEBUG,
 };
-use interprocess::local_socket::{traits::Listener, ListenerOptions};
 use llguidance::ParserFactory;
 pub use logger::IntervalLogger;
 use mistralrs_quant::RingConfig;
-use rand::SeedableRng;
+use rand::{RngCore, SeedableRng};
 use rand_isaac::Isaac64Rng;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     io::{BufWriter, Write},
     net::TcpListener,
@@ -44,7 +50,7 @@ use std::{
 use tokio::{
     select,
     sync::{
-        mpsc::{error::TryRecvError, Receiver, Sender},
+        mpsc::{error::TryRecvError, Receiver, Sender, UnboundedReceiver},
         Mutex, Notify,
     },
     task::JoinHandle,
@@ -61,9 +67,11 @@ use crate::{
     Constraint,
 };
 
+mod active_ram;
 mod add_request;
 mod admission;
 pub(crate) mod agentic_loop;
+mod cluster_vram;
 #[cfg(any(feature = "cuda", test))]
 mod cuda_decode;
 #[cfg(feature = "cuda")]
@@ -72,10 +80,24 @@ pub use agentic_loop::DEFAULT_MAX_TOOL_ROUNDS;
 pub(crate) mod agentic_session;
 mod file_tools;
 mod logger;
+pub(crate) mod prefill_token_cache;
+pub(crate) mod prefill_trace;
+mod stall;
 mod tool_dispatch;
+pub(crate) use stall::{engine_stall, spawn_stall_monitor, EngineProgress, StallPolicy};
+pub use stall::{EnginePhase, EngineStall};
 
 const PAGED_RECURRENT_PREFIX_VALIDATION_METRIC: &str =
     "mistralrs_paged_recurrent_prefix_validation_total";
+const PREFIX_CACHE_TOKENS_HIT_METRIC: &str = "mistralrs_prefix_cache_tokens_hit_total";
+const DEFAULT_SCHEDULER_RELEASE_KEEP_BYTES: usize = 256 * 1024 * 1024;
+const IDLE_WAVE_COALESCE: Duration = Duration::from_millis(6);
+#[cfg(feature = "cuda")]
+const DEFAULT_SCHEDULER_PROMPT_WORKSPACE_BYTES: usize = 512 * 1024 * 1024;
+#[cfg(feature = "cuda")]
+const V100_PREFILL_EXTRA_BYTES_PER_TOKEN: usize = 48 * 1024;
+#[cfg(feature = "cuda")]
+const MIN_DOWNSHIFT_PREFILL_CHUNK: usize = 256;
 
 fn record_paged_recurrent_prefix_validation(outcome: &'static str, reason: &'static str) {
     metrics::counter!(
@@ -205,11 +227,16 @@ pub struct Engine {
     search_callback: Option<Arc<search::SearchCallback>>,
     tool_callbacks: tools::ToolCallbacksWithTools,
     scheduler: Arc<Mutex<dyn Scheduler>>,
+    paged_scheduler: Option<Arc<Mutex<PagedAttentionScheduler>>>,
     max_active_sequences: usize,
+    has_paged_attention: bool,
+    active_ram_enabled: bool,
     id: Arc<Mutex<usize>>,
     no_kv_cache: bool,
     prefix_cacher: Arc<Mutex<PrefixCacheManagerV2>>,
+    swapped_paged_store: Arc<std::sync::Mutex<SwappedPagedStore>>,
     paged_block_retention_monitor: Option<PrefixBlockRetentionRevocationMonitor>,
+    paged_l2_runtime: Option<Arc<PagedL2Runtime>>,
     is_debug: bool,
     disable_eos_stop: bool,
     throughput_logging_enabled: bool,
@@ -220,6 +247,13 @@ pub struct Engine {
     pub(crate) file_store: crate::files::FileStore,
     // Re-runs the decode graph precapture after the recurrent pool grows and drops every graph
     pub(crate) graph_precapture_ctx: Option<DecodeGraphPrecaptureCtx>,
+    replica_writers: std::sync::Mutex<Option<distributed::ReplicaWriters>>,
+    replica_role: distributed::ReplicaRole,
+    replica_steps: Mutex<Option<UnboundedReceiver<crate::distributed::ReplicaMessage>>>,
+    // Prompts the leader sent with the step being dispatched, by request id.
+    replica_prompts: std::sync::Mutex<HashMap<usize, distributed::PromptFrame>>,
+    replica_seed_rng: std::sync::Mutex<Isaac64Rng>,
+    progress: Arc<EngineProgress>,
     #[cfg(feature = "cuda")]
     cuda_decode_enabled: bool,
 }
@@ -290,6 +324,8 @@ impl CudaDecodeBatchLease {
 struct HybridPagedPrefixValidator {
     pipeline: Arc<Mutex<dyn Pipeline>>,
     prefix_cacher: Arc<Mutex<PrefixCacheManagerV2>>,
+    swapped_store: Arc<std::sync::Mutex<SwappedPagedStore>>,
+    reserve_cuda_graph_pad_slot: bool,
 }
 
 struct HybridPrefixRestore {
@@ -302,6 +338,45 @@ struct HybridPrefixRestore {
     restore_auxiliary: bool,
     replay_tokens_avoided: usize,
     record_auxiliary_miss: bool,
+}
+
+struct L2HybridPrefixSearch<'a> {
+    l2_runtime: &'a PagedL2Runtime,
+    block_hashes: &'a [BlockHash],
+    max_blocks: usize,
+    block_size: usize,
+    mm_features: &'a [MultiModalFeature],
+}
+
+impl L2HybridPrefixSearch<'_> {
+    fn longest(&self, replay: SpeculativePrefixReplay, require_auxiliary: bool) -> usize {
+        let mut limit = self.max_blocks;
+        while limit > 0 {
+            let Some(candidate_blocks) = self.l2_runtime.peek_longest_prefix(
+                self.block_hashes,
+                limit,
+                true,
+                require_auxiliary,
+            ) else {
+                return 0;
+            };
+            let candidate_tokens = candidate_blocks * self.block_size;
+            match effective_recurrent_prefix_boundary(
+                candidate_tokens,
+                0,
+                self.block_size,
+                replay,
+                self.mm_features,
+            ) {
+                Some(boundary) if boundary == candidate_tokens => return candidate_blocks,
+                Some(boundary) => {
+                    limit = (boundary / self.block_size).min(candidate_blocks.saturating_sub(1));
+                }
+                None => return 0,
+            }
+        }
+        0
+    }
 }
 
 impl HybridPagedPrefixValidator {
@@ -385,6 +460,9 @@ impl PagedPrefixCacheValidator for HybridPagedPrefixValidator {
         cached_tokens: usize,
         block_size: usize,
     ) -> candle_core::Result<PagedPrefixCacheValidation> {
+        if !get_mut_arcmutex!(self.pipeline).cache().is_hybrid() {
+            return Ok(PagedPrefixCacheValidation::ready(cached_tokens));
+        }
         let Some(slot_idx) = seq.recurrent_state_idx() else {
             return Ok(PagedPrefixCacheValidation::staged(0, |_| {
                 record_paged_recurrent_prefix_validation("miss", "missing_slot");
@@ -520,6 +598,128 @@ impl PagedPrefixCacheValidator for HybridPagedPrefixValidator {
         };
         recurrent_result
     }
+
+    fn needs_recurrent_slot(&self) -> bool {
+        get_mut_arcmutex!(self.pipeline).cache().is_hybrid()
+    }
+
+    fn has_free_recurrent_slot(&self) -> bool {
+        let pipeline = get_mut_arcmutex!(self.pipeline);
+        if !pipeline.cache().is_hybrid() {
+            return true;
+        }
+        let hybrid = pipeline.cache().hybrid();
+        let reserved_pad =
+            usize::from(self.reserve_cuda_graph_pad_slot && !hybrid.has_graph_pad_slot());
+        hybrid.num_free_slots() > reserved_pad
+    }
+
+    fn ensure_recurrent_slot(&mut self, sequence_id: usize) -> candle_core::Result<Option<usize>> {
+        let pipeline = get_mut_arcmutex!(self.pipeline);
+        if !pipeline.cache().is_hybrid() {
+            return Ok(None);
+        }
+        let mut hybrid = pipeline.cache().hybrid();
+        let reserved_pad =
+            usize::from(self.reserve_cuda_graph_pad_slot && !hybrid.has_graph_pad_slot());
+        if hybrid.num_free_slots() <= reserved_pad {
+            return Ok(None);
+        }
+        hybrid.reserve_seq_uninitialized(sequence_id).map(Some)
+    }
+
+    fn swap_out_sequence(
+        &mut self,
+        seq: &mut crate::sequence::Sequence,
+        block_ids: &[usize],
+        was_completion: bool,
+    ) -> candle_core::Result<bool> {
+        let sequence_id = *seq.id();
+        let mut pipeline = get_mut_arcmutex!(self.pipeline);
+        let is_hybrid = pipeline.cache().is_hybrid();
+        if is_hybrid && seq.num_computed_tokens() > 0 && seq.recurrent_state_idx().is_some() {
+            pipeline.flush_recurrent_speculative_transitions(&[sequence_id])?;
+        }
+        pipeline.release_speculative_sequences(&[sequence_id])?;
+        let aux_store = pipeline.paged_kv_auxiliary_block_store();
+        let metadata = pipeline.get_metadata();
+        let cache_engine = metadata.cache_engine.as_ref();
+        let block_size = metadata
+            .cache_config
+            .as_ref()
+            .map(|config| config.block_size)
+            .unwrap_or(0);
+        let mut store = self
+            .swapped_store
+            .lock()
+            .expect("paged swap store mutex poisoned");
+        if is_hybrid {
+            let mut hybrid = pipeline.cache().hybrid();
+            store.swap_out(
+                seq,
+                block_ids,
+                block_size,
+                was_completion,
+                cache_engine,
+                Some(&mut *hybrid),
+                aux_store.as_deref(),
+            )
+        } else {
+            store.swap_out(
+                seq,
+                block_ids,
+                block_size,
+                was_completion,
+                cache_engine,
+                None,
+                aux_store.as_deref(),
+            )
+        }
+    }
+
+    fn swapped_sequence_tokens(&self, sequence_id: usize) -> Option<(usize, bool)> {
+        self.swapped_store
+            .lock()
+            .expect("paged swap store mutex poisoned")
+            .peek_meta(sequence_id)
+    }
+
+    fn swap_in_sequence(
+        &mut self,
+        seq: &mut crate::sequence::Sequence,
+        block_ids: &[usize],
+    ) -> candle_core::Result<bool> {
+        let sequence_id = *seq.id();
+        let mut pipeline = get_mut_arcmutex!(self.pipeline);
+        pipeline.release_speculative_sequences(&[sequence_id])?;
+        let is_hybrid = pipeline.cache().is_hybrid();
+        let aux_store = pipeline.paged_kv_auxiliary_block_store();
+        let metadata = pipeline.get_metadata();
+        let cache_engine = metadata.cache_engine.as_ref();
+        let mut store = self
+            .swapped_store
+            .lock()
+            .expect("paged swap store mutex poisoned");
+        if is_hybrid {
+            let mut hybrid = pipeline.cache().hybrid();
+            store.swap_in(
+                seq,
+                block_ids,
+                cache_engine,
+                Some(&mut *hybrid),
+                aux_store.as_deref(),
+            )
+        } else {
+            store.swap_in(seq, block_ids, cache_engine, None, aux_store.as_deref())
+        }
+    }
+
+    fn drop_swapped_sequence(&mut self, sequence_id: usize) {
+        self.swapped_store
+            .lock()
+            .expect("paged swap store mutex poisoned")
+            .remove(sequence_id);
+    }
 }
 
 impl Drop for Engine {
@@ -531,6 +731,77 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    #[cfg(feature = "cuda")]
+    fn trace_v100_schedule(kind: &'static str, rows: &[Arc<std::sync::Mutex<Sequence>>]) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if !*ENABLED.get_or_init(|| std::env::var_os("MISTRALRS_V100_STEP_TRACE").is_some()) {
+            return;
+        }
+        let seq = STEP.fetch_add(1, Ordering::Relaxed);
+        let rows = rows
+            .iter()
+            .map(|row| {
+                let row = get_mut_arcmutex!(row);
+                format!(
+                    "{}:{}:{}:{}:{}",
+                    row.id(),
+                    row.timestamp(),
+                    row.recurrent_state_idx().unwrap_or(usize::MAX),
+                    row.num_computed_tokens(),
+                    row.num_uncomputed_tokens()
+                )
+            })
+            .collect::<Vec<_>>();
+        tracing::info!(
+            "[v100] schedule step={seq} daemon={} kind={kind} rows={}",
+            distributed::is_daemon(),
+            rows.join(",")
+        );
+    }
+
+    /// With a pipeline stage declared, links this rank to its neighbours: mailboxes sized for the largest forward the
+    /// scheduler can form, and the token ring.
+    fn attach_pipeline_stage(
+        pipeline: &Arc<Mutex<dyn Pipeline>>,
+        max_rows: Option<usize>,
+    ) -> anyhow::Result<()> {
+        let Some(stage) = crate::pipeline_parallel::pipeline_stage() else {
+            return Ok(());
+        };
+        let mut pipeline = get_mut_arcmutex!(pipeline);
+        let max_rows = max_rows
+            .or_else(|| pipeline.stage_handoff_rows())
+            .ok_or_else(|| {
+                anyhow::anyhow!("pipeline parallelism needs the PagedAttention scheduler")
+            })?;
+        if let Some(runtime) = pipeline.connect_stage_runtime(
+            stage,
+            max_rows,
+            distributed::tensor_parallel_rank(),
+            distributed::tensor_parallel_size(),
+        ) {
+            pipeline.attach_stage_runtime(runtime?)?;
+            return Ok(());
+        }
+        let spec = pipeline
+            .stage_handoff_spec()
+            .ok_or_else(|| anyhow::anyhow!("this model cannot run in pipeline stages"))?;
+        let runtime =
+            crate::pipeline_parallel::connect_runtime(crate::pipeline_parallel::ConnectArgs {
+                stage,
+                num_layers: pipeline.get_metadata().num_hidden_layers,
+                spec,
+                max_rows,
+                rank: distributed::tensor_parallel_rank(),
+                tp_size: distributed::tensor_parallel_size(),
+                device: pipeline.device(),
+                model: pipeline.name(),
+            })?;
+        pipeline.attach_stage_runtime(runtime)?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         tx: Sender<Request>,
@@ -548,6 +819,8 @@ impl Engine {
         logger: Arc<IntervalLogger>,
         session_store: Arc<std::sync::Mutex<agentic_session::AgenticSessionStore>>,
         file_store: crate::files::FileStore,
+        replica_steps: UnboundedReceiver<crate::distributed::ReplicaMessage>,
+        progress: Arc<EngineProgress>,
     ) -> anyhow::Result<Self> {
         no_kv_cache |= get_mut_arcmutex!(pipeline).get_metadata().no_kv_cache;
 
@@ -583,12 +856,25 @@ impl Engine {
             SchedulerConfig::PagedAttentionMeta { max_num_seqs, .. } => *max_num_seqs,
         };
         logger.set_sequence_capacity(max_active_sequences);
+        let stage_batch_rows = match &config {
+            SchedulerConfig::PagedAttentionMeta {
+                max_num_batched_tokens,
+                max_prefill_chunk_tokens,
+                ..
+            } => Some(
+                (*max_num_batched_tokens).max(max_active_sequences * *max_prefill_chunk_tokens),
+            ),
+            SchedulerConfig::DefaultScheduler { .. } => None,
+        };
+        Self::attach_pipeline_stage(&pipeline, stage_batch_rows)?;
 
         let (
             requires_uniform_prompt_batch,
             requires_uniform_completion_batch,
             requires_uniform_media_batch,
             supports_packed_prefill,
+            supports_ragged_default_decode,
+            supports_default_prefill_quantum,
             prefill_has_per_sequence_state,
             scheduler_visible_prompt_chunks,
             prompt_chunks_require_block_alignment,
@@ -601,6 +887,8 @@ impl Engine {
                 pipeline.requires_uniform_completion_batch(),
                 pipeline.requires_uniform_media_batch(),
                 pipeline.supports_packed_prefill(),
+                pipeline.supports_ragged_default_decode(),
+                pipeline.supports_default_prefill_quantum(),
                 pipeline.cache().is_hybrid(),
                 pipeline.device().is_cuda() && !pipeline_metadata.is_xlora,
                 pipeline.cache().is_hybrid(),
@@ -618,19 +906,64 @@ impl Engine {
         if let Some(recurrent_capacity) = recurrent_capacity {
             let pipeline = get_mut_arcmutex!(pipeline);
             if pipeline.cache().is_hybrid() {
-                pipeline
-                    .cache()
-                    .hybrid()
-                    .reserve_recurrent_capacity(recurrent_capacity)?;
+                let mut hybrid = pipeline.cache().hybrid();
+                hybrid.reserve_recurrent_capacity(recurrent_capacity)?;
+                hybrid.set_fixed_recurrent_capacity(true);
             }
         }
-        let scheduler = config.into_scheduler();
+        let active_ram_enabled = get_mut_arcmutex!(pipeline).supports_active_ram_schedule();
+        let replica_role = distributed::ReplicaRole::current();
+        let (scheduler, paged_scheduler): (
+            Arc<Mutex<dyn Scheduler>>,
+            Option<Arc<Mutex<PagedAttentionScheduler>>>,
+        ) = if active_ram_enabled {
+            anyhow::ensure!(
+                matches!(config, SchedulerConfig::DefaultScheduler { .. })
+                    && !no_kv_cache
+                    && max_active_sequences == active_ram::LOGICAL_SLOTS
+                    && (replica_role.leads() || replica_role.follows),
+                "active RAM KV requires the default scheduler with --max-seqs 2 and a TP replica group"
+            );
+            let scheduler = SchedulerConfig::DefaultScheduler {
+                method: DefaultSchedulerMethod::Fixed(std::num::NonZeroUsize::MIN),
+            }
+            .into_scheduler();
+            anyhow::ensure!(get_mut_arcmutex!(scheduler).enable_active_ram());
+            (scheduler, None)
+        } else {
+            match config {
+                SchedulerConfig::PagedAttentionMeta {
+                    max_num_seqs,
+                    max_num_batched_tokens,
+                    max_prefill_chunk_tokens,
+                    max_decode_steps_before_prefill,
+                    config,
+                } => {
+                    let paged = Arc::new(Mutex::new(PagedAttentionScheduler::new(
+                        PagedAttentionSchedulerConfig {
+                            max_num_seqs,
+                            max_num_batched_tokens,
+                            max_prefill_chunk_tokens,
+                            max_decode_steps_before_prefill,
+                        },
+                        config,
+                    )));
+                    let dyn_sched: Arc<Mutex<dyn Scheduler>> = paged.clone();
+                    (dyn_sched, Some(paged))
+                }
+                other => (other.into_scheduler(), None),
+            }
+        };
         get_mut_arcmutex!(scheduler)
             .set_requires_uniform_prompt_batch(requires_uniform_prompt_batch);
         get_mut_arcmutex!(scheduler)
             .set_requires_uniform_completion_batch(requires_uniform_completion_batch);
         get_mut_arcmutex!(scheduler).set_requires_uniform_media_batch(requires_uniform_media_batch);
         get_mut_arcmutex!(scheduler).set_supports_packed_prefill(supports_packed_prefill);
+        get_mut_arcmutex!(scheduler)
+            .set_supports_ragged_default_decode(supports_ragged_default_decode);
+        get_mut_arcmutex!(scheduler)
+            .set_supports_default_prefill_quantum(supports_default_prefill_quantum);
         get_mut_arcmutex!(scheduler)
             .set_prefill_has_per_sequence_state(prefill_has_per_sequence_state);
         get_mut_arcmutex!(scheduler).set_scheduler_visible_prompt_chunks(
@@ -660,10 +993,14 @@ impl Engine {
         let paged_block_retention_monitor = paged_block_retention
             .as_ref()
             .map(|retention| retention.revocation_monitor());
+        // Graphs and resident decode take token ids in and logits out; a pipeline stage does neither.
         #[cfg(feature = "cuda")]
-        let cuda_decode_enabled =
-            has_paged_attention && get_mut_arcmutex!(pipeline).device().is_cuda();
-        let graph_precapture_ctx = if no_kv_cache {
+        let cuda_decode_enabled = has_paged_attention
+            && get_mut_arcmutex!(pipeline).device().is_cuda()
+            && crate::pipeline_parallel::pipeline_stage().is_none();
+        let graph_precapture_ctx = if no_kv_cache
+            || crate::pipeline_parallel::pipeline_stage().is_some()
+        {
             None
         } else {
             let ctx = {
@@ -715,6 +1052,33 @@ impl Engine {
         if let Some(retention) = paged_block_retention {
             prefix_cacher.attach_paged_block_retention(retention);
         }
+        let paged_l2_runtime = if has_paged_attention && !no_prefix_cache {
+            let l2_cache = L2PrefixCache::from_env();
+            if l2_cache.is_enabled() {
+                let io = {
+                    let pipeline = get_mut_arcmutex!(pipeline);
+                    PagedL2Io {
+                        kv_source: PagedL2KvSource::Metadata(pipeline.get_metadata()),
+                        aux_store: pipeline.paged_kv_auxiliary_block_store(),
+                        primary_device: pipeline.device(),
+                        is_hybrid: pipeline.cache().is_hybrid(),
+                    }
+                };
+                let runtime = PagedL2Runtime::new(l2_cache, io);
+                if let Some(runtime) = &runtime {
+                    if let Some(kv_cache_manager) = get_mut_arcmutex!(scheduler).kv_cache_manager()
+                    {
+                        get_mut_arcmutex!(kv_cache_manager).attach_l2_runtime(Arc::clone(runtime));
+                    }
+                    prefix_cacher.attach_paged_l2_runtime(Arc::clone(runtime));
+                }
+                runtime
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         Ok(Self {
             tx,
@@ -724,11 +1088,16 @@ impl Engine {
             search_callback,
             tool_callbacks,
             scheduler: scheduler.clone(),
+            paged_scheduler,
             max_active_sequences,
+            has_paged_attention,
+            active_ram_enabled,
             id: Arc::new(Mutex::new(0)),
             no_kv_cache,
             prefix_cacher: Arc::new(Mutex::new(prefix_cacher)),
+            swapped_paged_store: Arc::new(std::sync::Mutex::new(SwappedPagedStore::from_env())),
             paged_block_retention_monitor,
+            paged_l2_runtime,
             is_debug: DEBUG.load(Ordering::Relaxed),
             disable_eos_stop,
             throughput_logging_enabled,
@@ -738,6 +1107,12 @@ impl Engine {
             session_store,
             file_store,
             graph_precapture_ctx,
+            replica_writers: std::sync::Mutex::new(None),
+            replica_role,
+            replica_steps: Mutex::new(Some(replica_steps)),
+            replica_prompts: std::sync::Mutex::new(HashMap::new()),
+            replica_seed_rng: std::sync::Mutex::new(Isaac64Rng::seed_from_u64(SEED)),
+            progress,
             #[cfg(feature = "cuda")]
             cuda_decode_enabled,
         })
@@ -756,9 +1131,18 @@ impl Engine {
         }
     }
 
-    fn free_finished_scheduler_sequences(&self, scheduler: &mut dyn Scheduler) {
-        scheduler.cancel_closed_response_groups();
+    fn free_finished_scheduler_sequences(&self, scheduler: &mut dyn Scheduler) -> usize {
+        if self.client_channel_is_authoritative() {
+            scheduler.cancel_closed_response_groups();
+        }
         let finished_sequence_ids = scheduler.get_finished_sequence_ids();
+        let finished_count = finished_sequence_ids.len();
+        if !finished_sequence_ids.is_empty() {
+            self.swapped_paged_store
+                .lock()
+                .expect("paged swap store mutex poisoned")
+                .remove_many(&finished_sequence_ids);
+        }
         let recurrent_slots = scheduler.get_finished_recurrent_slots();
         if !finished_sequence_ids.is_empty() || !recurrent_slots.is_empty() {
             let mut pipeline = get_mut_arcmutex!(self.pipeline);
@@ -775,6 +1159,14 @@ impl Engine {
             if let Err(err) = pipeline.release_speculative_sequences(&finished_sequence_ids) {
                 tracing::error!("Failed to release speculative sequence state: {err}");
             }
+            if !self.has_paged_attention && !finished_sequence_ids.is_empty() {
+                for device in pipeline.execution_devices() {
+                    crate::utils::cuda_oom_ctx::trim_cuda_mempool(
+                        &device,
+                        DEFAULT_SCHEDULER_RELEASE_KEEP_BYTES,
+                    );
+                }
+            }
             if !recurrent_release_errors.is_empty() {
                 tracing::error!(
                     "Failed to release recurrent state for finished sequences: {}",
@@ -785,6 +1177,7 @@ impl Engine {
         scheduler.free_finished_sequence_groups();
         self.logger.set_num_running(scheduler.running_len());
         self.logger.set_num_waiting(scheduler.waiting_len());
+        finished_count
     }
 
     fn prune_revoked_paged_recurrent_prefixes(&self) {
@@ -794,6 +1187,350 @@ impl Engine {
             .is_some_and(PrefixBlockRetentionRevocationMonitor::take_pending)
         {
             get_mut_arcmutex!(self.prefix_cacher).prune_revoked_paged_recurrent_entries();
+        }
+    }
+
+    fn current_l1_hybrid_prefix_blocks(
+        &self,
+        candidate: &WaitingL2Candidate,
+        kv_l1_blocks: usize,
+        block_size: usize,
+        prefix_policy: SpeculativePrefixCheckpointPolicy,
+    ) -> usize {
+        if kv_l1_blocks == 0 || candidate.block_hashes.is_empty() {
+            return 0;
+        }
+        let kv_cached_tokens = kv_l1_blocks * block_size;
+        let uses_aux = prefix_policy.uses_auxiliary_state(candidate.modality);
+        if uses_aux {
+            if let Some(boundary) = effective_recurrent_prefix_boundary(
+                kv_cached_tokens,
+                0,
+                block_size,
+                prefix_policy.replay_for(candidate.modality),
+                &candidate.mm_features,
+            ) {
+                let n_blocks = boundary / block_size;
+                if n_blocks > 0
+                    && get_mut_arcmutex!(self.prefix_cacher)
+                        .peek_paged_recurrent_prefix(&candidate.block_hashes[..n_blocks])
+                        .is_some_and(|cp| cp.auxiliary.is_some())
+                {
+                    return n_blocks;
+                }
+            }
+        }
+        let replay = if uses_aux {
+            prefix_policy.fallback_replay()
+        } else {
+            prefix_policy.replay_for(candidate.modality)
+        };
+        let Some(boundary) = effective_recurrent_prefix_boundary(
+            kv_cached_tokens,
+            0,
+            block_size,
+            replay,
+            &candidate.mm_features,
+        ) else {
+            return 0;
+        };
+        if !boundary.is_multiple_of(block_size) {
+            return 0;
+        }
+        get_mut_arcmutex!(self.prefix_cacher)
+            .peek_longest_paged_recurrent_prefix(&candidate.block_hashes, boundary / block_size)
+            .map_or(0, |(n_blocks, _)| n_blocks)
+    }
+
+    fn ensure_unretained_blocks_via_l2_demotion(
+        &self,
+        kv_cache_manager: &Arc<Mutex<KVCacheManager>>,
+        needed_unretained: usize,
+        protected_hashes: &HashSet<BlockHash>,
+    ) -> bool {
+        loop {
+            if get_mut_arcmutex!(kv_cache_manager).num_unretained_free_blocks() >= needed_unretained
+            {
+                return true;
+            }
+            if !get_mut_arcmutex!(self.prefix_cacher)
+                .evict_oldest_paged_recurrent_for_l2(protected_hashes)
+            {
+                return get_mut_arcmutex!(kv_cache_manager).num_unretained_free_blocks()
+                    >= needed_unretained;
+            }
+        }
+    }
+
+    fn prepare_paged_l2_before_schedule(
+        &self,
+        paged_scheduler: &Arc<Mutex<PagedAttentionScheduler>>,
+        l2_runtime: &Arc<PagedL2Runtime>,
+        reserve_cuda_graph_pad_slot: bool,
+    ) {
+        let (kv_cache_manager, block_size, prefix_policy, candidates) = {
+            let mut sched = get_mut_arcmutex!(paged_scheduler);
+            (
+                Arc::clone(&sched.kv_cache_manager),
+                sched.block_size_tokens(),
+                sched.prefix_policy(),
+                sched.peek_waiting_l2_candidates(),
+            )
+        };
+        if block_size == 0 {
+            return;
+        }
+
+        let mut protected_hashes: HashSet<BlockHash> = HashSet::new();
+        if !candidates.is_empty() {
+            let mut free_recurrent_slots = if l2_runtime.is_hybrid() {
+                let pipeline = get_mut_arcmutex!(self.pipeline);
+                let hybrid = pipeline.cache().hybrid();
+                let reserved_pad =
+                    usize::from(reserve_cuda_graph_pad_slot && !hybrid.has_graph_pad_slot());
+                hybrid.num_free_slots().saturating_sub(reserved_pad)
+            } else {
+                usize::MAX
+            };
+            let max_owner_promotions = if l2_runtime.is_hybrid() {
+                get_mut_arcmutex!(self.prefix_cacher).paged_recurrent_owner_capacity()
+            } else {
+                usize::MAX
+            };
+            let mut promoted_owners = 0usize;
+            let mut reserved_total_for_batch = 0usize;
+            let mut reserved_unretained_for_batch = 0usize;
+
+            for candidate in candidates {
+                if l2_runtime.is_hybrid()
+                    && (max_owner_promotions == 0 || promoted_owners >= max_owner_promotions)
+                {
+                    break;
+                }
+                if self
+                    .swapped_paged_store
+                    .lock()
+                    .expect("paged swap store mutex poisoned")
+                    .peek_meta(candidate.seq_id)
+                    .is_some()
+                {
+                    continue;
+                }
+                if l2_runtime.is_hybrid()
+                    && !candidate.has_recurrent_slot
+                    && free_recurrent_slots == 0
+                {
+                    continue;
+                }
+
+                let raw_max_tokens =
+                    (candidate.num_tokens.saturating_sub(1) / block_size) * block_size;
+                let clamped_tokens = clamp_prefix_cache_hit_len(
+                    clamp_prefix_cache_len_for_mm_features(
+                        raw_max_tokens,
+                        block_size,
+                        &candidate.mm_features,
+                    ),
+                    block_size,
+                    &candidate.mm_features,
+                );
+                let max_usable_blocks = clamped_tokens / block_size;
+                if max_usable_blocks == 0 {
+                    continue;
+                }
+
+                let kv_l1 = get_mut_arcmutex!(kv_cache_manager)
+                    .count_cached_prefix_blocks(&candidate.block_hashes, max_usable_blocks);
+                let (k_l1, k_l2) = if l2_runtime.is_hybrid() {
+                    let k_l1 = self.current_l1_hybrid_prefix_blocks(
+                        &candidate,
+                        kv_l1,
+                        block_size,
+                        prefix_policy,
+                    );
+                    let search = L2HybridPrefixSearch {
+                        l2_runtime,
+                        block_hashes: &candidate.block_hashes,
+                        max_blocks: max_usable_blocks,
+                        block_size,
+                        mm_features: &candidate.mm_features,
+                    };
+                    let k_l2 = if prefix_policy.uses_auxiliary_state(candidate.modality) {
+                        let aux_hit =
+                            search.longest(prefix_policy.replay_for(candidate.modality), true);
+                        let usable_aux = if kv_l1 <= aux_hit { aux_hit } else { 0 };
+                        let fallback_hit = search.longest(prefix_policy.fallback_replay(), false);
+                        usable_aux.max(fallback_hit)
+                    } else {
+                        search.longest(prefix_policy.replay_for(candidate.modality), false)
+                    };
+                    (k_l1, k_l2)
+                } else {
+                    let k_l2 = l2_runtime
+                        .peek_longest_prefix(
+                            &candidate.block_hashes,
+                            max_usable_blocks,
+                            false,
+                            false,
+                        )
+                        .unwrap_or(0);
+                    (kv_l1, k_l2)
+                };
+
+                if k_l2 <= k_l1 {
+                    if k_l1 > 0 {
+                        protected_hashes.extend(candidate.block_hashes[..k_l1].iter().copied());
+                    }
+                    if l2_runtime.is_hybrid() && !candidate.has_recurrent_slot {
+                        free_recurrent_slots = free_recurrent_slots.saturating_sub(1);
+                    }
+                    continue;
+                }
+
+                let prefix_hashes = &candidate.block_hashes[..k_l2];
+                let num_required_blocks = candidate.num_tokens.div_ceil(block_size);
+                let inspection = {
+                    let mut kv_mgr = get_mut_arcmutex!(kv_cache_manager);
+                    let Some(inspection) =
+                        kv_mgr.inspect_prefix_for_l2_promotion(prefix_hashes, num_required_blocks)
+                    else {
+                        continue;
+                    };
+                    let needed_total = num_required_blocks
+                        .saturating_sub(inspection.active_shared_blocks)
+                        .saturating_add(reserved_total_for_batch);
+                    if needed_total > kv_mgr.num_unreserved_blocks() {
+                        continue;
+                    }
+                    inspection
+                };
+
+                let first_step_end = if candidate.lazy_prompt_allocation {
+                    let start_tokens = k_l2 * block_size;
+                    if start_tokens >= candidate.num_tokens {
+                        candidate.num_tokens
+                    } else {
+                        CheckpointMargin::for_max_seqs(self.max_active_sequences)
+                            .chunk_plan(
+                                candidate.num_tokens,
+                                start_tokens,
+                                candidate.max_first_chunk_tokens,
+                                l2_runtime.is_hybrid().then_some(block_size),
+                                prefix_policy.replay_for(candidate.modality),
+                                &candidate.mm_features,
+                            )
+                            .first()
+                            .map_or(candidate.num_tokens, |chunk| chunk.end)
+                    }
+                } else {
+                    candidate.num_tokens
+                };
+                let first_step_new_blocks =
+                    first_step_end.div_ceil(block_size).saturating_sub(k_l2);
+                let needed_unretained = reserved_unretained_for_batch
+                    .saturating_add(inspection.protected_unretained_free_blocks)
+                    .saturating_add(inspection.missing_hashes.len())
+                    .saturating_add(first_step_new_blocks);
+
+                let _l2_pin = l2_runtime.pin_prefix(prefix_hashes);
+                let mut candidate_protected = protected_hashes.clone();
+                candidate_protected.extend(prefix_hashes.iter().copied());
+                if !self.ensure_unretained_blocks_via_l2_demotion(
+                    &kv_cache_manager,
+                    needed_unretained,
+                    &candidate_protected,
+                ) {
+                    continue;
+                }
+
+                let Some(alloc) =
+                    get_mut_arcmutex!(kv_cache_manager).allocate_l2_promotion_blocks(prefix_hashes)
+                else {
+                    continue;
+                };
+
+                let promote_start = Instant::now();
+                let promoted = match l2_runtime.import_promoted_prefix(
+                    prefix_hashes,
+                    &alloc.missing_hashes,
+                    &alloc.new_block_ids,
+                ) {
+                    Ok(Some(promoted))
+                        if !l2_runtime.is_hybrid() || promoted.checkpoint.is_some() =>
+                    {
+                        promoted
+                    }
+                    Ok(_) => {
+                        get_mut_arcmutex!(kv_cache_manager).rollback_l2_promotion_blocks(alloc);
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            seq_id = candidate.seq_id,
+                            "Failed promoting prefix from L2 cache: {err}"
+                        );
+                        get_mut_arcmutex!(kv_cache_manager).rollback_l2_promotion_blocks(alloc);
+                        if crate::distributed::use_nccl() {
+                            crate::pipeline_parallel::stop_group(&format!(
+                                "distributed L2 prefix promotion failed: {err}"
+                            ));
+                        }
+                        continue;
+                    }
+                };
+                let promoted_blocks = promoted.promoted_blocks;
+                let reused_l1_blocks = k_l2.saturating_sub(promoted_blocks);
+
+                get_mut_arcmutex!(kv_cache_manager).commit_l2_promotion_blocks(alloc);
+                if let Some(cp) = promoted.checkpoint {
+                    let owner = *prefix_hashes
+                        .last()
+                        .expect("promoted prefix must have at least one block");
+                    get_mut_arcmutex!(self.prefix_cacher).add_paged_recurrent_prefix(
+                        owner,
+                        prefix_hashes.to_vec(),
+                        cp.recurrent_snapshots,
+                        cp.auxiliary,
+                    );
+                    promoted_owners += 1;
+                }
+
+                protected_hashes = candidate_protected;
+                reserved_total_for_batch = reserved_total_for_batch.saturating_add(
+                    num_required_blocks.saturating_sub(inspection.active_shared_blocks),
+                );
+                reserved_unretained_for_batch = if l2_runtime.is_hybrid() {
+                    reserved_unretained_for_batch.saturating_add(first_step_new_blocks)
+                } else {
+                    reserved_unretained_for_batch
+                        .saturating_add(inspection.protected_unretained_free_blocks)
+                        .saturating_add(promoted_blocks)
+                        .saturating_add(first_step_new_blocks)
+                };
+                if l2_runtime.is_hybrid() && !candidate.has_recurrent_slot {
+                    free_recurrent_slots = free_recurrent_slots.saturating_sub(1);
+                }
+                tracing::info!(
+                    seq_id = candidate.seq_id,
+                    promoted_blocks,
+                    reused_l1_blocks,
+                    prefix_tokens = k_l2 * block_size,
+                    elapsed_ms = format!("{:.2}", promote_start.elapsed().as_secs_f64() * 1000.0),
+                    "Promoted prefix from Host-RAM L2 cache to GPU L1"
+                );
+            }
+        }
+
+        if l2_runtime.is_hybrid() {
+            let step_needed =
+                get_mut_arcmutex!(paged_scheduler).estimated_unretained_blocks_needed();
+            if step_needed > 0 {
+                let _ = self.ensure_unretained_blocks_via_l2_demotion(
+                    &kv_cache_manager,
+                    step_needed,
+                    &protected_hashes,
+                );
+            }
         }
     }
 
@@ -825,10 +1562,26 @@ impl Engine {
     }
 
     async fn prepare_request_for_dispatch(&self, mut request: Request) -> Option<Request> {
-        if Self::request_is_abandoned(&request) {
+        // In a TP group the drop happens at dispatch, before the request is replicated.
+        if self.client_channel_is_authoritative() && Self::request_is_abandoned(&request) {
             return None;
         }
         if let Request::Normal(request) = &mut request {
+            if self.active_ram_enabled
+                && request.sampling_params.n_choices > self.max_active_sequences
+            {
+                let _ = request
+                    .response
+                    .send(crate::Response::ValidationError(
+                        format!(
+                            "active RAM KV supports at most {} choices",
+                            self.max_active_sequences
+                        )
+                        .into(),
+                    ))
+                    .await;
+                return None;
+            }
             request.mark_enqueued();
         }
         if let Err(error) = self.resolve_adapter_generation(&mut request) {
@@ -846,6 +1599,13 @@ impl Engine {
 
     fn request_is_abandoned(request: &Request) -> bool {
         matches!(request, Request::Normal(request) if request.response_is_closed())
+    }
+
+    /// In a NCCL TP group only the master can see a closed client channel: it drops abandoned requests at
+    /// dispatch and cancels abandoned sequences itself, then ships the cancelled ids with its step. Daemons
+    /// apply those instead, since their response channels are stubs that say nothing about the client.
+    fn client_channel_is_authoritative(&self) -> bool {
+        !(self.replica_role.follows || self.replica_writers.lock().unwrap().is_some())
     }
 
     fn admission_class(request: &Request) -> admission::AdmissionClass {
@@ -899,13 +1659,26 @@ impl Engine {
     }
 
     async fn dispatch_prepared_request(self: &Arc<Self>, mut request: Request) -> bool {
+        // The master decides before replicating: a request dropped here never reaches the daemons, so they
+        // cannot admit a sequence the master never created.
+        if !self.replica_role.follows && Self::request_is_abandoned(&request) {
+            return true;
+        }
         if let Request::Normal(request) = &mut request {
             if let Some(duration) = request.take_queue_duration() {
                 metrics::histogram!(crate::REQUEST_QUEUE_DURATION_METRIC)
                     .record(duration.as_secs_f64());
             }
+            // Each rank samples on its own, so an unseeded replicated request carries the master's seed.
+            if request.seed.is_none() && self.replicates_to_daemons() {
+                request.seed = Some(self.replica_seed_rng.lock().unwrap().next_u64());
+            }
         }
-        self.replicate_request_to_daemons(&request);
+        if !matches!(request, Request::Tokenize(_) | Request::Detokenize(_))
+            && (!self.active_ram_enabled || !matches!(request, Request::TerminateAllSeqsNextStep))
+        {
+            self.replicate_request_to_daemons(&request);
+        }
         if matches!(request, Request::Terminate) {
             return false;
         }
@@ -961,24 +1734,169 @@ impl Engine {
     }
 
     #[cfg(feature = "cuda")]
-    fn maintain_cuda_prompt_memory(
+    async fn maintain_cuda_prompt_memory(
         &self,
         cuda_memory_pool: &mut cuda_memory::CudaMemoryPoolMaintenance,
         workspace_bytes: usize,
+        graph_reclaim: distributed::GraphReclaimPolicy,
+        replica_steps: &mut Option<UnboundedReceiver<distributed::ReplicaMessage>>,
     ) -> cuda_memory::PromptMemoryStatus {
+        self.progress.enter(EnginePhase::MemoryPreflight);
         let mut memory_status = cuda_memory_pool.before_prompt_step(workspace_bytes);
-        if memory_status.graph_pressure {
-            let pipeline = get_mut_arcmutex!(self.pipeline);
-            while memory_status.graph_pressure {
-                let reclaimed =
-                    pipeline.reclaim_cuda_graph_memory(cuda_memory::GRAPH_RECLAIM_BATCH_SIZE);
-                if reclaimed == 0 {
-                    break;
+        let tp_worker = distributed::is_daemon();
+        // The leader's decision binds every stage, so a stage master adopts it and passes it on to its workers.
+        let mut upstream = None;
+        if self.replica_role.follows {
+            if tp_worker && graph_reclaim == distributed::GraphReclaimPolicy::FollowMaster {
+                self.follow_master_graph_reclaim(replica_steps).await;
+            }
+            upstream = Self::next_prompt_memory(replica_steps).await;
+            if tp_worker {
+                if let Some(decided) = upstream {
+                    return decided;
                 }
-                memory_status = cuda_memory_pool.after_graph_reclaim(workspace_bytes);
             }
         }
-        memory_status
+        let reclaimed = if memory_status.graph_pressure {
+            self.reclaim_graphs_while(|| {
+                memory_status = cuda_memory_pool.after_graph_reclaim(workspace_bytes);
+                memory_status.graph_pressure
+            })
+        } else {
+            0
+        };
+        if self.replica_role.leads() {
+            if self.replica_role.workers > 0
+                && graph_reclaim == distributed::GraphReclaimPolicy::MasterDecides
+            {
+                self.replicate_graph_reclaim(reclaimed);
+            }
+            self.replicate_prompt_memory(upstream.unwrap_or(memory_status));
+        }
+        upstream.unwrap_or(memory_status)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn reclaim_graphs_while(&self, mut still_pressured: impl FnMut() -> bool) -> usize {
+        let pipeline = get_mut_arcmutex!(self.pipeline);
+        let mut total = 0;
+        loop {
+            let reclaimed = pipeline.reclaim_cuda_graph_memory(
+                cuda_memory::GRAPH_RECLAIM_BATCH_SIZE,
+                distributed::GraphReclaimOrigin::LocalPressure,
+            );
+            total += reclaimed;
+            if reclaimed == 0 || !still_pressured() {
+                return total;
+            }
+        }
+    }
+
+    /// Every TP rank reaches this point after the same forward, so each swaps exactly one frame here.
+    #[cfg(feature = "cuda")]
+    async fn settle_step_graph_reclaim(
+        &self,
+        graph_reclaim: distributed::GraphReclaimPolicy,
+        reclaim_locally: bool,
+        cuda_memory_pool: &mut cuda_memory::CudaMemoryPoolMaintenance,
+        replica_steps: &mut Option<UnboundedReceiver<distributed::ReplicaMessage>>,
+    ) {
+        if graph_reclaim == distributed::GraphReclaimPolicy::FollowMaster {
+            self.follow_master_graph_reclaim(replica_steps).await;
+            return;
+        }
+        let reclaimed = if reclaim_locally {
+            self.reclaim_graphs_while(|| cuda_memory_pool.after_graph_reclaim(0).graph_pressure)
+        } else {
+            0
+        };
+        if graph_reclaim == distributed::GraphReclaimPolicy::MasterDecides {
+            self.replicate_graph_reclaim(reclaimed);
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn replicate_graph_reclaim(&self, entries: usize) {
+        let mut writers = self.replica_writers.lock().unwrap();
+        match writers.as_mut() {
+            Some(writers) => {
+                if let Err(e) = writers.replicate_graph_reclaim(entries) {
+                    distributed::replica_fatal(&format!(
+                        "failed to replicate graph reclaim decision: {e}"
+                    ));
+                }
+            }
+            // Reclaim points sit inside steps, and no step runs before the first replicated request.
+            None => {}
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    async fn follow_master_graph_reclaim(
+        &self,
+        steps: &mut Option<UnboundedReceiver<distributed::ReplicaMessage>>,
+    ) {
+        let Some(entries) = Self::next_graph_reclaim(steps).await else {
+            return;
+        };
+        if entries == 0 {
+            return;
+        }
+        let reclaimed = get_mut_arcmutex!(self.pipeline)
+            .reclaim_cuda_graph_memory(entries, distributed::GraphReclaimOrigin::MasterFrame);
+        if reclaimed != entries {
+            tracing::warn!(
+                "[v100] daemon reclaimed {reclaimed} CUDA graphs where the master reclaimed {entries}"
+            );
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    async fn next_graph_reclaim(
+        steps: &mut Option<UnboundedReceiver<distributed::ReplicaMessage>>,
+    ) -> Option<usize> {
+        let steps = steps.as_mut()?;
+        match steps.recv().await? {
+            distributed::ReplicaMessage::GraphReclaim { entries } => Some(entries),
+            distributed::ReplicaMessage::Step(_) => distributed::replica_fatal(
+                "step frame arrived where a graph reclaim decision was due",
+            ),
+            distributed::ReplicaMessage::PromptMemory(_) => distributed::replica_fatal(
+                "prompt memory decision arrived where a graph reclaim decision was due",
+            ),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn replicate_prompt_memory(&self, status: cuda_memory::PromptMemoryStatus) {
+        let mut writers = self.replica_writers.lock().unwrap();
+        match writers.as_mut() {
+            Some(writers) => {
+                if let Err(e) = writers.replicate_prompt_memory(status.into()) {
+                    distributed::replica_fatal(&format!(
+                        "failed to replicate prompt memory decision: {e}"
+                    ));
+                }
+            }
+            // No daemon runs an iteration before the first replicated request, so there is nobody to tell.
+            None => {}
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    async fn next_prompt_memory(
+        steps: &mut Option<UnboundedReceiver<distributed::ReplicaMessage>>,
+    ) -> Option<cuda_memory::PromptMemoryStatus> {
+        let steps = steps.as_mut()?;
+        match steps.recv().await? {
+            distributed::ReplicaMessage::PromptMemory(frame) => Some(frame.into()),
+            distributed::ReplicaMessage::Step(_) => {
+                distributed::replica_fatal("step frame arrived inside a prompt admission")
+            }
+            distributed::ReplicaMessage::GraphReclaim { .. } => distributed::replica_fatal(
+                "graph reclaim decision arrived inside a prompt admission",
+            ),
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -1118,6 +2036,9 @@ impl Engine {
         }
 
         let rng = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(SEED)));
+        let replica_steps = self.replica_steps.lock().await.take();
+        let mut replica_steps =
+            replica_steps.filter(|_| self.replica_role.follows && !cfg!(feature = "ring"));
         let mut last_completion_ids: Vec<usize> = vec![];
         let max_pending_requests = {
             let rx = self.rx.lock().await;
@@ -1158,6 +2079,20 @@ impl Engine {
         };
         #[cfg(feature = "cuda")]
         let mut cuda_prompt_preemption_workspace = None;
+        #[cfg(feature = "cuda")]
+        let graph_reclaim = distributed::GraphReclaimPolicy::current();
+        let mut active_ram = self
+            .active_ram_enabled
+            .then(active_ram::ActiveRamSchedule::default);
+        let (cluster_vram_supported, cluster_vram_max_seq_len) = {
+            let pipeline = get_mut_arcmutex!(self.pipeline);
+            (
+                pipeline.supports_cluster_vram_maintenance(),
+                pipeline.get_metadata().max_seq_len,
+            )
+        };
+        let mut cluster_vram = (cluster_vram_supported && !self.replica_role.follows)
+            .then(cluster_vram::ClusterVramController::from_env);
         'lp: loop {
             let should_terminate = || {
                 matches!(
@@ -1180,20 +2115,54 @@ impl Engine {
                 break 'lp;
             }
 
-            let channel_disconnected = self.collect_pending_requests(&mut pending).await;
-            pending.retain(|request| !Self::request_is_abandoned(request));
+            // A daemon runs one iteration per master iteration and admits exactly what the master dispatched in it,
+            // so both schedule the same batch.
+            self.progress.idle();
+            let replicated = Self::next_replica_step(&mut replica_steps).await;
+            self.progress.enter(EnginePhase::Admission);
+            let channel_disconnected =
+                replicated.is_none() && self.collect_pending_requests(&mut pending).await;
+            #[cfg(feature = "cuda")]
+            let replica_lookahead = replicated.as_ref().map(|step| step.lookahead);
+            let replica_cancelled = replicated.as_ref().map(|step| step.cancelled.clone());
+            let mut active_ram_transition = replicated.as_ref().and_then(|step| step.active_ram);
+            let mut cluster_memory_op = replicated.as_ref().and_then(|step| step.memory_op);
+            // A daemon's response channels are stubs, so only the master can see an abandoned request.
+            if !self.replica_role.follows {
+                pending.retain(|request| !Self::request_is_abandoned(request));
+            }
             #[cfg(feature = "cuda")]
             let decode_batch_leased = cuda_decode_lease.is_some();
             #[cfg(not(feature = "cuda"))]
             let decode_batch_leased = false;
-            {
+            // The master cancels what its clients abandoned and ships the ids; a daemon applies exactly those.
+            let mut cancelled_to_replicate = {
                 let mut scheduler = get_mut_arcmutex!(self.scheduler);
-                if decode_batch_leased {
-                    scheduler.cancel_closed_response_groups();
-                } else {
-                    self.free_finished_scheduler_sequences(&mut *scheduler);
+                let cancelled = match &replica_cancelled {
+                    Some(ids) => {
+                        let missing = scheduler.cancel_sequence_ids(ids);
+                        if !missing.is_empty() {
+                            distributed::replica_fatal(&format!(
+                                "master cancelled sequences {missing:?} that this rank does not hold"
+                            ));
+                        }
+                        // a stage master passes the decision on to its own workers and the next stage
+                        if self.replica_role.leads() {
+                            ids.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    None => scheduler.cancel_closed_response_groups(),
+                };
+                if !decode_batch_leased {
+                    let freed = self.free_finished_scheduler_sequences(&mut *scheduler);
+                    if let Some(ctrl) = cluster_vram.as_mut() {
+                        ctrl.note_sequences_finished(freed);
+                    }
                 }
-            }
+                cancelled
+            };
             if let Some(request) = pending.take_shutdown() {
                 #[cfg(feature = "cuda")]
                 if let Some(lease) = cuda_decode_lease.take() {
@@ -1203,6 +2172,22 @@ impl Engine {
                 }
                 self.replicate_request_to_daemons(&request);
                 break 'lp;
+            }
+
+            if let Some(step) = replicated {
+                self.hold_replica_prompts(step.prompts);
+                for request in step.requests {
+                    let Some(request) = self.prepare_request_for_dispatch(request).await else {
+                        distributed::replica_fatal(
+                            "daemon rejected a replicated request that the master admitted",
+                        );
+                    };
+                    if !self.dispatch_prepared_request(request).await {
+                        break 'lp;
+                    }
+                }
+                // A prompt whose request was not admitted in its own step belongs to no later one.
+                self.hold_replica_prompts(Vec::new());
             }
 
             let mut dispatches = 0;
@@ -1216,48 +2201,306 @@ impl Engine {
                 dispatches += 1;
             }
 
-            while dispatches < pending.max_dispatches_per_step() {
-                let active_sequences = {
+            let active_ram_terminate =
+                self.active_ram_enabled && TERMINATE_ALL_NEXT_STEP.swap(false, Ordering::SeqCst);
+            if active_ram_terminate && !self.replica_role.follows {
+                let mut scheduler = get_mut_arcmutex!(self.scheduler);
+                cancelled_to_replicate.extend(scheduler.cancel_all_active_ram_sequences());
+                self.free_finished_scheduler_sequences(&mut *scheduler);
+            }
+            let mut batch = Vec::new();
+            if !active_ram_terminate {
+                let mut projected_active = {
                     let scheduler = get_mut_arcmutex!(self.scheduler);
-                    scheduler.waiting_len() + scheduler.running_len()
+                    scheduler.logical_sequence_len()
                 };
-                let request = if decode_batch_leased {
-                    pending.pop_admissible_workload(active_sequences)
-                } else {
-                    pending.pop_admissible(active_sequences)
-                };
-                let Some(request) = request else {
-                    break;
-                };
+                while dispatches + batch.len() < pending.max_dispatches_per_step() {
+                    let mut admitted_est = None;
+                    if let Some(ctrl) = cluster_vram.as_mut() {
+                        if let Some(front) = pending.peek_ordered() {
+                            if let Some((prompt_est, max_gen, n_choices)) =
+                                cluster_vram::normal_request_vram_shape(
+                                    front,
+                                    cluster_vram_max_seq_len,
+                                )
+                            {
+                                let estimate = get_mut_arcmutex!(self.pipeline)
+                                    .estimate_request_vram(prompt_est, max_gen, n_choices);
+                                if let Some(estimate) = estimate {
+                                    match ctrl.evaluate_admission(
+                                        estimate,
+                                        projected_active,
+                                        Instant::now(),
+                                    ) {
+                                        cluster_vram::AdmissionDecision::Admit => {
+                                            admitted_est = Some(estimate);
+                                        }
+                                        cluster_vram::AdmissionDecision::HoldForDrain => break,
+                                        cluster_vram::AdmissionDecision::RejectTooLarge {
+                                            required_bytes,
+                                            available_bytes,
+                                        } => {
+                                            if let Some(Request::Normal(rejected)) =
+                                                pending.pop_ordered()
+                                            {
+                                                let reason = format!(
+                                                    "CUDA memory insufficient for request (required {} MiB, available {} MiB after pool wash)",
+                                                    required_bytes / (1024 * 1024),
+                                                    available_bytes / (1024 * 1024)
+                                                );
+                                                tracing::warn!(
+                                                    request_id = rejected.id,
+                                                    required_mib = required_bytes / (1024 * 1024),
+                                                    available_mib = available_bytes / (1024 * 1024),
+                                                    "{reason}"
+                                                );
+                                                metrics::counter!(
+                                                    "mistralrs_vram_admission_rejections_total"
+                                                )
+                                                .increment(1);
+                                                let _ = rejected
+                                                    .response
+                                                    .send(crate::response::Response::InternalError(
+                                                        Box::new(crate::ServiceUnavailableError(
+                                                            reason,
+                                                        )),
+                                                    ))
+                                                    .await;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let request = if decode_batch_leased {
+                        pending.pop_admissible_workload(projected_active)
+                    } else {
+                        pending.pop_admissible(projected_active)
+                    };
+                    let Some(request) = request else {
+                        break;
+                    };
+                    let is_workload = match Self::admission_class(&request) {
+                        admission::AdmissionClass::Workload { sequences } => {
+                            projected_active += sequences.max(1);
+                            if let (Some(ctrl), Some(estimate)) =
+                                (cluster_vram.as_mut(), admitted_est)
+                            {
+                                ctrl.note_workload_admitted(estimate);
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    batch.push(request);
+                    if !is_workload {
+                        break;
+                    }
+                }
+            }
+            if batch.len() > 1 {
+                self.pretokenize_replica_batch(&batch);
+            }
+            for request in batch {
                 if !self.dispatch_prepared_request(request).await {
+                    self.hold_replica_prompts(Vec::new());
                     break 'lp;
                 }
-                dispatches += 1;
+            }
+            self.hold_replica_prompts(Vec::new());
+            // The master decides here, before releasing the step, whether the continuation that follows it may
+            // run one token ahead; a daemon applies that decision instead of its own scheduler's.
+            #[cfg(feature = "cuda")]
+            let lease_lookahead = match cuda_decode_lease.as_ref() {
+                Some(lease) => {
+                    !pending.blocks_decode_continuation()
+                        && get_mut_arcmutex!(self.scheduler)
+                            .can_continue_decode_batch(&lease.sequence_ids)
+                }
+                None => false,
+            };
+            #[cfg(not(feature = "cuda"))]
+            let lease_lookahead = false;
+            if let Some(active_ram) = active_ram.as_mut().filter(|_| !self.replica_role.follows) {
+                if !active_ram_terminate && !decode_batch_leased {
+                    let scheduler = get_mut_arcmutex!(self.scheduler);
+                    active_ram_transition = active_ram.next(
+                        scheduler.active_ram_parked_id(),
+                        scheduler.active_ram_resume_candidate(),
+                        scheduler.active_ram_park_candidate(),
+                    );
+                }
+            }
+            if let Some(ctrl) = cluster_vram.as_mut() {
+                let writers_ready =
+                    !self.replica_role.leads() || self.replica_writers.lock().unwrap().is_some();
+                if writers_ready
+                    && !active_ram_terminate
+                    && !decode_batch_leased
+                    && active_ram_transition.is_none()
+                {
+                    let active_now = get_mut_arcmutex!(self.scheduler).logical_sequence_len();
+                    cluster_memory_op =
+                        ctrl.next_memory_op(active_now, !pending.is_empty(), Instant::now());
+                }
+            }
+            self.replica_iteration_release(
+                &cancelled_to_replicate,
+                lease_lookahead,
+                active_ram_transition,
+                cluster_memory_op,
+            );
+            if let Some(memory_op) = cluster_memory_op {
+                if decode_batch_leased {
+                    distributed::replica_fatal(
+                        "cluster memory op arrived during a leased CUDA decode step",
+                    );
+                }
+                match memory_op {
+                    distributed::ClusterMemoryOp::Probe => {
+                        let health = get_mut_arcmutex!(self.pipeline).probe_cluster_vram_health();
+                        match health {
+                            Ok(health) => {
+                                if let Some(ctrl) = cluster_vram.as_mut() {
+                                    ctrl.record_probe(health, Instant::now());
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(rendered) =
+                                    distributed::group_stopping_device_error(&err)
+                                {
+                                    distributed::fail_stop_after_responses(
+                                        "cluster VRAM probe",
+                                        &rendered,
+                                    )
+                                    .await;
+                                }
+                                tracing::warn!("cluster VRAM probe failed: {err:#}");
+                            }
+                        }
+                    }
+                    distributed::ClusterMemoryOp::Wash => {
+                        let active_now = get_mut_arcmutex!(self.scheduler).logical_sequence_len();
+                        if active_now != 0 {
+                            distributed::replica_fatal(&format!(
+                                "cluster VRAM wash arrived with {active_now} active sequences"
+                            ));
+                        }
+                        let started = Instant::now();
+                        let avail_before_mib = cluster_vram
+                            .as_ref()
+                            .and_then(|c| c.last_health())
+                            .map_or(0, |h| h.min_available_bytes / (1024 * 1024));
+                        let frag_before_mib = cluster_vram
+                            .as_ref()
+                            .and_then(|c| c.last_health())
+                            .map_or(0, |h| h.max_pool_cached_bytes / (1024 * 1024));
+                        let reason = cluster_vram
+                            .as_ref()
+                            .and_then(|c| c.drain_reason())
+                            .map_or("replicated", |r| r.label());
+                        let tokens_before =
+                            cluster_vram.as_ref().map_or(0, |c| c.tokens_since_wash());
+                        let _ =
+                            get_mut_arcmutex!(self.prefix_cacher).evict_gpu_recurrent_checkpoints();
+                        match get_mut_arcmutex!(self.pipeline).wash_idle_cluster_memory() {
+                            Ok(report) => {
+                                if !self.replica_role.follows {
+                                    let avail_after_mib = report
+                                        .health_after
+                                        .map_or(0, |h| h.min_available_bytes / (1024 * 1024));
+                                    let frag_after_mib = report
+                                        .health_after
+                                        .map_or(0, |h| h.max_pool_cached_bytes / (1024 * 1024));
+                                    tracing::info!(
+                                        reason,
+                                        tokens_since_wash = tokens_before,
+                                        avail_before_mib,
+                                        avail_after_mib,
+                                        frag_before_mib,
+                                        frag_after_mib,
+                                        cleared_free_states = report.cleared_free_states,
+                                        reaped_orphan_states = report.reaped_orphan_states,
+                                        demoted_l1_blocks = report.demoted_l1_blocks,
+                                        pool_trimmed = report.pool_trimmed,
+                                        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                                        "cluster pool wash completed"
+                                    );
+                                }
+                                if let Some(ctrl) = cluster_vram.as_mut() {
+                                    ctrl.finish_wash(report.health_after, Instant::now());
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(rendered) =
+                                    distributed::group_stopping_device_error(&err)
+                                {
+                                    distributed::fail_stop_after_responses(
+                                        "cluster pool wash",
+                                        &rendered,
+                                    )
+                                    .await;
+                                }
+                                tracing::warn!("cluster pool wash failed: {err:#}");
+                                if let Some(ctrl) = cluster_vram.as_mut() {
+                                    ctrl.finish_wash(None, Instant::now());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(transition) = active_ram_transition {
+                let Some(active_ram) = active_ram.as_mut().filter(|_| !decode_batch_leased) else {
+                    distributed::replica_fatal(
+                        "active RAM KV command arrived outside an enabled eager step",
+                    );
+                };
+                use distributed::ActiveRamTransition::{Park, Resume};
+                let accepted = {
+                    let mut scheduler = get_mut_arcmutex!(self.scheduler);
+                    let mut pipeline = get_mut_arcmutex!(self.pipeline);
+                    let mut vote = |sequence: Option<&crate::sequence::Sequence>| {
+                        pipeline.apply_active_ram_transition(transition, sequence)
+                    };
+                    match transition {
+                        Park(command) => scheduler.park_active_ram(command.seq_id, &mut vote),
+                        Resume(command) => scheduler.resume_active_ram(command.seq_id, &mut vote),
+                    }
+                    .unwrap_or_else(|error| {
+                        distributed::replica_fatal(&format!("active RAM KV step failed: {error:#}"))
+                    })
+                };
+                active_ram.finish(transition, accepted);
+                tracing::info!(target: "dsv41_active_ram", ?transition, accepted);
+                if !accepted && matches!(transition, Resume(_)) {
+                    if !self.replica_role.follows {
+                        tokio::time::sleep(active_ram::RESTORE_RETRY).await;
+                    }
+                    continue 'lp;
+                }
             }
             let pending_metric = u32::try_from(pending.len()).unwrap_or(u32::MAX);
             metrics::gauge!("mistralrs_requests_pending_admission").set(f64::from(pending_metric));
 
-            let (waiting_len, running_len) = {
-                let scheduler = get_mut_arcmutex!(self.scheduler);
-                (scheduler.waiting_len(), scheduler.running_len())
-            };
-            let scheduler_idle = waiting_len == 0 && running_len == 0;
+            let scheduler_idle = get_mut_arcmutex!(self.scheduler).logical_sequence_len() == 0;
 
             if scheduler_idle {
                 if !pending.is_empty() {
                     continue;
                 }
+                // Master and daemons do not reach the idle branch in lockstep, so TP ranks never evict here.
                 #[cfg(feature = "cuda")]
-                if cuda_memory_pool.when_idle() {
+                if !cluster_vram_supported
+                    && cuda_memory_pool.when_idle()
+                    && !graph_reclaim.exchanges_frames()
+                {
                     debug_assert!(cuda_decode_lease.is_none());
-                    loop {
-                        let reclaimed = get_mut_arcmutex!(self.pipeline)
-                            .reclaim_cuda_graph_memory(cuda_memory::GRAPH_RECLAIM_BATCH_SIZE);
-                        if reclaimed == 0 || !cuda_memory_pool.after_graph_reclaim(0).graph_pressure
-                        {
-                            break;
-                        }
-                    }
+                    self.reclaim_graphs_while(|| {
+                        cuda_memory_pool.after_graph_reclaim(0).graph_pressure
+                    });
                 }
                 if channel_disconnected {
                     break 'lp;
@@ -1265,6 +2508,10 @@ impl Engine {
                 if should_terminate() {
                     self.replicate_request_to_daemons(&Request::Terminate);
                     break 'lp;
+                }
+                // A daemon's work only arrives with its master's next step.
+                if replica_steps.is_some() {
+                    continue;
                 }
                 enum WaitEvent {
                     Request(Option<Request>),
@@ -1278,10 +2525,12 @@ impl Engine {
                 let wait_for_wake = self.pending_notify.notified();
                 tokio::pin!(wait_for_wake);
 
+                self.progress.idle();
                 let event = select! {
                     res = &mut wait_for_request => WaitEvent::Request(res),
                     _ = &mut wait_for_wake => WaitEvent::Wake,
                 };
+                self.progress.enter(EnginePhase::Admission);
 
                 match event {
                     WaitEvent::Request(Some(request)) => {
@@ -1289,11 +2538,19 @@ impl Engine {
                             continue;
                         };
                         let class = Self::admission_class(&request);
+                        let coalesce_wave = !self.replica_role.follows
+                            && self.max_active_sequences > 1
+                            && matches!(class, admission::AdmissionClass::Workload { .. });
                         pending
                             .push(request, class)
                             .expect("idle admission queue must have capacity");
-                        // Give a concurrently submitted request wave one turn to reach the ingress channel.
-                        tokio::task::yield_now().await;
+                        if coalesce_wave {
+                            // Give a concurrently submitted request wave time to reach the ingress channel.
+                            tokio::time::sleep(IDLE_WAVE_COALESCE).await;
+                        } else {
+                            // Give a concurrently submitted request wave one turn to reach the ingress channel.
+                            tokio::task::yield_now().await;
+                        }
                         continue;
                     }
                     WaitEvent::Request(None) => break 'lp,
@@ -1303,7 +2560,7 @@ impl Engine {
                 }
             }
 
-            if TERMINATE_ALL_NEXT_STEP.load(Ordering::SeqCst) {
+            if !self.active_ram_enabled && TERMINATE_ALL_NEXT_STEP.load(Ordering::SeqCst) {
                 self.replicate_request_to_daemons(&Request::TerminateAllSeqsNextStep);
                 #[cfg(feature = "cuda")]
                 if let Some(lease) = cuda_decode_lease.take() {
@@ -1328,11 +2585,9 @@ impl Engine {
 
             #[cfg(feature = "cuda")]
             if let Some(lease) = cuda_decode_lease.take() {
+                self.progress.enter(EnginePhase::Decode);
                 let leased_rows = lease.rows.clone();
-                let allow_lookahead = !pending.blocks_decode_continuation() && {
-                    let scheduler = get_mut_arcmutex!(self.scheduler);
-                    scheduler.can_continue_decode_batch(&lease.sequence_ids)
-                };
+                let allow_lookahead = replica_lookahead.unwrap_or(lease_lookahead);
                 let result = self
                     .continue_cuda_decode_batch(
                         lease,
@@ -1366,38 +2621,56 @@ impl Engine {
             }
 
             let run_start = Instant::now();
-            let use_hybrid_prefix_validator = {
+            let (use_paged_prefix_validator, reserve_cuda_graph_pad_slot) = {
                 let pipeline = get_mut_arcmutex!(self.pipeline);
-                !self.no_kv_cache && pipeline.cache().is_hybrid()
+                (
+                    !self.no_kv_cache && (self.has_paged_attention || pipeline.cache().is_hybrid()),
+                    self.graph_precapture_ctx.is_some() && pipeline.device().is_cuda(),
+                )
             };
             let mut hybrid_prefix_validator =
-                use_hybrid_prefix_validator.then(|| HybridPagedPrefixValidator {
+                use_paged_prefix_validator.then(|| HybridPagedPrefixValidator {
                     pipeline: self.pipeline.clone(),
                     prefix_cacher: self.prefix_cacher.clone(),
+                    swapped_store: Arc::clone(&self.swapped_paged_store),
+                    reserve_cuda_graph_pad_slot,
                 });
             let prefix_validator = hybrid_prefix_validator
                 .as_mut()
                 .map(|v| v as &mut dyn PagedPrefixCacheValidator);
             #[cfg(feature = "cuda")]
-            let waiting_prompt_preemption_enabled =
+            let waiting_prompt_preemption_enabled = {
                 if let Some(workspace_bytes) = cuda_prompt_preemption_workspace {
                     debug_assert!(cuda_decode_lease.is_none());
-                    let memory_status =
-                        self.maintain_cuda_prompt_memory(&mut cuda_memory_pool, workspace_bytes);
-                    if memory_status.insufficient_total_capacity {
+                    let memory_status = self
+                        .maintain_cuda_prompt_memory(
+                            &mut cuda_memory_pool,
+                            workspace_bytes,
+                            graph_reclaim,
+                            &mut replica_steps,
+                        )
+                        .await;
+                    if !memory_status.transient_pressure
+                        || memory_status.insufficient_total_capacity
+                    {
                         cuda_prompt_preemption_workspace = None;
-                        true
-                    } else if memory_status.maintenance_failed || memory_status.transient_pressure {
-                        false
-                    } else {
-                        cuda_prompt_preemption_workspace = None;
-                        true
                     }
-                } else {
-                    true
-                };
+                }
+                true
+            };
             let mut scheduler = get_mut_arcmutex!(self.scheduler);
             self.free_finished_scheduler_sequences(&mut *scheduler);
+            if let (Some(paged_scheduler), Some(l2_runtime)) =
+                (&self.paged_scheduler, &self.paged_l2_runtime)
+            {
+                drop(scheduler);
+                self.prepare_paged_l2_before_schedule(
+                    paged_scheduler,
+                    l2_runtime,
+                    reserve_cuda_graph_pad_slot,
+                );
+                scheduler = get_mut_arcmutex!(self.scheduler);
+            }
             #[cfg(feature = "cuda")]
             scheduler.set_waiting_prompt_preemption_enabled(waiting_prompt_preemption_enabled);
             let scheduled = scheduler.schedule(&self.logger, prefix_validator);
@@ -1407,6 +2680,12 @@ impl Engine {
                 SchedulerOutput::DefaultScheduler {
                     output: mut scheduled,
                 } => {
+                    if !scheduled.completion.is_empty() && !scheduled.prompt.is_empty() {
+                        let pipeline = get_mut_arcmutex!(self.pipeline);
+                        let mut completion = scheduled.completion.into_vec();
+                        completion.retain(|seq| pipeline.can_step_completion_sequence(*seq.id()));
+                        scheduled.completion = completion.into_boxed_slice();
+                    }
                     if !scheduled.completion.is_empty() {
                         let decode_tokens = logger::DecodeTokenSnapshot::capture(
                             scheduled.completion.iter().map(|seq| &**seq),
@@ -1416,6 +2695,7 @@ impl Engine {
                         for seq in scheduled.completion.iter_mut() {
                             seq.start_completion_timing();
                         }
+                        self.progress.enter(EnginePhase::Decode);
                         let res = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
                             let pre_op = if !self.no_kv_cache
@@ -1471,82 +2751,178 @@ impl Engine {
 
                         decode_tokens
                             .record(&self.logger, scheduled.completion.iter().map(|seq| &**seq));
+                        if let Some(ctrl) = cluster_vram.as_mut() {
+                            ctrl.note_tokens(scheduled.completion.len());
+                        }
 
                         last_completion_ids = current_completion_ids;
                     }
 
                     if !scheduled.prompt.is_empty() {
-                        for seq in scheduled.prompt.iter_mut() {
-                            seq.start_prompt_timing();
-                        }
-
-                        let prompt_exec_time = {
+                        #[cfg(feature = "cuda")]
+                        let _ = self
+                            .maintain_cuda_prompt_memory(
+                                &mut cuda_memory_pool,
+                                DEFAULT_SCHEDULER_PROMPT_WORKSPACE_BYTES,
+                                graph_reclaim,
+                                &mut replica_steps,
+                            )
+                            .await;
+                        self.progress.enter(EnginePhase::Prompt);
+                        let (prompt, prompt_result) = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
-
-                            // Run the prompt seqs
-                            let post_op = if !self.no_kv_cache {
-                                CacheInstruction::Out
-                            } else {
-                                CacheInstruction::Reset {
-                                    load_preallocated_cache: false,
-                                    reset_non_granular: false,
-                                }
-                            };
-
-                            let return_raw_logits = scheduled.prompt[0].return_raw_logits;
-                            assert!(
-                                scheduled
+                            let interleaved = pipeline.supports_default_prefill_quantum()
+                                && !scheduled.prompt[0].return_raw_logits;
+                            let prompt = if interleaved {
+                                let index = scheduled
                                     .prompt
                                     .iter()
-                                    .all(|seq| seq.return_raw_logits == return_raw_logits),
-                                "All sequences must either return raw logits, or not."
-                            );
-
-                            // This comes from prefix caching
-                            // The invariant where all token offsets are the same is handled by the scheduler
-                            let pre_op = if scheduled.prompt[0].token_offset() != 0 {
-                                CacheInstruction::In
+                                    .enumerate()
+                                    .min_by_key(|(_, seq)| {
+                                        (
+                                            seq.num_computed_tokens() == 0,
+                                            seq.num_computed_tokens(),
+                                            *seq.id(),
+                                        )
+                                    })
+                                    .unwrap()
+                                    .0;
+                                let next_hint_index = scheduled
+                                    .prompt
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i, _)| *i != index)
+                                    .min_by_key(|(_, seq)| {
+                                        (
+                                            seq.num_computed_tokens() == 0,
+                                            seq.num_computed_tokens(),
+                                            *seq.id(),
+                                        )
+                                    })
+                                    .map(|(i, _)| i);
+                                pipeline.set_next_prefill_hint(
+                                    next_hint_index.map(|i| &*scheduled.prompt[i]),
+                                );
+                                &mut scheduled.prompt[index..=index]
                             } else {
-                                CacheInstruction::Reset {
-                                    load_preallocated_cache: true,
-                                    reset_non_granular: false,
-                                }
+                                pipeline.set_next_prefill_hint(None);
+                                scheduled.prompt.as_mut()
                             };
-
+                            for seq in prompt.iter_mut() {
+                                seq.start_prompt_timing();
+                            }
                             crate::speculative::autotuner::note_interruption();
-                            pipeline
-                                .step(
-                                    &mut scheduled.prompt,
-                                    true,
-                                    return_raw_logits,
-                                    &mut *get_mut_arcmutex!(self.prefix_cacher),
-                                    self.disable_eos_stop,
-                                    rng.clone(),
-                                    CacheBackendMetadata::DefaultInstructions { pre_op, post_op },
-                                    self.logger.as_ref(),
-                                )
-                                .await
+
+                            let result = if interleaved {
+                                let quantum_timer = Instant::now();
+                                pipeline
+                                    .step_default_prefill_quantum(
+                                        &mut *prompt[0],
+                                        &mut *get_mut_arcmutex!(self.prefix_cacher),
+                                        self.disable_eos_stop,
+                                        rng.clone(),
+                                    )
+                                    .await
+                                    .map(|step| (quantum_timer.elapsed(), Some(step)))
+                            } else {
+                                let post_op = if !self.no_kv_cache {
+                                    CacheInstruction::Out
+                                } else {
+                                    CacheInstruction::Reset {
+                                        load_preallocated_cache: false,
+                                        reset_non_granular: false,
+                                    }
+                                };
+                                let return_raw_logits = prompt[0].return_raw_logits;
+                                assert!(
+                                    prompt
+                                        .iter()
+                                        .all(|seq| seq.return_raw_logits == return_raw_logits),
+                                    "All sequences must either return raw logits, or not."
+                                );
+                                let pre_op = if prompt[0].token_offset() != 0 {
+                                    CacheInstruction::In
+                                } else {
+                                    CacheInstruction::Reset {
+                                        load_preallocated_cache: true,
+                                        reset_non_granular: false,
+                                    }
+                                };
+                                pipeline
+                                    .step(
+                                        prompt,
+                                        true,
+                                        return_raw_logits,
+                                        &mut *get_mut_arcmutex!(self.prefix_cacher),
+                                        self.disable_eos_stop,
+                                        rng.clone(),
+                                        CacheBackendMetadata::DefaultInstructions {
+                                            pre_op,
+                                            post_op,
+                                        },
+                                        self.logger.as_ref(),
+                                    )
+                                    .await
+                                    .map(|duration| (duration, None))
+                            };
+                            (prompt, result)
                         };
 
-                        let prompt_exec_time = handle_pipeline_forward_error!(
+                        let (prompt_exec_time, quantum) = handle_pipeline_forward_error!(
                             "prompt step",
-                            prompt_exec_time,
-                            &mut scheduled.prompt,
+                            prompt_result,
+                            prompt,
                             self.pipeline,
                             'lp,
                             self.prefix_cacher
                         );
 
-                        let total_processed_tokens: usize = scheduled
-                            .prompt
-                            .iter()
-                            .map(|seq| seq.get_toks().len())
-                            .sum();
-                        self.logger
-                            .add_prefill_tokens_processed(total_processed_tokens);
+                        let (computed_tokens, cached_tokens) = quantum.as_ref().map_or_else(
+                            || {
+                                let mut computed = 0usize;
+                                let mut cached = 0usize;
+                                for seq in prompt.iter() {
+                                    let total = seq.get_toks().len();
+                                    // Pipelines with an internal prefix cache keep token_offset == 0.
+                                    if seq.token_offset() == 0 && seq.prefix_cache_len() > 0 {
+                                        let hit = seq.prefix_cache_len().min(total);
+                                        cached = cached.saturating_add(hit);
+                                        computed =
+                                            computed.saturating_add(total.saturating_sub(hit));
+                                    } else {
+                                        computed = computed.saturating_add(total);
+                                    }
+                                }
+                                (computed, cached)
+                            },
+                            |step| {
+                                (
+                                    step.processed.saturating_sub(step.cached_tokens),
+                                    step.cached_tokens,
+                                )
+                            },
+                        );
+                        if computed_tokens > 0 {
+                            self.logger.add_prefill_tokens_processed(computed_tokens);
+                        }
+                        if let Some(ctrl) = cluster_vram.as_mut() {
+                            ctrl.note_tokens(computed_tokens.saturating_add(cached_tokens));
+                        }
+                        if cached_tokens > 0 {
+                            metrics::counter!(PREFIX_CACHE_TOKENS_HIT_METRIC)
+                                .increment(cached_tokens as u64);
+                        }
 
-                        for seq in scheduled.prompt.iter_mut() {
-                            if !seq.is_finished_paged_attn() {
+                        for seq in prompt.iter_mut() {
+                            if seq.prefix_cache_len() > 0 && seq.record_prefix_cache_hit() {
+                                self.logger.add_prefix_cache_hit();
+                            }
+                            if let Some(step) = &quantum {
+                                seq.advance_num_computed_tokens(step.processed);
+                            }
+                            if quantum.as_ref().is_none_or(|step| step.finished)
+                                && !seq.is_finished_paged_attn()
+                            {
                                 match seq.sequence_stepping_type() {
                                     SeqStepType::OneShot => seq
                                         .set_state(SequenceState::Done(StopReason::GeneratedImage)),
@@ -1586,6 +2962,22 @@ impl Engine {
                             );
                         }
                     }
+
+                    #[cfg(feature = "cuda")]
+                    if !scheduled.prompt.is_empty() || !scheduled.completion.is_empty() {
+                        let reclaim_graphs = if !scheduled.prompt.is_empty() {
+                            cuda_memory_pool.after_prompt_step()
+                        } else {
+                            cuda_memory_pool.after_decode_step()
+                        };
+                        self.settle_step_graph_reclaim(
+                            graph_reclaim,
+                            reclaim_graphs,
+                            &mut cuda_memory_pool,
+                            &mut replica_steps,
+                        )
+                        .await;
+                    }
                 }
                 SchedulerOutput::PagedAttention {
                     mut output,
@@ -1597,6 +2989,11 @@ impl Engine {
                         .scheduled
                         .first()
                         .is_some_and(|seq| get_mut_arcmutex!(seq).is_prompt());
+                    #[cfg(feature = "cuda")]
+                    Self::trace_v100_schedule(
+                        if is_prompt { "prompt" } else { "decode" },
+                        &output.scheduled,
+                    );
                     #[cfg(feature = "cuda")]
                     let step_lookahead = if !is_prompt
                         && cuda_completion_worker.is_some()
@@ -1622,6 +3019,17 @@ impl Engine {
                             tracing::error!("Failed to release preempted speculative state: {err}");
                         }
                     }
+                    if is_prompt && !output.scheduled.is_empty() {
+                        let first = get_mut_arcmutex!(output.scheduled[0]);
+                        let seq_id = *first.id();
+                        let prompt_len = first.get_toks().len();
+                        let chunk_end = output
+                            .scheduled_prompt_chunks
+                            .as_ref()
+                            .and_then(|chunks| chunks.iter().map(|chunk| chunk.end).max())
+                            .unwrap_or(prompt_len);
+                        prefill_trace::begin_prompt_step(seq_id, prompt_len, chunk_end);
+                    }
                     #[cfg(feature = "cuda")]
                     let mut prefix_gather_workspace_limit = None;
                     #[cfg(not(feature = "cuda"))]
@@ -1633,6 +3041,7 @@ impl Engine {
                             activation_dtype,
                             cache_dtype,
                             device_is_cuda,
+                            v100_prefill_available,
                             has_sliding_window,
                             fa3_num_sm_by_layer,
                         ) = {
@@ -1651,6 +3060,9 @@ impl Engine {
                                     .execution_devices()
                                     .iter()
                                     .all(candle_core::Device::is_cuda),
+                                crate::paged_attention::plan::v100_prefill_available_on_devices(
+                                    &pipeline.execution_devices(),
+                                ),
                                 metadata.sliding_window.is_some(),
                                 metadata
                                     .cache_engine
@@ -1672,7 +3084,10 @@ impl Engine {
                                         .as_ref()
                                         .and_then(|chunks| chunks.get(seq_idx))
                                         .map(|chunk| chunk.end.saturating_sub(chunk.start))
-                                        .unwrap_or_else(|| seq.num_uncomputed_tokens())
+                                        .unwrap_or_else(|| {
+                                            seq.num_uncomputed_tokens()
+                                                .min(output.prompt_chunk_size.unwrap_or(usize::MAX))
+                                        })
                                 })
                                 .collect::<Vec<_>>();
                             let full_context_lens = output
@@ -1714,6 +3129,12 @@ impl Engine {
                             let has_donor_cache_layers = model_metadata.as_deref().is_some_and(
                                 crate::paged_attention::plan::model_has_donor_paged_cache_layers,
                             );
+                            let is_later_prompt_chunk = output
+                                .scheduled_prompt_chunks
+                                .as_ref()
+                                .is_some_and(|chunks| {
+                                    !chunks.is_empty() && chunks.iter().all(|chunk| chunk.start > 0)
+                                });
                             let requires_prefix_attention = has_noncausal_mm_context
                                 || has_donor_cache_layers
                                 || query_lens
@@ -1727,6 +3148,8 @@ impl Engine {
                                         activation_dtype,
                                         cache_dtype,
                                         device_is_cuda,
+                                        v100_prefill_available,
+                                        is_later_prompt_chunk,
                                         block_size,
                                         query_lens: &query_lens,
                                         full_context_lens: &full_context_lens,
@@ -1748,12 +3171,26 @@ impl Engine {
                                         break;
                                     }
                                 };
-                            let workspace_bytes = workspace.bytes;
+                            // Include residual streams, MoE scratch, and lm_head working set on V100.
+                            let v100_extra_bytes = if v100_prefill_available {
+                                query_lens
+                                    .iter()
+                                    .copied()
+                                    .sum::<usize>()
+                                    .saturating_mul(V100_PREFILL_EXTRA_BYTES_PER_TOKEN)
+                            } else {
+                                0
+                            };
+                            let workspace_bytes = workspace.bytes.saturating_add(v100_extra_bytes);
                             debug_assert!(cuda_decode_lease.is_none());
-                            let memory_status = self.maintain_cuda_prompt_memory(
-                                &mut cuda_memory_pool,
-                                workspace_bytes,
-                            );
+                            let memory_status = self
+                                .maintain_cuda_prompt_memory(
+                                    &mut cuda_memory_pool,
+                                    workspace_bytes,
+                                    graph_reclaim,
+                                    &mut replica_steps,
+                                )
+                                .await;
                             let previous = output.scheduled.len();
                             match cuda_memory::prompt_batch_memory_action(
                                 previous,
@@ -1773,6 +3210,57 @@ impl Engine {
                                     cuda_memory::record_prompt_batch_reduction(previous, retained);
                                 }
                                 cuda_memory::PromptBatchMemoryAction::Reject => {
+                                    // Lockstep chunk downshift + scratchpad/prefix reclaim before rejecting.
+                                    let min_chunk =
+                                        MIN_DOWNSHIFT_PREFILL_CHUNK.max(block_size.max(1));
+                                    let downshifted = !memory_status.insufficient_total_capacity
+                                        && !memory_status.maintenance_failed
+                                        && !has_noncausal_mm_context
+                                        && {
+                                            let cur_len = query_lens.first().copied().unwrap_or(0);
+                                            if cur_len > min_chunk {
+                                                let aligned = ((cur_len / 2) / block_size.max(1))
+                                                    .saturating_mul(block_size.max(1));
+                                                let new_len = aligned.max(min_chunk);
+                                                if new_len < cur_len {
+                                                    let _ = get_mut_arcmutex!(self.prefix_cacher)
+                                                        .evict_gpu_recurrent_checkpoints();
+                                                    {
+                                                        let pipeline =
+                                                            get_mut_arcmutex!(self.pipeline);
+                                                        for dev in pipeline.execution_devices() {
+                                                            crate::v100::purge_all_v100_scratchpads(
+                                                                &dev,
+                                                            );
+                                                            let _ = crate::utils::cuda_oom_ctx::trim_cuda_mempool(&dev, 0);
+                                                        }
+                                                    }
+                                                    if let Some(chunks) =
+                                                        output.scheduled_prompt_chunks.as_mut()
+                                                    {
+                                                        if let Some(chunk) = chunks.first_mut() {
+                                                            chunk.end =
+                                                                chunk.start.saturating_add(new_len);
+                                                        }
+                                                    }
+                                                    output.prompt_chunk_size = Some(new_len);
+                                                    tracing::warn!(
+                                                        from_tokens = cur_len,
+                                                        to_tokens = new_len,
+                                                        workspace_mib = workspace_bytes >> 20,
+                                                        "Downshifted CUDA prefill chunk under VRAM pressure"
+                                                    );
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                    if downshifted {
+                                        continue;
+                                    }
                                     if !memory_status.insufficient_total_capacity {
                                         cuda_prompt_preemption_workspace = Some(
                                             cuda_prompt_preemption_workspace
@@ -1807,6 +3295,7 @@ impl Engine {
                             continue 'lp;
                         }
                     }
+                    prefill_trace::lap("preflight");
                     if !output.scheduled.is_empty() {
                         for seq in output.scheduled.iter() {
                             let mut seq_guard = get_mut_arcmutex!(seq);
@@ -1857,6 +3346,12 @@ impl Engine {
                             })
                             .collect::<Vec<_>>();
 
+                        prefill_trace::lap("install");
+                        self.progress.enter(if is_prompt {
+                            EnginePhase::Prompt
+                        } else {
+                            EnginePhase::Decode
+                        });
                         let res = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
 
@@ -1883,6 +3378,11 @@ impl Engine {
                                             .iter()
                                             .zip(guards_mut.iter())
                                             .all(|(chunk, seq)| chunk.end == seq.get_toks().len())
+                                    });
+                                let is_later_prompt_chunk =
+                                    scheduled_prompt_chunks.as_ref().is_some_and(|chunks| {
+                                        !chunks.is_empty()
+                                            && chunks.iter().all(|chunk| chunk.start > 0)
                                     });
                                 let metadata = PagedAttentionMeta {
                                     block_size,
@@ -1914,10 +3414,14 @@ impl Engine {
                                         .max(1),
                                     kv_cache_manager: kv_cache_manager.clone(),
                                     prompt_chunk_size: output.prompt_chunk_size,
+                                    prompt_chunk_margin: CheckpointMargin::for_max_seqs(
+                                        self.max_active_sequences,
+                                    ),
                                     scheduled_prompt_chunks,
                                     prompt_chunk_attention_policy,
                                     has_noncausal_mm_context: false,
                                     prefix_gather_workspace_limit,
+                                    is_later_prompt_chunk,
                                     mm_prefix_ranges_by_seq_id: HashMap::new(),
                                     full_mm_prefix_ranges_by_seq_id: HashMap::new(),
                                     enable_packed_prefill: pipeline.supports_packed_prefill(),
@@ -2137,6 +3641,10 @@ impl Engine {
                                 seq.finish_completion_timing(step_exec_time);
                             }
                         }
+                        prefill_trace::lap("engine_post");
+                        if is_prompt {
+                            prefill_trace::end_prompt_step(step_exec_time);
+                        }
 
                         if is_prompt {
                             self.logger
@@ -2175,11 +3683,12 @@ impl Engine {
                                     let num_blocks = encoded_len / block_size;
                                     let adapter_key =
                                         adapter_generation_key(seq.adapter_generation());
-                                    let block_hashes = compute_block_hashes(
+                                    let block_hashes = compute_block_hashes_with_lookahead(
                                         seq.get_toks(),
                                         block_size,
                                         seq.mm_features(),
                                         adapter_key.as_slice(),
+                                        prefix_policy.block_hash_lookahead(),
                                     );
                                     if block_hashes.len() < num_blocks {
                                         continue;
@@ -2227,6 +3736,16 @@ impl Engine {
                                 );
                             }
                         }
+                        if let Some(ctrl) = cluster_vram.as_mut() {
+                            let step_tokens: usize = guards
+                                .iter()
+                                .zip(num_computed_before_step.iter())
+                                .map(|(seq, &before)| {
+                                    seq.num_computed_tokens().saturating_sub(before).max(1)
+                                })
+                                .sum();
+                            ctrl.note_tokens(step_tokens);
+                        }
                     }
                     #[cfg(feature = "cuda")]
                     let reclaim_graphs = if is_prompt {
@@ -2235,17 +3754,15 @@ impl Engine {
                         cuda_decode_lease.is_none() && cuda_memory_pool.after_decode_step()
                     };
                     #[cfg(feature = "cuda")]
-                    if reclaim_graphs {
-                        debug_assert!(cuda_decode_lease.is_none());
-                        loop {
-                            let reclaimed = get_mut_arcmutex!(self.pipeline)
-                                .reclaim_cuda_graph_memory(cuda_memory::GRAPH_RECLAIM_BATCH_SIZE);
-                            if reclaimed == 0
-                                || !cuda_memory_pool.after_graph_reclaim(0).graph_pressure
-                            {
-                                break;
-                            }
-                        }
+                    {
+                        debug_assert!(!reclaim_graphs || cuda_decode_lease.is_none());
+                        self.settle_step_graph_reclaim(
+                            graph_reclaim,
+                            reclaim_graphs,
+                            &mut cuda_memory_pool,
+                            &mut replica_steps,
+                        )
+                        .await;
                     }
                     scheduler = get_mut_arcmutex!(self.scheduler);
                 }
@@ -2253,11 +3770,20 @@ impl Engine {
 
             #[cfg(feature = "cuda")]
             if cuda_decode_lease.is_none() {
-                self.free_finished_scheduler_sequences(&mut *scheduler);
+                let freed = self.free_finished_scheduler_sequences(&mut *scheduler);
+                if let Some(ctrl) = cluster_vram.as_mut() {
+                    ctrl.note_sequences_finished(freed);
+                }
             }
             #[cfg(not(feature = "cuda"))]
-            self.free_finished_scheduler_sequences(&mut *scheduler);
+            {
+                let freed = self.free_finished_scheduler_sequences(&mut *scheduler);
+                if let Some(ctrl) = cluster_vram.as_mut() {
+                    ctrl.note_sequences_finished(freed);
+                }
+            }
         }
+        self.progress.idle();
     }
 
     fn build_sequence_recognizer(
@@ -2275,30 +3801,268 @@ impl Engine {
         }
     }
 
-    fn replicate_request_to_daemons(&self, request: &Request) {
-        if !distributed::is_daemon() && mistralrs_quant::distributed::use_nccl() {
-            let name = distributed::ipc_name().unwrap();
-            let num_workers =
-                mistralrs_quant::distributed::get_global_tp_size_from_devices().unwrap() - 1;
-            let listener = ListenerOptions::new().name(name).create_sync().unwrap();
-
-            for _ in 0..num_workers {
-                let stream = listener.accept().unwrap();
-                let mut writer = BufWriter::new(stream);
-                let req = format!("{}\n", serde_json::to_string(&request).unwrap());
-                writer.write_all(req.as_bytes()).unwrap();
+    /// The master's next iteration as this daemon must run it; `None` on the master.
+    async fn next_replica_step(
+        steps: &mut Option<UnboundedReceiver<distributed::ReplicaMessage>>,
+    ) -> Option<distributed::StepMessage> {
+        let steps = steps.as_mut()?;
+        // Without its replicator the daemon can only follow the master into shutdown.
+        match steps.recv().await {
+            Some(distributed::ReplicaMessage::Step(step)) => Some(step),
+            Some(distributed::ReplicaMessage::PromptMemory(_)) => {
+                distributed::replica_fatal("prompt memory decision arrived between steps");
             }
-        } else if !distributed::is_daemon() && cfg!(feature = "ring") {
+            Some(distributed::ReplicaMessage::GraphReclaim { .. }) => {
+                distributed::replica_fatal("graph reclaim decision arrived between steps");
+            }
+            None => Some(distributed::StepMessage::terminate()),
+        }
+    }
+
+    fn replica_iteration_release(
+        &self,
+        cancelled: &[usize],
+        lookahead: bool,
+        active_ram: Option<distributed::ActiveRamTransition>,
+        memory_op: Option<distributed::ClusterMemoryOp>,
+    ) {
+        if !self.replica_role.leads() {
+            return;
+        }
+        let mut writers = self.replica_writers.lock().unwrap();
+        if let Some(writers) = writers.as_mut() {
+            let result = if active_ram.is_some() || memory_op.is_some() {
+                writers.replicate_step_full(cancelled, lookahead, active_ram, memory_op)
+            } else {
+                writers.replicate_step(cancelled, lookahead)
+            };
+            if let Err(e) = result {
+                distributed::replica_fatal(&format!("failed to replicate step frame: {e}"));
+            }
+        } else if active_ram.is_some() || memory_op.is_some() {
+            distributed::replica_fatal("replicated step control has no replica writers");
+        }
+    }
+
+    fn replicates_to_daemons(&self) -> bool {
+        self.replica_role.leads() || (!self.replica_role.follows && cfg!(feature = "ring"))
+    }
+
+    /// A text prompt of a pipeline that asks for it is tokenized by the group's leader only.
+    fn replicates_prompt(&self, messages: &crate::RequestMessage) -> bool {
+        (self.replica_role.follows || self.replica_role.leads())
+            && matches!(
+                messages,
+                crate::RequestMessage::Chat { .. } | crate::RequestMessage::Completion { .. }
+            )
+            && get_mut_arcmutex!(self.pipeline).replicates_prompts()
+    }
+
+    fn hold_replica_prompts(&self, prompts: Vec<distributed::PromptFrame>) {
+        *self.replica_prompts.lock().unwrap() = prompts
+            .into_iter()
+            .map(|prompt| (prompt.id, prompt))
+            .collect();
+    }
+
+    fn pretokenize_replica_batch(&self, requests: &[Request]) {
+        use rayon::prelude::*;
+
+        if self.replica_role.follows || !self.replica_role.leads() || requests.len() <= 1 {
+            return;
+        }
+        let pipeline = get_mut_arcmutex!(self.pipeline);
+        if !pipeline.replicates_prompts()
+            || !matches!(
+                pipeline.category(),
+                ModelCategory::Text | ModelCategory::Multimodal { .. }
+            )
+        {
+            return;
+        }
+        let has_chat_template = pipeline
+            .get_chat_template()
+            .as_ref()
+            .is_some_and(|ch_t| ch_t.has_chat_template());
+        let preferred_tool_call_format = pipeline
+            .get_chat_template()
+            .and_then(|chat_template| chat_template.tool_call_format());
+        let is_multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|h| {
+            matches!(
+                h.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            )
+        });
+        let run_blocking = |f: &dyn Fn()| {
+            if is_multi_thread {
+                tokio::task::block_in_place(f);
+            } else {
+                f();
+            }
+        };
+        if preferred_tool_call_format == Some(crate::tools::ToolCallFormat::Harmony)
+            && !crate::reasoning_parsers::harmony::is_harmony_encoding_ready()
+        {
+            run_blocking(&|| {
+                crate::reasoning_parsers::harmony::prewarm_harmony_encoding();
+            });
+        }
+        let tokenizer = pipeline.tokenizer();
+        let has_tooling = |req: &crate::request::NormalRequest| {
+            self.tool_callbacks.keys().any(|name| {
+                agentic_loop::registered_tool_active_for_request(
+                    name,
+                    req.enable_code_execution,
+                    req.enable_shell,
+                )
+            })
+        };
+        let eligible: Vec<&crate::request::NormalRequest> = requests
+            .iter()
+            .filter_map(|req| match req {
+                Request::Normal(normal)
+                    if !normal.response_is_closed()
+                        && normal.sampling_params.max_len != Some(0) =>
+                {
+                    match &normal.messages {
+                        crate::RequestMessage::Chat { .. }
+                            if has_chat_template
+                                && normal.max_tool_rounds.is_none()
+                                && normal.tool_dispatch_url.is_none()
+                                && normal.web_search_options.is_none()
+                                && !has_tooling(normal)
+                                && (!cfg!(feature = "code-execution")
+                                    || normal.input_files.is_empty()) =>
+                        {
+                            Some(&**normal)
+                        }
+                        crate::RequestMessage::Completion { .. } if tokenizer.is_some() => {
+                            Some(&**normal)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        if eligible.len() <= 1 {
+            return;
+        }
+        let pipeline_ref: &(dyn Pipeline + Sync) = &*pipeline;
+        let tokenize = || {
+            eligible
+                .into_par_iter()
+                .filter_map(|req| match &req.messages {
+                    crate::RequestMessage::Chat {
+                        messages,
+                        enable_thinking,
+                        reasoning_effort,
+                    } => {
+                        let tools = add_request::tools_for_chat_template(
+                            req.tools.as_deref(),
+                            req.tool_choice.as_ref(),
+                            preferred_tool_call_format,
+                        );
+                        let processor = pipeline_ref.get_processor();
+                        processor
+                            .process(
+                                pipeline_ref,
+                                messages.clone(),
+                                true,
+                                true,
+                                *enable_thinking,
+                                *reasoning_effort,
+                                tools,
+                            )
+                            .ok()
+                            .map(|(tokens, text)| distributed::PromptFrame {
+                                id: req.id,
+                                tokens,
+                                text,
+                            })
+                    }
+                    crate::RequestMessage::Completion { text, .. } => tokenizer
+                        .as_ref()
+                        .and_then(|tok| tok.encode_fast(text.clone(), true).ok())
+                        .map(|enc| distributed::PromptFrame {
+                            id: req.id,
+                            tokens: enc.get_ids().to_vec(),
+                            text: text.clone(),
+                        }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let frames = if is_multi_thread {
+            tokio::task::block_in_place(tokenize)
+        } else {
+            tokenize()
+        };
+        drop(pipeline);
+        if !frames.is_empty() {
+            self.hold_replica_prompts(frames);
+        }
+    }
+
+    fn take_replica_prompt(&self, id: usize) -> Option<distributed::PromptFrame> {
+        self.replica_prompts.lock().unwrap().remove(&id)
+    }
+
+    fn replicate_prompt_to_daemons(&self, id: usize, tokens: &[u32], text: &str) {
+        if !self.replica_role.leads() {
+            return;
+        }
+        // The request frame of this prompt opened the writers.
+        if let Some(writers) = self.replica_writers.lock().unwrap().as_mut() {
+            let prompt = distributed::PromptFrame {
+                id,
+                tokens: tokens.to_vec(),
+                text: text.to_string(),
+            };
+            if let Err(e) = writers.replicate_prompt(prompt) {
+                distributed::replica_fatal(&format!("failed to replicate prompt to daemons: {e}"));
+            }
+        }
+    }
+
+    fn replicate_request_to_daemons(&self, request: &Request) {
+        if self.replica_role.leads() {
+            let mut writers = self.replica_writers.lock().unwrap();
+            if writers.is_none() {
+                *writers = Some(
+                    distributed::ReplicaWriters::connect(
+                        self.replica_role.workers,
+                        self.replica_role.downstream,
+                    )
+                    .expect("failed to connect replica writers"),
+                );
+            }
+            let writers = writers.as_mut().unwrap();
+            if let Err(e) = writers.replicate_request(request) {
+                if !matches!(request, Request::Terminate) {
+                    distributed::replica_fatal(&format!(
+                        "failed to replicate request to daemons: {e}"
+                    ));
+                }
+                tracing::error!("Failed to replicate terminate request to daemons: {e}");
+            }
+            // The master stops without finishing the iteration, so the shutdown carries its own step.
+            if matches!(request, Request::Terminate) {
+                if let Err(e) = writers.replicate_shutdown_step() {
+                    tracing::error!("Failed to replicate shutdown step frame: {e}");
+                }
+            }
+        } else if !self.replica_role.follows && cfg!(feature = "ring") {
             let num_workers =
                 mistralrs_quant::distributed::get_global_tp_size_from_devices().unwrap() - 1;
             let master_port = RingConfig::load().master_port;
             let listener =
                 TcpListener::bind(format!("0.0.0.0:{master_port}")).expect("bind replicator");
 
+            let req = format!("{}\n", serde_json::to_string(&request).unwrap());
             for _ in 0..num_workers {
                 let (stream, _) = listener.accept().unwrap();
                 let mut writer = BufWriter::new(stream);
-                let req = format!("{}\n", serde_json::to_string(&request).unwrap());
                 writer.write_all(req.as_bytes()).unwrap();
             }
         }

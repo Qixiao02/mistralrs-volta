@@ -2,10 +2,16 @@ use candle_core::Result;
 use llguidance::api::TopLevelGrammar;
 
 use crate::tools::{
+    parsers::{
+        qwen_stream::{ends_with_opener_prefix, trailing_prefix_len, QwenToolStreamState},
+        strip_delimited_segments,
+    },
+    qwen_more_calls_possible,
     strategy::{
         AtemToolCallStrategy, HarmonyToolCallStrategy, TextToolCallStrategy, ToolCallStrategy,
     },
-    ToolCallFormat, ToolCallResponse, ToolCallingMatcher, ToolChoice,
+    ToolCallFormat, ToolCallResponse, ToolCallingMatcher, ToolChoice, QWEN_TOOL_CALL_CLOSE,
+    QWEN_TOOL_CALL_OPEN,
 };
 
 const REQUIRED_TOOL_CALL_DEADLINE_DIVISOR: usize = 4;
@@ -63,6 +69,7 @@ pub(crate) struct ToolCallParse {
     pub content: Option<String>,
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<ToolCallResponse>,
+    #[allow(dead_code)]
     pub tool_use_still_possible: bool,
     pub tool_use_is_done: bool,
 }
@@ -84,6 +91,10 @@ pub(crate) struct ToolCallState {
     strategy: Box<dyn ToolCallStrategy>,
     grammar: ToolGrammarState,
     obligation: ToolObligation,
+    qwen_stream: QwenToolStreamState,
+    pending_text: String,
+    polled_detection_stream: bool,
+    preamble_emitted: bool,
 }
 
 impl ToolCallState {
@@ -109,6 +120,10 @@ impl ToolCallState {
             strategy,
             grammar: ToolGrammarState::Inactive,
             obligation: ToolObligation::default(),
+            qwen_stream: QwenToolStreamState::default(),
+            pending_text: String::new(),
+            polled_detection_stream: false,
+            preamble_emitted: false,
         })
     }
 
@@ -192,6 +207,18 @@ impl ToolCallState {
         (generated, remaining, deadline)
     }
 
+    /// Required tool choice and an active grammar both pick a token other than the raw argmax.
+    pub(crate) fn blocks_argmax(&self) -> bool {
+        self.matcher.requires_tool_call() || !matches!(self.grammar, ToolGrammarState::Inactive)
+    }
+
+    pub(crate) fn declared_tools(&self) -> Option<&[crate::Tool]> {
+        self.matcher
+            .allows_tool_call()
+            .then(|| self.matcher.tools())
+            .flatten()
+    }
+
     pub(crate) fn mark_grammar_active(&mut self, forced: bool) {
         self.grammar = ToolGrammarState::Active { forced };
         if forced {
@@ -210,6 +237,11 @@ impl ToolCallState {
         }
         self.obligation.clear_forced();
         true
+    }
+
+    pub(crate) fn has_unsatisfied_obligation(&self) -> bool {
+        self.obligation
+            .unsatisfied(self.matcher.requires_tool_call())
     }
 
     pub(crate) fn is_stop_token_blocked(
@@ -243,6 +275,49 @@ impl ToolCallState {
         Ok(calls)
     }
 
+    pub(crate) fn poll_streaming_tool_calls(
+        &mut self,
+        detection_text: &str,
+        has_external_reasoning: bool,
+    ) -> Result<ToolCallParse> {
+        let still_open = || ToolCallParse {
+            content: None,
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_use_still_possible: true,
+            tool_use_is_done: false,
+        };
+        if self.strategy.has_reasoning() || !self.matcher.supports_qwen_streaming() {
+            return Ok(still_open());
+        }
+        if self.matcher.preferred_format().is_none() && detection_text.contains("<|tool_call>") {
+            return Ok(still_open());
+        }
+        let Some(first_open) = detection_text.find(QWEN_TOOL_CALL_OPEN) else {
+            return Ok(still_open());
+        };
+
+        self.polled_detection_stream = true;
+        let pre_content = if !has_external_reasoning && !self.preamble_emitted {
+            self.preamble_emitted = true;
+            let pre = detection_text[..first_open].trim_start();
+            (!pre.is_empty()).then(|| pre.to_string())
+        } else {
+            None
+        };
+
+        let out = self
+            .qwen_stream
+            .step(&detection_text[first_open..], &self.matcher, false)?;
+        Ok(ToolCallParse {
+            content: pre_content,
+            reasoning_content: None,
+            tool_calls: out.tool_calls,
+            tool_use_still_possible: true,
+            tool_use_is_done: false,
+        })
+    }
+
     pub(crate) fn parse_streaming(
         &mut self,
         content_delta: Option<String>,
@@ -253,8 +328,6 @@ impl ToolCallState {
     ) -> Result<ToolCallParse> {
         if self.strategy.has_reasoning() {
             if is_done && self.strategy.has_tool_calls() {
-                self.obligation
-                    .mark_satisfied(self.matcher.requires_tool_call());
                 return Ok(ToolCallParse {
                     content: content_delta,
                     reasoning_content: None,
@@ -266,34 +339,233 @@ impl ToolCallState {
             return Ok(ToolCallParse::empty(content_delta));
         }
 
-        let visible_text = match content_delta {
+        if self.polled_detection_stream {
+            let visible_text = match content_delta {
+                Some(content_delta) => content_delta,
+                None if has_external_reasoning => String::new(),
+                None => raw_delta.to_string(),
+            };
+            let parse_text = parser_text.unwrap_or(&visible_text);
+            if let Some(first_open) = parse_text.find(QWEN_TOOL_CALL_OPEN) {
+                let out = self
+                    .qwen_stream
+                    .step(&parse_text[first_open..], &self.matcher, true)?;
+                if self.qwen_stream.emitted_any() || self.qwen_stream.completed_calls() > 0 {
+                    let v_open = visible_text
+                        .find(QWEN_TOOL_CALL_OPEN)
+                        .unwrap_or(visible_text.len());
+                    let pre = if self.preamble_emitted {
+                        ""
+                    } else {
+                        visible_text[..v_open].trim_start()
+                    };
+                    let trailing = if parser_text.is_some() {
+                        if self.qwen_stream.has_open_block() {
+                            String::new()
+                        } else {
+                            strip_delimited_segments(
+                                &visible_text[v_open..],
+                                QWEN_TOOL_CALL_OPEN,
+                                QWEN_TOOL_CALL_CLOSE,
+                            )
+                        }
+                    } else {
+                        out.trailing_content.unwrap_or_default()
+                    };
+                    let mut combined = format!("{pre}{trailing}");
+                    if !self.preamble_emitted {
+                        combined = combined.trim_start().to_string();
+                    }
+                    let content = (!combined.is_empty()).then_some(combined);
+                    return Ok(ToolCallParse {
+                        content,
+                        reasoning_content: None,
+                        tool_calls: out.tool_calls,
+                        tool_use_still_possible: false,
+                        tool_use_is_done: self.qwen_stream.completed_calls() > 0,
+                    });
+                }
+            }
+            let mut parsed = self.parse_non_incremental(&visible_text, parser_text, is_done)?;
+            if is_done && self.qwen_stream.completed_calls() > 0 {
+                parsed.tool_use_is_done = true;
+            }
+            return Ok(parsed);
+        }
+
+        let visible_piece = match content_delta {
             Some(content_delta) => content_delta,
-            None if has_external_reasoning => return Ok(ToolCallParse::empty(None)),
+            None if has_external_reasoning && self.pending_text.is_empty() => {
+                return Ok(ToolCallParse::empty(None));
+            }
+            None if has_external_reasoning => String::new(),
             None => raw_delta.to_string(),
         };
-        let parse_text = parser_text.unwrap_or(&visible_text);
-        let (tool_use_still_possible, tool_use_is_done) =
-            self.matcher.prefix_could_be_tool(parse_text)?;
-        let (mut content, tool_calls) = self
-            .matcher
-            .get_call_with_content(parse_text)
-            .map_err(candle_core::Error::msg)?;
+
+        let can_qwen_stream = self.matcher.supports_qwen_streaming()
+            && (self.matcher.preferred_format() == Some(ToolCallFormat::Qwen)
+                || (!self.pending_text.contains("<|tool_call>")
+                    && !visible_piece.contains("<|tool_call>")));
+
+        if can_qwen_stream {
+            let hidden_suffix = parser_text.and_then(|p| p.strip_prefix(&visible_piece));
+            self.pending_text.push_str(&visible_piece);
+            let effective_owned = match (parser_text, hidden_suffix) {
+                (Some(_), Some(suffix)) => Some(format!("{}{suffix}", self.pending_text)),
+                (Some(p), None) => Some(p.to_string()),
+                (None, _) => None,
+            };
+            let effective_text = effective_owned.as_deref().unwrap_or(&self.pending_text);
+
+            if let Some(first_open) = effective_text.find(QWEN_TOOL_CALL_OPEN) {
+                let pre_content = if !self.preamble_emitted {
+                    self.preamble_emitted = true;
+                    let v_open = self
+                        .pending_text
+                        .find(QWEN_TOOL_CALL_OPEN)
+                        .unwrap_or(self.pending_text.len());
+                    let pre = self.pending_text[..v_open].trim_start();
+                    (!pre.is_empty()).then(|| pre.to_string())
+                } else {
+                    None
+                };
+
+                let out =
+                    self.qwen_stream
+                        .step(&effective_text[first_open..], &self.matcher, is_done)?;
+                let turn_open = !is_done
+                    && (self.qwen_stream.has_open_block()
+                        || qwen_more_calls_possible(&effective_text[first_open..]));
+
+                if !turn_open {
+                    if !self.qwen_stream.emitted_any() && self.qwen_stream.completed_calls() == 0 {
+                        if is_done
+                            && self.qwen_stream.saw_unknown_tool()
+                            && self.matcher.requires_tool_call()
+                        {
+                            return Err(candle_core::Error::msg(
+                                "Tool choice was required but model called unknown tools.",
+                            ));
+                        }
+                        let full_visible = std::mem::take(&mut self.pending_text);
+                        return self.parse_non_incremental(
+                            &full_visible,
+                            effective_owned.as_deref(),
+                            is_done,
+                        );
+                    }
+                    let trailing = if parser_text.is_some() {
+                        let v_open = self
+                            .pending_text
+                            .find(QWEN_TOOL_CALL_OPEN)
+                            .unwrap_or(self.pending_text.len());
+                        if self.qwen_stream.has_open_block() {
+                            String::new()
+                        } else {
+                            strip_delimited_segments(
+                                &self.pending_text[v_open..],
+                                QWEN_TOOL_CALL_OPEN,
+                                QWEN_TOOL_CALL_CLOSE,
+                            )
+                        }
+                    } else {
+                        out.trailing_content.unwrap_or_default()
+                    };
+                    let mut combined = String::new();
+                    if let Some(pre) = pre_content {
+                        combined.push_str(&pre);
+                    }
+                    combined.push_str(&trailing);
+                    let content = (!combined.trim_start().is_empty()).then(|| {
+                        if combined.starts_with(char::is_whitespace) {
+                            combined.trim_start().to_string()
+                        } else {
+                            combined
+                        }
+                    });
+                    return Ok(ToolCallParse {
+                        content,
+                        reasoning_content: None,
+                        tool_calls: out.tool_calls,
+                        tool_use_still_possible: false,
+                        tool_use_is_done: self.qwen_stream.completed_calls() > 0,
+                    });
+                }
+
+                return Ok(ToolCallParse {
+                    content: pre_content,
+                    reasoning_content: None,
+                    tool_calls: out.tool_calls,
+                    tool_use_still_possible: true,
+                    tool_use_is_done: false,
+                });
+            }
+
+            if !is_done && ends_with_opener_prefix(&self.pending_text) {
+                let hold = trailing_prefix_len(&self.pending_text, QWEN_TOOL_CALL_OPEN);
+                let safe_len = self.pending_text.len() - hold;
+                let content = if safe_len > 0 {
+                    let safe = self.pending_text[..safe_len].to_string();
+                    self.pending_text.drain(..safe_len);
+                    Some(safe)
+                } else {
+                    None
+                };
+                return Ok(ToolCallParse {
+                    content,
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_use_still_possible: true,
+                    tool_use_is_done: false,
+                });
+            }
+
+            let full_visible = std::mem::take(&mut self.pending_text);
+            let mut parsed =
+                self.parse_non_incremental(&full_visible, effective_owned.as_deref(), is_done)?;
+            if is_done && self.qwen_stream.completed_calls() > 0 {
+                parsed.tool_use_is_done = true;
+            }
+            return Ok(parsed);
+        }
+
+        self.parse_non_incremental(&visible_piece, parser_text, is_done)
+    }
+
+    fn parse_non_incremental(
+        &self,
+        visible_text: &str,
+        parser_text: Option<&str>,
+        is_done: bool,
+    ) -> Result<ToolCallParse> {
+        let parse_text = parser_text.unwrap_or(visible_text);
+        let (tool_use_still_possible, _) = self.matcher.prefix_could_be_tool(parse_text)?;
+        let (mut content, tool_calls) = match self.matcher.get_call_with_content(parse_text) {
+            Ok(res) => res,
+            // Master streams mid-turn before replicas finish; defer required-tool validation until is_done.
+            Err(_) if !is_done => (Some(visible_text.to_string()), Vec::new()),
+            Err(e) => return Err(candle_core::Error::msg(e)),
+        };
         if parser_text.is_some() && tool_calls.is_empty() {
             content = self
                 .matcher
-                .get_call_with_content(&visible_text)
-                .map_err(candle_core::Error::msg)?
-                .0;
-        }
-        if !tool_calls.is_empty() {
-            self.obligation
-                .mark_satisfied(self.matcher.requires_tool_call());
+                .get_call_with_content(visible_text)
+                .map_or_else(
+                    |e| {
+                        if !is_done {
+                            Ok(Some(visible_text.to_string()))
+                        } else {
+                            Err(candle_core::Error::msg(e))
+                        }
+                    },
+                    |(c, _)| Ok(c),
+                )?;
         }
         Ok(ToolCallParse {
             content,
             reasoning_content: None,
             tool_use_still_possible,
-            tool_use_is_done: tool_use_is_done || !tool_calls.is_empty(),
+            tool_use_is_done: !tool_calls.is_empty(),
             tool_calls,
         })
     }
@@ -759,5 +1031,486 @@ mod tests {
             .expect("Hunyuan grammar must activate before the merged `>[` token");
 
         assert!(lark(&grammar).contains(r#"start: ">" @json_body "</tool_calls>""#));
+    }
+
+    fn tool_with_schema(name: &str, schema: serde_json::Value) -> Tool {
+        Tool {
+            tp: ToolType::Function,
+            function: Function {
+                name: name.to_string(),
+                description: None,
+                parameters: Some(serde_json::from_value(schema).unwrap()),
+                strict: None,
+            },
+        }
+    }
+
+    #[test]
+    fn glm_xml_streams_incremental_deltas_and_disambiguates_angle_brackets() {
+        let write_tool = tool_with_schema(
+            "write_file",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"]
+            }),
+        );
+        let tools = vec![write_tool];
+        let mut state =
+            ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(ToolCallFormat::Qwen)).unwrap();
+
+        let tokens = [
+            "<tool_",
+            "call>",
+            "write_",
+            "file",
+            "<arg_",
+            "key>",
+            "path",
+            "</arg_",
+            "key>",
+            "<arg_value>",
+            "src/",
+            "lib.rs",
+            "</arg_",
+            "value>",
+            "<arg_key>",
+            "content",
+            "</arg_key>",
+            "<arg_value>",
+            "fn ok() -> bool {\n    1 <",
+            " 2 && \"</arg",
+            ">\" != \"\"\n}\n",
+            "</arg_",
+            "value>",
+            "</tool_call>",
+        ];
+
+        let mut chunks = Vec::new();
+        let mut first_chunk_step = None;
+        let mut content_lt_flushed_step = None;
+        let mut content_arg_tag_flushed_step = None;
+
+        for (step, tok) in tokens.iter().enumerate() {
+            let is_last = step + 1 == tokens.len();
+            let parsed = state
+                .parse_streaming(Some((*tok).to_string()), tok, None, false, is_last)
+                .unwrap();
+            assert_eq!(parsed.content, None, "step {step} leaked content");
+            if !is_last {
+                assert!(
+                    !parsed.tool_use_is_done,
+                    "step {step} prematurely marked tool_use_is_done"
+                );
+            } else {
+                assert!(parsed.tool_use_is_done);
+            }
+            for tc in parsed.tool_calls {
+                if first_chunk_step.is_none() {
+                    first_chunk_step = Some(step);
+                }
+                if tc.function.arguments.contains("< 2") {
+                    content_lt_flushed_step = Some(step);
+                }
+                if tc.function.arguments.contains("</arg>") {
+                    content_arg_tag_flushed_step = Some(step);
+                }
+                chunks.push(tc);
+            }
+        }
+
+        // Initial chunk arrives as soon as `<arg_key>` terminates `write_file` (step 5), well before `content`.
+        assert_eq!(first_chunk_step, Some(5));
+        assert!(
+            chunks.len() >= 6,
+            "expected multi-chunk incremental streaming, got {} chunks",
+            chunks.len()
+        );
+
+        // `<` at end of step 18 flushes on step 19 (`" 2 && \"</arg"`), and `</arg` flushes on step 20 (`">..."`).
+        assert_eq!(content_lt_flushed_step, Some(19));
+        assert_eq!(content_arg_tag_flushed_step, Some(20));
+
+        assert_eq!(chunks[0].index, 0);
+        assert!(chunks[0].id.starts_with("call-"));
+        assert_eq!(chunks[0].function.name, "write_file");
+        let first_wire = serde_json::to_value(&chunks[0]).unwrap();
+        assert_eq!(first_wire["type"], "function");
+        assert_eq!(first_wire["function"]["name"], "write_file");
+
+        for cont in &chunks[1..] {
+            assert_eq!(cont.index, 0);
+            assert!(cont.id.is_empty());
+            assert!(cont.function.name.is_empty());
+            let wire = serde_json::to_value(cont).unwrap();
+            assert!(wire.get("id").is_none());
+            assert!(wire.get("type").is_none());
+            assert!(wire["function"].get("name").is_none());
+        }
+
+        let concatenated_args: String = chunks
+            .iter()
+            .map(|c| c.function.arguments.as_str())
+            .collect();
+        assert!(!concatenated_args.contains("</arg_value>"));
+        let parsed_args: serde_json::Value = serde_json::from_str(&concatenated_args).unwrap();
+        let expected_content = "fn ok() -> bool {\n    1 < 2 && \"</arg>\" != \"\"\n}\n";
+        assert_eq!(
+            parsed_args,
+            json!({
+                "path": "src/lib.rs",
+                "content": expected_content,
+            })
+        );
+
+        // Non-streaming finalize_for_response produces identical JSON arguments.
+        let full_raw = tokens.concat();
+        let mut non_stream_state =
+            ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(ToolCallFormat::Qwen)).unwrap();
+        let finalized = non_stream_state
+            .finalize_for_response(&full_raw, None, None, None)
+            .unwrap();
+        assert_eq!(finalized.tool_calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&finalized.tool_calls[0].function.arguments)
+                .unwrap(),
+            parsed_args
+        );
+    }
+
+    #[test]
+    fn glm_xml_streams_literal_arg_value_close_tag_inside_code() {
+        let write_tool = tool_with_schema(
+            "write_file",
+            json!({
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string" }
+                }
+            }),
+        );
+        let tools = vec![write_tool];
+        let mut state =
+            ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(ToolCallFormat::Qwen)).unwrap();
+
+        let tokens = [
+            "<tool_call>write_file<arg_key>content</arg_key><arg_value>",
+            "const CLOSE: &str = \"</arg_value>",
+            "\";\n",
+            "</arg_value>",
+            "</tool_call>",
+        ];
+
+        let mut args = String::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            let parsed = state
+                .parse_streaming(
+                    Some((*tok).to_string()),
+                    tok,
+                    None,
+                    false,
+                    idx + 1 == tokens.len(),
+                )
+                .unwrap();
+            for tc in parsed.tool_calls {
+                args.push_str(&tc.function.arguments);
+            }
+        }
+
+        let value: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(value["content"], "const CLOSE: &str = \"</arg_value>\";\n");
+    }
+
+    #[test]
+    fn glm_xml_coerces_non_string_schema_types_matching_finalize() {
+        let edit_tool = tool_with_schema(
+            "edit_range",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": ["string", "null"] },
+                    "start_line": { "type": "integer" },
+                    "overwrite": { "type": "boolean" },
+                    "tags": { "type": "array" },
+                    "limit": { "anyOf": [{ "type": "integer" }, { "type": "null" }] },
+                    "note": { "type": "string" }
+                }
+            }),
+        );
+        let tools = vec![edit_tool];
+        let mut state =
+            ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(ToolCallFormat::Qwen)).unwrap();
+
+        let tokens = [
+            "<tool_call>edit_range",
+            "<arg_key>path</arg_key><arg_value>src/main.rs</arg_value>",
+            "<arg_key>start_line</arg_key><arg_value>4",
+            "2</arg_value>",
+            "<arg_key>overwrite</arg_key><arg_value>true</arg_value>",
+            "<arg_key>tags</arg_key><arg_value>[\"a\", \"b\"]</arg_value>",
+            "<arg_key>limit</arg_key><arg_value>100</arg_value>",
+            "<arg_key>note</arg_key><arg_value>nu",
+            "ll</arg_value>",
+            "</tool_call>",
+        ];
+
+        let mut args = String::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            let parsed = state
+                .parse_streaming(
+                    Some((*tok).to_string()),
+                    tok,
+                    None,
+                    false,
+                    idx + 1 == tokens.len(),
+                )
+                .unwrap();
+            for tc in parsed.tool_calls {
+                args.push_str(&tc.function.arguments);
+            }
+        }
+
+        let streamed_val: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(
+            streamed_val,
+            json!({
+                "path": "src/main.rs",
+                "start_line": 42,
+                "overwrite": true,
+                "tags": ["a", "b"],
+                "limit": 100,
+                "note": null
+            })
+        );
+
+        let full_raw = tokens.concat();
+        let mut final_state =
+            ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(ToolCallFormat::Qwen)).unwrap();
+        let finalized = final_state
+            .finalize_for_response(&full_raw, None, None, None)
+            .unwrap();
+        let finalized_val: serde_json::Value =
+            serde_json::from_str(&finalized.tool_calls[0].function.arguments).unwrap();
+        assert_eq!(streamed_val, finalized_val);
+    }
+
+    #[test]
+    fn sampler_poll_loop_handles_hidden_stop_and_parallel_calls_without_duplication() {
+        let write_tool = tool_with_schema(
+            "write_file",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                }
+            }),
+        );
+        let status_tool = tool("git_status");
+        let tools = vec![write_tool, status_tool];
+
+        // Case 1: Hidden stop `</tool_call>` appended on final step via `parser_text`.
+        let mut state =
+            ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(ToolCallFormat::Qwen)).unwrap();
+        let pieces = [
+            "<tool_call>",
+            "write_file",
+            "<arg_key>path</arg_key><arg_value>a.rs</arg_value>",
+            "<arg_key>content</arg_key><arg_value>let x = 1;",
+            "</arg_value>",
+        ];
+        let mut buffer = String::new();
+        let mut collected = Vec::new();
+        for piece in pieces {
+            buffer.push_str(piece);
+            let (still_possible, done) = state.prefix_status(&buffer).unwrap();
+            assert!(still_possible && !done);
+            let polled = state.poll_streaming_tool_calls(&buffer, true).unwrap();
+            assert!(!polled.tool_use_is_done);
+            collected.extend(polled.tool_calls);
+        }
+        assert!(!collected.is_empty());
+
+        let parser_text = format!("{buffer}</tool_call>");
+        let final_parsed = state
+            .parse_streaming(
+                Some(buffer.clone()),
+                &buffer,
+                Some(&parser_text),
+                true,
+                true,
+            )
+            .unwrap();
+        assert!(final_parsed.tool_use_is_done);
+        assert_eq!(final_parsed.content, None);
+        collected.extend(final_parsed.tool_calls);
+
+        assert_eq!(collected[0].function.name, "write_file");
+        assert!(collected[1..].iter().all(|c| c.function.name.is_empty()));
+        let full_args: String = collected
+            .iter()
+            .map(|c| c.function.arguments.as_str())
+            .collect();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&full_args).unwrap(),
+            json!({ "path": "a.rs", "content": "let x = 1;" })
+        );
+
+        // Case 2: Pre-tool preamble + split `<tool_` opener + two parallel `<tool_call>` blocks + EOS.
+        let mut parallel_state =
+            ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(ToolCallFormat::Qwen)).unwrap();
+        let stream_tokens = [
+            "Checking repo. ",
+            "<tool_",
+            "call>write_file<arg_key>path</arg_key><arg_value>b.rs</arg_value></tool_call>",
+            "\n<tool_call>git_status</tool_call>",
+        ];
+        let mut unemitted = String::new();
+        let mut visible_out = String::new();
+        let mut by_index: std::collections::BTreeMap<usize, (String, String, String)> =
+            std::collections::BTreeMap::new();
+
+        for tok in stream_tokens {
+            unemitted.push_str(tok);
+            let (still_possible, done) = parallel_state.prefix_status(&unemitted).unwrap();
+            if !still_possible || done {
+                let delta = std::mem::take(&mut unemitted);
+                let parsed = parallel_state
+                    .parse_streaming(Some(delta.clone()), &delta, None, false, false)
+                    .unwrap();
+                if let Some(c) = parsed.content {
+                    visible_out.push_str(&c);
+                }
+                assert!(parsed.tool_calls.is_empty());
+            } else {
+                let polled = parallel_state
+                    .poll_streaming_tool_calls(&unemitted, false)
+                    .unwrap();
+                if let Some(c) = polled.content {
+                    visible_out.push_str(&c);
+                }
+                for tc in polled.tool_calls {
+                    let entry = by_index.entry(tc.index).or_default();
+                    entry.0.push_str(&tc.id);
+                    entry.1.push_str(&tc.function.name);
+                    entry.2.push_str(&tc.function.arguments);
+                }
+            }
+        }
+
+        let eos_parsed = parallel_state
+            .parse_streaming(Some(unemitted.clone()), &unemitted, None, false, true)
+            .unwrap();
+        assert!(eos_parsed.tool_use_is_done);
+        if let Some(c) = eos_parsed.content {
+            visible_out.push_str(&c);
+        }
+        for tc in eos_parsed.tool_calls {
+            let entry = by_index.entry(tc.index).or_default();
+            entry.0.push_str(&tc.id);
+            entry.1.push_str(&tc.function.name);
+            entry.2.push_str(&tc.function.arguments);
+        }
+
+        assert_eq!(visible_out, "Checking repo. ");
+        assert_eq!(by_index.len(), 2);
+        assert_eq!(by_index[&0].1, "write_file");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&by_index[&0].2).unwrap(),
+            json!({ "path": "b.rs" })
+        );
+        assert_eq!(by_index[&1].1, "git_status");
+        assert_eq!(by_index[&1].2, "{}");
+        assert_ne!(by_index[&0].0, by_index[&1].0);
+    }
+
+    #[test]
+    fn canonical_json_streams_incrementally_and_broken_json_falls_back_cleanly() {
+        let tools = vec![tool("write_file")];
+
+        let mut json_state =
+            ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(ToolCallFormat::Qwen)).unwrap();
+        let json_tokens = [
+            "<tool_call>{\"name\":\"write_file\",\"arguments\":{",
+            "\"path\":\"src/main.rs\",",
+            "\"content\":\"fn f() { let s = \\\"}\\\"; }\"",
+            "}}</tool_call>",
+        ];
+        let mut chunks = Vec::new();
+        for (idx, tok) in json_tokens.iter().enumerate() {
+            let parsed = json_state
+                .parse_streaming(
+                    Some((*tok).to_string()),
+                    tok,
+                    None,
+                    false,
+                    idx + 1 == json_tokens.len(),
+                )
+                .unwrap();
+            chunks.extend(parsed.tool_calls);
+        }
+        assert!(chunks.len() >= 3);
+        assert_eq!(chunks[0].function.name, "write_file");
+        assert!(chunks[1..].iter().all(|c| c.function.name.is_empty()));
+        let combined: String = chunks
+            .iter()
+            .map(|c| c.function.arguments.as_str())
+            .collect();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&combined).unwrap(),
+            json!({
+                "path": "src/main.rs",
+                "content": "fn f() { let s = \"}\"; }"
+            })
+        );
+
+        // Broken stringified JSON defers to `fix_broken_json` on `</tool_call>` with zero double-emission.
+        let mut broken_state =
+            ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(ToolCallFormat::Qwen)).unwrap();
+        let broken_tokens = [
+            r#"<tool_call>{"name":"write_file","arguments":"{"path":"x.rs"}"}"#,
+            "</tool_call>",
+            "",
+        ];
+        let mut broken_calls = Vec::new();
+        for (idx, tok) in broken_tokens.iter().enumerate() {
+            let parsed = broken_state
+                .parse_streaming(
+                    Some((*tok).to_string()),
+                    tok,
+                    None,
+                    false,
+                    idx + 1 == broken_tokens.len(),
+                )
+                .unwrap();
+            broken_calls.extend(parsed.tool_calls);
+        }
+        assert_eq!(broken_calls.len(), 1);
+        assert_eq!(broken_calls[0].function.name, "write_file");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&broken_calls[0].function.arguments).unwrap(),
+            json!({ "path": "x.rs" })
+        );
+    }
+
+    #[test]
+    fn mid_call_length_truncation_keeps_length_finish_without_leaking_xml() {
+        let tools = vec![tool("write_file")];
+        let mut state =
+            ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(ToolCallFormat::Qwen)).unwrap();
+
+        let partial = "<tool_call>write_file<arg_key>content</arg_key><arg_value>partial code";
+        let polled = state.poll_streaming_tool_calls(partial, false).unwrap();
+        assert_eq!(polled.tool_calls.len(), 1);
+        assert_eq!(polled.tool_calls[0].function.name, "write_file");
+
+        let truncated = state
+            .parse_streaming(Some(partial.to_string()), partial, None, false, true)
+            .unwrap();
+        assert!(!truncated.tool_use_is_done);
+        assert_eq!(truncated.content, None);
     }
 }

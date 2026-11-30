@@ -12,6 +12,9 @@ use mistralrs_quant::{
     ShardedVarBuilder,
 };
 
+#[cfg(feature = "cuda")]
+use crate::pipeline::cuda_graph::CudaPhaseTimer;
+
 use super::config::{LayerType, TextConfig};
 use crate::{
     attention::{AttentionMask, SdpaParams},
@@ -36,6 +39,145 @@ use crate::{
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
     vision_models::qwen3_5::packed_gdn::{forward_packed_gdn, packed_gdn_layout},
 };
+
+#[cfg(all(feature = "v100", feature = "nccl"))]
+const VOCAB_TP_ENV: &str = "MISTRALRS_V100_QWEN35_VOCAB_TP";
+#[cfg(all(feature = "v100", feature = "nccl"))]
+const MOE_REDUCE_ENV: &str = "MISTRALRS_V100_QWEN35_MOE_REDUCE";
+#[cfg(all(feature = "v100", feature = "nccl"))]
+const LOGITS_VOCAB_DIM: usize = 2;
+#[cfg(all(feature = "v100", feature = "nccl"))]
+const SM70: (i32, i32) = (7, 0);
+
+#[cfg(any(all(feature = "v100", feature = "nccl"), test))]
+struct TpLoadQualification {
+    enabled: bool,
+    sm70: bool,
+    dtype: DType,
+    world_size: usize,
+    loading_isq: bool,
+    lora: bool,
+}
+
+#[cfg(any(all(feature = "v100", feature = "nccl"), test))]
+impl TpLoadQualification {
+    fn eligible(&self) -> bool {
+        self.enabled
+            && self.sm70
+            && self.dtype == DType::F16
+            && self.world_size > 1
+            && !self.loading_isq
+            && !self.lora
+    }
+
+    fn vocab_parallel(&self, tie: bool, vocab_size: usize) -> bool {
+        self.eligible() && !tie && vocab_size.is_multiple_of(self.world_size)
+    }
+}
+
+#[cfg(all(feature = "v100", feature = "nccl"))]
+fn tp_load_qualification(
+    vb: &ShardedVarBuilder,
+    comm: &Arc<mistralrs_quant::Comm>,
+    loading_isq: bool,
+) -> TpLoadQualification {
+    use candle_core::cuda::cudarc::driver::sys::CUdevice_attribute;
+
+    let sm70 = if let Device::Cuda(device) = vb.device() {
+        let stream = device.cuda_stream();
+        let context = stream.context();
+        let major =
+            context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
+        let minor =
+            context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
+        matches!((major, minor), (Ok(major), Ok(minor)) if (major, minor) == SM70)
+    } else {
+        false
+    };
+    TpLoadQualification {
+        enabled: crate::v100::enabled() && matches!(comm.as_ref(), mistralrs_quant::Comm::Nccl(_)),
+        sm70,
+        dtype: vb.dtype(),
+        world_size: comm.world_size(),
+        loading_isq: loading_isq || mistralrs_quant::get_immediate_isq().is_some(),
+        lora: vb.lora_registry().is_some(),
+    }
+}
+
+#[cfg(any(all(feature = "v100", feature = "nccl"), test))]
+fn load_vocab_shard(
+    cfg: &TextConfig,
+    vb: ShardedVarBuilder,
+    comm: &Arc<mistralrs_quant::Comm>,
+    shard: mistralrs_quant::Shard,
+) -> Result<Arc<dyn QuantMethod>> {
+    ColumnParallelLayer::new_with_shard(
+        cfg.hidden_size,
+        cfg.vocab_size,
+        &cfg.quantization_config,
+        false,
+        comm,
+        shard,
+        vb,
+    )
+}
+
+#[cfg(any(all(feature = "v100", feature = "nccl"), test))]
+fn load_shared_down_shard(
+    cfg: &TextConfig,
+    vb: ShardedVarBuilder,
+    comm: &Arc<mistralrs_quant::Comm>,
+    shard: mistralrs_quant::Shard,
+) -> Result<Arc<dyn QuantMethod>> {
+    ColumnParallelLayer::new_with_shard(
+        cfg.shared_expert_intermediate_size,
+        cfg.hidden_size,
+        &cfg.quantization_config,
+        false,
+        comm,
+        shard,
+        vb.pp("shared_expert").pp("down_proj"),
+    )
+}
+
+#[cfg(all(feature = "v100", feature = "nccl"))]
+fn defer_moe_reduce(
+    cfg: &TextConfig,
+    vb: &ShardedVarBuilder,
+    comm: &Arc<mistralrs_quant::Comm>,
+    experts: &mut MoEExperts,
+    shared_expert: &mut layers::Mlp,
+) -> Result<Option<mistralrs_quant::SumAllReduce>> {
+    let plain = |layer: &Arc<dyn QuantMethod>| {
+        layer
+            .unquant_weight_bias()
+            .is_some_and(|(weight, bias)| weight.dtype() == DType::F16 && bias.is_none())
+    };
+    if !cfg
+        .shared_expert_intermediate_size
+        .is_multiple_of(comm.world_size())
+        || !plain(&shared_expert.gate)
+        || !plain(&shared_expert.up)
+        || shared_expert.down.has_bias()
+    {
+        return Ok(None);
+    }
+    let down = load_shared_down_shard(
+        cfg,
+        vb.clone(),
+        comm,
+        mistralrs_quant::Shard::Simple {
+            dim: 1,
+            rank: comm.rank(),
+            world_size: comm.world_size(),
+        },
+    )?;
+    if !plain(&down) || !experts.defer_all_reduce() {
+        return Ok(None);
+    }
+    shared_expert.down = down;
+    Ok(Some(mistralrs_quant::SumAllReduce::new(comm)))
+}
 
 impl GdnConfig for TextConfig {
     fn hidden_size(&self) -> usize {
@@ -226,6 +368,12 @@ impl FullAttention {
         )?;
 
         // Standard attention
+        #[cfg(feature = "cuda")]
+        let attention_timer = if self.paged_attn.is_some() && q.device().is_cuda() {
+            CudaPhaseTimer::start(&q.device().as_cuda_device()?.cuda_stream())?
+        } else {
+            None
+        };
         let mut y = match &self.paged_attn {
             Some(paged_attn) => match metadata {
                 Some(((key_cache, value_cache), input_metadata)) => paged_attn.forward(
@@ -267,6 +415,10 @@ impl FullAttention {
                 )?
             }
         };
+        #[cfg(feature = "cuda")]
+        if let Some(timer) = attention_timer {
+            timer.finish("qwen_attention", b_sz, seq_len)?;
+        }
 
         y = if !matches!(attention_mask, AttentionMask::None) {
             y.transpose(1, 2)?.reshape((b_sz, seq_len, ()))?
@@ -294,6 +446,8 @@ struct SparseMoeBlock {
     shared_expert_gate_lora: Option<Arc<mistralrs_quant::LoraSiteHandle>>,
     num_experts_per_tok: usize,
     norm_topk_prob: bool,
+    #[cfg(all(feature = "v100", feature = "nccl"))]
+    moe_all_reduce: Option<mistralrs_quant::SumAllReduce>,
 }
 
 impl SparseMoeBlock {
@@ -357,6 +511,32 @@ impl SparseMoeBlock {
             mistralrs_quant::LoraLinearSpec::replicated(cfg.hidden_size, 1),
         )?;
 
+        #[cfg(all(feature = "v100", feature = "nccl"))]
+        let (mut experts, mut shared_expert) = (experts, shared_expert);
+        #[cfg(all(feature = "v100", feature = "nccl"))]
+        let moe_all_reduce = {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let requested =
+                *ENABLED.get_or_init(|| std::env::var(MOE_REDUCE_ENV).as_deref() == Ok("1"));
+            let reduction = if requested && tp_load_qualification(&vb, comm, loading_isq).eligible()
+            {
+                defer_moe_reduce(cfg, &vb, comm, &mut experts, &mut shared_expert)?
+            } else {
+                None
+            };
+            if requested {
+                tracing::info!(
+                    "[v100] Qwen3.5 MoE combined reduction at {} enabled={} rank={} world={} shared_intermediate_per_rank={}",
+                    vb.prefix(),
+                    reduction.is_some(),
+                    comm.rank(),
+                    comm.world_size(),
+                    cfg.shared_expert_intermediate_size / comm.world_size()
+                );
+            }
+            reduction
+        };
+
         Ok(Self {
             gate,
             gate_lora,
@@ -366,6 +546,8 @@ impl SparseMoeBlock {
             shared_expert_gate_lora,
             num_experts_per_tok: cfg.num_experts_per_tok,
             norm_topk_prob: cfg.norm_topk_prob,
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            moe_all_reduce,
         })
     }
 
@@ -373,6 +555,12 @@ impl SparseMoeBlock {
         let (b_size, seq_len, hidden_dim) = xs.dims3()?;
         let xs_flat = xs.reshape(((), hidden_dim))?;
 
+        #[cfg(feature = "cuda")]
+        let selection_timer = if xs.device().is_cuda() {
+            CudaPhaseTimer::start(&xs.device().as_cuda_device()?.cuda_stream())?
+        } else {
+            None
+        };
         let router_logits = self.gate.forward(&xs_flat)?;
         let router_logits = match &self.gate_lora {
             Some(site) => mistralrs_quant::apply_dynamic_lora_delta(site, &xs_flat, router_logits)?,
@@ -392,7 +580,17 @@ impl SparseMoeBlock {
             None,
             None,
         )?;
+        #[cfg(feature = "cuda")]
+        if let Some(timer) = selection_timer {
+            timer.finish("qwen_selection", b_size, seq_len)?;
+        }
 
+        #[cfg(feature = "cuda")]
+        let moe_timer = if xs.device().is_cuda() {
+            CudaPhaseTimer::start(&xs.device().as_cuda_device()?.cuda_stream())?
+        } else {
+            None
+        };
         let mut y = self.experts.forward(xs, topk.values, &topk.indices)?;
         y = y.reshape((b_size, seq_len, hidden_dim))?;
 
@@ -406,7 +604,27 @@ impl SparseMoeBlock {
         let shared_gate = shared_gate.reshape((b_size, seq_len, 1))?;
         let shared_out = shared_out.broadcast_mul(&shared_gate)?;
 
-        y + shared_out
+        let output = (y + shared_out)?;
+        #[cfg(feature = "cuda")]
+        if let Some(timer) = moe_timer {
+            timer.finish("qwen_moe", b_size, seq_len)?;
+        }
+        #[cfg(all(feature = "v100", feature = "nccl"))]
+        if let Some(reduce) = &self.moe_all_reduce {
+            #[cfg(feature = "cuda")]
+            let reduce_timer = if output.device().is_cuda() {
+                CudaPhaseTimer::start(&output.device().as_cuda_device()?.cuda_stream())?
+            } else {
+                None
+            };
+            let output = reduce.sum_all_reduce(&output.contiguous()?);
+            #[cfg(feature = "cuda")]
+            if let Some(timer) = reduce_timer {
+                timer.finish("qwen_moe_allreduce", b_size, seq_len)?;
+            }
+            return output;
+        }
+        Ok(output)
     }
 }
 
@@ -469,11 +687,21 @@ impl DecoderLayer {
         };
         let residual = x;
         let x = self.input_layernorm.forward(x)?;
+        #[cfg(feature = "cuda")]
+        let gdn_timer = if x.device().is_cuda() {
+            CudaPhaseTimer::start(&x.device().as_cuda_device()?.cuda_stream())?
+        } else {
+            None
+        };
         let gdn_out = if let Some(layout) = packed_layout {
             forward_packed_gdn(gdn, &x, cache, batch_kind, layout)?
         } else {
             gdn.forward(&x, cache, batch_kind)?
         };
+        #[cfg(feature = "cuda")]
+        if let Some(timer) = gdn_timer {
+            timer.finish("qwen_gdn", x.dim(0)?, x.dim(1)?)?;
+        }
         let x = (gdn_out + residual)?;
         let residual = &x;
         let normed = self.post_attention_layernorm.forward(&x)?;
@@ -491,6 +719,8 @@ pub struct Qwen3_5MoeTextModel {
     pub(super) layer_types: Vec<LayerType>,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
     lm_head: Arc<dyn QuantMethod>,
+    #[cfg(all(feature = "v100", feature = "nccl"))]
+    lm_head_gather: Option<mistralrs_quant::distributed::AllGather>,
     pub(super) cache: EitherCache,
     pub(super) cfg: ModelConfigMetadata,
     pub(super) device: Device,
@@ -669,13 +899,70 @@ impl Qwen3_5MoeTextModel {
             cfg.rms_norm_eps,
             mapper.set_nm_device(vb_m.pp("norm"), false),
         )?;
+        let lm_head_vb =
+            mapper.set_nm_device(vb.pp("lm_head"), normal_loading_metadata.loading_isq);
+        #[cfg(all(feature = "v100", feature = "nccl"))]
+        let lm_head_comm = mapper.get_comm_for(0)?;
+        #[cfg(all(feature = "v100", feature = "nccl"))]
+        let lm_head_gather = {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let requested =
+                *ENABLED.get_or_init(|| std::env::var(VOCAB_TP_ENV).as_deref() == Ok("1"));
+            let eligible = requested
+                && tp_load_qualification(
+                    &lm_head_vb,
+                    &lm_head_comm,
+                    normal_loading_metadata.loading_isq,
+                )
+                .vocab_parallel(tie, cfg.vocab_size)
+                && mapper
+                    .device_for(0, false)
+                    .is_none_or(|device| device.same_device(lm_head_vb.device()));
+            if requested {
+                tracing::info!(
+                    "[v100] Qwen3.5 vocab TP enabled={eligible} rank={} world={} local_vocab={} gather_dim={LOGITS_VOCAB_DIM}",
+                    lm_head_comm.rank(),
+                    lm_head_comm.world_size(),
+                    if eligible {
+                        cfg.vocab_size / lm_head_comm.world_size()
+                    } else {
+                        cfg.vocab_size
+                    }
+                );
+            }
+            eligible.then(|| {
+                mistralrs_quant::distributed::AllGather::new(&lm_head_comm, LOGITS_VOCAB_DIM)
+            })
+        };
         let lm_head = if !tie {
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            if lm_head_gather.is_some() {
+                load_vocab_shard(
+                    cfg,
+                    lm_head_vb,
+                    &lm_head_comm,
+                    mistralrs_quant::Shard::Simple {
+                        dim: 0,
+                        rank: lm_head_comm.rank(),
+                        world_size: lm_head_comm.world_size(),
+                    },
+                )?
+            } else {
+                ReplicatedLayer::new(
+                    cfg.hidden_size,
+                    cfg.vocab_size,
+                    &cfg.quantization_config,
+                    false,
+                    lm_head_vb,
+                )?
+            }
+            #[cfg(not(all(feature = "v100", feature = "nccl")))]
             ReplicatedLayer::new(
                 cfg.hidden_size,
                 cfg.vocab_size,
                 &cfg.quantization_config,
                 false,
-                mapper.set_nm_device(vb.pp("lm_head"), normal_loading_metadata.loading_isq),
+                lm_head_vb,
             )?
         } else {
             embed_tokens.clone()
@@ -713,8 +1000,24 @@ impl Qwen3_5MoeTextModel {
             })
             .collect::<Vec<_>>();
 
+        let recurrent_overrides = layers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, layer)| match &layer.layer_impl {
+                LayerImpl::LinearAttention(gdn) => {
+                    Some((idx, gdn.recurrent_cache_config(cfg.mamba_ssm_dtype.dtype())))
+                }
+                LayerImpl::FullAttention(_) => None,
+            })
+            .collect();
         let pipeline_cache = Arc::new(Mutex::new(
-            HybridCache::new(hybrid_cache_config, vb_m.dtype(), &layer_devices).map_err(|e| {
+            HybridCache::new_with_recurrent_overrides(
+                hybrid_cache_config,
+                vb_m.dtype(),
+                &layer_devices,
+                &recurrent_overrides,
+            )
+            .map_err(|e| {
                 candle_core::Error::Msg(format!("Failed to create hybrid cache: {}", e))
             })?,
         ));
@@ -725,6 +1028,8 @@ impl Qwen3_5MoeTextModel {
             layers,
             layer_types: layer_types.clone(),
             lm_head,
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            lm_head_gather,
             cache: EitherCache::Hybrid(pipeline_cache),
             max_seq_len: cfg.max_position_embeddings,
             cfg: ModelConfigMetadata {
@@ -889,7 +1194,33 @@ impl Qwen3_5MoeTextModel {
         let xs = xs.to_device(&self.device)?;
         let xs = xs.apply(&self.norm)?;
         let xs = ctx.logits(&xs)?;
-        ctx.lm_head(&*self.lm_head, &xs)
+        #[cfg(feature = "cuda")]
+        let lm_head_timer = if xs.device().is_cuda() {
+            CudaPhaseTimer::start(&xs.device().as_cuda_device()?.cuda_stream())?
+        } else {
+            None
+        };
+        let logits = ctx.lm_head(&*self.lm_head, &xs)?;
+        #[cfg(feature = "cuda")]
+        if let Some(timer) = lm_head_timer {
+            timer.finish("qwen_lm_head", xs.dim(0)?, xs.dim(1)?)?;
+        }
+        #[cfg(all(feature = "v100", feature = "nccl"))]
+        if let (Some(gather), true) = (&self.lm_head_gather, ctx.needs_logits()) {
+            #[cfg(feature = "cuda")]
+            let all_gather_timer = if logits.device().is_cuda() {
+                CudaPhaseTimer::start(&logits.device().as_cuda_device()?.cuda_stream())?
+            } else {
+                None
+            };
+            let logits = gather.all_gather(&logits)?;
+            #[cfg(feature = "cuda")]
+            if let Some(timer) = all_gather_timer {
+                timer.finish("qwen_lm_head_allgather", logits.dim(0)?, logits.dim(1)?)?;
+            }
+            return Ok(logits);
+        }
+        Ok(logits)
     }
 
     fn deepstack_process(
@@ -974,6 +1305,11 @@ impl IsqModel for Qwen3_5MoeTextModel {
 mod tests {
     use super::*;
 
+    const TP_WORLD_SIZE: usize = 4;
+    const TP_BATCH: usize = 4;
+    const TP_ROWS: usize = 2;
+    const TP_ERROR_LIMIT: f32 = 0.00001;
+
     fn text_config_json() -> serde_json::Value {
         serde_json::json!({
             "head_dim": 8,
@@ -1033,6 +1369,190 @@ mod tests {
         assert!(error
             .to_string()
             .contains("requires canonical `model.language_model.*`"));
+        Ok(())
+    }
+
+    #[test]
+    fn tp_qualification_keeps_unsupported_loaders_replicated() {
+        let qualified = || TpLoadQualification {
+            enabled: true,
+            sm70: true,
+            dtype: DType::F16,
+            world_size: 4,
+            loading_isq: false,
+            lora: false,
+        };
+        assert!(qualified().vocab_parallel(false, 248_320));
+        assert!(!qualified().vocab_parallel(true, 248_320));
+        assert!(!qualified().vocab_parallel(false, 248_321));
+        for qualification in [
+            TpLoadQualification {
+                enabled: false,
+                ..qualified()
+            },
+            TpLoadQualification {
+                sm70: false,
+                ..qualified()
+            },
+            TpLoadQualification {
+                dtype: DType::BF16,
+                ..qualified()
+            },
+            TpLoadQualification {
+                world_size: 1,
+                ..qualified()
+            },
+            TpLoadQualification {
+                loading_isq: true,
+                ..qualified()
+            },
+            TpLoadQualification {
+                lora: true,
+                ..qualified()
+            },
+        ] {
+            assert!(!qualification.eligible());
+            assert!(!qualification.vocab_parallel(false, 248_320));
+        }
+    }
+
+    #[test]
+    fn vocab_shards_reconstruct_full_batched_logits_in_token_order() -> Result<()> {
+        let mut cfg: TextConfig = serde_json::from_value(text_config_json()).unwrap();
+        cfg.quantization_config = None;
+        let device = Device::Cpu;
+        let comm = Arc::new(mistralrs_quant::Comm::from_device(
+            mistralrs_quant::Id::new(),
+            &device,
+            0,
+            1,
+        )?);
+        let weight = Tensor::from_vec(
+            (0..cfg.vocab_size * cfg.hidden_size)
+                .map(|i| (i as f32 - 31.0) / 64.0)
+                .collect(),
+            (cfg.vocab_size, cfg.hidden_size),
+            &device,
+        )?;
+        let vb = mistralrs_quant::ShardedSafeTensors::wrap(
+            HashMap::from([("lm_head.weight".to_string(), weight.clone())]),
+            DType::F32,
+            device.clone(),
+        )
+        .pp("lm_head");
+        let input = Tensor::from_vec(
+            (0..TP_BATCH * TP_ROWS * cfg.hidden_size)
+                .map(|i| (i % 13) as f32 / 16.0 - 0.25)
+                .collect(),
+            (TP_BATCH, TP_ROWS, cfg.hidden_size),
+            &device,
+        )?;
+        let expected = Linear::new(weight, None).forward(&input)?;
+        let shards = (0..TP_WORLD_SIZE)
+            .map(|rank| {
+                let head = load_vocab_shard(
+                    &cfg,
+                    vb.clone(),
+                    &comm,
+                    mistralrs_quant::Shard::Simple {
+                        dim: 0,
+                        rank,
+                        world_size: TP_WORLD_SIZE,
+                    },
+                )?;
+                let output = head.forward(&input)?;
+                assert_eq!(
+                    output.dims(),
+                    &[TP_BATCH, TP_ROWS, cfg.vocab_size / TP_WORLD_SIZE]
+                );
+                Ok(output)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let reconstructed = Tensor::cat(&shards, D::Minus1)?;
+        assert_eq!(reconstructed.dims(), expected.dims());
+        let errors = reconstructed
+            .sub(&expected)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert!(errors.iter().all(|error| *error < TP_ERROR_LIMIT));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_down_partials_preserve_per_token_gating_before_one_sum() -> Result<()> {
+        let mut cfg: TextConfig = serde_json::from_value(text_config_json()).unwrap();
+        cfg.quantization_config = None;
+        let device = Device::Cpu;
+        let comm = Arc::new(mistralrs_quant::Comm::from_device(
+            mistralrs_quant::Id::new(),
+            &device,
+            0,
+            1,
+        )?);
+        let weight = Tensor::from_vec(
+            (0..cfg.hidden_size * cfg.shared_expert_intermediate_size)
+                .map(|i| (i % 19) as f32 / 32.0 - 0.25)
+                .collect(),
+            (cfg.hidden_size, cfg.shared_expert_intermediate_size),
+            &device,
+        )?;
+        let vb = mistralrs_quant::ShardedSafeTensors::wrap(
+            HashMap::from([("shared_expert.down_proj.weight".to_string(), weight.clone())]),
+            DType::F32,
+            device.clone(),
+        );
+        let activation = Tensor::from_vec(
+            (0..TP_BATCH * TP_ROWS * cfg.shared_expert_intermediate_size)
+                .map(|i| (i % 23) as f32 / 16.0 - 0.5)
+                .collect(),
+            (TP_BATCH, TP_ROWS, cfg.shared_expert_intermediate_size),
+            &device,
+        )?;
+        let gate = Tensor::from_vec(
+            (0..TP_BATCH * TP_ROWS)
+                .map(|i| (i + 1) as f32 / 16.0)
+                .collect(),
+            (TP_BATCH, TP_ROWS, 1),
+            &device,
+        )?;
+        let mut routed = Tensor::zeros((TP_BATCH, TP_ROWS, cfg.hidden_size), DType::F32, &device)?;
+        let mut combined = routed.clone();
+        let local_intermediate = cfg.shared_expert_intermediate_size / TP_WORLD_SIZE;
+        for rank in 0..TP_WORLD_SIZE {
+            let down = load_shared_down_shard(
+                &cfg,
+                vb.clone(),
+                &comm,
+                mistralrs_quant::Shard::Simple {
+                    dim: 1,
+                    rank,
+                    world_size: TP_WORLD_SIZE,
+                },
+            )?;
+            let shared = down.forward(
+                &activation
+                    .narrow(D::Minus1, rank * local_intermediate, local_intermediate)?
+                    .contiguous()?,
+            )?;
+            let routed_partial = Tensor::from_vec(
+                (0..TP_BATCH * TP_ROWS * cfg.hidden_size)
+                    .map(|i| (i + 3 * rank) as f32 / 128.0)
+                    .collect(),
+                (TP_BATCH, TP_ROWS, cfg.hidden_size),
+                &device,
+            )?;
+            routed = routed.add(&routed_partial)?;
+            combined = combined.add(&routed_partial.add(&shared.broadcast_mul(&gate)?)?)?;
+        }
+        let shared = Linear::new(weight, None).forward(&activation)?;
+        let expected = routed.add(&shared.broadcast_mul(&gate)?)?;
+        let errors = combined
+            .sub(&expected)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert!(errors.iter().all(|error| *error < TP_ERROR_LIMIT));
         Ok(())
     }
 }

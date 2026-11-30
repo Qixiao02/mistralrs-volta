@@ -433,7 +433,12 @@ impl futures::Stream for ChatCompletionStreamer {
                         )))))
                     }
                     Response::Chunk(mut response) => {
-                        if response.choices.iter().all(|x| x.finish_reason.is_some()) {
+                        if self.record_choice_finishes(
+                            response
+                                .choices
+                                .iter()
+                                .map(|x| (x.index, x.finish_reason.is_some())),
+                        ) {
                             self.done_state = DoneState::SendingDone;
                         }
                         // Done now, just need to send the [DONE]
@@ -531,6 +536,38 @@ impl IntoResponse for ChatCompletionResponder {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentKind {
+    Text,
+    Image,
+    Audio,
+    Video,
+    File,
+}
+
+/// Template blocks in the order the client sent them, one block per text part; files are not template content.
+fn ordered_content_blocks<'a>(
+    parts: impl Iterator<Item = (ContentKind, Option<&'a str>)>,
+) -> Vec<IndexMap<String, Value>> {
+    parts
+        .filter_map(|(kind, text)| {
+            let tp = match kind {
+                ContentKind::Text => "text",
+                ContentKind::Image => "image",
+                ContentKind::Audio => "audio",
+                ContentKind::Video => "video",
+                ContentKind::File => return None,
+            };
+            let mut block = IndexMap::new();
+            block.insert("type".to_string(), Value::String(tp.to_string()));
+            if let Some(text) = text {
+                block.insert("text".to_string(), Value::String(text.to_string()));
+            }
+            Some(block)
+        })
+        .collect()
+}
+
 fn parse_reasoning_controls(
     enable_thinking: Option<bool>,
     effort: Option<&str>,
@@ -593,6 +630,9 @@ pub async fn parse_request(
                 }
                 ("reasoning_effort", Value::String(effort)) if reasoning_effort.is_none() => {
                     reasoning_effort = Some(effort.clone());
+                }
+                ("reasoning_effort", Value::Number(budget)) if reasoning_effort.is_none() => {
+                    reasoning_effort = Some(budget.to_string());
                 }
                 ("enable_thinking" | "reasoning_effort", _) => {}
                 _ => tracing::warn!("Ignoring unsupported chat_template_kwargs entry `{key}`"),
@@ -942,6 +982,24 @@ pub async fn parse_request(
                             content_map.push(content_text_map);
                         }
 
+                        let preserves_order = matches!(
+                            state.get_model_category(None),
+                            Ok(ModelCategory::Multimodal { ref prefixer, .. })
+                                if prefixer.preserves_content_order()
+                        );
+                        if preserves_order {
+                            content_map =
+                                ordered_content_blocks(items.iter().map(|item| match item {
+                                    ContentPart::Text { text } => {
+                                        (ContentKind::Text, Some(text.as_str()))
+                                    }
+                                    ContentPart::Image { .. } => (ContentKind::Image, None),
+                                    ContentPart::Audio { .. } => (ContentKind::Audio, None),
+                                    ContentPart::Video { .. } => (ContentKind::Video, None),
+                                    ContentPart::File { .. } => (ContentKind::File, None),
+                                }));
+                        }
+
                         message_map.insert("content".to_string(), Either::Right(content_map));
                         messages.push(message_map);
                         image_urls.extend(image_urls_iter);
@@ -1023,6 +1081,7 @@ pub async fn parse_request(
     if oairequest.max_tokens == Some(0) {
         anyhow::bail!("max_tokens must be at least 1.");
     }
+    crate::openai::validate_top_logprobs("top_logprobs", oairequest.top_logprobs)?;
 
     let is_streaming = oairequest.stream.unwrap_or(false);
 
@@ -1160,6 +1219,14 @@ pub async fn chatcompletions(
     oairequest.code_execution_permission = None;
 
     let is_streaming = oairequest.stream.unwrap_or(false);
+    let stream_options = oairequest.stream_options;
+    let include_usage = stream_options
+        .and_then(|opts| opts.include_usage)
+        .unwrap_or(true);
+    let continuous_usage_stats = include_usage
+        && stream_options
+            .and_then(|opts| opts.continuous_usage_stats)
+            .unwrap_or(false);
     if matches!(oairequest.agent_permission, Some(AgentPermission::Ask)) && !is_streaming {
         return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
             "agent_permission \"ask\" requires stream=true over HTTP; approve or deny emitted requests with POST /v1/agent/approvals/{approval_id}.".to_string(),
@@ -1181,6 +1248,7 @@ pub async fn chatcompletions(
     } else {
         Some(oairequest.model.clone())
     };
+    let expected_choices = oairequest.n_choices.max(1);
 
     // tool_dispatch_url is server-level only (not settable per-request via HTTP API) for security
     let (request, is_streaming) = match parse_request(
@@ -1206,19 +1274,35 @@ pub async fn chatcompletions(
     }
 
     if is_streaming {
-        let on_chunk = model_override.map(|model| {
-            Box::new(move |mut response: ChatCompletionChunkResponse| {
-                apply_model_override(&mut response.model, Some(&model));
+        let on_chunk: Option<ChatCompletionOnChunkCallback> = Some(Box::new(
+            move |mut response: ChatCompletionChunkResponse| {
+                apply_model_override(&mut response.model, model_override.as_deref());
+                if !include_usage {
+                    response.usage = None;
+                } else {
+                    if continuous_usage_stats && response.usage.is_none() {
+                        response.usage = response.live_usage.take();
+                    }
+                    if let Some(usage) = response.usage.as_mut() {
+                        ensure_openai_prompt_details(usage);
+                    }
+                }
                 response
-            }) as ChatCompletionOnChunkCallback
-        });
-        ChatCompletionResponder::Sse(create_streamer_with_outcome(
+            },
+        ));
+        let streamer = base_create_streamer(
             rx,
             state,
             on_chunk,
             None,
             stream_outcome.map(|Extension(handle)| handle),
-        ))
+        )
+        .with_expected_choices(expected_choices);
+        let keep_alive_interval = get_keep_alive_interval();
+        ChatCompletionResponder::Sse(
+            Sse::new(streamer)
+                .keep_alive(KeepAlive::new().interval(Duration::from_millis(keep_alive_interval))),
+        )
     } else {
         process_non_streaming_response_with_model(&mut rx, state, model_override.as_deref()).await
     }
@@ -1255,6 +1339,13 @@ pub fn create_streamer_with_outcome(
 
     Sse::new(streamer)
         .keep_alive(KeepAlive::new().interval(Duration::from_millis(keep_alive_interval)))
+}
+
+fn ensure_openai_prompt_details(usage: &mut mistralrs_core::Usage) {
+    if usage.prompt_tokens_details.is_none() {
+        usage.prompt_tokens_details =
+            Some(mistralrs_core::PromptTokensDetails { cached_tokens: 0 });
+    }
 }
 
 /// Process non-streaming chat completion responses.
@@ -1311,6 +1402,7 @@ async fn process_non_streaming_response_with_model(
                     response.files = Some(files);
                 }
                 apply_model_override(&mut response.model, model_override);
+                ensure_openai_prompt_details(&mut response.usage);
                 return match_responses(state, Response::Done(response));
             }
             Some(Response::ModelError(msg, response)) => {
@@ -1380,6 +1472,45 @@ mod tests {
             parse_reasoning_controls(None, Some("XHIGH")).unwrap(),
             (None, Some(ReasoningEffort::XHigh))
         );
+    }
+
+    #[test]
+    fn ordered_blocks_keep_the_client_order_and_every_text_part() {
+        let parts = [
+            (ContentKind::Text, Some("a")),
+            (ContentKind::Image, None),
+            (ContentKind::File, None),
+            (ContentKind::Text, Some("b")),
+            (ContentKind::Image, None),
+            (ContentKind::Text, Some("c")),
+        ];
+        let blocks = ordered_content_blocks(parts.into_iter());
+        let shape = blocks
+            .iter()
+            .map(|block| {
+                (
+                    block["type"].as_str().unwrap().to_string(),
+                    block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                )
+            })
+            .collect::<Vec<_>>();
+        let text = |t: &str| ("text".to_string(), Some(t.to_string()));
+        let image = || ("image".to_string(), None);
+        assert_eq!(shape, [text("a"), image(), text("b"), image(), text("c")]);
+    }
+
+    #[test]
+    fn reasoning_controls_accept_integer_budgets() {
+        let budget = ReasoningEffort::Budget(mistralrs_core::ReasoningBudget::new(50).unwrap());
+        assert_eq!(
+            parse_reasoning_controls(None, Some(" 50 ")).unwrap(),
+            (None, Some(budget))
+        );
+        assert!(parse_reasoning_controls(None, Some("101")).is_err());
+        assert!(parse_reasoning_controls(Some(false), Some("50")).is_err());
     }
 
     #[test]

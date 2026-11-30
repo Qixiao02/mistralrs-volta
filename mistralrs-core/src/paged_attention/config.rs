@@ -1,5 +1,18 @@
 use super::attention_backend::{AttentionBackend, AttentionBackendKind, AttentionLayerSpec};
 use crate::flashinfer::FlashInferAttentionBackend;
+use crate::v100::policy;
+
+#[cfg(all(feature = "cuda", target_family = "unix"))]
+pub use mistralrs_paged_attn::int8_kv::{INT8_KV_BLOCK_SIZE, INT8_KV_HEAD_DIM, INT8_KV_ROW_BYTES};
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
+pub const INT8_KV_HEAD_DIM: usize = 256;
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
+pub const INT8_KV_BLOCK_SIZE: usize = 32;
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
+const INT8_KV_GROUP_SIZE: usize = 64;
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
+pub const INT8_KV_ROW_BYTES: usize =
+    INT8_KV_HEAD_DIM + INT8_KV_HEAD_DIM / INT8_KV_GROUP_SIZE * size_of::<half::f16>();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvCacheLayout {
@@ -70,6 +83,9 @@ impl KvCacheTopology {
 }
 
 fn flashinfer_supported_for_model<M: ModelConfigLike + ?Sized>(config: &M) -> bool {
+    if !policy::flashinfer_allowed_by_hardware() {
+        return false;
+    }
     let backend = FlashInferAttentionBackend;
     (0..config.num_layers())
         .all(|layer_idx| backend.supports_layer(config.attention_layer_spec(layer_idx)))
@@ -88,6 +104,9 @@ fn select_attention_backend_for_layer<M: ModelConfigLike + ?Sized>(
     config: &M,
     layer_idx: usize,
 ) -> AttentionBackendKind {
+    if !policy::flashinfer_allowed_by_hardware() {
+        return AttentionBackendKind::Standard;
+    }
     let backend = FlashInferAttentionBackend;
     if backend.supports_layer(config.attention_layer_spec(layer_idx)) {
         backend.kind()
@@ -130,6 +149,21 @@ fn select_kv_cache_layout_for_layer<M: ModelConfigLike + ?Sized>(
 }
 
 pub trait ModelConfigLike {
+    fn qsa_paged_prefill_features(&self, _layer_idx: usize) -> Option<QsaPagedPrefillFeatures> {
+        None
+    }
+
+    fn supports_v100_int8_paged_kv(&self) -> bool {
+        false
+    }
+
+    fn defaults_to_v100_int8_paged_kv(&self) -> bool {
+        false
+    }
+
+    fn paged_kv_auxiliary_bytes_per_token(&self, _layer_idx: usize) -> usize {
+        0
+    }
     fn max_seq_len(&self) -> usize;
     fn num_layers(&self) -> usize;
     fn hidden_size(&self) -> usize;
@@ -221,12 +255,39 @@ pub trait ModelConfigLike {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QsaPagedIndexer {
+    PerQuery,
+    TensorCore,
+    Gemm,
+}
+
+/// How a later prompt chunk's grouped QSA attention reads an I8G64 cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QsaPagedChunkRead {
+    /// Decode the chunk's whole prefix into dense f16 rows once, then run the f16 grouped kernel.
+    Dequant,
+    /// The grouped kernel decodes every selected key from the packed pages itself.
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QsaPagedPrefillFeatures {
+    pub compression_ratio: usize,
+    pub topk: usize,
+    pub index_heads: usize,
+    pub index_head_dim: usize,
+    pub indexer: QsaPagedIndexer,
+    pub chunk_read: QsaPagedChunkRead,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PrefixPrefillAttentionFeatures {
     pub has_alibi: bool,
     pub has_sinks: bool,
     pub has_softcap: bool,
     pub has_sliding_window: bool,
+    pub maskless_later_chunks: bool,
 }
 
 #[derive(Clone)]
@@ -314,6 +375,8 @@ pub struct HybridPagedKvCacheConfig {
     base: ModelConfigMetadata,
     paged_layers: Vec<bool>,
     prefix_prefill_attention_features: Vec<Option<PrefixPrefillAttentionFeatures>>,
+    v100_int8_paged_kv: bool,
+    v100_int8_paged_kv_default: bool,
 }
 
 impl HybridPagedKvCacheConfig {
@@ -323,7 +386,20 @@ impl HybridPagedKvCacheConfig {
             base,
             paged_layers,
             prefix_prefill_attention_features: vec![None; num_layers],
+            v100_int8_paged_kv: false,
+            v100_int8_paged_kv_default: false,
         }
+    }
+
+    pub fn with_v100_int8_paged_kv(mut self) -> Self {
+        self.v100_int8_paged_kv = true;
+        self
+    }
+
+    pub fn with_v100_int8_paged_kv_default(mut self) -> Self {
+        self.v100_int8_paged_kv = true;
+        self.v100_int8_paged_kv_default = true;
+        self
     }
 
     pub fn with_uniform_prefix_prefill_attention_features(
@@ -344,6 +420,12 @@ impl HybridPagedKvCacheConfig {
 }
 
 impl ModelConfigLike for HybridPagedKvCacheConfig {
+    fn supports_v100_int8_paged_kv(&self) -> bool {
+        self.v100_int8_paged_kv
+    }
+    fn defaults_to_v100_int8_paged_kv(&self) -> bool {
+        self.v100_int8_paged_kv_default
+    }
     fn max_seq_len(&self) -> usize {
         self.base.max_seq_len()
     }

@@ -1,3 +1,8 @@
+#[cfg(all(feature = "cuda", feature = "v100", target_family = "unix"))]
+#[path = "paged_int8.rs"]
+mod paged_int8;
+
+use std::sync::atomic::Ordering;
 use std::{collections::HashMap, sync::Once};
 
 use candle_core::{DType, Device, DeviceLocation, Result, Tensor};
@@ -24,6 +29,7 @@ use crate::{
         plan::{
             gather_prefill_workspace_for_lengths, DecodePlan, DecodePlanInput,
             GatherPrefillWorkspaceRequest, PrefixPrefillPlan, PrefixPrefillPlanInput,
+            V100GatheredPrefillCapability,
         },
         AttentionBackendKind, Fp8AttentionScales, _PAD_SLOT_ID,
     },
@@ -218,6 +224,26 @@ fn write_kv_cache(
     value_cache: &mut Tensor,
     slot_mapping: &Tensor,
 ) -> Result<()> {
+    if key_cache.dtype() == DType::U8 || value_cache.dtype() == DType::U8 {
+        #[cfg(all(feature = "cuda", feature = "v100", target_family = "unix"))]
+        {
+            let key = key.force_contiguous()?.reshape(cache_input_shape(key)?)?;
+            let value = value
+                .force_contiguous()?
+                .reshape(cache_input_shape(value)?)?;
+            return mistralrs_paged_attn::v100_int8_kv_write(
+                &mistralrs_paged_attn::V100Int8KvWrite {
+                    key: &key,
+                    value: &value,
+                    key_cache,
+                    value_cache,
+                    slot_mapping,
+                },
+            );
+        }
+        #[cfg(not(all(feature = "cuda", feature = "v100", target_family = "unix")))]
+        candle_core::bail!("I8G64 KV write requires the SM70 CUDA backend");
+    }
     let key_packed;
     let key = if cache_input_can_write_directly(key)? {
         key
@@ -273,7 +299,15 @@ fn gather_kv_cache_for_layout(
     num_tokens: usize, // Must equal cu_kv[-1].
     dtype: DType,
 ) -> Result<(Tensor, Tensor)> {
-    match AttentionBackendKind::from_cache(key_cache, value_cache) {
+    #[cfg(feature = "cuda")]
+    let phase_timer = if key_cache.device().is_cuda() {
+        crate::pipeline::cuda_graph::CudaPhaseTimer::start(
+            &key_cache.device().as_cuda_device()?.cuda_stream(),
+        )?
+    } else {
+        None
+    };
+    let gathered = match AttentionBackendKind::from_cache(key_cache, value_cache) {
         AttentionBackendKind::FlashInfer => {
             #[cfg(all(feature = "cuda", target_family = "unix"))]
             {
@@ -302,7 +336,12 @@ fn gather_kv_cache_for_layout(
             num_tokens,
             dtype,
         ),
+    };
+    #[cfg(feature = "cuda")]
+    if let Some(timer) = phase_timer {
+        timer.finish("qwen_kv_gather", block_tables.dim(0)?, num_tokens)?;
     }
+    gathered
 }
 
 fn new_token_lens_from_slot_mapping(
@@ -494,12 +533,17 @@ fn unpack_gathered_kv(
 
 fn adjust_kv_mask(mask: &Tensor, kv_seq_len: usize) -> Result<Tensor> {
     let mask_dims = mask.dims();
-    match mask.rank() {
+    let adjusted = match mask.rank() {
         2 if mask_dims[1] > kv_seq_len => mask.narrow(1, mask_dims[1] - kv_seq_len, kv_seq_len),
         3 if mask_dims[2] > kv_seq_len => mask.narrow(2, mask_dims[2] - kv_seq_len, kv_seq_len),
         4 if mask_dims[3] > kv_seq_len => mask.narrow(3, mask_dims[3] - kv_seq_len, kv_seq_len),
         _ => Ok(mask.clone()),
+    }?;
+    #[cfg(all(feature = "v100", target_family = "unix"))]
+    if mask.rank() == 2 && kv_seq_len >= mask_dims[0] {
+        crate::v100::flash_prefill::register_mask_copy(mask, &adjusted);
     }
+    Ok(adjusted)
 }
 
 fn prefix_attention_output_layout(
@@ -729,6 +773,115 @@ struct PagedForwardCtx<'a> {
     alibi_slopes: Option<Tensor>,
 }
 
+fn rewrite_dense_block_tables(
+    block_tables: &mut HashMap<DeviceLocation, Tensor>,
+    manager: &crate::paged_attention::KVCacheManager,
+    context: &crate::pipeline::text_models_inputs_processor::KvmemForwardContext,
+) -> Result<bool> {
+    for table in block_tables.values_mut() {
+        let (rows, width) = table.dims2()?;
+        let mut values = vec![0u32; rows.saturating_mul(width)];
+        for row in 0..rows {
+            let request_id = context.request_ids[row % context.request_ids.len()];
+            let Some(block_ids) = manager.get_block_ids(request_id) else {
+                return Ok(false);
+            };
+            if block_ids.len() > width {
+                return Ok(false);
+            }
+            for (column, block_id) in block_ids.iter().copied().enumerate() {
+                values[row * width + column] =
+                    u32::try_from(block_id).map_err(candle_core::Error::wrap)?;
+            }
+        }
+        let device = table.device().clone();
+        *table = Tensor::from_vec(values, (rows, width), &device)?;
+    }
+    Ok(true)
+}
+
+fn observe_kvmem_key_pages(
+    key: &Tensor,
+    metadata: &PagedAttentionInputMetadata,
+    context: &crate::pipeline::text_models_inputs_processor::KvmemForwardContext,
+    manager: &mut crate::paged_attention::KVCacheManager,
+) -> Result<bool> {
+    let dims = key.dims();
+    let head_dim = *dims.last().unwrap_or(&0);
+    if head_dim == 0 || dims.len() < 3 {
+        return Ok(false);
+    }
+    let (batch, heads, tokens) = match dims {
+        [batch, heads, tokens, _] => (*batch, *heads, *tokens),
+        [tokens, heads, _] => (1, *heads, *tokens),
+        _ => return Ok(false),
+    };
+    let query_lens = metadata.query_lens.clone();
+    let packed = batch == 1
+        && query_lens
+            .as_ref()
+            .is_some_and(|lengths| lengths.len() == context.request_ids.len())
+        && query_lens
+            .as_ref()
+            .is_some_and(|lengths| lengths.iter().sum::<usize>() == tokens);
+    if !packed && batch != context.request_ids.len() {
+        return Ok(false);
+    }
+    let values = key
+        .to_device(&candle_core::Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .contiguous()?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let starts = metadata
+        .num_cached_tokens
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| vec![0; batch]);
+    if starts.len() != context.request_ids.len() {
+        return Ok(false);
+    }
+    let sequence_lens = query_lens.unwrap_or_else(|| vec![tokens; batch]);
+    let mut packed_offset = 0usize;
+    for batch_idx in 0..context.request_ids.len() {
+        let source_batch = if packed { 0 } else { batch_idx };
+        let sequence_tokens = sequence_lens.get(batch_idx).copied().unwrap_or(tokens);
+        let start = starts[batch_idx];
+        let mut token = 0usize;
+        while token < sequence_tokens {
+            let global = start + token;
+            let page_offset = global % metadata.block_size.unwrap_or(1);
+            let count =
+                (sequence_tokens - token).min(metadata.block_size.unwrap_or(1) - page_offset);
+            let mut mean = vec![0f32; head_dim];
+            for local_token in token..token + count {
+                for head in 0..heads {
+                    let base = if dims.len() == 4 {
+                        ((source_batch * heads + head) * tokens + packed_offset + local_token)
+                            * head_dim
+                    } else {
+                        (local_token * heads + head) * head_dim
+                    };
+                    for (dst, src) in mean.iter_mut().zip(&values[base..base + head_dim]) {
+                        *dst += *src;
+                    }
+                }
+            }
+            let scale = 1.0 / (count * heads) as f32;
+            mean.iter_mut().for_each(|value| *value *= scale);
+            if !manager.observe_kvmem_keys(context.request_ids[batch_idx], global, &[(count, mean)])
+            {
+                return Ok(false);
+            }
+            token += count;
+        }
+        if packed {
+            packed_offset += sequence_tokens;
+        }
+    }
+    Ok(true)
+}
+
 impl PagedForwardCtx<'_> {
     fn block_tables(&self, dev: &DeviceLocation) -> Option<&Tensor> {
         if self.use_full {
@@ -805,6 +958,63 @@ pub struct PagedAttention {
 
 #[allow(dead_code)]
 impl PagedAttention {
+    fn prepare_kvmem_metadata(
+        query: &Tensor,
+        key: &Tensor,
+        input_metadata: &PagedAttentionInputMetadata,
+    ) -> Result<Option<PagedAttentionInputMetadata>> {
+        let Some(context) = input_metadata.kvmem_forward.as_ref() else {
+            return Ok(None);
+        };
+        if context.prepared.swap(true, Ordering::AcqRel) || context.request_ids.is_empty() {
+            return Ok(None);
+        }
+        let query = crate::paged_attention::kvmem::KvMemStore::query_vector(query)?;
+        let Ok(mut manager) = context.manager.try_lock() else {
+            return Ok(None);
+        };
+        if !observe_kvmem_key_pages(key, input_metadata, context, &mut manager)? {
+            return Ok(None);
+        }
+        for &request_id in &context.request_ids {
+            let Some(plan) = manager
+                .plan_kvmem_dense_for_request(&query, request_id)
+                .map_err(candle_core::Error::msg)?
+            else {
+                return Ok(None);
+            };
+            if manager
+                .materialize_kvmem_slots(request_id, &plan.selected)
+                .is_none()
+            {
+                return Ok(None);
+            }
+        }
+
+        let mut published = input_metadata.clone();
+        let mut published_any = false;
+        if let Some(block_tables) = published.block_tables.as_mut() {
+            if !rewrite_dense_block_tables(block_tables, &manager, context)? {
+                return Ok(None);
+            }
+            published_any = true;
+        }
+        if let Some(block_tables) = published.full_block_tables.as_mut() {
+            if !rewrite_dense_block_tables(block_tables, &manager, context)? {
+                return Ok(None);
+            }
+            published_any = true;
+        }
+        if !published_any {
+            return Ok(None);
+        }
+        tracing::info!(
+            requests = context.request_ids.len(),
+            "KVMem dense query plan published to Qwen paged attention"
+        );
+        Ok(Some(published))
+    }
+
     pub fn fp8_attention_scales(&self) -> Fp8AttentionScales {
         self.fp8_attention_scales
     }
@@ -1128,6 +1338,24 @@ impl PagedAttention {
             key_cache.as_ref().unwrap(),
             value_cache.as_ref().unwrap(),
         );
+        #[cfg(all(feature = "v100", target_family = "unix"))]
+        if let Some(output) = crate::v100::flash_prefill::try_run_paged(
+            crate::v100::flash_prefill::PagedCausalPrefill {
+                query: tensors.query,
+                key_cache: key_cache.as_ref().unwrap(),
+                value_cache: value_cache.as_ref().unwrap(),
+                block_tables,
+                query_lens: &query_lens,
+                kv_lens: &kv_lens,
+                attention_mask: tensors.attention_mask,
+                flash_params: ctx.flash_params,
+                sdpa_params: ctx.sdpa_params,
+                causal: prefix_causal,
+                has_noncausal_mm_context: mm_prefix_ranges.is_some(),
+            },
+        )? {
+            return prefix_attention_output_layout(output, tensors.attention_mask).map(Some);
+        }
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         let fa3_supported = fa3_prefill_cache_num_sm(
             key_cache.as_ref().unwrap(),
@@ -1169,17 +1397,43 @@ impl PagedAttention {
                     tensors.value.dims().last().copied().ok_or_else(|| {
                         candle_core::Error::msg("value tensor has no head dimension")
                     })?;
-                let required =
-                    gather_prefill_workspace_for_lengths(GatherPrefillWorkspaceRequest {
-                        query_lens: &query_lens,
-                        kv_lens: &kv_lens,
-                        q_heads: ctx.dims.attention_heads,
-                        kv_heads: ctx.dims.key_value_heads,
-                        k_head_dim: ctx.dims.head_size,
-                        v_head_dim,
-                        dtype: tensors.query.dtype(),
-                        plan_input: prefill_plan_input,
-                    })?;
+                let workspace_request = GatherPrefillWorkspaceRequest {
+                    query_lens: &query_lens,
+                    kv_lens: &kv_lens,
+                    q_heads: ctx.dims.attention_heads,
+                    kv_heads: ctx.dims.key_value_heads,
+                    k_head_dim: ctx.dims.head_size,
+                    v_head_dim,
+                    dtype: tensors.query.dtype(),
+                    plan_input: prefill_plan_input,
+                };
+                let key_cache = key_cache.as_ref().unwrap();
+                let value_cache = value_cache.as_ref().unwrap();
+                let v100_available = crate::paged_attention::plan::v100_prefill_available_on_devices(
+                    std::slice::from_ref(tensors.query.device()),
+                ) && tensors.query.device().same_device(key_cache.device())
+                    && key_cache.device().same_device(value_cache.device())
+                    && value_cache.dtype() == DType::F16
+                    && cache_kv_shape(key_cache, value_cache)?
+                        == (ctx.dims.key_value_heads, ctx.dims.head_size)
+                    && ctx.dims.key_value_heads > 0
+                    && ctx.sdpa_params.n_kv_groups
+                        == ctx.dims.attention_heads / ctx.dims.key_value_heads;
+                let v100_workspace =
+                    crate::paged_attention::plan::v100_gathered_prefill_workspace_for_lengths(
+                        workspace_request,
+                        V100GatheredPrefillCapability {
+                            available: v100_available,
+                            packed: ctx.flash_params.is_some_and(|params| params.packed),
+                            batch: ctx.dims.batch_size,
+                            query_len: ctx.dims.seq_len,
+                            block_table_elements: block_tables.elem_count(),
+                        },
+                    )?;
+                let required = match v100_workspace {
+                    Some(workspace) => workspace,
+                    None => gather_prefill_workspace_for_lengths(workspace_request)?,
+                };
                 if required > limit {
                     candle_core::bail!(
                         "prompt KV gather requires {required} bytes, exceeding its preflight workspace limit of {limit} bytes"
@@ -1188,6 +1442,9 @@ impl PagedAttention {
             }
         }
         match prefill_plan {
+            PrefixPrefillPlan::V100Int8Paged => {
+                candle_core::bail!("I8G64 KV requires its dedicated causal paged reader");
+            }
             #[cfg(all(feature = "cuda", target_family = "unix"))]
             PrefixPrefillPlan::Fa3Fp8Paged => {
                 let output = self.run_fa3_paged_prefill(
@@ -1235,6 +1492,23 @@ impl PagedAttention {
             tensors.query.dtype(),
         )?;
         let max_kv = kv_lens.iter().copied().max().unwrap_or(0);
+        #[cfg(all(feature = "v100", target_family = "unix"))]
+        if let Some(output) = crate::v100::flash_prefill::try_run_gathered(
+            crate::v100::flash_prefill::GatheredCausalPrefill {
+                query: tensors.query,
+                key: &k_gathered,
+                value: &v_gathered,
+                query_lens: &query_lens,
+                kv_lens: &kv_lens,
+                attention_mask: tensors.attention_mask,
+                flash_params: ctx.flash_params,
+                sdpa_params: ctx.sdpa_params,
+                causal: prefix_causal,
+                has_noncausal_mm_context: mm_prefix_ranges.is_some(),
+            },
+        )? {
+            return prefix_attention_output_layout(output, tensors.attention_mask).map(Some);
+        }
         // Pure-causal prefix prefills run flash varlen over the gathered KV: fa2 aligns causal
         // bottom-right when kv_len > q_len, so no O(q*kv) mask or score materialization is needed.
         let pure_causal_varlen = prefix_causal
@@ -2041,6 +2315,34 @@ impl PagedAttention {
         flash_params: Option<&FlashParams>,
         write_cache: bool,
     ) -> Result<Tensor> {
+        if key_cache
+            .as_ref()
+            .is_some_and(|cache| cache.dtype() == DType::U8)
+            || value_cache
+                .as_ref()
+                .is_some_and(|cache| cache.dtype() == DType::U8)
+        {
+            #[cfg(all(feature = "cuda", feature = "v100", target_family = "unix"))]
+            {
+                if self.alibi_slopes.is_some() {
+                    candle_core::bail!("I8G64 KV does not support alibi");
+                }
+                return paged_int8::forward(paged_int8::Int8PagedForward {
+                    query,
+                    key,
+                    value,
+                    key_cache: key_cache.as_ref().expect("missing I8G64 key cache"),
+                    value_cache: value_cache.as_ref().expect("missing I8G64 value cache"),
+                    attention_mask,
+                    metadata: input_metadata,
+                    params: sdpa_params,
+                    flash_params,
+                    write_cache,
+                });
+            }
+            #[cfg(not(all(feature = "cuda", feature = "v100", target_family = "unix")))]
+            candle_core::bail!("I8G64 KV requires the SM70 CUDA backend");
+        }
         let tensors = PagedForwardTensors {
             query,
             key,
@@ -2165,6 +2467,8 @@ impl PagedAttention {
         sdpa_params: &SdpaParams,
         flash_params: Option<&FlashParams>,
     ) -> Result<Tensor> {
+        let kvmem_metadata = Self::prepare_kvmem_metadata(query, key, input_metadata)?;
+        let input_metadata = kvmem_metadata.as_ref().unwrap_or(input_metadata);
         self.forward_impl(
             query,
             key,
@@ -2216,6 +2520,184 @@ impl PagedAttention {
 mod tests {
     use super::*;
     use candle_core::D;
+
+    #[cfg(all(feature = "v100", target_family = "unix"))]
+    const V100_EAGER_TOLERANCE: f32 = 2e-2;
+
+    #[cfg(all(feature = "v100", target_family = "unix"))]
+    #[test]
+    fn v100_gathered_causal_prefix_matches_eager_with_ragged_lengths() -> Result<()> {
+        use crate::v100::flash_prefill::{try_run_gathered, GatheredCausalPrefill};
+
+        const HEADS: usize = 4;
+        const KV_HEADS: usize = 1;
+        const HEAD_DIM: usize = 256;
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        if !crate::v100::enabled()
+            || !mistralrs_paged_attn::v100_flash_prefill_available(&device)
+            || std::env::var("MISTRALRS_V100_FLASH_PREFILL").as_deref() == Ok("0")
+        {
+            return Ok(());
+        }
+        let params = SdpaParams {
+            n_kv_groups: HEADS / KV_HEADS,
+            softcap: None,
+            softmax_scale: 1.0 / (HEAD_DIM as f32).sqrt(),
+            sliding_window: None,
+            sinks: None,
+        };
+        for (query_lens, kv_lens) in [
+            (vec![31, 31], vec![43, 55]),
+            (vec![23, 31], vec![43, 55]),
+            (vec![1, 31], vec![19, 55]),
+        ] {
+            let q_max = query_lens.iter().copied().max().unwrap();
+            let kv_max = kv_lens.iter().copied().max().unwrap();
+            let total_kv = kv_lens.iter().sum::<usize>();
+            let q = Tensor::randn(0f32, 1f32, (2, HEADS, q_max, HEAD_DIM), &device)?
+                .to_dtype(DType::F16)?;
+            let k = Tensor::randn(0f32, 1f32, (total_kv, KV_HEADS, HEAD_DIM), &device)?
+                .to_dtype(DType::F16)?;
+            let v = Tensor::randn(0f32, 1f32, (total_kv, KV_HEADS, HEAD_DIM), &device)?
+                .to_dtype(DType::F16)?;
+            let ctx = GatheredCausalPrefill {
+                query: &q,
+                key: &k,
+                value: &v,
+                query_lens: &query_lens,
+                kv_lens: &kv_lens,
+                attention_mask: &AttentionMask::None,
+                flash_params: None,
+                sdpa_params: &params,
+                causal: true,
+                has_noncausal_mm_context: false,
+            };
+            let output = try_run_gathered(ctx)?.expect("known causal gathered KV must use SM70");
+            let k_batched = unpack_gathered_kv(&k, &kv_lens, KV_HEADS, HEAD_DIM, &device)?;
+            let v_batched = unpack_gathered_kv(&v, &kv_lens, KV_HEADS, HEAD_DIM, &device)?;
+            let mask = prefix_gather_causal_mask(
+                &query_lens,
+                &kv_lens,
+                None,
+                q_max,
+                kv_max,
+                None,
+                DType::F16,
+                &device,
+            )?;
+            let expected = Sdpa.run_attention_noflash(
+                &q,
+                &k_batched,
+                &v_batched,
+                mask.as_option_tensor(),
+                &params,
+                true,
+            )?;
+            let max_abs = (output.to_dtype(DType::F32)? - expected.to_dtype(DType::F32)?)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar::<f32>()?;
+            eprintln!("[v100] gathered causal prefix q={query_lens:?} kv={kv_lens:?}: max_abs={max_abs:.2e}");
+            assert!(max_abs <= V100_EAGER_TOLERANCE);
+            assert!(try_run_gathered(GatheredCausalPrefill {
+                attention_mask: &mask,
+                ..ctx
+            })?
+            .is_none());
+            assert!(try_run_gathered(GatheredCausalPrefill {
+                causal: false,
+                ..ctx
+            })?
+            .is_none());
+            assert!(try_run_gathered(GatheredCausalPrefill {
+                has_noncausal_mm_context: true,
+                ..ctx
+            })?
+            .is_none());
+            let windowed_params = SdpaParams {
+                n_kv_groups: params.n_kv_groups,
+                softcap: params.softcap,
+                softmax_scale: params.softmax_scale,
+                sliding_window: Some(16),
+                sinks: None,
+            };
+            assert!(try_run_gathered(GatheredCausalPrefill {
+                sdpa_params: &windowed_params,
+                ..ctx
+            })?
+            .is_none());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "v100", target_family = "unix"))]
+    #[test]
+    fn v100_causal_mask_suffix_preserves_registered_window() -> Result<()> {
+        use crate::layers_masker::{CausalMaskConfig, CausalMasker};
+
+        const Q_LEN: usize = 31;
+        const ORIGINAL_KV: usize = 83;
+        const CROPPED_KV: usize = 47;
+        const HEAD_DIM: usize = 128;
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        if !crate::v100::enabled()
+            || !mistralrs_paged_attn::v100_flash_prefill_available(&device)
+            || std::env::var("MISTRALRS_V100_FLASH_PREFILL").as_deref() == Ok("0")
+        {
+            return Ok(());
+        }
+        let input_ids = Tensor::zeros((1, Q_LEN), DType::U32, &device)?;
+        let offsets: &[usize] = &[ORIGINAL_KV - Q_LEN];
+        for window in [None, Some(13)] {
+            let mask = CausalMasker.make_causal_mask(
+                &input_ids,
+                &offsets,
+                DType::F16,
+                &CausalMaskConfig {
+                    sliding_window: window,
+                    force_custom: false,
+                },
+            )?;
+            let original = mask.as_option_tensor().expect("expected registered mask");
+            let suffix = adjust_kv_mask(original, CROPPED_KV)?;
+            let q = Tensor::randn(0f32, 1f32, (1, 4, Q_LEN, HEAD_DIM), &device)?
+                .to_dtype(DType::F16)?;
+            let k = Tensor::randn(0f32, 1f32, (1, 1, CROPPED_KV, HEAD_DIM), &device)?
+                .to_dtype(DType::F16)?;
+            let v = Tensor::randn(0f32, 1f32, (1, 1, CROPPED_KV, HEAD_DIM), &device)?
+                .to_dtype(DType::F16)?;
+            let params = SdpaParams {
+                n_kv_groups: 4,
+                softcap: None,
+                softmax_scale: 1.0 / (HEAD_DIM as f32).sqrt(),
+                sliding_window: window,
+                sinks: None,
+            };
+            let output = crate::v100::flash_prefill::try_run(
+                &q,
+                &k,
+                &v,
+                &AttentionMask::Custom(suffix.clone()),
+                None,
+                &params,
+            )?
+            .expect("a causal suffix keeps its registered semantics");
+            let expected = Sdpa.run_attention_noflash(&q, &k, &v, Some(&suffix), &params, true)?;
+            let max_abs = (output.to_dtype(DType::F32)? - expected.to_dtype(DType::F32)?)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar::<f32>()?;
+            eprintln!("[v100] cropped mask window={window:?}: max_abs={max_abs:.2e}");
+            assert!(max_abs <= V100_EAGER_TOLERANCE);
+        }
+        Ok(())
+    }
 
     #[test]
     fn cumulative_seqlens_match_checked_host_token_count() -> Result<()> {

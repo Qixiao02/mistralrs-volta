@@ -5,6 +5,9 @@ use candle_nn::{var_builder::SimpleBackend, Linear};
 
 use super::{
     archive::{qtensor_from_gguf_data, GgufArchive, GgufEndian},
+    codecs::iq,
+    packed::{PackedGguf, PackedWeight},
+    residency::ExpertResidency,
     GgufMatMul,
 };
 use crate::{
@@ -15,6 +18,42 @@ use crate::{
 
 const DIRECT_GGUF_DTYPES: &str =
     "F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, and Q2_K through Q8_K";
+/// Rows per tile of the V100 row-tiled plane.
+const PLANE_TILE_ROWS: usize = 32;
+#[cfg(feature = "v100")]
+const BOUNDED_RESIDENT_UPLOAD_ENV: &str = "MISTRALRS_V100_DSV41_BOUNDED_RESIDENT_UPLOAD";
+#[cfg(feature = "v100")]
+const RESIDENT_UPLOAD_GATE_UP: [usize; 3] = [384, 2304, 5120];
+#[cfg(feature = "v100")]
+const RESIDENT_UPLOAD_DOWN: [usize; 3] = [384, 5120, 2304];
+#[cfg(feature = "v100")]
+const RESIDENT_UPLOAD_MIN_WORLD: usize = 4;
+#[cfg(feature = "v100")]
+const RESIDENT_UPLOAD_MAX_WORLD: usize = 8;
+#[cfg(feature = "v100")]
+const RESIDENT_UPLOAD_MAX_LAYERS: usize = 40;
+
+#[cfg(feature = "v100")]
+fn bounded_resident_upload(name: &str, shape: &[usize], shard_rows: usize) -> bool {
+    let Some((layer, projection)) = name
+        .strip_prefix("blk.")
+        .and_then(|name| name.split_once('.'))
+    else {
+        return false;
+    };
+    let full_shape = match projection {
+        "ffn_gate_exps.weight" | "ffn_up_exps.weight" => RESIDENT_UPLOAD_GATE_UP,
+        "ffn_down_exps.weight" => RESIDENT_UPLOAD_DOWN,
+        _ => return false,
+    };
+    shape == full_shape
+        && (shard_rows == full_shape[1] / RESIDENT_UPLOAD_MIN_WORLD
+            || shard_rows == full_shape[1] / RESIDENT_UPLOAD_MAX_WORLD)
+        && layer
+            .parse::<usize>()
+            .is_ok_and(|index| index < RESIDENT_UPLOAD_MAX_LAYERS)
+        && std::env::var_os(BOUNDED_RESIDENT_UPLOAD_ENV).is_some_and(|value| value == "1")
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GgufTensorBinding {
@@ -159,6 +198,51 @@ impl GgufTensorBinding {
         }
     }
 
+    /// The source tensors under this binding.
+    #[cfg(any(feature = "v100", test))]
+    fn leaves<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Self::Tensor(name) | Self::Mxfp4Blocks(name) | Self::Mxfp4Scales(name) => {
+                out.push(name)
+            }
+            Self::Slice { input, .. }
+            | Self::Transpose { input, .. }
+            | Self::Permute { input, .. }
+            | Self::Reshape { input, .. }
+            | Self::Affine { input, .. }
+            | Self::Log { input }
+            | Self::InverseSoftplus { input }
+            | Self::Cast { input, .. } => input.leaves(out),
+            Self::Concat { inputs, .. }
+            | Self::Stack { inputs, .. }
+            | Self::Interleave { inputs, .. } => inputs.iter().for_each(|input| input.leaves(out)),
+        }
+    }
+
+    /// The source tensors of every Concat, Stack and Interleave in this binding, one list per fusion.
+    #[cfg(any(feature = "v100", test))]
+    fn fusions<'a>(&'a self, out: &mut Vec<Vec<&'a str>>) {
+        match self {
+            Self::Tensor(_) | Self::Mxfp4Blocks(_) | Self::Mxfp4Scales(_) => {}
+            Self::Slice { input, .. }
+            | Self::Transpose { input, .. }
+            | Self::Permute { input, .. }
+            | Self::Reshape { input, .. }
+            | Self::Affine { input, .. }
+            | Self::Log { input }
+            | Self::InverseSoftplus { input }
+            | Self::Cast { input, .. } => input.fusions(out),
+            Self::Concat { inputs, .. }
+            | Self::Stack { inputs, .. }
+            | Self::Interleave { inputs, .. } => {
+                let mut leaves = Vec::new();
+                self.leaves(&mut leaves);
+                out.push(leaves);
+                inputs.iter().for_each(|input| input.fusions(out));
+            }
+        }
+    }
+
     fn text_layer_index(&self) -> Option<usize> {
         fn source_layer(name: &str) -> Option<usize> {
             name.strip_prefix("blk.")?.split_once('.')?.0.parse().ok()
@@ -265,12 +349,45 @@ impl GgufBindingResolver for HashMap<String, GgufTensorBinding> {
     }
 }
 
+/// Whether a Concat, Stack or Interleave of these bindings fuses tensors of different formats.
+#[cfg(any(feature = "v100", test))]
+fn fuses_mixed_formats(
+    archive: &GgufArchive,
+    bindings: &HashMap<String, GgufTensorBinding>,
+) -> Result<bool> {
+    for binding in bindings.values() {
+        let mut fusions = Vec::new();
+        binding.fusions(&mut fusions);
+        for names in fusions {
+            let mut formats = names
+                .into_iter()
+                .map(|name| archive.tensor_info(name).map(|info| info.dtype()))
+                .collect::<Result<Vec<_>>>()?;
+            formats.dedup();
+            if formats.len() > 1 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub struct GgufWeightSource {
     archive: Arc<GgufArchive>,
     bindings: HashMap<String, GgufTensorBinding>,
     shapes: HashMap<String, Vec<usize>>,
     output_dtypes: HashMap<String, DType>,
     dtype: DType,
+    has_packed: bool,
+    /// K-quants load packed even in an archive without IQ tensors, for a V100 profile that runs them.
+    pack_k_quants: bool,
+    /// Some binding fuses K-quant tensors of different formats, which the packed path cannot concatenate.
+    #[cfg(any(feature = "v100", test))]
+    mixed_k_quant_fusion: bool,
+    #[cfg(feature = "v100")]
+    v100_q8: super::v100::LoadContext,
+    #[cfg(feature = "v100")]
+    packed_context: crate::v100::gguf::iq::Context,
 }
 
 struct PackedBinding {
@@ -325,13 +442,57 @@ impl GgufWeightSource {
             shapes.insert(native_name.clone(), shape);
             output_dtypes.insert(native_name, output_dtype);
         }
+        let has_packed = archive
+            .tensors()
+            .values()
+            .any(|tensor| iq::requires_packed(tensor.dtype()));
+        #[cfg(feature = "v100")]
+        let policy = super::capability::IqPolicy::from_env()?;
+        #[cfg(any(feature = "v100", test))]
+        let mixed_k_quant_fusion = !has_packed && fuses_mixed_formats(&archive, &bindings)?;
+        #[cfg(feature = "v100")]
+        let pack_k_quants = policy.packs_k_quants() && !mixed_k_quant_fusion;
+        #[cfg(not(feature = "v100"))]
+        let pack_k_quants = false;
         Ok(Self {
             archive,
             bindings,
             shapes,
             output_dtypes,
             dtype,
+            has_packed,
+            pack_k_quants,
+            #[cfg(any(feature = "v100", test))]
+            mixed_k_quant_fusion,
+            #[cfg(feature = "v100")]
+            v100_q8: super::v100::LoadContext::from_env()?,
+            #[cfg(feature = "v100")]
+            packed_context: crate::v100::gguf::iq::Context::new(policy),
         })
+    }
+
+    #[cfg(feature = "v100")]
+    pub fn with_v100_q8_backend(mut self, backend: super::capability::Q8Backend) -> Result<Self> {
+        self.v100_q8 = super::v100::LoadContext::new(Some(backend))?;
+        Ok(self)
+    }
+
+    /// Applies the profile's wish to pack K-quants unless some fusion mixes formats.
+    #[cfg(any(feature = "v100", test))]
+    fn set_pack_k_quants(&mut self, wanted: bool) {
+        self.pack_k_quants = wanted && !self.mixed_k_quant_fusion;
+    }
+
+    #[cfg(feature = "v100")]
+    pub fn with_v100_iq_policy(mut self, policy: super::capability::IqPolicy) -> Self {
+        self.set_pack_k_quants(policy.packs_k_quants());
+        self.packed_context = crate::v100::gguf::iq::Context::new(policy);
+        self
+    }
+
+    #[cfg(feature = "v100")]
+    pub fn v100_q8_memory(&self) -> Result<super::v100::Memory> {
+        self.v100_q8.memory()
     }
 
     pub fn archive(&self) -> &Arc<GgufArchive> {
@@ -383,6 +544,15 @@ impl GgufWeightSource {
             .ok_or_else(|| Error::msg(format!("cannot find native GGUF binding `{native_name}`")))
     }
 
+    /// Whether a tensor loads as a packed weight: IQ formats always, K-quants once the archive holds an IQ tensor, and
+    /// the matrices (not the expert stacks, whose TP4 windows may have no kernel route) when the profile serves them.
+    fn packs(&self, info: &super::archive::GgufTensorInfo) -> bool {
+        let dtype = info.dtype();
+        iq::requires_packed(dtype)
+            || ((self.has_packed || (self.pack_k_quants && info.shape().len() == 2))
+                && iq::supported(dtype))
+    }
+
     fn layer_key<'a>(&self, key: &'a str) -> &'a str {
         key.strip_suffix(".weight").unwrap_or(key)
     }
@@ -394,6 +564,15 @@ impl GgufWeightSource {
     fn materialize_binding(&self, binding: &GgufTensorBinding, device: &Device) -> Result<Tensor> {
         match binding {
             GgufTensorBinding::Tensor(name) => {
+                let info = self.archive.tensor_info(name)?;
+                if self.packs(info) {
+                    return PackedWeight::new(
+                        info.dtype(),
+                        info.shape().to_vec(),
+                        self.archive.tensor_data(name)?.bytes().to_vec(),
+                    )?
+                    .decode(device);
+                }
                 let tensor = self.archive.load_qtensor(name, device)?;
                 tensor.dequantize(device)
             }
@@ -529,6 +708,7 @@ impl GgufWeightSource {
         source_name: &str,
         device: &Device,
         shard: Shard,
+        #[cfg(feature = "v100")] residency: ExpertResidency,
     ) -> Result<Arc<dyn QuantMethod>> {
         let info = self.archive.tensor_info(source_name)?;
         let mut dims = info.shape().to_vec();
@@ -539,13 +719,9 @@ impl GgufWeightSource {
             );
         }
         let range = shard_range(shard, &dims)?;
-        let weight = if let Some((dim, start, len)) = range {
-            let shard_info = &self.archive.shards()[info.shard_index()];
-            if shard_info.endian() != GgufEndian::Little {
-                candle_core::bail!("big-endian GGUF tensor loading is not supported");
-            }
-            let dtype = info.dtype().candle_dtype()?;
-            let data = self.archive.tensor_data(source_name)?;
+        let dtype = info.dtype().candle_dtype()?;
+        let data = self.archive.tensor_data(source_name)?;
+        let bytes = if let Some((dim, start, len)) = range {
             let bytes = slice_blocked_data(
                 data.bytes(),
                 &dims,
@@ -556,12 +732,120 @@ impl GgufWeightSource {
                 len,
             )?;
             dims[dim] = len;
-            qtensor_from_gguf_data(dtype, &bytes, dims.clone(), device)?
+            std::borrow::Cow::Owned(bytes)
         } else {
-            self.archive.load_qtensor(source_name, device)?
+            std::borrow::Cow::Borrowed(data.bytes())
         };
         let bias = self.load_bias(key, device, range, dims.len())?;
-        Ok(Arc::new(GgufMatMul::from_qtensor(weight, bias)))
+        self.packed_linear(
+            dtype,
+            &bytes,
+            dims,
+            bias,
+            device,
+            #[cfg(feature = "v100")]
+            residency,
+        )
+    }
+
+    fn iq_binding_dtype(
+        &self,
+        binding: &GgufTensorBinding,
+    ) -> Result<Option<super::archive::GgufDType>> {
+        match binding {
+            GgufTensorBinding::Tensor(name) => {
+                let info = self.archive.tensor_info(name)?;
+                Ok(self.packs(info).then_some(info.dtype()))
+            }
+            GgufTensorBinding::Slice { input, .. }
+            | GgufTensorBinding::Reshape { input, .. }
+            | GgufTensorBinding::Transpose { input, .. }
+            | GgufTensorBinding::Permute { input, .. } => self.iq_binding_dtype(input),
+            GgufTensorBinding::Concat { inputs, .. }
+            | GgufTensorBinding::Stack { inputs, .. }
+            | GgufTensorBinding::Interleave { inputs, .. } => {
+                let mut dtype = None;
+                for input in inputs {
+                    let Some(next) = self.iq_binding_dtype(input)? else {
+                        return Ok(None);
+                    };
+                    if dtype.is_some_and(|current| current != next) {
+                        candle_core::bail!(
+                            "mixed-format IQ concatenation needs separate projection routes"
+                        );
+                    }
+                    dtype = Some(next);
+                }
+                Ok(dtype)
+            }
+            GgufTensorBinding::Affine { input, .. }
+            | GgufTensorBinding::Log { input }
+            | GgufTensorBinding::InverseSoftplus { input }
+            | GgufTensorBinding::Cast { input, .. } => {
+                if self.iq_binding_dtype(input)?.is_some() {
+                    candle_core::bail!("arithmetic IQ projection transforms require an explicit conversion; implicit full-weight expansion is disabled");
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn materialize_iq_binding(&self, binding: &GgufTensorBinding) -> Result<PackedWeight> {
+        match binding {
+            GgufTensorBinding::Tensor(name) => {
+                let info = self.archive.tensor_info(name)?;
+                PackedWeight::new(
+                    info.dtype(),
+                    info.shape().to_vec(),
+                    self.archive.tensor_data(name)?.bytes().to_vec(),
+                )
+            }
+            GgufTensorBinding::Slice {
+                input,
+                dim,
+                start,
+                len,
+            } => self
+                .materialize_iq_binding(input)?
+                .narrow(*dim, *start, *len),
+            GgufTensorBinding::Reshape { input, dims } => {
+                self.materialize_iq_binding(input)?.reshape(dims.clone())
+            }
+            GgufTensorBinding::Concat { inputs, dim } => {
+                let weights = inputs
+                    .iter()
+                    .map(|input| self.materialize_iq_binding(input))
+                    .collect::<Result<Vec<_>>>()?;
+                PackedWeight::concat(&weights, *dim)
+            }
+            GgufTensorBinding::Stack { inputs, dim } => {
+                let weights = inputs
+                    .iter()
+                    .map(|input| self.materialize_iq_binding(input))
+                    .collect::<Result<Vec<_>>>()?;
+                PackedWeight::stack(&weights, *dim)
+            }
+            GgufTensorBinding::Interleave { inputs, dim } => {
+                let weights = inputs
+                    .iter()
+                    .map(|input| self.materialize_iq_binding(input))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut shape = weights[0].shape().to_vec();
+                shape[*dim] *= weights.len();
+                PackedWeight::stack(&weights, dim + 1)?.reshape(shape)
+            }
+            GgufTensorBinding::Permute { input, dims } => {
+                self.materialize_iq_binding(input)?.permute(dims)
+            }
+            GgufTensorBinding::Transpose { input, dim1, dim2 } => {
+                let weight = self.materialize_iq_binding(input)?;
+                let mut dims: Vec<_> = (0..weight.shape().len()).collect();
+                dims.swap(*dim1, *dim2);
+                weight.permute(&dims)
+            }
+            _ => candle_core::bail!("GGUF IQ binding needs a lossless packed structural transform"),
+        }
     }
 
     fn load_structural_linear(
@@ -570,6 +854,7 @@ impl GgufWeightSource {
         binding: &GgufTensorBinding,
         device: &Device,
         shard: Shard,
+        #[cfg(feature = "v100")] residency: ExpertResidency,
     ) -> Result<Option<Arc<dyn QuantMethod>>> {
         let Some(mut packed) = self.materialize_packed_binding(binding)? else {
             return Ok(None);
@@ -594,9 +879,39 @@ impl GgufWeightSource {
             packed.dims[dim] = len;
         }
         let rank = packed.dims.len();
-        let weight = qtensor_from_gguf_data(packed.dtype, &packed.data, packed.dims, device)?;
         let bias = self.load_bias(key, device, range, rank)?;
-        Ok(Some(Arc::new(GgufMatMul::from_qtensor(weight, bias))))
+        self.packed_linear(
+            packed.dtype,
+            &packed.data,
+            packed.dims,
+            bias,
+            device,
+            #[cfg(feature = "v100")]
+            residency,
+        )
+        .map(Some)
+    }
+
+    fn packed_linear(
+        &self,
+        dtype: GgmlDType,
+        bytes: &[u8],
+        dims: Vec<usize>,
+        bias: Option<Tensor>,
+        device: &Device,
+        #[cfg(feature = "v100")] residency: ExpertResidency,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        #[cfg(feature = "v100")]
+        if dtype == GgmlDType::Q8_0 {
+            if let Some(layer) =
+                self.v100_q8
+                    .try_linear(bytes, &dims, device, &bias, residency.keeps_host_copy())?
+            {
+                return Ok(layer);
+            }
+        }
+        let weight = qtensor_from_gguf_data(dtype, bytes, dims, device)?;
+        Ok(Arc::new(GgufMatMul::from_qtensor(weight, bias)))
     }
 
     fn materialize_packed_binding(
@@ -723,6 +1038,20 @@ impl GgufWeightSource {
             .get(native_name)
             .ok_or_else(|| Error::msg(format!("GGUF binding `{native_name}` has no shape")))?;
         let logical_elements = checked_elem_count(shape)?;
+        if let Some(dtype) = self.iq_binding_dtype(binding)? {
+            let k = *shape.last().unwrap();
+            let block = dtype.block_size().unwrap();
+            let row_blocks = if binding.direct_tensor().is_some() {
+                k.div_ceil(block)
+            } else {
+                (k + block - 1).div_ceil(block)
+            };
+            let bytes = (logical_elements / k)
+                .checked_mul(row_blocks)
+                .and_then(|n| n.checked_mul(dtype.type_size().unwrap()))
+                .ok_or_else(|| Error::msg("IQ resident byte estimate overflow"))?;
+            return Ok((logical_elements, bytes));
+        }
         let resident_bytes = match binding.direct_tensor() {
             Some(source_name) => {
                 let info = self.archive.tensor_info(source_name)?;
@@ -747,6 +1076,17 @@ impl GgufWeightSource {
                     )
                     .ok_or_else(|| Error::msg("GGUF resident byte estimate overflow"))?,
             },
+        };
+        #[cfg(feature = "v100")]
+        let resident_bytes = if self.v100_q8.enabled()
+            && shape.len() == 2
+            && self.structural_quant_dtype(binding)? == Some(GgmlDType::Q8_0)
+        {
+            resident_bytes.max(super::codecs::affine::Q8Planes::storage_bytes(
+                shape[0], shape[1],
+            )?)
+        } else {
+            resident_bytes
         };
         Ok((logical_elements, resident_bytes))
     }
@@ -774,11 +1114,121 @@ impl QuantizedWeightSource for GgufWeightSource {
         device: &Device,
         shard: Shard,
     ) -> Result<Option<Arc<dyn QuantMethod>>> {
+        self.load_linear_resident(key, device, shard, ExpertResidency::Device)
+    }
+
+    fn load_linear_resident(
+        &self,
+        key: &str,
+        device: &Device,
+        shard: Shard,
+        residency: ExpertResidency,
+    ) -> Result<Option<Arc<dyn QuantMethod>>> {
         let key = self.layer_key(key);
         let weight_name = self.weight_name(key);
         let Some(binding) = self.bindings.get(&weight_name) else {
             return Ok(None);
         };
+        if residency == ExpertResidency::HostMappedRows {
+            #[cfg(feature = "v100")]
+            if device.is_cuda() {
+                let name = binding.direct_tensor().ok_or_else(|| {
+                    Error::msg("mapped GGUF experts require a direct tensor binding")
+                })?;
+                let info = self.archive.tensor_info(name)?;
+                if let Some((1, start, len)) = shard_range(shard, info.shape())? {
+                    let rows = super::archive::MappedExpertRows::new(
+                        self.archive.clone(),
+                        name,
+                        start..start + len,
+                    )?;
+                    let bias =
+                        self.load_bias(key, device, Some((1, start, len)), info.shape().len())?;
+                    return Ok(Some(Arc::new(PackedGguf::new_mapped_rows(
+                        rows,
+                        bias,
+                        device,
+                        &self.packed_context,
+                    )?)));
+                }
+            }
+            candle_core::bail!(
+                "mapped GGUF experts require a CUDA device and a dimension-1 row shard"
+            );
+        }
+        if self.iq_binding_dtype(binding)?.is_some() {
+            #[cfg(not(feature = "v100"))]
+            if residency != ExpertResidency::Device {
+                candle_core::bail!(
+                    "`{key}`: expert residency {residency} needs the SM70 v100 backend"
+                );
+            }
+            let (weight, range) = if let Some(name) = binding.direct_tensor() {
+                let data = self.archive.tensor_data(name)?;
+                let info = data.info();
+                let range = shard_range(shard, info.shape())?;
+                #[cfg(feature = "v100")]
+                if device.is_cuda() {
+                    if let Some((1, start, len)) = range {
+                        let direct_rows = residency.on_host()
+                            || (residency == ExpertResidency::DeviceOnly
+                                && bounded_resident_upload(name, info.shape(), len));
+                        if direct_rows {
+                            if let Some(rows) = data.expert_rows(start..start + len) {
+                                let bias =
+                                    self.load_bias(key, device, range, info.shape().len())?;
+                                return Ok(Some(Arc::new(PackedGguf::new_expert_rows(
+                                    rows,
+                                    bias,
+                                    device,
+                                    &self.packed_context,
+                                    residency,
+                                )?)));
+                            }
+                        }
+                    }
+                }
+                let weight = if let Some(range) = range {
+                    PackedWeight::from_slice_shard(
+                        info.dtype(),
+                        info.shape().to_vec(),
+                        data.bytes(),
+                        range,
+                    )?
+                } else {
+                    self.materialize_iq_binding(binding)?
+                };
+                (weight, range)
+            } else {
+                let mut weight = self.materialize_iq_binding(binding)?;
+                let range = shard_range(shard, weight.shape())?;
+                if let Some((dim, start, len)) = range {
+                    weight = weight.narrow(dim, start, len)?;
+                }
+                (weight, range)
+            };
+            let bias = self.load_bias(key, device, range, weight.shape().len())?;
+            return Ok(Some(Arc::new(PackedGguf::new_shared(
+                weight,
+                bias,
+                device,
+                #[cfg(feature = "v100")]
+                &self.packed_context,
+                #[cfg(feature = "v100")]
+                binding.direct_tensor().or_else(|| match binding {
+                    GgufTensorBinding::Reshape { input, .. } => input
+                        .direct_tensor()
+                        .filter(|name| name.ends_with(".attn_output_a.weight")),
+                    _ => None,
+                }),
+                #[cfg(feature = "v100")]
+                residency,
+            )?)));
+        }
+        // Only the SM70 Q8_0 route keeps a host copy beside its device weight; the others load straight to `device`.
+        if residency.on_host() {
+            candle_core::bail!("`{key}` is not a packed GGUF projection, so it cannot take expert residency {residency}");
+        }
         match binding.direct_tensor() {
             Some(source_name)
                 if matches!(
@@ -790,9 +1240,23 @@ impl QuantizedWeightSource for GgufWeightSource {
                     .map(Some)
             }
             Some(source_name) => self
-                .load_direct_linear(key, source_name, device, shard)
+                .load_direct_linear(
+                    key,
+                    source_name,
+                    device,
+                    shard,
+                    #[cfg(feature = "v100")]
+                    residency,
+                )
                 .map(Some),
-            None => match self.load_structural_linear(key, binding, device, shard)? {
+            None => match self.load_structural_linear(
+                key,
+                binding,
+                device,
+                shard,
+                #[cfg(feature = "v100")]
+                residency,
+            )? {
                 Some(layer) => Ok(Some(layer)),
                 None => self
                     .load_dense_linear(key, binding, device, shard)
@@ -811,6 +1275,9 @@ impl QuantizedWeightSource for GgufWeightSource {
     fn shard_alignment(&self, key: &str) -> Result<usize> {
         let weight_name = self.weight_name(key);
         let binding = self.binding(&weight_name)?;
+        if self.iq_binding_dtype(binding)?.is_some() {
+            return Ok(1);
+        }
         if let Some(dtype) = self.structural_quant_dtype(binding)? {
             Ok(dtype.block_size())
         } else if let Some(source_name) = binding.direct_tensor() {
@@ -900,6 +1367,107 @@ impl QuantizedWeightSource for GgufWeightSource {
         };
         self.binding_pack_factor(&weight_name, binding, dtype)
             .map(Some)
+    }
+
+    fn load_linear_ranges(
+        &self,
+        key: &str,
+        device: &Device,
+        dim: usize,
+        ranges: &[std::ops::Range<usize>],
+    ) -> Result<Option<Arc<dyn QuantMethod>>> {
+        let key = self.layer_key(key);
+        let weight_name = self.weight_name(key);
+        let Some(binding) = self.bindings.get(&weight_name) else {
+            return Ok(None);
+        };
+        // A bias would need the same cut; no ranged projection carries one.
+        let Some(dtype) = self.iq_binding_dtype(binding)? else {
+            return Ok(None);
+        };
+        let block = dtype.block_size().unwrap_or(usize::MAX);
+        let k_axis = self.shapes.get(&weight_name).map(|shape| shape.len() - 1);
+        let cuts_blocks = k_axis == Some(dim)
+            && ranges.iter().any(|range| {
+                !range.start.is_multiple_of(block) || !range.len().is_multiple_of(block)
+            });
+        if self.bindings.contains_key(&format!("{key}.bias")) || ranges.is_empty() || cuts_blocks {
+            return Ok(None);
+        }
+        let parts = match binding.direct_tensor() {
+            Some(name) => {
+                let data = self.archive.tensor_data(name)?;
+                let info = data.info();
+                ranges
+                    .iter()
+                    .map(|range| {
+                        PackedWeight::from_slice_shard(
+                            info.dtype(),
+                            info.shape().to_vec(),
+                            data.bytes(),
+                            (dim, range.start, range.len()),
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+            None => {
+                let weight = self.materialize_iq_binding(binding)?;
+                ranges
+                    .iter()
+                    .map(|range| weight.narrow(dim, range.start, range.len()))
+                    .collect::<Result<Vec<_>>>()?
+            }
+        };
+        let weight = PackedWeight::concat(&parts, dim)?;
+        Ok(Some(Arc::new(PackedGguf::new_shared(
+            weight,
+            None,
+            device,
+            #[cfg(feature = "v100")]
+            &self.packed_context,
+            #[cfg(feature = "v100")]
+            binding.direct_tensor(),
+            #[cfg(feature = "v100")]
+            ExpertResidency::Device,
+        )?)))
+    }
+
+    fn pinned_plane_bytes(&self, key: &str, shard: Shard) -> Result<Option<usize>> {
+        let weight_name = self.weight_name(key);
+        let Some(binding) = self.bindings.get(&weight_name) else {
+            return Ok(None);
+        };
+        let (Some(dtype), Some(name)) = (self.iq_binding_dtype(binding)?, binding.direct_tensor())
+        else {
+            return Ok(None);
+        };
+        let mut dims = self.archive.tensor_info(name)?.shape().to_vec();
+        let (block, block_bytes) = (dtype.block_size().unwrap(), dtype.type_size().unwrap());
+        let last = dims.len() - 1;
+        if let Some((dim, start, len)) = shard_range(shard, &dims)? {
+            if dim == last {
+                dims[dim] = ((start + len).div_ceil(block) - start / block) * block;
+            } else {
+                dims[dim] = len;
+            }
+        }
+        let rows: usize = dims[..last].iter().product();
+        let row_bytes = dims[last] / block * block_bytes;
+        let bytes = rows.div_ceil(PLANE_TILE_ROWS) * PLANE_TILE_ROWS * row_bytes;
+        #[cfg(feature = "v100")]
+        let bytes = self.packed_context.host_pages().pinned_bytes(bytes);
+        Ok(Some(bytes))
+    }
+
+    fn release_source_pages(&self, key: &str) -> Result<()> {
+        let weight_name = self.weight_name(key);
+        let Some(binding) = self.bindings.get(&weight_name) else {
+            return Ok(());
+        };
+        match binding.direct_tensor() {
+            Some(name) => self.archive.release_tensor_pages(name),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1082,7 +1650,7 @@ fn validate_binding_storage(
     match binding {
         GgufTensorBinding::Tensor(name) => {
             let dtype = archive.tensor_info(name)?.dtype();
-            if dtype.candle_dtype().is_err() {
+            if dtype.candle_dtype().is_err() && !iq::supported(dtype) {
                 candle_core::bail!(
                     "GGUF tensor `{name}` uses dtype {} ({}) for native binding `{native_name}`; \
                      direct GGUF loading currently supports {DIRECT_GGUF_DTYPES}, while \
@@ -1429,7 +1997,7 @@ mod tests {
         bytes.extend_from_slice(&2u32.to_le_bytes());
         bytes.extend_from_slice(&256u64.to_le_bytes());
         bytes.extend_from_slice(&1u64.to_le_bytes());
-        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&4242u32.to_le_bytes());
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.resize(align(bytes.len(), 32), 0);
         bytes.extend_from_slice(&[0; 66]);
@@ -1536,6 +2104,84 @@ mod tests {
             );
         let source = Arc::new(GgufWeightSource::new(archive, &bindings, DType::BF16)?);
         Ok((file, source, gate, up))
+    }
+
+    #[test]
+    fn k_quants_load_packed_only_with_an_iq_tensor_or_a_serving_profile() -> Result<()> {
+        use crate::gguf::archive::GgufDType;
+
+        let weight = patterned(OUT_DIM, 256, 0)?;
+        let q_weight = QTensor::quantize(&weight, GgmlDType::Q4K)?;
+        let mut file = NamedTempFile::new().map_err(Error::wrap)?;
+        gguf_file::write(file.as_file_mut(), &[], &[("blk.0.weight", &q_weight)])?;
+        file.as_file_mut().flush().map_err(Error::wrap)?;
+        let archive = Arc::new(GgufArchive::open_file(file.path())?);
+        let binding = GgufTensorBinding::tensor("blk.0.weight");
+        let bindings = GgufBindingMap::new().with_binding("model.linear.weight", binding.clone());
+        let mut source = GgufWeightSource::new(archive, &bindings, DType::F16)?;
+        assert_eq!(source.iq_binding_dtype(&binding)?, None);
+        source.pack_k_quants = true;
+        assert_eq!(source.iq_binding_dtype(&binding)?, Some(GgufDType::Q4_K));
+        Ok(())
+    }
+
+    #[test]
+    fn profile_packed_k_quants_skip_expert_stacks_and_archives_with_mixed_fusions() -> Result<()> {
+        use crate::gguf::archive::GgufDType;
+
+        let matrix = patterned(OUT_DIM, 256, 0)?;
+        let stack = Tensor::stack(&[&matrix, &matrix], 0)?;
+        let q4 = QTensor::quantize(&matrix, GgmlDType::Q4K)?;
+        let q6 = QTensor::quantize(&matrix, GgmlDType::Q6K)?;
+        let q_stack = QTensor::quantize(&stack, GgmlDType::Q4K)?;
+        let mut file = NamedTempFile::new().map_err(Error::wrap)?;
+        gguf_file::write(
+            file.as_file_mut(),
+            &[],
+            &[
+                ("blk.0.q4.weight", &q4),
+                ("blk.0.q4b.weight", &q4),
+                ("blk.0.q6.weight", &q6),
+                ("blk.0.ffn_gate_exps.weight", &q_stack),
+            ],
+        )?;
+        file.as_file_mut().flush().map_err(Error::wrap)?;
+        let archive = Arc::new(GgufArchive::open_file(file.path())?);
+        let tensor = |name: &str| GgufTensorBinding::tensor(name);
+        let same = GgufTensorBinding::concat(
+            vec![tensor("blk.0.q4.weight"), tensor("blk.0.q4b.weight")],
+            0,
+        );
+        let mixed = GgufTensorBinding::concat(
+            vec![tensor("blk.0.q4.weight"), tensor("blk.0.q6.weight")],
+            0,
+        );
+        let uniform = GgufBindingMap::new()
+            .with_binding("model.linear.weight", tensor("blk.0.q4.weight"))
+            .with_binding("model.experts.weight", tensor("blk.0.ffn_gate_exps.weight"))
+            .with_binding("model.same.weight", same.clone());
+        let mut source = GgufWeightSource::new(archive.clone(), &uniform, DType::F16)?;
+        assert!(!source.mixed_k_quant_fusion);
+        source.set_pack_k_quants(true);
+        assert_eq!(
+            source.iq_binding_dtype(&tensor("blk.0.q4.weight"))?,
+            Some(GgufDType::Q4_K)
+        );
+        assert_eq!(
+            source.iq_binding_dtype(&tensor("blk.0.ffn_gate_exps.weight"))?,
+            None
+        );
+        assert_eq!(source.iq_binding_dtype(&same)?, Some(GgufDType::Q4_K));
+        // One fusion of Q4_K with Q6_K keeps the whole archive on the unpacked path, which can concatenate them.
+        let fused = GgufBindingMap::new()
+            .with_binding("model.linear.weight", tensor("blk.0.q4.weight"))
+            .with_binding("model.mixed.weight", mixed.clone());
+        let mut source = GgufWeightSource::new(archive, &fused, DType::F16)?;
+        assert!(source.mixed_k_quant_fusion);
+        source.set_pack_k_quants(true);
+        assert_eq!(source.iq_binding_dtype(&tensor("blk.0.q4.weight"))?, None);
+        assert_eq!(source.iq_binding_dtype(&mixed)?, None);
+        Ok(())
     }
 
     fn test_source() -> Result<(NamedTempFile, Arc<GgufWeightSource>, Tensor, Tensor)> {
@@ -2048,10 +2694,10 @@ mod tests {
             GgufTensorBinding::tensor("unsupported.weight"),
         );
         let error = GgufWeightSource::new(archive, &bindings, DType::F32)
-            .expect_err("IQ2_XXS must be rejected before model construction")
+            .expect_err("unknown vendor storage must be rejected before model construction")
             .to_string();
         assert!(error.contains("unsupported.weight"));
-        assert!(error.contains("IQ2_XXS (16)"));
+        assert!(error.contains("UNKNOWN (4242)"));
         assert!(error.contains("Q2_K through Q8_K"));
         Ok(())
     }

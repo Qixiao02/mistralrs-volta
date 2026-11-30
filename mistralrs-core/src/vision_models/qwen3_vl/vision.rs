@@ -13,6 +13,9 @@ use crate::{
 
 use super::config::VisionConfig;
 
+/// 16 heads x 256 rows x 4096 keys of f32 scores is 64 MiB; the generic 1024-row chunk is 4x that per live copy.
+const EAGER_QUERY_BLOCK_ROWS: usize = 256;
+
 struct PatchEmbed {
     proj: Conv3dNoBias,
     bias: Tensor,
@@ -169,6 +172,14 @@ impl VisionAttention {
         q = q.to_dtype(orig_dtype)?;
         k = k.to_dtype(orig_dtype)?;
 
+        let flash_params = FlashParams::empty(false);
+        let sdpa_params = SdpaParams {
+            n_kv_groups: 1,
+            sliding_window: None,
+            softcap: None,
+            softmax_scale: 1.0 / (self.head_dim as f32).sqrt(),
+            sinks: None,
+        };
         let mut outputs = Vec::new();
         for window in cu_seqlens.windows(2) {
             let start = window[0];
@@ -178,28 +189,40 @@ impl VisionAttention {
             }
             let len = end - start;
             let q_chunk = q.narrow(0, start, len)?.transpose(0, 1)?.contiguous()?;
-            let k_chunk = k.narrow(0, start, len)?.transpose(0, 1)?.contiguous()?;
-            let v_chunk = v.narrow(0, start, len)?.transpose(0, 1)?.contiguous()?;
+            let k_chunk = k
+                .narrow(0, start, len)?
+                .transpose(0, 1)?
+                .contiguous()?
+                .unsqueeze(0)?;
+            let v_chunk = v
+                .narrow(0, start, len)?
+                .transpose(0, 1)?
+                .contiguous()?
+                .unsqueeze(0)?;
 
-            let flash_params = FlashParams::empty(false);
-
-            let mut chunk_out = Sdpa
-                .run_attention(
-                    &q_chunk.unsqueeze(0)?,
-                    &k_chunk.unsqueeze(0)?,
-                    &v_chunk.unsqueeze(0)?,
+            // bidirectional, so query rows split freely; eager scores are heads x rows x len f32
+            let block_rows = if crate::utils::using_flash_attn() {
+                len
+            } else {
+                EAGER_QUERY_BLOCK_ROWS
+            };
+            let mut blocks = Vec::with_capacity(len.div_ceil(block_rows));
+            for offset in (0..len).step_by(block_rows) {
+                let rows = block_rows.min(len - offset);
+                let q_block = q_chunk
+                    .narrow(1, offset, rows)?
+                    .contiguous()?
+                    .unsqueeze(0)?;
+                blocks.push(Sdpa.run_attention(
+                    &q_block,
+                    &k_chunk,
+                    &v_chunk,
                     &AttentionMask::None,
                     Some(&flash_params),
-                    &SdpaParams {
-                        n_kv_groups: 1,
-                        sliding_window: None,
-                        softcap: None,
-                        softmax_scale: 1.0 / (self.head_dim as f32).sqrt(),
-                        sinks: None,
-                    },
-                )?
-                .squeeze(0)?
-                .transpose(0, 1)?;
+                    &sdpa_params,
+                )?);
+            }
+            let mut chunk_out = Tensor::cat(&blocks, 2)?.squeeze(0)?.transpose(0, 1)?;
             chunk_out = chunk_out.reshape((len, self.num_heads * self.head_dim))?;
             outputs.push(chunk_out.to_dtype(xs.dtype())?);
         }

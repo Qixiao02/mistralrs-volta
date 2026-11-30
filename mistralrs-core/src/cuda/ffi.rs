@@ -554,9 +554,10 @@ extern "C" {
         input: *const c_void,         // device pointer [size_m, size_k]
         weights: *const c_void,       // device pointer [num_experts, size_n, size_k]
         sorted_token_ids: *const i32, // device pointer [size_m]
-        expert_ids: *const i32,       // host array [size_m] (expert id per sorted token)
+        expert_ids: *const i32,       // device pointer [size_m]
         topk_weights: *const f32,
-        output: *mut c_void, // device pointer [size_m, size_n]
+        expert_offsets: *mut i32, // device pointer [num_experts + 1]
+        output: *mut c_void,      // device pointer [size_m, size_n]
         num_experts: i32,
         topk: i32,
         size_m: i32,

@@ -293,7 +293,8 @@ pub use mistralrs_core::{
 
 // ========== Request Types ==========
 pub use mistralrs_core::{
-    Constraint, LlguidanceGrammar, MessageContent, NormalRequest, ReasoningEffort, Request,
+    Constraint, LlguidanceGrammar, MessageContent, NormalRequest, ReasoningBudget, ReasoningEffort,
+    Request,
 };
 
 // ========== Sampling ==========

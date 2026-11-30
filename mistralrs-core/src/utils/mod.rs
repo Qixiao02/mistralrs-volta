@@ -1,3 +1,4 @@
+pub(crate) mod cuda_oom_ctx;
 pub(crate) mod debug;
 pub(crate) mod gguf_metadata;
 pub(crate) mod memory_usage;
@@ -248,6 +249,11 @@ macro_rules! handle_pipeline_forward_error {
                         }
                     }
                 }
+                let is_recoverable_oom =
+                    $crate::distributed::is_recoverable_oom_failure(&format!("{e:?}"));
+                if !is_recoverable_oom {
+                    $crate::distributed::fail_stop_on_device_error($stage, &e).await;
+                }
                 for seq in $seq_slice.iter_mut() {
                     // Step 3: Set state - This cannot be done in Step 2 as `group` is locking the refcell
                     seq.set_state(SequenceState::Error);
@@ -259,6 +265,15 @@ macro_rules! handle_pipeline_forward_error {
                 // - We should reset the state then, including draft.
                 if let Err(reset_err) = p.set_none_cache($seq_slice, true, true, false) {
                     tracing::error!("Failed to reset model cache: {reset_err}");
+                }
+                if is_recoverable_oom {
+                    p.cleanup_cuda_graphs();
+                    let _ = p.reclaim_cuda_graph_memory(
+                        usize::MAX,
+                        $crate::distributed::GraphReclaimOrigin::LocalPressure,
+                    );
+                    $crate::v100::purge_all_v100_scratchpads(&p.device());
+                    let _ = $crate::utils::cuda_oom_ctx::trim_cuda_mempool(&p.device(), 0);
                 }
                 get_mut_arcmutex!($prefix_cacher).evict_all_caches().unwrap();
 

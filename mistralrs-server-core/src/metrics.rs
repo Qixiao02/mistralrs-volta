@@ -928,9 +928,14 @@ fn log_request_done(
             }
             line.push_str(&format!(" duration_ms={duration_ms:.3}"));
             if let Some(usage) = usage {
+                let cached_tokens = usage
+                    .prompt_tokens_details
+                    .as_ref()
+                    .map_or(0, |details| details.cached_tokens);
                 line.push_str(&format!(
-                    " prompt_tokens={} completion_tokens={} prefill_tok_s={:.1} decode_tok_s={:.1}",
+                    " prompt_tokens={} cached_tokens={} completion_tokens={} prefill_tok_s={:.1} decode_tok_s={:.1}",
                     usage.prompt_tokens,
+                    cached_tokens,
                     usage.completion_tokens,
                     usage.avg_prompt_tok_per_sec,
                     usage.avg_compl_tok_per_sec
@@ -955,7 +960,12 @@ fn log_request_done(
                 record["outcome"] = serde_json::Value::String(stats.end.as_str().to_string());
             }
             if let Some(usage) = usage {
+                let cached_tokens = usage
+                    .prompt_tokens_details
+                    .as_ref()
+                    .map_or(0, |details| details.cached_tokens);
                 record["prompt_tokens"] = usage.prompt_tokens.into();
+                record["cached_tokens"] = cached_tokens.into();
                 record["completion_tokens"] = usage.completion_tokens.into();
                 record["prefill_tok_s"] = usage.avg_prompt_tok_per_sec.into();
                 record["decode_tok_s"] = usage.avg_compl_tok_per_sec.into();

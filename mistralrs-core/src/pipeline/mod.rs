@@ -6,11 +6,15 @@ pub(crate) mod cuda_graph;
 #[cfg(feature = "cuda")]
 #[doc(hidden)]
 pub use cuda_graph::CudaDecodeGraphLaunch;
+pub(crate) mod deepseek41;
+pub(crate) mod deepseek41_hf;
 mod diffusion;
 mod embedding;
 pub(crate) mod execution;
 mod ggml;
 mod gguf;
+pub(crate) mod glm5_next;
+pub(crate) mod glm5_next_hf;
 pub(crate) mod hf;
 mod hf_config;
 mod inputs_processor;
@@ -43,6 +47,14 @@ use crate::PagedAttentionConfig;
 pub use amoe::{AnyMoeLoader, AnyMoePipeline};
 pub use auto::{AutoLoader, AutoLoaderBuilder};
 use chat_template::ChatTemplate;
+pub use deepseek41::{
+    deepseek41_options, set_deepseek41_options, Deepseek41Backend, Deepseek41Decode,
+    Deepseek41HostCache, Deepseek41Memory, Deepseek41Options, OptionsParseError,
+};
+#[allow(unused_imports)]
+pub use deepseek41_hf::{
+    deepseek41_hf_options, set_deepseek41_hf_options, Deepseek41HfOptions, Deepseek41HfOptionsError,
+};
 pub use diffusion::{DiffusionLoader, DiffusionLoaderBuilder};
 pub(crate) use embedding::EmbeddingLoadContext;
 pub use embedding::{EmbeddingLoader, EmbeddingLoaderBuilder, EmbeddingSpecificConfig};
@@ -50,6 +62,10 @@ pub use embedding::{EmbeddingLoader, EmbeddingLoaderBuilder, EmbeddingSpecificCo
 pub use execution::{StepLookahead, StepSubmission};
 pub use ggml::{GGMLLoader, GGMLLoaderBuilder, GGMLSpecificConfig};
 pub use gguf::{GGUFLoader, GGUFLoaderBuilder, GGUFSpecificConfig};
+pub use glm5_next_hf::{
+    glm5_next_options, set_glm5_next_options, Glm5NextDecode, Glm5NextDrafterExec, Glm5NextHandoff,
+    Glm5NextHead, Glm5NextMicrobatches, Glm5NextOptions, Glm5NextOptionsError,
+};
 pub use hf_config::HfConfigOverrides;
 use image::DynamicImage;
 pub use inputs_processor::InputProcessorOutput;
@@ -167,14 +183,14 @@ use anyhow::Result;
 use candle_core::{DType, Device, DeviceLocation, IndexOp, Tensor, Var};
 
 use crate::paged_attention::block_hash::{
-    adapter_generation_key, compute_block_hashes, MultimodalAttentionPolicy,
+    adapter_generation_key, compute_block_hashes_with_lookahead, MultimodalAttentionPolicy,
 };
 use crate::sequence::{SeqStepType, Sequence, SequenceState};
 
-use prompt_chunks::{
-    build_prompt_chunk_plan, next_prompt_chunk_group, recurrent_checkpoint_boundary,
-    PromptChunkPlan,
+use crate::prefix_cacher::{
+    paged_recurrent_checkpoint_budget, PAGED_RECURRENT_CHECKPOINTS_PER_OWNER,
 };
+use prompt_chunks::{next_prompt_chunk_group, PromptChunkPlan, RecurrentCheckpointCapture};
 
 pub(crate) use self::inputs_processor::{
     is_inputs_processor_validation_error, InputsProcessorValidationError,
@@ -327,6 +343,7 @@ const BYTES_PER_MIB: usize = 1024 * 1024;
 struct RecurrentCheckpointBudget {
     requested_lanes: usize,
     capacity: usize,
+    exact_capacity: bool,
     snapshot_bytes: usize,
     current_capacity: usize,
     current_lanes: usize,
@@ -353,7 +370,11 @@ fn automatic_recurrent_checkpoint_lane_budget(budget: RecurrentCheckpointBudget)
         .checked_mul(budget.current_capacity)
         .and_then(|bytes| bytes.checked_mul(budget.current_lanes))
         .ok_or_else(|| anyhow::anyhow!("current recurrent layout size overflow"))?;
-    let capacity = budget.capacity.max(budget.current_capacity);
+    let capacity = if budget.exact_capacity {
+        budget.capacity
+    } else {
+        budget.capacity.max(budget.current_capacity)
+    };
     let bytes_per_lane = budget
         .snapshot_bytes
         .checked_mul(capacity)
@@ -432,12 +453,9 @@ fn paged_kv_bytes_per_token(
     dtype: DType,
     model_config: &dyn ModelConfigLike,
 ) -> Result<usize> {
-    paged_attn_config
+    Ok(paged_attn_config
         .cache_type
-        .to_dtype(dtype)
-        .size_in_bytes()
-        .checked_mul(model_config.total_kv_cache_elements_per_token())
-        .ok_or_else(|| anyhow::anyhow!("PagedAttention token memory size overflow"))
+        .bytes_per_token(dtype, model_config))
 }
 
 fn automatic_recurrent_checkpoint_lanes(
@@ -484,6 +502,7 @@ fn automatic_recurrent_checkpoint_lanes(
             RecurrentCheckpointBudget {
                 requested_lanes: paged_attn_config.recurrent_checkpoint_lanes,
                 capacity,
+                exact_capacity: crate::perf_flags::recurrent_pool_exact_capacity(),
                 snapshot_bytes,
                 current_capacity,
                 current_lanes,
@@ -555,7 +574,13 @@ fn reserve_recurrent_serving_capacity(
             "Adjusted recurrent speculative checkpoint depth for the serving memory budget"
         );
     }
-    Ok(if transition_log {
+    Ok(if crate::perf_flags::recurrent_pool_exact_capacity() {
+        cache.hybrid().reserve_recurrent_serving_layout(
+            capacity,
+            checkpoint_lanes,
+            transition_log,
+        )?
+    } else if transition_log {
         cache
             .hybrid()
             .reserve_recurrent_transition_layout(capacity, checkpoint_lanes)?
@@ -575,17 +600,30 @@ fn add_recurrent_prefix_memory_reservations(
     bytes_by_device: HashMap<DeviceLocation, usize>,
     primary_device: DeviceLocation,
     prefix_capacity: usize,
+    checkpoint_budget: usize,
 ) -> Result<CacheMemoryReservations> {
     if prefix_capacity == 0 {
         return Ok(reservations);
     }
-    let peak_snapshots = prefix_capacity
-        .checked_add(1)
+    let retained_snapshots = prefix_capacity
+        .checked_mul(if checkpoint_budget > 0 {
+            PAGED_RECURRENT_CHECKPOINTS_PER_OWNER
+        } else {
+            1
+        })
         .ok_or_else(|| candle_core::Error::msg("recurrent prefix capacity overflow"))?;
     let mut secondary_prefix_bytes = 0usize;
     for (device, bytes_per_snapshot) in bytes_by_device {
-        let bytes = bytes_per_snapshot
-            .checked_mul(peak_snapshots)
+        let retained_bytes = bytes_per_snapshot
+            .checked_mul(retained_snapshots)
+            .ok_or_else(|| candle_core::Error::msg("recurrent prefix reservation overflow"))?;
+        let retained_bytes = if checkpoint_budget > 0 {
+            retained_bytes.min(checkpoint_budget)
+        } else {
+            retained_bytes
+        };
+        let bytes = retained_bytes
+            .checked_add(bytes_per_snapshot)
             .ok_or_else(|| candle_core::Error::msg("recurrent prefix reservation overflow"))?;
         if device == primary_device {
             reservations.primary_device_bytes = reservations
@@ -620,6 +658,7 @@ fn paged_attention_memory_reservations(
         bytes_by_device,
         primary_device.location(),
         paged_attn_config.recurrent_prefix_capacity,
+        paged_recurrent_checkpoint_budget(),
     )
 }
 
@@ -799,6 +838,7 @@ pub(crate) struct ModelForwardContext<'a> {
     recurrent_metadata: Option<RecurrentMetadata>,
     recurrent_batch_kind: Option<RecurrentBatchKind>,
     requires_full_prefill_queries: bool,
+    stage: Option<crate::pipeline_parallel::StageForward<'a>>,
 }
 
 #[allow(dead_code)]
@@ -820,6 +860,7 @@ impl<'a> ModelForwardContext<'a> {
             recurrent_metadata: None,
             recurrent_batch_kind: None,
             requires_full_prefill_queries: false,
+            stage: None,
         }
     }
 
@@ -840,7 +881,22 @@ impl<'a> ModelForwardContext<'a> {
             recurrent_metadata: None,
             recurrent_batch_kind: None,
             requires_full_prefill_queries: false,
+            stage: None,
         }
+    }
+
+    /// Makes this forward run one pipeline stage's layers; models read it through [`Self::stage`].
+    pub(crate) fn with_stage(
+        mut self,
+        stage: Option<crate::pipeline_parallel::StageForward<'a>>,
+    ) -> Self {
+        self.stage = stage;
+        self
+    }
+
+    /// `None` when the model runs in a single group; models run every layer then.
+    pub(crate) fn stage(&self) -> Option<&crate::pipeline_parallel::StageForward<'a>> {
+        self.stage.as_ref()
     }
 
     pub(crate) fn with_recurrent_batch_kind(
@@ -1391,7 +1447,11 @@ pub trait MetadataMixin {
     /// Destroy decode graphs at teardown, while the engine thread's cuTile modules are still loaded.
     fn cleanup_cuda_graphs(&self) {}
     /// Evict least-recently-used decode graphs without disturbing recurrent state.
-    fn reclaim_cuda_graph_memory(&self, _max_entries: usize) -> usize {
+    fn reclaim_cuda_graph_memory(
+        &self,
+        _max_entries: usize,
+        _origin: crate::distributed::GraphReclaimOrigin,
+    ) -> usize {
         0
     }
     /// Capture the decode graphs for the common batch sizes up front, so live requests never pay for
@@ -1535,6 +1595,11 @@ pub trait MultimodalPromptPrefixer: Send + Sync {
     fn prefix_video(&self, _video_indexes: Vec<usize>, prompt: &str) -> String {
         prompt.to_string()
     }
+    /// True when the chat template places media where the client put it, so the server must keep the order of the
+    /// content parts instead of moving the media in front of one joined text block.
+    fn preserves_content_order(&self) -> bool {
+        false
+    }
 }
 
 /// Paged-attention facts the engine knows once the KV cache exists, needed to fabricate a decode step.
@@ -1655,6 +1720,8 @@ pub struct ForwardStepResult {
     pub output: ForwardInputsResult,
     #[cfg(feature = "cuda")]
     pub(crate) cuda_decode: Option<cuda_graph::CudaDecodeGraphLaunch>,
+    #[cfg(feature = "cuda")]
+    pub(crate) eager_decode: Option<execution::EagerDecodeLaunch>,
 }
 
 impl ForwardStepResult {
@@ -1663,6 +1730,8 @@ impl ForwardStepResult {
             output,
             #[cfg(feature = "cuda")]
             cuda_decode: None,
+            #[cfg(feature = "cuda")]
+            eager_decode: None,
         }
     }
 
@@ -1674,7 +1743,18 @@ impl ForwardStepResult {
         Self {
             output,
             cuda_decode: launch,
+            eager_decode: None,
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(dead_code)] // used once S2b builds the eager launch
+    pub(crate) fn with_eager_decode(
+        mut self,
+        launch: Option<execution::EagerDecodeLaunch>,
+    ) -> Self {
+        self.eager_decode = launch;
+        self
     }
 }
 
@@ -1745,6 +1825,72 @@ fn next_pipeline_prompt_chunk_group(
     next_prompt_chunk_group(plan_indices, chunk_plans, require_uniform_query_len)
 }
 
+#[doc(hidden)]
+pub struct DefaultPrefillQuantum {
+    pub processed: usize,
+    pub cached_tokens: usize,
+    pub finished: bool,
+}
+
+thread_local! {
+    static REGISTERED_PAGED_AUX_STORE: std::cell::RefCell<
+        Option<Arc<dyn crate::paged_attention::PagedKvAuxiliaryBlockStore>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg_attr(not(feature = "v100"), allow(dead_code))]
+pub(crate) fn register_paged_kv_auxiliary_block_store(
+    store: Arc<dyn crate::paged_attention::PagedKvAuxiliaryBlockStore>,
+) {
+    REGISTERED_PAGED_AUX_STORE.with(|slot| {
+        *slot.borrow_mut() = Some(store);
+    });
+}
+
+pub(crate) fn capture_paged_kv_auxiliary_block_store<R>(
+    f: impl FnOnce() -> R,
+) -> (
+    R,
+    Option<Arc<dyn crate::paged_attention::PagedKvAuxiliaryBlockStore>>,
+) {
+    REGISTERED_PAGED_AUX_STORE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    let out = f();
+    let store = REGISTERED_PAGED_AUX_STORE.with(|slot| slot.borrow_mut().take());
+    (out, store)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClusterVramHealth {
+    pub min_available_bytes: usize,
+    pub max_pool_cached_bytes: usize,
+    pub max_pool_reserved_bytes: usize,
+    pub max_live_states: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClusterWashReport {
+    pub cleared_free_states: usize,
+    pub reaped_orphan_states: usize,
+    pub demoted_l1_blocks: usize,
+    pub pool_trimmed: bool,
+    pub health_after: Option<ClusterVramHealth>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VramAdmissionEstimate {
+    pub persistent_kv_bytes: usize,
+    pub transient_prefill_bytes: usize,
+}
+
+impl VramAdmissionEstimate {
+    pub fn total_bytes(self) -> usize {
+        self.persistent_kv_bytes
+            .saturating_add(self.transient_prefill_bytes)
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Pipeline:
     Send
@@ -1755,6 +1901,14 @@ pub trait Pipeline:
     + MetadataMixin
     + AnyMoePipelineMixin
 {
+    fn pause_host_session<'a>(
+        &'a mut self,
+        _sequence: &'a mut Sequence,
+        _kv_manager: &'a crate::paged_attention::KVCacheManager,
+    ) -> candle_core::Result<crate::paged_attention::session_snapshot::PausedHostSession<'a>> {
+        candle_core::bail!("This pipeline does not support host session snapshots.")
+    }
+
     fn requires_uniform_prompt_batch(&self) -> bool {
         true
     }
@@ -1775,8 +1929,119 @@ pub trait Pipeline:
         false
     }
 
+    fn supports_ragged_default_decode(&self) -> bool {
+        false
+    }
+
+    /// Temperature 0 keeps the raw argmax through a tool call, so a speculative decode can run the body.
+    fn keeps_argmax_through_tools(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn supports_default_prefill_quantum(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn set_next_prefill_hint(&mut self, _next: Option<&Sequence>) {}
+
+    /// Whether a tensor-parallel or staged group tokenizes a text prompt on its leader only and sends the tokens on.
+    #[doc(hidden)]
+    fn replicates_prompts(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn supports_active_ram_schedule(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn apply_active_ram_transition(
+        &mut self,
+        _transition: crate::distributed::ActiveRamTransition,
+        _sequence: Option<&Sequence>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("This pipeline does not support active RAM KV transitions")
+    }
+
+    #[doc(hidden)]
+    fn can_step_completion_sequence(&self, _seq_id: usize) -> bool {
+        true
+    }
+
+    #[doc(hidden)]
+    fn supports_cluster_vram_maintenance(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn probe_cluster_vram_health(&mut self) -> anyhow::Result<Option<ClusterVramHealth>> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
+    fn wash_idle_cluster_memory(&mut self) -> anyhow::Result<ClusterWashReport> {
+        Ok(ClusterWashReport::default())
+    }
+
+    #[doc(hidden)]
+    fn estimate_request_vram(
+        &self,
+        _prompt_tokens_est: usize,
+        _max_gen_tokens: usize,
+        _n_choices: usize,
+    ) -> Option<VramAdmissionEstimate> {
+        None
+    }
+
+    #[doc(hidden)]
+    async fn step_default_prefill_quantum(
+        &mut self,
+        _sequence: &mut Sequence,
+        _prefix_cacher: &mut PrefixCacheManagerV2,
+        _disable_eos_stop: bool,
+        _rng: Arc<std::sync::Mutex<Isaac64Rng>>,
+    ) -> candle_core::Result<DefaultPrefillQuantum> {
+        candle_core::bail!("This pipeline does not support default prefill quanta")
+    }
+
     fn adapter_runtime(&self) -> Option<Arc<crate::DynamicLoraRuntime>> {
         None
+    }
+
+    /// This rank's pipeline-stage link; `None` unless the model is split into stages.
+    fn stage_runtime(&self) -> Option<&crate::pipeline_parallel::StageRuntime> {
+        None
+    }
+
+    /// What this model's stage hands to the next one per row; `None` when the model cannot be split into stages.
+    fn stage_handoff_spec(&self) -> Option<crate::pipeline_parallel::HandoffSpec> {
+        None
+    }
+
+    /// Most rows one forward hands to the next stage, for pipelines whose scheduler gives no token budget.
+    fn stage_handoff_rows(&self) -> Option<usize> {
+        None
+    }
+
+    /// Pipelines that bring their own stage transport connect their runtime here; `None` keeps the engine's default link.
+    fn connect_stage_runtime(
+        &mut self,
+        _stage: &crate::pipeline_parallel::PipelineStage,
+        _max_rows: usize,
+        _rank: usize,
+        _tp_size: usize,
+    ) -> Option<anyhow::Result<crate::pipeline_parallel::StageRuntime>> {
+        None
+    }
+
+    fn attach_stage_runtime(
+        &mut self,
+        _runtime: crate::pipeline_parallel::StageRuntime,
+    ) -> Result<(), candle_core::Error> {
+        candle_core::bail!("This pipeline does not support pipeline parallelism.")
     }
 
     fn forward_inputs(
@@ -1800,6 +2065,17 @@ pub trait Pipeline:
     fn replay_cuda_decode_one_token(
         &mut self,
         _launch: CudaDecodeGraphLaunch,
+    ) -> Result<Option<ForwardStepResult>, candle_core::Error> {
+        Ok(None)
+    }
+
+    /// Runs one eager decode step from a host-advanced step descriptor, for one-token launch-ahead
+    /// without a captured graph. `None` falls back to the current eager path.
+    #[cfg(feature = "cuda")]
+    #[doc(hidden)]
+    fn replay_eager_decode_one_token(
+        &mut self,
+        _step: &cuda_graph::CudaGraphDecodeStep,
     ) -> Result<Option<ForwardStepResult>, candle_core::Error> {
         Ok(None)
     }
@@ -1869,6 +2145,33 @@ pub trait Pipeline:
         candle_core::bail!("This pipeline does not support auxiliary paged prefix state.")
     }
 
+    fn paged_kv_auxiliary_block_store(
+        &self,
+    ) -> Option<Arc<dyn crate::paged_attention::PagedKvAuxiliaryBlockStore>> {
+        None
+    }
+
+    fn export_paged_kv_auxiliary_blocks(
+        &self,
+        block_ids: &[usize],
+    ) -> Result<Option<Vec<crate::paged_attention::CompactAuxBlockPayload>>, candle_core::Error>
+    {
+        self.paged_kv_auxiliary_block_store()
+            .map(|store| store.export_blocks(block_ids))
+            .transpose()
+    }
+
+    fn import_paged_kv_auxiliary_blocks(
+        &self,
+        block_ids: &[usize],
+        payloads: &[&crate::paged_attention::CompactAuxBlockPayload],
+    ) -> Result<(), candle_core::Error> {
+        if let Some(store) = self.paged_kv_auxiliary_block_store() {
+            store.import_blocks(block_ids, payloads)?;
+        }
+        Ok(())
+    }
+
     /// Called after a prompt chunk forward so a speculative proposer with its own KV cache can
     /// process the chunk. Default: nothing to do.
     fn speculative_prompt_chunk(
@@ -1916,6 +2219,23 @@ pub trait Pipeline:
         block_size: usize,
         cached_tokens: usize,
     ) -> Result<(), candle_core::Error> {
+        self.snapshot_paged_recurrent_prefix_with_hashes(
+            seq,
+            prefix_cacher,
+            block_size,
+            cached_tokens,
+            None,
+        )
+    }
+
+    fn snapshot_paged_recurrent_prefix_with_hashes(
+        &mut self,
+        seq: &Sequence,
+        prefix_cacher: &mut PrefixCacheManagerV2,
+        block_size: usize,
+        cached_tokens: usize,
+        precomputed_hashes: Option<&[crate::paged_attention::block_hash::BlockHash]>,
+    ) -> Result<(), candle_core::Error> {
         if cached_tokens == 0
             || !cached_tokens.is_multiple_of(block_size)
             || !self.cache().is_hybrid()
@@ -1936,21 +2256,28 @@ pub trait Pipeline:
         if snapshots.is_empty() {
             return Ok(());
         }
-        let auxiliary = if self
-            .speculative_prefix_checkpoint_policy()
-            .uses_auxiliary_state(crate::scheduler::modality_signature(seq))
-        {
-            self.capture_paged_auxiliary_prefix_state(*seq.id(), cached_tokens)?
-        } else {
-            None
+        let prefix_policy = self.speculative_prefix_checkpoint_policy();
+        let auxiliary =
+            if prefix_policy.uses_auxiliary_state(crate::scheduler::modality_signature(seq)) {
+                self.capture_paged_auxiliary_prefix_state(*seq.id(), cached_tokens)?
+            } else {
+                None
+            };
+        let owned_hashes;
+        let block_hashes = match precomputed_hashes {
+            Some(hashes) => hashes,
+            None => {
+                let adapter_key = adapter_generation_key(seq.adapter_generation());
+                owned_hashes = compute_block_hashes_with_lookahead(
+                    seq.get_toks(),
+                    block_size,
+                    seq.mm_features(),
+                    adapter_key.as_slice(),
+                    prefix_policy.block_hash_lookahead(),
+                );
+                owned_hashes.as_slice()
+            }
         };
-        let adapter_key = adapter_generation_key(seq.adapter_generation());
-        let block_hashes = compute_block_hashes(
-            seq.get_toks(),
-            block_size,
-            seq.mm_features(),
-            adapter_key.as_slice(),
-        );
         let n_blocks = cached_tokens / block_size;
         if block_hashes.len() >= n_blocks {
             let owner = *block_hashes
@@ -2320,6 +2647,7 @@ pub trait Pipeline:
                         seq.clip_prefix_cache_len_for_mm_features(metadata.block_size);
                     }
                 }
+                crate::engine::prefill_trace::lap("mm_prepare");
                 let has_deferred_multimodal_prompt = input_seqs.iter().any(|seq| {
                     (seq.has_images() || seq.has_audios() || seq.has_videos())
                         && seq.mm_features().is_empty()
@@ -2348,7 +2676,7 @@ pub trait Pipeline:
                                     input_seqs
                                         .iter()
                                         .map(|seq| {
-                                            build_prompt_chunk_plan(
+                                            metadata.prompt_chunk_margin.chunk_plan(
                                                 seq.get_toks().len(),
                                                 seq.prefix_cache_len(),
                                                 chunk_size,
@@ -2393,20 +2721,6 @@ pub trait Pipeline:
                             .iter()
                             .map(|seq| (seq.get_toks().to_vec(), seq.prefix_cache_len()))
                             .collect::<Vec<_>>();
-                        let recurrent_checkpoint_boundaries = input_seqs
-                            .iter()
-                            .zip(&originals)
-                            .map(|(seq, (tokens, prefix_len))| {
-                                recurrent_checkpoint_boundary(
-                                    tokens.len(),
-                                    *prefix_len,
-                                    hybrid_recurrent.then_some(block_size),
-                                    prefix_policy
-                                        .replay_for(crate::scheduler::modality_signature(seq)),
-                                    seq.mm_features(),
-                                )
-                            })
-                            .collect::<Vec<_>>();
                         let mut plan_indices = vec![0usize; chunk_plans.len()];
                         let requires_uniform_prompt_batch = self.requires_uniform_prompt_batch();
                         let supports_packed_prefill = self.supports_packed_prefill();
@@ -2439,9 +2753,20 @@ pub trait Pipeline:
                             for &seq_idx in &active_indices {
                                 let chunk = chunk_plans[seq_idx][plan_indices[seq_idx]];
                                 let seq = &mut input_seqs[seq_idx];
+                                let capture_recurrent = metadata
+                                    .prompt_chunk_margin
+                                    .captures_checkpoint(RecurrentCheckpointCapture {
+                                        total_len: originals[seq_idx].0.len(),
+                                        prefix_len: originals[seq_idx].1,
+                                        block_size: hybrid_recurrent.then_some(block_size),
+                                        replay: prefix_policy
+                                            .replay_for(crate::scheduler::modality_signature(seq)),
+                                        features: seq.mm_features(),
+                                        chunk,
+                                    });
                                 seq.set_prefix_cache_len(chunk.start);
                                 seq.set_prefill_toks(originals[seq_idx].0[..chunk.end].to_vec());
-                                if recurrent_checkpoint_boundaries[seq_idx] == Some(chunk.end) {
+                                if capture_recurrent {
                                     recurrent_boundaries.push((seq_idx, chunk.end));
                                 }
                                 prompt_chunk.rows.push(SpeculativePromptRow {
@@ -2454,6 +2779,10 @@ pub trait Pipeline:
                             let mut chunk_metadata = metadata.clone();
                             chunk_metadata.prompt_chunk_attention_policy = attention_policy;
                             chunk_metadata.is_final_prompt_chunk = is_final_prompt_chunk;
+                            chunk_metadata.is_later_prompt_chunk =
+                                active_indices.iter().all(|&seq_idx| {
+                                    chunk_plans[seq_idx][plan_indices[seq_idx]].start > 0
+                                });
                             chunk_metadata.needs_logits =
                                 is_final_prompt_chunk || return_raw_logits;
                             let mut active_input_seqs = input_seqs
@@ -2548,6 +2877,7 @@ pub trait Pipeline:
                         )]
                     };
 
+                    crate::engine::prefill_trace::lap("mm_inputs");
                     let mut logits = vec![None; input_seqs.len()];
                     let mut batched_causal_logits = None;
                     let len_inputs = inputs_iter.len();
@@ -2594,6 +2924,7 @@ pub trait Pipeline:
                                 .collect::<candle_core::Result<Vec<_>>>()?;
                             hybrid_cache.install_sequence_state_indices(&sequence_slots)?;
                         }
+                        crate::engine::prefill_trace::lap("chunk_setup");
                         let start = Instant::now();
                         #[cfg(feature = "cuda")]
                         let forward = if cuda_decode_lookahead {
@@ -2622,17 +2953,59 @@ pub trait Pipeline:
                         for (seq_idx, end) in computed_updates {
                             input_seqs[seq_idx].set_num_computed_tokens(end);
                         }
+                        let mut step_block_hashes: Vec<(
+                            usize,
+                            Vec<crate::paged_attention::block_hash::BlockHash>,
+                        )> = Vec::new();
+                        if is_prompt && !return_raw_logits && !self.get_metadata().no_prefix_cache {
+                            if let Some(chunk) = prompt_chunk.as_ref() {
+                                let lookahead = prefix_policy.block_hash_lookahead();
+                                let mut kv_mgr =
+                                    crate::get_mut_arcmutex!(speculative_metadata.kv_cache_manager);
+                                for row in &chunk.rows {
+                                    let seq = &*input_seqs[row.seq_idx];
+                                    let cacheable =
+                                        row.range.1.min(row.tokens.len().saturating_sub(lookahead));
+                                    if cacheable >= block_size {
+                                        let adapter_key =
+                                            adapter_generation_key(seq.adapter_generation());
+                                        let block_hashes = compute_block_hashes_with_lookahead(
+                                            &row.tokens,
+                                            block_size,
+                                            seq.mm_features(),
+                                            adapter_key.as_slice(),
+                                            lookahead,
+                                        );
+                                        kv_mgr.cache_blocks(*seq.id(), &block_hashes, cacheable);
+                                        step_block_hashes.push((row.seq_idx, block_hashes));
+                                    }
+                                }
+                            }
+                        }
                         let end = Instant::now();
                         exec_duration += end.duration_since(start);
+                        crate::engine::prefill_trace::lap("forward");
 
-                        for (seq_idx, end) in recurrent_boundaries {
-                            self.snapshot_paged_recurrent_prefix(
-                                &*input_seqs[seq_idx],
-                                prefix_cacher,
-                                block_size,
-                                end,
-                            )?;
+                        let skip_recurrent_snapshot = crate::engine::prefill_trace::switch(
+                            "MISTRALRS_W1_CACHE_OFF_SNAPSHOT",
+                            true,
+                        ) && !prefix_cacher
+                            .accepts_paged_recurrent_prefix();
+                        if !skip_recurrent_snapshot {
+                            for (seq_idx, end) in recurrent_boundaries {
+                                let hashes = step_block_hashes
+                                    .iter()
+                                    .find_map(|(idx, h)| (*idx == seq_idx).then_some(h.as_slice()));
+                                self.snapshot_paged_recurrent_prefix_with_hashes(
+                                    &*input_seqs[seq_idx],
+                                    prefix_cacher,
+                                    block_size,
+                                    end,
+                                    hashes,
+                                )?;
+                            }
                         }
+                        crate::engine::prefill_trace::lap("snapshot");
 
                         let keep_batched_causal_logits = !is_prompt
                             && preserve_causal_generation
@@ -3124,6 +3497,7 @@ mod tests {
         let lanes = automatic_recurrent_checkpoint_lane_budget(RecurrentCheckpointBudget {
             requested_lanes: 8,
             capacity: 65,
+            exact_capacity: false,
             snapshot_bytes: SNAPSHOT_BYTES,
             current_capacity: 9,
             current_lanes: 1,
@@ -3147,6 +3521,7 @@ mod tests {
         let lanes = automatic_recurrent_checkpoint_lane_budget(RecurrentCheckpointBudget {
             requested_lanes: 8,
             capacity: 33,
+            exact_capacity: false,
             snapshot_bytes: SNAPSHOT_BYTES,
             current_capacity: 9,
             current_lanes: 1,
@@ -3170,6 +3545,7 @@ mod tests {
         let lanes = automatic_recurrent_checkpoint_lane_budget(RecurrentCheckpointBudget {
             requested_lanes: 8,
             capacity: 512,
+            exact_capacity: false,
             snapshot_bytes: SNAPSHOT_BYTES,
             current_capacity: 9,
             current_lanes: 1,
@@ -3192,6 +3568,7 @@ mod tests {
         let lanes = automatic_recurrent_checkpoint_lane_budget(RecurrentCheckpointBudget {
             requested_lanes: 8,
             capacity: 2,
+            exact_capacity: false,
             snapshot_bytes: GIB,
             current_capacity: 9,
             current_lanes: 1,
@@ -3205,6 +3582,37 @@ mod tests {
         .unwrap();
 
         assert_eq!(lanes, 1);
+    }
+
+    #[test]
+    fn automatic_recurrent_checkpoint_depth_uses_exact_serving_capacity() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        let budget = RecurrentCheckpointBudget {
+            requested_lanes: 8,
+            capacity: 5,
+            exact_capacity: true,
+            snapshot_bytes: GIB,
+            current_capacity: 9,
+            current_lanes: 1,
+            memory_total: 100 * GIB,
+            memory_available: 15 * GIB,
+            allocation_available: 15 * GIB,
+            future_reserved_bytes: 0,
+            kv_floor_bytes: 0,
+            memory_utilization: None,
+        };
+        assert_eq!(
+            automatic_recurrent_checkpoint_lane_budget(budget).unwrap(),
+            3
+        );
+        assert_eq!(
+            automatic_recurrent_checkpoint_lane_budget(RecurrentCheckpointBudget {
+                exact_capacity: false,
+                ..budget
+            })
+            .unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -3357,11 +3765,31 @@ mod tests {
             ]),
             DeviceLocation::Cpu,
             2,
+            0,
         )
         .unwrap();
 
         assert_eq!(reservations.primary_device_bytes, 130);
         assert_eq!(reservations.secondary_device_bytes, 140);
+    }
+
+    #[test]
+    fn recurrent_grid_reservation_obeys_byte_and_owner_bounds() {
+        let reserve = |capacity, budget| {
+            add_recurrent_prefix_memory_reservations(
+                CacheMemoryReservations::default(),
+                HashMap::from([(DeviceLocation::Cpu, 10)]),
+                DeviceLocation::Cpu,
+                capacity,
+                budget,
+            )
+            .unwrap()
+            .primary_device_bytes
+        };
+        assert_eq!(reserve(2, 50), 60);
+        assert_eq!(reserve(2, 1000), 130);
+        assert_eq!(reserve(0, 50), 0);
+        assert_eq!(reserve(2, 0), 30);
     }
 
     #[test]

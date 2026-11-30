@@ -1,0 +1,49 @@
+schema_version = 1
+repository = "https://github.com/1CatAI/1Cat-vLLM"
+commit = "6f3557c973b4602905037e086fd4acba9b0d867f"
+
+[[files]]
+path = "vllm/model_executor/layers/quantization/gguf_dense_hmma_formats.py"
+sha256 = "ee4c51afb1ed5303def20f1116141318ba9db4dd1f7262ba055f62b2e6b490c2"
+license = "Apache-2.0"
+copyright = "Copyright contributors to the vLLM project"
+destination = "mistralrs-quant/src/gguf/codecs/affine.rs"
+changes = "Q8-only Rust implementation with checked dimensions, signed CPU reference, explicit endianness, and lossless plane unpacking. No CUDA code imported."
+fixtures = "mistralrs-quant/tests/fixtures/gguf/q8-planes-v1.json"
+
+[[files]]
+path = "csrc/sm70_turbomind/ops/gguf_dense_segments_sm70.cuh"
+sha256 = "c1988cf5189317fed6d7069910d835e6524a22beb70ebdea5aa700db4ccbbfb1"
+license = "Apache-2.0"
+copyright = "Copyright contributors to the vLLM project"
+destination = "mistralrs-quant/kernels/v100/v100_gguf_q8.cu"
+changes = "Q8-only C ABI port. Four warps, one projection, split-K=1, warp-private activation tiles, F16 reconstruction, FP32 MMA accumulation, and masked N/K tails. Torch and multi-format dispatch removed."
+
+[[files]]
+path = "csrc/sm70_turbomind/ops/gguf_dense_segments_sm70.cuh"
+sha256 = "c1988cf5189317fed6d7069910d835e6524a22beb70ebdea5aa700db4ccbbfb1"
+license = "Apache-2.0"
+copyright = "Copyright contributors to the vLLM project"
+destination = "mistralrs-quant/kernels/v100/v100_gguf_iq.cu"
+changes = "SM70 register MMA and four-warp accumulation mapping reused from the Q8 port. Original packed IQ reconstruction, routed expert selection and partial-block masks replace the Q8 plane reader. Local execution adds lossless byte tiling, bounded deterministic split-K, reference recomputation near F16 rounding boundaries, fused graph input conversion and a Q6_K coalesced FP32 output-head matvec."
+
+[[iq_sources]]
+repository = "https://github.com/ggml-org/llama.cpp"
+commit = "bed0a856606ee4a24a164066f73d2379447033f5"
+path = "ggml/src/ggml-common.h"
+sha256 = "0061131b615c5721fc88a78feeb22c1f8c450f1c2646a317d80796a653bf595c"
+license = "MIT"
+license_file = "LLAMA-LICENSE"
+destinations = ["iq-codebooks.bin", "../../kernels/v100/v100_gguf_iq_tables.cuh"]
+changes = "Six codebooks serialized as little-endian bytes; shared CPU/CUDA table bank. No quantization or coefficient expansion."
+
+[[iq_sources]]
+repository = "https://github.com/ggml-org/llama.cpp"
+commit = "bed0a856606ee4a24a164066f73d2379447033f5"
+path = "ggml/src/ggml-quants.c"
+sha256 = "5574a2dccf7c07e75b143733e04a5412d3d8c819e7945f5217a7b83a2b2ff8ab"
+license = "MIT"
+license_file = "LLAMA-LICENSE"
+destinations = ["../../src/gguf/codecs/iq.rs", "../../src/gguf/codecs/k_quants.rs", "../../kernels/v100/v100_gguf_iq.cu"]
+changes = "Checked Rust block readers and SM70 reconstruction, packed dot products and selected-row embedding. Nine IQ formats, Q2_0 and compatible Q4_K/Q5_K/Q6_K."
+fixtures = "mistralrs-quant/tests/fixtures/gguf/iq/manifest.json"

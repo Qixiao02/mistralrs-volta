@@ -26,13 +26,33 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 use tokio::sync::{
     mpsc::{error::SendError, Sender},
     Mutex, MutexGuard,
 };
+
+const TRACE_SELECTED_TOKEN_IDS_ENV: &str = "MISTRALRS_TRACE_SELECTED_TOKEN_IDS";
+const STREAM_SEND_TIMEOUT: Duration = Duration::from_millis(250);
+const NANOS_PER_MS: u128 = 1_000_000;
+const NANOS_PER_SEC: f64 = 1_000_000_000.0;
+static SELECTED_TOKEN_TRACE_RANK: OnceLock<Option<usize>> = OnceLock::new();
+
+#[allow(clippy::cast_precision_loss)]
+fn tokens_per_sec(tokens: usize, nanos: u128) -> f32 {
+    if nanos > 0 {
+        (tokens as f64 / (nanos as f64 / NANOS_PER_SEC)) as f32
+    } else {
+        0.0
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn nanos_to_sec(nanos: u128) -> f32 {
+    (nanos as f64 / NANOS_PER_SEC) as f32
+}
 
 pub type SeqPreallocatedCache = Vec<Option<(Tensor, Tensor)>>;
 
@@ -795,7 +815,7 @@ pub struct Sequence {
     num_computed_tokens: usize,
     /// Denoising-loop time inside the latest block-generation step; booked as completion
     /// time even when the step was a prompt step (the encoder prefill is the prompt part).
-    pending_denoise_time_ms: u128,
+    pending_denoise_time_ns: u128,
 
     // Cache
     normal_cache: Vec<Option<KvCache>>,
@@ -830,6 +850,9 @@ pub struct Sequence {
     pub prompt_timestamp: Option<u128>,
     pub total_prompt_time: Option<u128>,
     pub total_completion_time: Option<u128>,
+    total_prompt_time_ns: u128,
+    total_completion_time_ns: u128,
+    prompt_emitted_tokens: usize,
     pub step_start_instant: Option<Instant>,
     step_timing_kind: Option<StepTimingKind>,
     group: Arc<Mutex<SequenceGroup>>,
@@ -939,7 +962,7 @@ impl Sequence {
             prefix_cache_hit_recorded: false,
             block_hash_revision: 0,
             num_computed_tokens: 0,
-            pending_denoise_time_ms: 0,
+            pending_denoise_time_ns: 0,
             suffix,
             prefix,
             cumulative_logprob: 0.,
@@ -972,6 +995,9 @@ impl Sequence {
             adapter: None,
             total_prompt_time: None,
             total_completion_time: None,
+            total_prompt_time_ns: 0,
+            total_completion_time_ns: 0,
+            prompt_emitted_tokens: 0,
             step_start_instant: None,
             step_timing_kind: None,
             reasoning_parser: None,
@@ -1020,15 +1046,9 @@ impl Sequence {
         if let Some(prefill) = &self.prefill_prompt_toks {
             return prefill.tokens.len();
         }
-        // Use xlora cache first because of non granular
-        if self.xlora_cache.as_ref().is_some_and(|c| c[0].is_some()) {
-            self.xlora_cache.as_ref().unwrap()[0]
-                .as_ref()
-                .unwrap()
-                .0
-                .dims()[2]
-                + 1
-        } else if let Some((_, x)) = &self.cache[0] {
+        if let Some(Some((x, _))) = self.xlora_cache.as_ref().and_then(|c| c.first()) {
+            x.dims()[2] + 1
+        } else if let Some((_, x)) = self.cache.first().and_then(Option::as_ref) {
             x.dims()[2] + 1
         } else {
             self.tokens.len()
@@ -1041,6 +1061,10 @@ impl Sequence {
 
     pub fn max_generation_len(&self, max_model_len: usize) -> usize {
         self.max_len.unwrap_or(max_model_len)
+    }
+
+    pub fn explicit_max_len(&self) -> Option<usize> {
+        self.max_len
     }
 
     pub fn stop_tokens(&self) -> &[u32] {
@@ -1104,6 +1128,11 @@ impl Sequence {
         if let Some(prefill) = &self.prefill_prompt_toks {
             return &prefill.tokens;
         }
+        &self.tokens
+    }
+
+    /// Whole prompt ids, ignoring a chunked-prefill view.
+    pub(crate) fn full_prompt_toks(&self) -> &[u32] {
         &self.tokens
     }
 
@@ -1438,10 +1467,108 @@ impl Sequence {
         self.len().saturating_sub(self.num_computed_tokens())
     }
 
+    pub(crate) fn validate_host_session_pause(&self) -> candle_core::Result<()> {
+        if self.getstate() != SequenceState::RunningCompletion
+            || self.num_computed_tokens() == 0
+            || self.num_uncomputed_tokens() != 1
+            || self.token_offset != 0
+            || self.has_prefill_toks()
+            || !self.staged_speculative_tokens.is_empty()
+            || self.staged_speculative_distribution.is_some()
+            || !self.mm_features().is_empty()
+        {
+            candle_core::bail!(
+                "host session pause requires one text decode sequence between completed steps"
+            );
+        }
+        if !self.sampler.is_argmax() && self.sampling_rng.is_none() {
+            candle_core::bail!(
+                "host session pause requires a per-sequence seed for random sampling"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "host-session-validation")]
+    pub(crate) fn host_session_validation_witness(&self) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(
+            matches!(&self.recognizer, SequenceRecognizer::None)
+                && self.tool_call_state.is_none()
+                && self.reasoning_parser.is_none()
+                && self.special_text_guard.is_none(),
+            "model validation witness requires disabled grammar, tools, reasoning, and special-text parsers"
+        );
+        let logprob = |value: &Logprobs| {
+            serde_json::json!({
+                "token": value.token,
+                "logprob_bits": value.logprob.to_bits(),
+                "bytes": value.bytes,
+                "top_logprobs": value.top_logprobs.as_ref().map(|values| values.iter().map(|top| serde_json::json!({
+                    "token": top.token, "logprob_bits": top.logprob.to_bits(), "bytes": top.bytes,
+                })).collect::<Vec<_>>()),
+            })
+        };
+        let emissions = |queue: &VecDeque<PendingStreamingEmission>| {
+            queue.iter().map(|emission| {
+            serde_json::json!({"bytes": emission.bytes, "logprobs": logprob(&emission.logprobs)})
+        }).collect::<Vec<_>>()
+        };
+        let rng = self
+            .sampling_rng
+            .as_ref()
+            .map(|rng| -> anyhow::Result<_> {
+                let clone = rng
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("sampling RNG poisoned"))?
+                    .clone();
+                Ok(serde_json::to_value(clone)?)
+            })
+            .transpose()?;
+        let group = get_mut_group!(self);
+        let mut finished = group
+            .streaming_finished_choices
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        finished.sort_unstable();
+        Ok(serde_json::to_vec(&serde_json::json!({
+            "sequence_id": self.id,
+            "state": format!("{:?}", self.getstate()),
+            "tokens": self.tokens,
+            "prompt_len": self.prompt_len,
+            "computed_tokens": self.num_computed_tokens,
+            "recurrent_slot": self.recurrent_state_idx,
+            "token_offset": self.token_offset,
+            "prefix_cache_len": self.prefix_cache_len,
+            "block_hash_revision": self.block_hash_revision,
+            "mrope_position_delta": self.multimodal.mrope_position_delta,
+            "sampling_argmax": self.sampler.is_argmax(),
+            "sampling_rng": rng,
+            "stop_tokens": self.stop_tokens,
+            "stop_strings": self.stop_strings,
+            "ignore_eos": self.ignore_eos,
+            "max_len": self.max_len,
+            "logprobs": self.logprobs.iter().map(logprob).collect::<Vec<_>>(),
+            "cumulative_logprob_bits": self.cumulative_logprob.to_bits(),
+            "last_logprob_bits": self.last_logprob.to_bits(),
+            "last_is_done": format!("{:?}", self.last_is_done),
+            "last_completion_bytes_len": self.last_completion_bytes_len,
+            "completion_bytes": self.completion_bytes,
+            "stop_pending_bytes": self.stop_pending_bytes,
+            "stop_pending_emissions": emissions(&self.stop_pending_emissions),
+            "ready_streaming_emissions": emissions(&self.ready_streaming_emissions),
+            "stream_idx": self.stream_idx,
+            "grammar": null, "tools": null, "reasoning_parser": null, "special_text_guard": null,
+            "group": {"n_choices": group.n_choices, "is_streaming": group.is_streaming,
+                "streaming_active_choices": group.streaming_active_choices,
+                "streaming_finished_choices": finished,
+                "queued_chat_chunks": group.chat_streaming_chunks,
+                "queued_completion_chunks": group.completion_streaming_chunks},
+        }))?)
+    }
+
     pub(crate) fn add_pending_denoise_time(&mut self, time: std::time::Duration) {
-        self.pending_denoise_time_ms = self
-            .pending_denoise_time_ms
-            .saturating_add(time.as_millis());
+        self.pending_denoise_time_ns = self.pending_denoise_time_ns.saturating_add(time.as_nanos());
     }
 
     fn bump_block_hash_revision(&mut self) {
@@ -1668,6 +1795,20 @@ impl Sequence {
 
         self.cumulative_logprob += tok.logprob;
         self.tokens.push(tok.token);
+        if let Some(rank) = *SELECTED_TOKEN_TRACE_RANK.get_or_init(|| {
+            std::env::var_os(TRACE_SELECTED_TOKEN_IDS_ENV)
+                .is_some_and(|value| value == "1")
+                .then(crate::distributed::tensor_parallel_rank)
+        }) {
+            tracing::info!(
+                target: "mistralrs_token_ids",
+                rank,
+                sequence_id = self.id,
+                generated_position = self.generated_len(),
+                token_id = tok.token,
+                "SELECTED_TOKEN_ID"
+            );
+        }
         self.logprobs.push(tok);
         self.reset_prefill_toks();
         is_done
@@ -1770,7 +1911,7 @@ impl Sequence {
     pub fn get_delta(
         &mut self,
     ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
-        let (new_decoded, consumed) = self.decode_streamable_delta();
+        let (new_decoded, consumed) = self.decode_streamable_from(self.stream_idx);
         if new_decoded.is_some() {
             self.stream_idx += consumed;
         }
@@ -1790,12 +1931,16 @@ impl Sequence {
 
     /// Peeks at the delta between the last two decoded sequences, but does not advance the stream index.
     pub fn peek_delta(&self) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(self.decode_streamable_delta().0)
+        Ok(self.decode_streamable_from(self.stream_idx).0)
     }
 
-    fn decode_streamable_delta(&self) -> (Option<String>, usize) {
-        let is_first = self.stream_idx == 0;
-        let pending = &self.completion_bytes[self.stream_idx..];
+    pub(crate) fn peek_full_completion_text(&self) -> Option<String> {
+        self.decode_streamable_from(0).0
+    }
+
+    fn decode_streamable_from(&self, offset: usize) -> (Option<String>, usize) {
+        let is_first = offset == 0;
+        let pending = &self.completion_bytes[offset..];
         let mut consumed = 0;
         while consumed < pending.len() {
             match std::str::from_utf8(&pending[consumed..]) {
@@ -1848,65 +1993,92 @@ impl Sequence {
     pub(crate) fn finish_prompt_timing(&mut self, duration: Duration) {
         // Block diffusion denoises the first canvas inside the prompt step; book that share
         // as completion time so prompt T/s reflects the encoder prefill alone.
-        let denoise_ms = std::mem::take(&mut self.pending_denoise_time_ms);
-        let prompt_ms = duration.as_millis().saturating_sub(denoise_ms);
-        let total = self
-            .total_prompt_time
-            .unwrap_or(0)
-            .saturating_add(prompt_ms);
-        self.total_prompt_time = Some(total);
-        if denoise_ms > 0 {
-            self.total_completion_time = Some(
-                self.total_completion_time
-                    .unwrap_or(0)
-                    .saturating_add(denoise_ms),
-            );
+        let denoise_ns = std::mem::take(&mut self.pending_denoise_time_ns);
+        let prompt_ns = duration.as_nanos().saturating_sub(denoise_ns);
+        self.total_prompt_time_ns = self.total_prompt_time_ns.saturating_add(prompt_ns);
+        self.total_prompt_time = Some(self.total_prompt_time_ns / NANOS_PER_MS);
+        if denoise_ns > 0 {
+            self.total_completion_time_ns =
+                self.total_completion_time_ns.saturating_add(denoise_ns);
+            self.total_completion_time = Some(self.total_completion_time_ns / NANOS_PER_MS);
+        } else if self.prompt_emitted_tokens == 0 {
+            self.prompt_emitted_tokens = self.generated_len();
         }
         self.step_start_instant = None;
         self.step_timing_kind = None;
-        if total > 0 {
-            #[allow(clippy::cast_precision_loss)]
-            {
-                self.prompt_tok_per_sec = self.prompt_len as f32 / (total as f32 / 1000.0);
-            }
+        if self.total_prompt_time_ns > 0 {
+            self.prompt_tok_per_sec = tokens_per_sec(self.prompt_len, self.total_prompt_time_ns);
         }
         self.update_time_info();
     }
 
     pub(crate) fn finish_completion_timing(&mut self, duration: Duration) {
-        self.pending_denoise_time_ms = 0;
-        let total = self
-            .total_completion_time
-            .unwrap_or(0)
-            .saturating_add(duration.as_millis());
-        self.total_completion_time = Some(total);
+        self.pending_denoise_time_ns = 0;
+        self.total_completion_time_ns = self
+            .total_completion_time_ns
+            .saturating_add(duration.as_nanos());
+        self.total_completion_time = Some(self.total_completion_time_ns / NANOS_PER_MS);
         self.step_start_instant = None;
         self.step_timing_kind = None;
         self.update_time_info();
     }
 
-    pub(crate) fn update_time_info(&self) {
-        let mut prompt_time_ms = self.total_prompt_time.unwrap_or(0);
-        let mut completion_time_ms = self.total_completion_time.unwrap_or(0);
+    fn timing_nanos(&self) -> (u128, u128) {
+        let mut prompt_ns = self.total_prompt_time_ns;
+        let mut completion_ns = self.total_completion_time_ns;
         if let (Some(start), Some(kind)) = (self.step_start_instant, self.step_timing_kind) {
+            let elapsed_ns = start.elapsed().as_nanos();
             match kind {
                 StepTimingKind::Prompt => {
-                    let denoise_ms = self.pending_denoise_time_ms;
-                    let elapsed_ms = start.elapsed().as_millis();
-                    prompt_time_ms += elapsed_ms.saturating_sub(denoise_ms);
-                    completion_time_ms += denoise_ms;
+                    let denoise_ns = self.pending_denoise_time_ns;
+                    prompt_ns = prompt_ns.saturating_add(elapsed_ns.saturating_sub(denoise_ns));
+                    completion_ns = completion_ns.saturating_add(denoise_ns);
                 }
-                StepTimingKind::Completion => completion_time_ms += start.elapsed().as_millis(),
+                StepTimingKind::Completion => {
+                    completion_ns = completion_ns.saturating_add(elapsed_ns);
+                }
             }
         }
+        (prompt_ns, completion_ns)
+    }
+
+    pub(crate) fn update_time_info(&self) {
+        let (prompt_ns, completion_ns) = self.timing_nanos();
+        let prompt_time_ms = prompt_ns / NANOS_PER_MS;
+        let completion_time_ms = completion_ns / NANOS_PER_MS;
 
         let mut group = get_mut_group!(self);
+        group.total_prompt_time_ns = prompt_ns;
+        group.total_completion_time_ns = completion_ns;
+        group.prompt_emitted_toks = self.prompt_emitted_tokens;
         group.total_prompt_time = prompt_time_ms;
         group.total_completion_time = completion_time_ms;
         group.total_time = prompt_time_ms.saturating_add(completion_time_ms);
         group.total_prompt_toks = self.prompt_len;
         group.total_cached_toks = self.prefix_cache_len();
         group.total_toks = self.len();
+    }
+
+    pub(crate) fn live_usage(&self) -> Usage {
+        let (prompt_ns, completion_ns) = self.timing_nanos();
+        let total_ns = prompt_ns.saturating_add(completion_ns);
+        let prompt_tokens = self.prompt_len;
+        let total_tokens = self.len();
+        let completion_tokens = total_tokens.saturating_sub(prompt_tokens);
+        let decode_tokens = completion_tokens.saturating_sub(self.prompt_emitted_tokens);
+        let cached_tokens = self.prefix_cache_len();
+        Usage {
+            completion_tokens,
+            prompt_tokens,
+            total_tokens,
+            prompt_tokens_details: Some(PromptTokensDetails { cached_tokens }),
+            avg_tok_per_sec: tokens_per_sec(total_tokens, total_ns),
+            avg_prompt_tok_per_sec: tokens_per_sec(prompt_tokens, prompt_ns),
+            avg_compl_tok_per_sec: tokens_per_sec(decode_tokens, completion_ns),
+            total_time_sec: nanos_to_sec(total_ns),
+            total_prompt_time_sec: nanos_to_sec(prompt_ns),
+            total_completion_time_sec: nanos_to_sec(completion_ns),
+        }
     }
 
     pub fn add_image_choice_to_group(&self, choice: ImageChoice) {
@@ -2255,6 +2427,12 @@ impl Sequence {
         }
     }
 
+    pub fn open_reasoning_close_tag(&self) -> Option<&str> {
+        self.reasoning_parser
+            .as_deref()
+            .and_then(ReasoningParser::open_block_close_tag)
+    }
+
     /// Finalize parsers at end of stream.
     pub fn finalize_reasoning(&mut self) {
         if let Some(ref mut p) = self.reasoning_parser {
@@ -2275,6 +2453,9 @@ pub struct SequenceGroup {
     pub total_prompt_time: u128,
     pub total_time: u128,
     pub total_completion_time: u128,
+    total_prompt_time_ns: u128,
+    total_completion_time_ns: u128,
+    prompt_emitted_toks: usize,
     choices: Vec<Choice>,
     image_choices: Vec<ImageChoice>,
     speech_pcms: Vec<(Arc<Vec<f32>>, usize, usize)>, // (pcm, rate, channels)
@@ -2287,6 +2468,36 @@ pub struct SequenceGroup {
     streaming_finished_choices: HashSet<usize>,
     pub is_streaming: bool,
     pub is_chat: bool,
+}
+
+async fn send_streaming_response(
+    responder: &Sender<Response>,
+    msg: Response,
+) -> Result<(), Box<SendError<Response>>> {
+    match responder.try_send(msg) {
+        Ok(()) => Ok(()),
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(closed_msg)) => {
+            Err(Box::new(SendError(closed_msg)))
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Full(full_msg)) => {
+            if crate::distributed::ReplicaRole::current().follows {
+                return Ok(());
+            }
+            match tokio::time::timeout(STREAM_SEND_TIMEOUT, responder.send(full_msg)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(send_err)) => Err(Box::new(send_err)),
+                Err(_) => {
+                    tracing::warn!(
+                        "Streaming client backpressure timeout after {}ms; dropping stream response",
+                        STREAM_SEND_TIMEOUT.as_millis()
+                    );
+                    Err(Box::new(SendError(Response::ValidationError(
+                        "streaming client backpressure timeout".into(),
+                    ))))
+                }
+            }
+        }
+    }
 }
 
 impl SequenceGroup {
@@ -2310,6 +2521,9 @@ impl SequenceGroup {
             total_prompt_time: 0,
             total_time: 0,
             total_completion_time: 0,
+            total_prompt_time_ns: 0,
+            total_completion_time_ns: 0,
+            prompt_emitted_toks: 0,
             chat_streaming_chunks: Vec::new(),
             completion_streaming_chunks: Vec::new(),
             streaming_active_choices: n_choices,
@@ -2354,9 +2568,25 @@ impl SequenceGroup {
     }
 
     pub fn get_usage(&self) -> Usage {
-        #[allow(clippy::cast_precision_loss)]
+        let prompt_ns = if self.total_prompt_time_ns > 0 {
+            self.total_prompt_time_ns
+        } else {
+            self.total_prompt_time.saturating_mul(NANOS_PER_MS)
+        };
+        let completion_ns = if self.total_completion_time_ns > 0 {
+            self.total_completion_time_ns
+        } else {
+            self.total_completion_time.saturating_mul(NANOS_PER_MS)
+        };
+        let total_ns = if self.total_prompt_time_ns > 0 || self.total_completion_time_ns > 0 {
+            prompt_ns.saturating_add(completion_ns)
+        } else {
+            self.total_time.saturating_mul(NANOS_PER_MS)
+        };
+        let completion_tokens = self.total_toks.saturating_sub(self.total_prompt_toks);
+        let decode_tokens = completion_tokens.saturating_sub(self.prompt_emitted_toks);
         Usage {
-            completion_tokens: self.total_toks.saturating_sub(self.total_prompt_toks),
+            completion_tokens,
             prompt_tokens: self.total_prompt_toks,
             total_tokens: self.total_toks,
             prompt_tokens_details: if self.total_cached_toks > 0 {
@@ -2366,26 +2596,12 @@ impl SequenceGroup {
             } else {
                 None
             },
-            avg_tok_per_sec: if self.total_time > 0 {
-                (self.total_toks as f32 / self.total_time as f32) * 1000.
-            } else {
-                0.0
-            },
-            avg_prompt_tok_per_sec: if self.total_prompt_time > 0 {
-                (self.total_prompt_toks as f32 / self.total_prompt_time as f32) * 1000.
-            } else {
-                0.0
-            },
-            avg_compl_tok_per_sec: if self.total_completion_time > 0 {
-                (self.total_toks.saturating_sub(self.total_prompt_toks) as f32
-                    / self.total_completion_time as f32)
-                    * 1000.
-            } else {
-                0.0
-            },
-            total_time_sec: self.total_time as f32 / 1000.,
-            total_completion_time_sec: self.total_completion_time as f32 / 1000.,
-            total_prompt_time_sec: self.total_prompt_time as f32 / 1000.,
+            avg_tok_per_sec: tokens_per_sec(self.total_toks, total_ns),
+            avg_prompt_tok_per_sec: tokens_per_sec(self.total_prompt_toks, prompt_ns),
+            avg_compl_tok_per_sec: tokens_per_sec(decode_tokens, completion_ns),
+            total_time_sec: nanos_to_sec(total_ns),
+            total_completion_time_sec: nanos_to_sec(completion_ns),
+            total_prompt_time_sec: nanos_to_sec(prompt_ns),
         }
     }
 
@@ -2512,10 +2728,12 @@ impl SequenceGroup {
             } else {
                 chunks.into_iter().map(|chunk| vec![chunk]).collect()
             };
+            let live_usage = seq.live_usage();
             let response_count = responses.len();
             for (idx, choices) in responses.into_iter().enumerate() {
-                seq.responder()
-                    .send(Response::Chunk(ChatCompletionChunkResponse {
+                send_streaming_response(
+                    &seq.responder(),
+                    Response::Chunk(ChatCompletionChunkResponse {
                         id: seq.id.to_string(),
                         choices,
                         created: seq.creation_time() as u128,
@@ -2525,12 +2743,14 @@ impl SequenceGroup {
                         usage: (idx + 1 == response_count)
                             .then(|| usage_opt.clone())
                             .flatten(),
+                        live_usage: Some(live_usage.clone()),
                         adapter_generation: seq
                             .adapter_generation()
                             .map(|generation| generation.to_string()),
                         session_id: None,
-                    }))
-                    .await?;
+                    }),
+                )
+                .await?;
             }
         } else if !self.completion_streaming_chunks.is_empty() {
             let has_duplicate_index =
@@ -2553,8 +2773,9 @@ impl SequenceGroup {
                 chunks.into_iter().map(|chunk| vec![chunk]).collect()
             };
             for choices in responses {
-                seq.responder()
-                    .send(Response::CompletionChunk(CompletionChunkResponse {
+                send_streaming_response(
+                    &seq.responder(),
+                    Response::CompletionChunk(CompletionChunkResponse {
                         id: seq.id.to_string(),
                         choices,
                         created: seq.creation_time() as u128,
@@ -2564,8 +2785,9 @@ impl SequenceGroup {
                         adapter_generation: seq
                             .adapter_generation()
                             .map(|generation| generation.to_string()),
-                    }))
-                    .await?;
+                    }),
+                )
+                .await?;
             }
         }
         Ok(())
@@ -2581,6 +2803,19 @@ impl SequenceGroup {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+const HOST_SESSION_TEST_SEED: u64 = 77;
+
+#[cfg(test)]
+pub(crate) fn host_session_test_sequence() -> Sequence {
+    let mut sequence = tests::make_test_sequence_with_seed(Some(HOST_SESSION_TEST_SEED));
+    sequence.normal_cache.push(None);
+    sequence.normal_draft_cache.push(None);
+    sequence.cache.push(None);
+    sequence.draft_cache.push(None);
+    sequence
 }
 
 #[cfg(test)]
@@ -2678,7 +2913,7 @@ mod tests {
         }
     }
 
-    fn make_test_sequence_with_seed(seed: Option<u64>) -> Sequence {
+    pub(super) fn make_test_sequence_with_seed(seed: Option<u64>) -> Sequence {
         let (tx, _rx) = channel(1);
         let sampler = Sampler::new(
             None,
@@ -2731,6 +2966,83 @@ mod tests {
             vec![],
             seed,
         )
+    }
+
+    #[test]
+    fn host_session_pause_requires_a_committed_text_decode_boundary() {
+        let mut seq = host_session_test_sequence();
+        assert!(seq.validate_host_session_pause().is_err());
+        seq.set_state(SequenceState::RunningCompletion);
+        seq.set_num_computed_tokens(seq.len() - 1);
+        assert!(seq.validate_host_session_pause().is_ok());
+        seq.set_num_computed_tokens(seq.len());
+        assert!(seq.validate_host_session_pause().is_err());
+        seq.set_num_computed_tokens(seq.len() - 1);
+        seq.set_staged_speculative(vec![1], None);
+        assert!(seq.validate_host_session_pause().is_err());
+        seq.clear_staged_speculative_tokens();
+        seq.set_prefill_toks(vec![1, 2]);
+        assert!(seq.validate_host_session_pause().is_err());
+    }
+
+    #[test]
+    fn host_session_pause_rejects_random_sampling_with_shared_fallback_rng() {
+        let mut seq = host_session_test_sequence();
+        seq.sampling_rng = None;
+        seq.set_state(SequenceState::RunningCompletion);
+        seq.set_num_computed_tokens(seq.len() - 1);
+        seq.sampler = Arc::new(
+            Sampler::new(
+                Some(0.8),
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                32,
+                1.,
+                0.,
+                HashMap::new(),
+                vec![],
+            )
+            .unwrap(),
+        );
+        assert!(seq.validate_host_session_pause().is_err());
+        seq.sampling_rng = Some(Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(
+            HOST_SESSION_TEST_SEED,
+        ))));
+        assert!(seq.validate_host_session_pause().is_ok());
+    }
+
+    #[cfg(feature = "host-session-validation")]
+    #[test]
+    fn host_session_witness_preserves_rng_and_float_bits() {
+        let mut seq = host_session_test_sequence();
+        let rng = seq.sampling_rng.as_ref().unwrap().clone();
+        let mut expected_rng = rng.lock().unwrap().clone();
+        let nan = f32::from_bits(0x7fc0_0031);
+        seq.logprobs.push(Logprobs {
+            token: 7,
+            logprob: nan,
+            bytes: Some("token".into()),
+            top_logprobs: Some(vec![crate::sampler::TopLogprob {
+                token: 8,
+                logprob: -0.0,
+                bytes: None,
+            }]),
+        });
+        let first = seq.host_session_validation_witness().unwrap();
+        assert_eq!(first, seq.host_session_validation_witness().unwrap());
+        let value: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(value["logprobs"][0]["logprob_bits"], nan.to_bits());
+        assert_eq!(
+            value["logprobs"][0]["top_logprobs"][0]["logprob_bits"],
+            (-0.0f32).to_bits()
+        );
+        assert_eq!(rng.lock().unwrap().next_u64(), expected_rng.next_u64());
+        assert_ne!(first, seq.host_session_validation_witness().unwrap());
+        assert_eq!(value["state"], format!("{:?}", seq.getstate()));
     }
 
     #[tokio::test]
@@ -2833,6 +3145,39 @@ mod tests {
 
         assert_eq!(seq.total_prompt_time, Some(2_000));
         assert_eq!(seq.prompt_tok_per_sec, 4.0);
+    }
+
+    #[test]
+    fn sub_ms_completion_steps_keep_precision_and_exclude_prompt_token() {
+        let mut seq = make_test_sequence();
+        // Token #1 is sampled during prefill and belongs to prompt time.
+        seq.add_token(test_logprobs(10), b"a".to_vec(), None);
+        seq.finish_prompt_timing(Duration::from_micros(500));
+        for tok in 11..21 {
+            seq.add_token(test_logprobs(tok), b"x".to_vec(), None);
+            seq.finish_completion_timing(Duration::from_micros(500));
+        }
+        let usage = seq.get_mut_group().get_usage();
+        assert_eq!(usage.completion_tokens, 11);
+        assert!((usage.total_prompt_time_sec - 0.0005).abs() < 1e-6);
+        assert!((usage.total_completion_time_sec - 0.005).abs() < 1e-6);
+        assert!((usage.avg_compl_tok_per_sec - 2000.0).abs() < 1.0);
+        let live = seq.live_usage();
+        assert!((live.avg_compl_tok_per_sec - 2000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn block_diffusion_denoise_keeps_all_tokens_in_completion_rate() {
+        let mut seq = make_test_sequence();
+        seq.add_token(test_logprobs(10), b"a".to_vec(), None);
+        seq.add_token(test_logprobs(11), b"b".to_vec(), None);
+        seq.add_pending_denoise_time(Duration::from_millis(20));
+        seq.finish_prompt_timing(Duration::from_millis(50));
+
+        let usage = seq.get_mut_group().get_usage();
+        assert!((usage.total_prompt_time_sec - 0.03).abs() < 1e-5);
+        assert!((usage.total_completion_time_sec - 0.02).abs() < 1e-5);
+        assert!((usage.avg_compl_tok_per_sec - 100.0).abs() < 0.1);
     }
 
     fn add_test_media(seq: &mut Sequence) {

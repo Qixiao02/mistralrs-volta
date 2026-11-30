@@ -238,6 +238,25 @@ pub enum CheckpointLinearSpec {
     Nvfp4(Nvfp4LinearSpec),
 }
 
+/// A target pattern compiled once at config parsing, since every loaded linear layer is matched against it;
+/// compared and serialized by its source.
+#[derive(Clone, Debug)]
+struct TargetRegex(Regex);
+
+impl PartialEq for TargetRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+impl Eq for TargetRegex {}
+
+impl Serialize for TargetRegex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum CheckpointTarget {
@@ -245,8 +264,8 @@ enum CheckpointTarget {
     Exact(String),
     Module(String),
     Contains(String),
-    Regex(String),
-    Glob(String),
+    Regex(TargetRegex),
+    Glob(TargetRegex),
 }
 
 impl CheckpointTarget {
@@ -255,17 +274,16 @@ impl CheckpointTarget {
             return Ok(Self::Linear);
         }
         if let Some(pattern) = raw.strip_prefix("re:") {
-            Regex::new(pattern)
-                .map_err(|err| format!("invalid compressed-tensors target regex `{raw}`: {err}"))?;
-            return Ok(Self::Regex(pattern.to_string()));
+            return Regex::new(pattern)
+                .map(|regex| Self::Regex(TargetRegex(regex)))
+                .map_err(|err| format!("invalid compressed-tensors target regex `{raw}`: {err}"));
         }
         Ok(Self::Exact(raw.to_string()))
     }
 
     fn model_opt(raw: &str) -> Result<Self, String> {
         if raw.contains(['*', '?', '[']) {
-            let pattern = glob_regex(raw)?;
-            return Ok(Self::Glob(pattern));
+            return Ok(Self::Glob(glob_regex(raw)?));
         }
         Ok(Self::Contains(raw.to_string()))
     }
@@ -281,9 +299,7 @@ impl CheckpointTarget {
                         .is_some_and(|suffix| suffix.starts_with('.'))
             }
             Self::Contains(target) => prefix.contains(target),
-            Self::Regex(pattern) | Self::Glob(pattern) => Regex::new(pattern)
-                .expect("checkpoint target regex is validated during config parsing")
-                .is_match(prefix),
+            Self::Regex(regex) | Self::Glob(regex) => regex.0.is_match(prefix),
         }
     }
 
@@ -1380,7 +1396,7 @@ fn optional_string_array(value: Option<&Value>, field: &str) -> Result<Vec<Strin
     }
 }
 
-fn glob_regex(glob: &str) -> Result<String, String> {
+fn glob_regex(glob: &str) -> Result<TargetRegex, String> {
     let mut regex = String::from("^");
     let mut chars = glob.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -1411,8 +1427,9 @@ fn glob_regex(glob: &str) -> Result<String, String> {
         }
     }
     regex.push('$');
-    Regex::new(&regex).map_err(|err| format!("invalid ModelOpt glob `{glob}`: {err}"))?;
-    Ok(regex)
+    Regex::new(&regex)
+        .map(TargetRegex)
+        .map_err(|err| format!("invalid ModelOpt glob `{glob}`: {err}"))
 }
 
 #[cfg(test)]

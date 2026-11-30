@@ -12,3 +12,10 @@ pub use backend::{
     Fa3DecodeMetadata, Fa3DecodeParams, Fa3DecodeSchedule, Fa3PagedMetadataLayout,
     FlashInferDecodeScratch, FA3_DECODE_MAX_QUERY_LEN, USE_FA3_FP8_PAGED,
 };
+pub use backend::{
+    v100_flash_prefill, v100_flash_prefill_available, v100_flash_prefill_block_sparse,
+    v100_flash_prefill_paged, v100_flash_prefill_paged_int8, V100BlockSelect,
+    V100PagedFlashPrefill, V100_FLASH_PREFILL_BUILT, V100_FLASH_PREFILL_HEAD_DIMS,
+    V100_FLASH_PREFILL_MAX_BATCH_HEADS, V100_FLASH_PREFILL_PAGE_SIZE,
+};
+pub use backend::{v100_int8_kv_decode, v100_int8_kv_write, V100Int8KvDecode, V100Int8KvWrite};

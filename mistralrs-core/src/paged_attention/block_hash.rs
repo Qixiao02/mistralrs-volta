@@ -27,6 +27,10 @@ use crate::AdapterGenerationId;
 pub struct BlockHash(u64);
 
 impl BlockHash {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
     /// Get the raw hash value.
     pub fn value(&self) -> u64 {
         self.0
@@ -228,6 +232,10 @@ pub fn clamp_prefix_cache_hit_len(
     hit_len
 }
 
+pub fn num_hashable_blocks(num_tokens: usize, block_size: usize, lookahead_tokens: usize) -> usize {
+    num_tokens.saturating_sub(lookahead_tokens) / block_size
+}
+
 /// Compute block hashes for all full blocks in a token sequence.
 pub fn compute_block_hashes(
     tokens: &[u32],
@@ -235,17 +243,28 @@ pub fn compute_block_hashes(
     mm_features: &[MultiModalFeature],
     extra_keys_base: &[ExtraHashKey],
 ) -> Vec<BlockHash> {
-    let num_full_blocks = tokens.len() / block_size;
+    compute_block_hashes_with_lookahead(tokens, block_size, mm_features, extra_keys_base, 0)
+}
+
+pub fn compute_block_hashes_with_lookahead(
+    tokens: &[u32],
+    block_size: usize,
+    mm_features: &[MultiModalFeature],
+    extra_keys_base: &[ExtraHashKey],
+    lookahead_tokens: usize,
+) -> Vec<BlockHash> {
+    let num_full_blocks = num_hashable_blocks(tokens.len(), block_size, lookahead_tokens);
     let mut hashes = Vec::with_capacity(num_full_blocks);
     let mut parent_hash = None;
+    let hash_span = block_size + lookahead_tokens;
 
     for block_idx in 0..num_full_blocks {
         let start = block_idx * block_size;
-        let block_tokens = &tokens[start..start + block_size];
+        let block_tokens = &tokens[start..start + hash_span];
 
         // Collect extra keys: base keys + multimodal overlap keys
         let mut extra_keys = extra_keys_base.to_vec();
-        let mm_keys = generate_mm_extra_keys(start, block_size, mm_features);
+        let mm_keys = generate_mm_extra_keys(start, hash_span, mm_features);
         extra_keys.extend(mm_keys);
 
         let extra = if extra_keys.is_empty() {
@@ -274,7 +293,25 @@ pub fn compute_new_block_hashes(
     mm_features: &[MultiModalFeature],
     extra_keys_base: &[ExtraHashKey],
 ) -> Vec<BlockHash> {
-    let num_full_blocks = tokens.len() / block_size;
+    compute_new_block_hashes_with_lookahead(
+        tokens,
+        block_size,
+        existing_hashes,
+        mm_features,
+        extra_keys_base,
+        0,
+    )
+}
+
+pub fn compute_new_block_hashes_with_lookahead(
+    tokens: &[u32],
+    block_size: usize,
+    existing_hashes: &[BlockHash],
+    mm_features: &[MultiModalFeature],
+    extra_keys_base: &[ExtraHashKey],
+    lookahead_tokens: usize,
+) -> Vec<BlockHash> {
+    let num_full_blocks = num_hashable_blocks(tokens.len(), block_size, lookahead_tokens);
     if num_full_blocks <= existing_hashes.len() {
         return Vec::new();
     }
@@ -282,14 +319,15 @@ pub fn compute_new_block_hashes(
     let mut new_hashes = Vec::new();
     let parent_hash = existing_hashes.last().copied();
     let start_block = existing_hashes.len();
+    let hash_span = block_size + lookahead_tokens;
 
     let mut prev_hash = parent_hash;
     for block_idx in start_block..num_full_blocks {
         let start = block_idx * block_size;
-        let block_tokens = &tokens[start..start + block_size];
+        let block_tokens = &tokens[start..start + hash_span];
 
         let mut extra_keys = extra_keys_base.to_vec();
-        let mm_keys = generate_mm_extra_keys(start, block_size, mm_features);
+        let mm_keys = generate_mm_extra_keys(start, hash_span, mm_features);
         extra_keys.extend(mm_keys);
 
         let extra = if extra_keys.is_empty() {
@@ -554,5 +592,29 @@ mod tests {
             fully_cached, buggy_count,
             "The correct filter should NOT match partially-overlapping features"
         );
+    }
+
+    #[test]
+    fn test_lookahead_block_hashes_disambiguate_next_token() {
+        assert!(compute_block_hashes_with_lookahead(&[1, 2, 3, 4], 4, &[], &[], 1).is_empty());
+        let a = compute_block_hashes_with_lookahead(&[1, 2, 3, 4, 10], 4, &[], &[], 1);
+        let b = compute_block_hashes_with_lookahead(&[1, 2, 3, 4, 20], 4, &[], &[], 1);
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 1);
+        assert_ne!(a[0], b[0]);
+
+        let full =
+            compute_block_hashes_with_lookahead(&[1, 2, 3, 4, 10, 11, 12, 13, 99], 4, &[], &[], 1);
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0], a[0]);
+        let inc = compute_new_block_hashes_with_lookahead(
+            &[1, 2, 3, 4, 10, 11, 12, 13, 99],
+            4,
+            &a,
+            &[],
+            &[],
+            1,
+        );
+        assert_eq!(inc, vec![full[1]]);
     }
 }

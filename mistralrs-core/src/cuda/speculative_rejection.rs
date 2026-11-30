@@ -76,7 +76,6 @@ pub(crate) enum SparseRejectionDraftInput<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum SparseRejectionProposalInput<'a> {
     Deterministic,
-    #[cfg(test)]
     Sparse {
         token_ids: &'a Tensor,
         probs: &'a Tensor,
@@ -1095,7 +1094,6 @@ pub(crate) fn sparse_rejection_cuda_submit(
                         .reshape((batch, drafts, 1))?,
                 ),
             ),
-            #[cfg(test)]
             SparseRejectionProposalInput::Sparse { token_ids, probs } => (
                 SparseRejectionDeviceTensor::from_tensor(token_ids),
                 SparseRejectionDeviceTensor::from_tensor(probs),

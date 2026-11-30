@@ -41,7 +41,7 @@ pub(crate) fn can_batch_greedy_device_verify(seqs: &[&mut Sequence]) -> bool {
 }
 
 #[cfg(feature = "cuda")]
-fn sparse_rejection_plan(seq: &Sequence) -> Option<CudaSpeculativeSamplingPlan> {
+pub(crate) fn sparse_rejection_plan(seq: &Sequence) -> Option<CudaSpeculativeSamplingPlan> {
     if seq.return_logprobs()
         || seq.sampling_logprob_required()
         || !stochastic_verification_allowed_for_sequence(seq)

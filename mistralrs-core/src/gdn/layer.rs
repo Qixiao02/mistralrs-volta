@@ -1,10 +1,18 @@
 use candle_core::{DType, Result, Tensor};
 use mistralrs_quant::{Comm, QuantMethod, Shard, ShardedVarBuilder};
-use std::sync::Arc;
+use std::{
+    cell::RefCell,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 use crate::device_map::DeviceMapper;
 use crate::kv_cache::{GdnDeferredStateSpec, GdnPendingTransitionSpec};
-use crate::kv_cache::{RecurrentStateLayout, RecurrentStatePool};
+use crate::kv_cache::{
+    RecurrentLayerConfig, RecurrentStateLayout, RecurrentStatePool, RecurrentStateSpec,
+};
 use crate::pipeline::RecurrentBatchKind;
 
 use super::backend;
@@ -16,6 +24,25 @@ use super::norm::RmsNormGated;
 use super::packed::PackedGdnLayout;
 use super::projection::{GdnCoreProjection, GdnInputProjection, GdnProjection};
 use super::weights::{GdnInputProjectionKind, GdnWeightLoadCtx, GdnWeights};
+
+type ActivationAudit = Box<dyn Fn(&Tensor, usize, &str) -> Result<()>>;
+
+thread_local! {
+    static ACTIVATION_AUDIT: RefCell<Option<ActivationAudit>> = const { RefCell::new(None) };
+}
+
+static ACTIVATION_AUDIT_SCOPES: AtomicUsize = AtomicUsize::new(0);
+
+struct ActivationAuditScope {
+    previous: Option<ActivationAudit>,
+}
+
+impl Drop for ActivationAuditScope {
+    fn drop(&mut self) {
+        ACTIVATION_AUDIT.with(|audit| audit.replace(self.previous.take()));
+        ACTIVATION_AUDIT_SCOPES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Pre-convolution projected inputs of one forward, kept so a speculative rollback can re-advance
 /// the recurrent state over an accepted prefix without re-reading any projection weights.
@@ -53,6 +80,7 @@ pub(crate) struct GdnForwardContext<'a> {
     pub checkpoint_lanes: usize,
     pub transition_checkpoints: bool,
     pub stash_out: Option<&'a mut Option<GdnSpeculativeStash>>,
+    pub defer_output_reduce: bool,
 }
 
 enum GdnCoreOutput {
@@ -64,11 +92,13 @@ enum GdnCoreOutput {
 }
 
 #[derive(Clone, Copy)]
-struct GdnCoreContext {
+struct GdnCoreContext<'a> {
     batch_size: usize,
     seq_len: usize,
     dtype: DType,
     batch_kind: RecurrentBatchKind,
+    leapquant: Option<&'a crate::v100::gdn_leapquant::LeapQuantGdnPool>,
+    host_slots: Option<&'a [u32]>,
 }
 
 fn exact_ragged_conv_state(
@@ -194,6 +224,41 @@ pub struct GatedDeltaNet {
 }
 
 impl GatedDeltaNet {
+    pub(crate) fn activation_audit_scope(
+        callback: impl Fn(&Tensor, usize, &str) -> Result<()> + 'static,
+    ) -> impl Drop {
+        let previous = ACTIVATION_AUDIT.with(|audit| audit.replace(Some(Box::new(callback))));
+        ACTIVATION_AUDIT_SCOPES.fetch_add(1, Ordering::Relaxed);
+        ActivationAuditScope { previous }
+    }
+
+    pub(crate) fn record_activation_audit(
+        tensor: &Tensor,
+        query_axis: usize,
+        stage: &str,
+    ) -> Result<()> {
+        if ACTIVATION_AUDIT_SCOPES.load(Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        ACTIVATION_AUDIT.with(|audit| match audit.borrow().as_ref() {
+            Some(callback) => callback(tensor, query_axis, stage),
+            None => Ok(()),
+        })
+    }
+
+    pub(crate) fn recurrent_cache_config(&self, recurrent_dtype: DType) -> RecurrentLayerConfig {
+        RecurrentLayerConfig {
+            conv_dim: self.dims.conv_dim,
+            conv_width: self.dims.conv_kernel_size,
+            state: RecurrentStateSpec::Gdn {
+                heads: self.dims.num_v_heads,
+                key_dim: self.dims.head_k_dim,
+                value_dim: self.dims.head_v_dim,
+            },
+            recurrent_dtype: Some(recurrent_dtype),
+        }
+    }
+
     pub(crate) fn is_dynamic_lora_active(&self) -> bool {
         self.input_proj.is_dynamic_lora_active() || self.out_proj.is_dynamic_lora_active()
     }
@@ -251,6 +316,42 @@ impl GatedDeltaNet {
         ]
         .into_iter()
         .all(|device| device.same_device(pool.device()))
+    }
+
+    pub(crate) fn is_tiled_v_heads(&self) -> bool {
+        self.dims.v_head_layout == super::config::GdnVHeadLayout::Tiled
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn leapquant_supported(
+        &self,
+        pool: &RecurrentStatePool,
+        activation_dtype: DType,
+    ) -> bool {
+        pool.is_leapquant()
+            && pool.device().is_cuda()
+            && pool.checkpoint_lanes() == 1
+            && matches!(activation_dtype, DType::F16 | DType::BF16)
+            && pool.conv_dtype() == activation_dtype
+            && self.dims.head_k_dim == crate::v100::gdn_leapquant::LEAPQUANT_K_DIM
+            && self.dims.head_v_dim == crate::v100::gdn_leapquant::LEAPQUANT_V_DIM
+            && self.dims.conv_kernel_size > 0
+            && self.dims.conv_kernel_size <= crate::v100::gdn_leapquant::LEAPQUANT_MAX_CONV_WIDTH
+            && self.conv1d_weight.dims() == [self.dims.conv_dim, 1, self.dims.conv_kernel_size]
+            && self.conv1d_weight.dtype() == activation_dtype
+            && self.a_log.dims() == [self.dims.num_v_heads]
+            && self.dt_bias.dims() == [self.dims.num_v_heads]
+            && self.norm.weight.dtype() == activation_dtype
+            && pool.conv_state.is_contiguous()
+            && pool.recurrent_state.is_contiguous()
+            && [
+                self.conv1d_weight.device(),
+                self.a_log.device(),
+                self.dt_bias.device(),
+                self.norm.weight.device(),
+            ]
+            .into_iter()
+            .all(|device| device.same_device(pool.device()))
     }
 
     pub(crate) fn speculative_transitions_supported(
@@ -407,6 +508,30 @@ impl GatedDeltaNet {
         input_projection_kind: GdnInputProjectionKind,
     ) -> Result<Self> {
         let dims = GdnDims::new(cfg);
+        #[cfg(feature = "v100")]
+        if let Some((weights, dims)) = super::v100::load(
+            vb.clone(),
+            &GdnWeightLoadCtx {
+                cfg,
+                dims: &dims,
+                mapper,
+                layer_idx,
+                loading_isq,
+                comm,
+                input_projection_kind,
+            },
+        )? {
+            return Ok(Self {
+                input_proj: weights.input_proj,
+                conv1d_weight: weights.conv1d_weight,
+                dt_bias: weights.dt_bias,
+                a_log: weights.a_log,
+                norm: weights.norm,
+                out_proj: weights.out_proj,
+                out_proj_input_shard: None,
+                dims,
+            });
+        }
         let weights = GdnWeights::load(
             vb,
             GdnWeightLoadCtx {
@@ -462,6 +587,7 @@ impl GatedDeltaNet {
                 checkpoint_lanes,
                 transition_checkpoints,
                 stash_out,
+                defer_output_reduce: false,
             },
         )
     }
@@ -472,9 +598,21 @@ impl GatedDeltaNet {
         cache: &mut GdnLayerCache,
         context: GdnForwardContext<'_>,
     ) -> Result<Tensor> {
+        self.forward_with_leapquant(x, cache, context, None, None)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn forward_with_leapquant(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        context: GdnForwardContext<'_>,
+        leapquant: Option<&crate::v100::gdn_leapquant::LeapQuantGdnPool>,
+        host_slots: Option<&[u32]>,
+    ) -> Result<Tensor> {
         let (batch_size, seq_len, _) = x.dims3()?;
-        let projected = self.project(x, batch_size, seq_len)?;
-        self.forward_projected_with_context(x, projected, cache, context)
+        let projected = self.project(x, batch_size, seq_len, context.batch_kind)?;
+        self.forward_projected_with_context(x, projected, cache, context, leapquant, host_slots)
     }
 
     pub(crate) fn input_activation_quantization_scheme_for(
@@ -505,22 +643,26 @@ impl GatedDeltaNet {
         else {
             return Ok(None);
         };
-        self.forward_projected_with_context(x, projected, cache, context)
+        self.forward_projected_with_context(x, projected, cache, context, None, None)
             .map(Some)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_projected_with_context(
         &self,
         x: &Tensor,
         projected: GdnProjection,
         cache: &mut GdnLayerCache,
         context: GdnForwardContext<'_>,
+        leapquant: Option<&crate::v100::gdn_leapquant::LeapQuantGdnPool>,
+        host_slots: Option<&[u32]>,
     ) -> Result<Tensor> {
         let GdnForwardContext {
             batch_kind,
             checkpoint_lanes,
             transition_checkpoints,
             stash_out,
+            defer_output_reduce,
         } = context;
         #[cfg(not(feature = "cuda"))]
         let _ = (checkpoint_lanes, transition_checkpoints);
@@ -528,8 +670,31 @@ impl GatedDeltaNet {
         let dtype = x.dtype();
 
         let mixed_qkv = projected.conv_input(&self.dims, batch_size, seq_len)?;
+        Self::record_activation_audit(&mixed_qkv, 1, "gdn_mixed_qkv")?;
+        Self::record_activation_audit(&projected.z, 1, "gdn_z")?;
+        Self::record_activation_audit(&projected.a, 1, "gdn_raw_a")?;
+        Self::record_activation_audit(&projected.b, 1, "gdn_raw_b")?;
         #[cfg(feature = "cuda")]
-        let accelerated = if checkpoint_lanes > 1
+        let accelerated = if let Some(lq) = leapquant.filter(|_| {
+            mixed_qkv.device().is_cuda()
+                && cache.slots.is_some()
+                && matches!(mixed_qkv.dtype(), DType::F16 | DType::BF16)
+                && self.norm.weight.dtype() == mixed_qkv.dtype()
+        }) {
+            if batch_kind == RecurrentBatchKind::SpeculativeDecode
+                && transition_checkpoints
+                && (2..=crate::v100::gdn_leapquant::LEAPQUANT_MAX_VERIFY_ROWS).contains(&seq_len)
+            {
+                Some(self.forward_leapquant(&mixed_qkv, &projected, cache, lq, host_slots, true)?)
+            } else if (batch_kind == RecurrentBatchKind::Decode
+                || (batch_kind == RecurrentBatchKind::SpeculativeDecode && !transition_checkpoints))
+                && seq_len == 1
+            {
+                Some(self.forward_leapquant(&mixed_qkv, &projected, cache, lq, host_slots, false)?)
+            } else {
+                None
+            }
+        } else if checkpoint_lanes > 1
             && batch_kind == RecurrentBatchKind::SpeculativeDecode
             && mixed_qkv.device().is_cuda()
             && cache.slots.is_some()
@@ -571,6 +736,8 @@ impl GatedDeltaNet {
                         seq_len,
                         dtype,
                         batch_kind,
+                        leapquant,
+                        host_slots,
                     },
                 )?;
                 (convolved_qkv, GdnCoreOutput::Recurrent(y), None)
@@ -588,7 +755,14 @@ impl GatedDeltaNet {
             });
         }
 
-        self.finish_forward(output, projected.z, batch_size, seq_len, dtype)
+        self.finish_forward(
+            output,
+            projected.z,
+            batch_size,
+            seq_len,
+            dtype,
+            defer_output_reduce,
+        )
     }
 
     fn forward_recurrent_core(
@@ -596,8 +770,17 @@ impl GatedDeltaNet {
         mixed_qkv: &Tensor,
         projected: &GdnCoreProjection,
         cache: &mut GdnLayerCache,
-        ctx: GdnCoreContext,
+        ctx: GdnCoreContext<'_>,
     ) -> Result<(Tensor, Tensor)> {
+        if let (Some(lq), Some(slots)) = (ctx.leapquant, &cache.slots) {
+            crate::v100::gdn_leapquant::dequantize_to_f32_cuda(
+                &cache.recurrent_state,
+                lq,
+                slots,
+                ctx.host_slots,
+                self.is_tiled_v_heads(),
+            )?;
+        }
         let convolved_qkv = backend::causal_conv1d(
             mixed_qkv,
             &self.conv1d_weight,
@@ -605,6 +788,7 @@ impl GatedDeltaNet {
             cache,
             ctx.batch_kind,
         )?;
+        Self::record_activation_audit(&convolved_qkv, 1, "gdn_convolved_qkv")?;
         let y = backend::apply_recurrence_from_convolved(
             &convolved_qkv,
             &projected.b,
@@ -617,6 +801,15 @@ impl GatedDeltaNet {
             cache,
             ctx.dtype,
         )?;
+        if let (Some(lq), Some(slots)) = (ctx.leapquant, &cache.slots) {
+            crate::v100::gdn_leapquant::quantize_from_f32_cuda(
+                &cache.recurrent_state,
+                lq,
+                slots,
+                ctx.host_slots,
+            )?;
+        }
+        Self::record_activation_audit(&y, 1, "gdn_recurrence_y")?;
         Ok((convolved_qkv, y))
     }
 
@@ -636,6 +829,8 @@ impl GatedDeltaNet {
                 seq_len,
                 dtype: projected.b.dtype(),
                 batch_kind: RecurrentBatchKind::Prefill,
+                leapquant: None,
+                host_slots: None,
             },
         )?;
         Ok(y)
@@ -664,6 +859,8 @@ impl GatedDeltaNet {
                 seq_len,
                 dtype: projected.b.dtype(),
                 batch_kind: RecurrentBatchKind::Prefill,
+                leapquant: None,
+                host_slots: None,
             },
         )?;
         cache.conv_state = exact_conv_state;
@@ -718,6 +915,51 @@ impl GatedDeltaNet {
                 GdnCoreOutput::Quantized(output)
             }
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_leapquant(
+        &self,
+        mixed_qkv: &Tensor,
+        projected: &GdnProjection,
+        cache: &GdnLayerCache,
+        lq: &crate::v100::gdn_leapquant::LeapQuantGdnPool,
+        host_slots: Option<&[u32]>,
+        is_verify: bool,
+    ) -> Result<(Tensor, GdnCoreOutput, Option<GdnTransitionStash>)> {
+        let active_slots = cache
+            .slots
+            .as_ref()
+            .expect("leapquant forward requires pooled slots");
+        let inputs = crate::v100::gdn_leapquant::LeapQuantStepInputs {
+            mixed_qkv,
+            conv_weight: &self.conv1d_weight,
+            b_gate: &projected.b,
+            a_gate: &projected.a,
+            a_log: &self.a_log,
+            dt_bias: &self.dt_bias,
+            z_gate: &projected.z,
+            norm_weight: &self.norm.weight,
+            conv_state: &cache.conv_state,
+            recurrent_state: &cache.recurrent_state,
+            active_slots,
+            host_slots,
+            tiled_v_heads: self.is_tiled_v_heads(),
+            sigmoid_gate: self.norm.activation() == GdnGateActivation::Sigmoid,
+            rms_eps: self.norm.eps(),
+        };
+        let (convolved_qkv, y) = if is_verify {
+            crate::v100::gdn_leapquant::verify_cuda(lq, inputs)?
+        } else {
+            crate::v100::gdn_leapquant::decode_cuda(lq, inputs)?
+        };
+        Self::record_activation_audit(&convolved_qkv, 1, "gdn_convolved_qkv")?;
+        Ok((
+            convolved_qkv,
+            GdnCoreOutput::Normalized(y),
+            is_verify.then_some(GdnTransitionStash),
+        ))
     }
 
     #[cfg(feature = "cuda")]
@@ -982,8 +1224,10 @@ impl GatedDeltaNet {
         x: &Tensor,
         batch_size: usize,
         seq_len: usize,
+        batch_kind: RecurrentBatchKind,
     ) -> Result<GdnProjection> {
-        self.input_proj.forward(x, &self.dims, batch_size, seq_len)
+        self.input_proj
+            .forward(x, &self.dims, batch_size, seq_len, batch_kind)
     }
 
     #[cfg(all(feature = "cuda", has_gdn_fp8_producer))]
@@ -1034,7 +1278,21 @@ impl GatedDeltaNet {
         None
     }
 
+    #[cfg(all(feature = "v100", feature = "nccl"))]
+    pub(crate) fn supports_deferred_output_reduce(&self) -> bool {
+        self.out_proj_input_shard.is_none()
+    }
+
     pub(crate) fn finish_projected_recurrent(&self, output: Tensor, z: Tensor) -> Result<Tensor> {
+        self.finish_projected_recurrent_ext(output, z, false)
+    }
+
+    pub(crate) fn finish_projected_recurrent_ext(
+        &self,
+        output: Tensor,
+        z: Tensor,
+        defer_output_reduce: bool,
+    ) -> Result<Tensor> {
         let batch_size = z.dim(0)?;
         let seq_len = z.dim(1)?;
         let dtype = z.dtype();
@@ -1044,6 +1302,7 @@ impl GatedDeltaNet {
             batch_size,
             seq_len,
             dtype,
+            defer_output_reduce,
         )
     }
 
@@ -1054,11 +1313,18 @@ impl GatedDeltaNet {
         batch_size: usize,
         seq_len: usize,
         _dtype: DType,
+        defer_output_reduce: bool,
     ) -> Result<Tensor> {
+        if defer_output_reduce && self.out_proj_input_shard.is_some() {
+            candle_core::bail!("deferred GDN output reduction needs a full out_proj input");
+        }
         #[cfg(feature = "cuda")]
         let y = match output {
             GdnCoreOutput::Recurrent(y) => {
-                if let Some(spec) = self.fp8_output_spec(&z, batch_size, seq_len) {
+                if let Some(spec) = (!defer_output_reduce)
+                    .then(|| self.fp8_output_spec(&z, batch_size, seq_len))
+                    .flatten()
+                {
                     let activation = self.norm.forward_quantized(
                         &y,
                         &z,
@@ -1066,13 +1332,23 @@ impl GatedDeltaNet {
                         self.dims.num_v_heads,
                         self.dims.head_v_dim,
                     )?;
+                    if defer_output_reduce {
+                        candle_core::bail!(
+                            "deferred GDN output reduction cannot read a quantized activation"
+                        );
+                    }
                     return self.out_proj.forward_quantized(&activation);
                 }
                 self.norm.forward(&y, &z)?
             }
             GdnCoreOutput::Normalized(y) => y,
             GdnCoreOutput::Quantized(activation) => {
-                return self.out_proj.forward_quantized(&activation)
+                if defer_output_reduce {
+                    candle_core::bail!(
+                        "deferred GDN output reduction cannot read a quantized activation"
+                    );
+                }
+                return self.out_proj.forward_quantized(&activation);
             }
         };
         #[cfg(not(feature = "cuda"))]
@@ -1080,8 +1356,14 @@ impl GatedDeltaNet {
             GdnCoreOutput::Recurrent(y) => self.norm.forward(&y, &z)?,
         };
         let y = y.reshape((batch_size, seq_len, self.dims.value_dim))?;
+        Self::record_activation_audit(&y, 1, "gdn_norm_gate")?;
         let y = shard_out_proj_input(y, self.out_proj_input_shard)?;
-        self.out_proj.forward(&y)
+        Self::record_activation_audit(&y, 1, "gdn_out_proj_input")?;
+        if defer_output_reduce {
+            self.out_proj.forward_no_reduce(&y)
+        } else {
+            self.out_proj.forward(&y)
+        }
     }
 }
 
@@ -1108,10 +1390,40 @@ mod tests {
         index_select_rows, shard_out_proj_input, speculative_checkpoint_dims_supported,
         speculative_state_commit_dims_supported, GatedDeltaNet, GdnDims,
     };
-    use crate::kv_cache::RecurrentStateLayout;
+    use crate::kv_cache::{HybridCache, HybridCacheConfig, HybridLayerType, RecurrentStateLayout};
     use crate::pipeline::RecurrentBatchKind;
 
     const PACKED_ASSERT_EPS: f32 = 1e-6;
+
+    #[test]
+    fn activation_audit_scope_restores_after_nested_error() -> candle_core::Result<()> {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tensor = Tensor::zeros((1, 1, 1), DType::F32, &Device::Cpu)?;
+        {
+            let outer_events = events.clone();
+            let _outer = GatedDeltaNet::activation_audit_scope(move |_, _, stage| {
+                outer_events.lock().unwrap().push(format!("outer:{stage}"));
+                Ok(())
+            });
+            GatedDeltaNet::record_activation_audit(&tensor, 1, "before")?;
+            let result = (|| -> candle_core::Result<()> {
+                let inner_events = events.clone();
+                let _inner = GatedDeltaNet::activation_audit_scope(move |_, _, stage| {
+                    inner_events.lock().unwrap().push(format!("inner:{stage}"));
+                    candle_core::bail!("intentional audit test error")
+                });
+                GatedDeltaNet::record_activation_audit(&tensor, 1, "error")
+            })();
+            assert!(result.is_err());
+            GatedDeltaNet::record_activation_audit(&tensor, 1, "after")?;
+        }
+        GatedDeltaNet::record_activation_audit(&tensor, 1, "outside")?;
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["outer:before", "inner:error", "outer:after"]
+        );
+        Ok(())
+    }
 
     fn checkpoint_dims() -> GdnDims {
         GdnDims {
@@ -1168,7 +1480,10 @@ mod tests {
     }
 
     fn packed_test_gdn() -> candle_core::Result<PackedTestGdn> {
-        let dims = packed_dims();
+        packed_test_gdn_for_dims(packed_dims())
+    }
+
+    fn packed_test_gdn_for_dims(dims: GdnDims) -> candle_core::Result<PackedTestGdn> {
         let qkv = test_linear(dims.conv_dim, dims.hidden_size, 0)?;
         let z = test_linear(dims.value_dim, dims.hidden_size, 2)?;
         let b = test_linear(dims.num_v_heads, dims.hidden_size, 4)?;
@@ -1190,12 +1505,22 @@ mod tests {
                 in_proj_a: a,
                 merged_qkv_z: None,
                 merged_b_a: None,
+                #[cfg(feature = "v100")]
+                merged_qkvz_ba: None,
             },
             conv1d_weight,
-            dt_bias: Tensor::new(&[0.1f32], &Device::Cpu)?,
-            a_log: Tensor::new(&[-0.2f32], &Device::Cpu)?,
+            dt_bias: Tensor::from_vec(
+                vec![0.1f32; dims.num_v_heads],
+                dims.num_v_heads,
+                &Device::Cpu,
+            )?,
+            a_log: Tensor::from_vec(
+                vec![-0.2f32; dims.num_v_heads],
+                dims.num_v_heads,
+                &Device::Cpu,
+            )?,
             norm: RmsNormGated::from_parts(
-                Tensor::ones(dims.value_dim, DType::F32, &Device::Cpu)?,
+                Tensor::ones(dims.head_v_dim, DType::F32, &Device::Cpu)?,
                 1e-6,
             ),
             out_proj: out,
@@ -1203,6 +1528,64 @@ mod tests {
             dims,
         };
         Ok(PackedTestGdn { gdn, projections })
+    }
+
+    #[test]
+    fn recurrent_cache_overrides_follow_each_loaded_gdn_layer() -> candle_core::Result<()> {
+        let PackedTestGdn { gdn: local, .. } = packed_test_gdn()?;
+        let global_dims = GdnDims {
+            num_k_heads: 2,
+            num_v_heads: 4,
+            key_dim: 4,
+            value_dim: 8,
+            conv_dim: 16,
+            v_per_group: 2,
+            ..packed_dims()
+        };
+        let PackedTestGdn {
+            gdn: replicated, ..
+        } = packed_test_gdn_for_dims(global_dims)?;
+        let layers = [&local, &replicated];
+        let overrides = layers
+            .iter()
+            .enumerate()
+            .map(|(idx, layer)| (idx, layer.recurrent_cache_config(DType::F32)))
+            .collect();
+        let cache = HybridCache::new_with_recurrent_overrides(
+            HybridCacheConfig {
+                layer_types: vec![HybridLayerType::Recurrent; layers.len()],
+                max_seq_len: 16,
+                recurrent: replicated.recurrent_cache_config(DType::F32),
+            },
+            DType::F32,
+            &vec![Device::Cpu; layers.len()],
+            &overrides,
+        )?;
+        let prefill = test_weight(3, packed_dims().hidden_size, 1)?.unsqueeze(0)?;
+        let decode = test_weight(1, packed_dims().hidden_size, 3)?.unsqueeze(0)?;
+        let combined = Tensor::cat(&[&prefill, &decode], 1)?;
+        for (idx, layer) in layers.iter().enumerate() {
+            let pool = cache.caches[idx].as_recurrent_pool().unwrap();
+            assert_eq!(pool.conv_state.dims()[1], layer.dims.conv_dim);
+            assert_eq!(pool.recurrent_state.dims()[1], layer.dims.num_v_heads);
+            let mut sequential = GdnLayerCache::gathered(
+                pool.conv_state.narrow(0, 0, 1)?,
+                pool.recurrent_state.narrow(0, 0, 1)?,
+                pool.state_layout(),
+            );
+            let mut reference = sequential.clone();
+            layer.forward(&prefill, &mut sequential, RecurrentBatchKind::Prefill)?;
+            let actual = layer.forward(&decode, &mut sequential, RecurrentBatchKind::Decode)?;
+            let expected = layer.forward(&combined, &mut reference, RecurrentBatchKind::Prefill)?;
+            assert_tensor_close("decode", &actual, &expected.narrow(1, 3, 1)?)?;
+            assert_tensor_close("conv state", &sequential.conv_state, &reference.conv_state)?;
+            assert_tensor_close(
+                "recurrent state",
+                &sequential.recurrent_state,
+                &reference.recurrent_state,
+            )?;
+        }
+        Ok(())
     }
 
     fn packed_test_cache(logical_batch: usize) -> candle_core::Result<GdnLayerCache> {
@@ -1372,7 +1755,7 @@ mod tests {
         let mut reference_cache = initial_cache.clone();
         let expected = reference_ragged_forward(&gdn, &x, &mut reference_cache, &query_lens)?;
 
-        let projected = gdn.project(&x, 1, token_count)?;
+        let projected = gdn.project(&x, 1, token_count, RecurrentBatchKind::Prefill)?;
         let layout = PackedGdnLayout::new(query_lens.to_vec(), HashMap::new())?;
         let padded_projection = projected.pad_core_packed(&layout, layout.max_seq_len())?;
         let mut padded_cache = initial_cache;

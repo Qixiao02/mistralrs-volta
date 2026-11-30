@@ -363,6 +363,34 @@ pub struct WindowedKvCheckpoint {
     inner: Arc<WindowedKvCheckpointInner>,
 }
 
+#[cfg(any(
+    test,
+    all(feature = "cuda", feature = "flash-attn", target_family = "unix")
+))]
+#[derive(Clone, Debug)]
+pub struct WindowedKvCpuCheckpoint {
+    key_slot: Tensor,
+    value_slot: Tensor,
+    origin_pos: usize,
+    valid_start_pos: usize,
+    next_committed_pos: usize,
+    bytes: usize,
+}
+
+#[cfg(any(
+    test,
+    all(feature = "cuda", feature = "flash-attn", target_family = "unix")
+))]
+impl WindowedKvCpuCheckpoint {
+    pub fn next_committed_pos(&self) -> usize {
+        self.next_committed_pos
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 impl WindowedKvCheckpoint {
     #[cfg(test)]
     pub fn origin_pos(&self) -> usize {
@@ -752,6 +780,116 @@ impl WindowedKvPool {
                 origin_pos: state.origin_pos,
                 valid_start_pos: state.valid_start_pos,
                 next_committed_pos: state.next_committed_pos,
+                bytes: self.config.bytes_per_slot(),
+                slots: Arc::clone(&self.checkpoint_slots),
+            }),
+        })
+    }
+
+    #[cfg(any(
+        test,
+        all(feature = "cuda", feature = "flash-attn", target_family = "unix")
+    ))]
+    pub fn export_checkpoint_cpu(
+        &self,
+        checkpoint: &WindowedKvCheckpoint,
+    ) -> Result<WindowedKvCpuCheckpoint> {
+        if !Arc::ptr_eq(&self.checkpoint_slots, &checkpoint.inner.slots) {
+            candle_core::bail!("windowed KV checkpoint belongs to a different pool");
+        }
+        if !self
+            .checkpoint_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(checkpoint.inner.pool_slot, checkpoint.inner.generation)
+        {
+            candle_core::bail!("windowed KV checkpoint is stale");
+        }
+        let pages = self.config.pages_per_sequence();
+        let src_start = checkpoint.inner.pool_slot * pages;
+        let key_slot = self
+            .key_cache
+            .narrow(1, src_start, pages)?
+            .contiguous()?
+            .to_device(&Device::Cpu)?;
+        let value_slot = self
+            .value_cache
+            .narrow(1, src_start, pages)?
+            .contiguous()?
+            .to_device(&Device::Cpu)?;
+        Ok(WindowedKvCpuCheckpoint {
+            key_slot,
+            value_slot,
+            origin_pos: checkpoint.inner.origin_pos,
+            valid_start_pos: checkpoint.inner.valid_start_pos,
+            next_committed_pos: checkpoint.inner.next_committed_pos,
+            bytes: checkpoint.inner.bytes,
+        })
+    }
+
+    #[cfg(any(
+        test,
+        all(feature = "cuda", feature = "flash-attn", target_family = "unix")
+    ))]
+    pub fn import_checkpoint_cpu(
+        &mut self,
+        cpu: &WindowedKvCpuCheckpoint,
+    ) -> Result<WindowedKvCheckpoint> {
+        let pages = self.config.pages_per_sequence();
+        let expected_shape = [
+            self.config.num_layers(),
+            pages,
+            self.config.num_kv_heads,
+            self.config.page_size,
+            self.config.head_dim,
+        ];
+        if cpu.key_slot.dims() != expected_shape || cpu.value_slot.dims() != expected_shape {
+            candle_core::bail!(
+                "windowed KV CPU checkpoint shape mismatch: expected {expected_shape:?}, got key={:?}, value={:?}",
+                cpu.key_slot.dims(),
+                cpu.value_slot.dims()
+            );
+        }
+        if cpu.key_slot.dtype() != DType::BF16 || cpu.value_slot.dtype() != DType::BF16 {
+            candle_core::bail!(
+                "windowed KV CPU checkpoint must be BF16, got key={:?}, value={:?}",
+                cpu.key_slot.dtype(),
+                cpu.value_slot.dtype()
+            );
+        }
+        let (pool_slot, generation) = self
+            .checkpoint_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reserve()?;
+        let write_res = (|| -> Result<()> {
+            let dst_start = pool_slot * pages;
+            let key_dev = cpu
+                .key_slot
+                .to_device(self.key_cache.device())?
+                .contiguous()?;
+            let value_dev = cpu
+                .value_slot
+                .to_device(self.value_cache.device())?
+                .contiguous()?;
+            self.key_cache.slice_set(&key_dev, 1, dst_start)?;
+            self.value_cache.slice_set(&value_dev, 1, dst_start)?;
+            Ok(())
+        })();
+        if let Err(error) = write_res {
+            self.checkpoint_slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release(pool_slot, generation);
+            return Err(error);
+        }
+        Ok(WindowedKvCheckpoint {
+            inner: Arc::new(WindowedKvCheckpointInner {
+                pool_slot,
+                generation,
+                origin_pos: cpu.origin_pos,
+                valid_start_pos: cpu.valid_start_pos,
+                next_committed_pos: cpu.next_committed_pos,
                 bytes: self.config.bytes_per_slot(),
                 slots: Arc::clone(&self.checkpoint_slots),
             }),
@@ -1634,6 +1772,56 @@ mod tests {
         let (key_nhd, value_nhd) = pool.paged_attention_layer_cache(1)?;
         assert_eq!(key_nhd.dims(), &[6, 8, 2, 4]);
         assert_eq!(value_nhd.dims(), key_nhd.dims());
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_checkpoint_export_import_roundtrips_and_releases_slot() -> Result<()> {
+        let mut pool = checkpoint_pool(2, 1)?;
+        let source = pool.acquire(7)?;
+        fill_slot(&mut pool, source.pool_slot, 12.0, 24.0)?;
+        let write = pool.plan_context_write(7, 30)?;
+        pool.commit_context(&write)?;
+        let expected_key = slot_values(
+            &pool.key_cache,
+            source.pool_slot,
+            pool.config.pages_per_sequence(),
+        )?;
+        let expected_value = slot_values(
+            &pool.value_cache,
+            source.pool_slot,
+            pool.config.pages_per_sequence(),
+        )?;
+
+        let gpu_cp = pool.snapshot_sequence(7)?;
+        assert_eq!(pool.free_checkpoint_capacity(), 0);
+        let cpu_cp = pool.export_checkpoint_cpu(&gpu_cp)?;
+        assert_eq!(cpu_cp.next_committed_pos(), 30);
+        assert_eq!(cpu_cp.bytes(), gpu_cp.bytes());
+        drop(gpu_cp);
+        assert_eq!(pool.free_checkpoint_capacity(), 1);
+
+        let reimported = pool.import_checkpoint_cpu(&cpu_cp)?;
+        assert_eq!(pool.free_checkpoint_capacity(), 0);
+        let restored = pool.restore_sequence(8, &reimported)?;
+        assert_eq!(
+            slot_values(
+                &pool.key_cache,
+                restored.pool_slot,
+                pool.config.pages_per_sequence(),
+            )?,
+            expected_key
+        );
+        assert_eq!(
+            slot_values(
+                &pool.value_cache,
+                restored.pool_slot,
+                pool.config.pages_per_sequence(),
+            )?,
+            expected_value
+        );
+        drop(reimported);
+        assert_eq!(pool.free_checkpoint_capacity(), 1);
         Ok(())
     }
 }

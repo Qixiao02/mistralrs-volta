@@ -9,6 +9,8 @@ mod layer;
 mod norm;
 mod packed;
 mod projection;
+#[cfg(feature = "v100")]
+mod v100;
 mod weights;
 
 pub use cache::GdnLayerCache;
@@ -20,5 +22,7 @@ pub use layer::{
     GatedDeltaNet, GdnForwardStash, GdnSpeculativeStash, GdnTransitionCommitConfig,
     GdnTransitionStash,
 };
-pub(crate) use packed::{try_forward_grouped_packed_gdn, PackedGdnLayout};
+pub(crate) use packed::{
+    try_forward_grouped_packed_gdn, try_forward_grouped_packed_gdn_ext, PackedGdnLayout,
+};
 pub use weights::GdnInputProjectionKind;

@@ -1,7 +1,8 @@
 use std::any::Any;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use candle_core::{Result, Tensor};
+use candle_core::{DType, IndexOp, Result, Tensor};
 use rand_isaac::Isaac64Rng;
 
 use crate::pipeline::sampling::{
@@ -31,6 +32,30 @@ use super::verifier::{
     finish_verified_step, DeviceVerification, VerificationInput, VerificationOutcome,
 };
 use super::{SpeculativeBatchObservation, SpeculativeBatchPlan};
+
+pub(crate) const SHARDED_VERIFY_TOPK: usize = 64;
+pub(crate) const SHARDED_VERIFY_PACKED_COLS: usize = 2 * SHARDED_VERIFY_TOPK;
+pub(crate) const SHARDED_VERIFY_FULL_LOGITS_SENTINEL: [(usize, usize); 0] = [];
+const SHARDED_VERIFY_VOCAB_ALIGN: usize = 4096;
+
+static LAST_DECODE_PROPOSAL_LEN: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct ShardedVerifyFullLogits(pub(crate) Tensor);
+
+pub(crate) const fn sharded_verify_full_logits_ctx() -> SpeculativeProposePrepareCtx<'static> {
+    SpeculativeProposePrepareCtx {
+        seq_ids: &[],
+        base_lens: &[],
+        target_rows: &SHARDED_VERIFY_FULL_LOGITS_SENTINEL,
+    }
+}
+
+#[cfg_attr(not(any(feature = "v100", test)), allow(dead_code))]
+pub(crate) const fn is_sharded_verify_full_logits_request(
+    ctx: &SpeculativeProposePrepareCtx<'_>,
+) -> bool {
+    ctx.seq_ids.is_empty() && ctx.base_lens.is_empty() && ctx.target_rows.is_empty()
+}
 
 struct PreparedVerification {
     base_len: usize,
@@ -131,11 +156,66 @@ pub trait SpeculativePipelineExt: Pipeline {
     ) -> &std::sync::Mutex<Option<crate::speculative::CudaSparseRejectionWorkspace>>;
 }
 
+fn verify_row_count(logits: &Tensor) -> Option<usize> {
+    match *logits.dims() {
+        [1, rows, _] | [rows, _] => Some(rows),
+        [_] => Some(1),
+        _ => None,
+    }
+}
+
+fn has_incomplete_prompt_seq(seqs: &[&mut Sequence]) -> bool {
+    seqs.iter().any(|seq| {
+        seq.is_prompt()
+            && seq.num_computed_tokens() > 0
+            && seq.num_computed_tokens() < seq.get_toks().len()
+    })
+}
+
+fn split_verified_mixed_width(seqs: &[&mut Sequence], logits: &[Tensor]) -> Option<usize> {
+    let mut staged_width = None;
+    let mut saw_unstaged = false;
+    for (seq, row_logits) in seqs.iter().zip(logits.iter()) {
+        let len = seq.active_staged_speculative_len();
+        let rows = verify_row_count(row_logits)?;
+        if len == 0 {
+            if rows != 1 {
+                return None;
+            }
+            saw_unstaged = true;
+        } else {
+            match staged_width {
+                None => staged_width = Some(len),
+                Some(prev) if prev != len => return None,
+                Some(_) => {}
+            }
+            if rows != len + 1 {
+                return None;
+            }
+        }
+    }
+    saw_unstaged.then_some(staged_width).flatten()
+}
+
+fn clamp_prompt_proposal_len(
+    proposal_len: usize,
+    effective_hint: Option<usize>,
+    is_prompt_batch: bool,
+) -> usize {
+    if is_prompt_batch && proposal_len > 0 {
+        if let Some(hint) = effective_hint.filter(|&h| h > 0) {
+            return proposal_len.min(hint);
+        }
+    }
+    proposal_len
+}
+
 /// The model's plan for this step, at the depth the autotuner picks for these sequences.
 fn plan_speculative_step<P>(
     target: &P,
     seq_ids: &[usize],
     depth_hint: Option<usize>,
+    is_prompt_batch: bool,
 ) -> Option<SpeculativeBatchPlan>
 where
     P: SpeculativePipelineExt,
@@ -147,8 +227,22 @@ where
         .lock()
         .expect("speculative autotuner poisoned");
     tuner.set_candidates(&candidates);
+    let effective_hint = depth_hint.or_else(|| {
+        if is_prompt_batch {
+            let last = LAST_DECODE_PROPOSAL_LEN.load(Ordering::Relaxed);
+            (last > 0).then_some(last)
+        } else {
+            None
+        }
+    });
     if tuner.is_active() && plan.proposal_len > 0 {
-        plan.proposal_len = tuner.choose_with_hint(seq_ids, plan.proposal_len, depth_hint);
+        plan.proposal_len = tuner.choose_with_hint(seq_ids, plan.proposal_len, effective_hint);
+    } else {
+        plan.proposal_len =
+            clamp_prompt_proposal_len(plan.proposal_len, effective_hint, is_prompt_batch);
+    }
+    if !is_prompt_batch && plan.proposal_len > 0 {
+        LAST_DECODE_PROPOSAL_LEN.store(plan.proposal_len, Ordering::Relaxed);
     }
     Some(plan)
 }
@@ -191,10 +285,19 @@ where
         clear_staged_speculative_tokens(seqs);
         return Ok(false);
     }
+    if has_incomplete_prompt_seq(seqs) {
+        return Ok(false);
+    }
+
+    let is_prompt_batch = seqs.iter().all(|seq| seq.is_prompt());
+    if is_prompt_batch {
+        super::autotuner::note_interruption();
+    }
 
     let staged_state = staged_batch_state(seqs);
     match staged_state {
         StagedBatchState::Homogeneous(staged_len) => {
+            LAST_DECODE_PROPOSAL_LEN.store(staged_len, Ordering::Relaxed);
             verify_staged_batch(
                 target,
                 seqs,
@@ -211,11 +314,59 @@ where
             Ok(true)
         }
         StagedBatchState::Mixed => {
-            let depth_hint = seqs[0].speculative_depth_hint();
+            if let Some(staged_len) = split_verified_mixed_width(seqs, logits) {
+                let unstaged_indices = seqs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, seq)| {
+                        (seq.active_staged_speculative_len() == 0).then_some(idx)
+                    })
+                    .collect::<Vec<_>>();
+                let unstaged_logits =
+                    if sharded_verify_vocab_bound(target, logits, &unstaged_indices, 0).is_some() {
+                        let (_, full_slices) =
+                            fetch_sharded_verify_full_logits(target, seqs.len(), staged_len + 1)?;
+                        let mut narrowed = Vec::with_capacity(seqs.len());
+                        for slice in full_slices {
+                            narrowed.push(slice.narrow(0, 0, 1)?);
+                        }
+                        Some(narrowed)
+                    } else {
+                        None
+                    };
+                verify_staged_batch(
+                    target,
+                    seqs,
+                    logits,
+                    None,
+                    staged_len,
+                    prefix_cacher,
+                    disable_eos_stop,
+                    rng.clone(),
+                    cache,
+                    logger,
+                )
+                .await?;
+                sample_unstaged_subset(
+                    target,
+                    UnstagedSubsetArgs {
+                        seqs,
+                        logits: unstaged_logits.as_deref().unwrap_or(logits),
+                        unstaged_indices: &unstaged_indices,
+                        prefix_cacher,
+                        disable_eos_stop,
+                        rng,
+                    },
+                )
+                .await?;
+                return Ok(true);
+            }
+            let depth_hint = seqs.iter().find_map(|seq| seq.speculative_depth_hint());
             trim_mixed_staged_allocations(seqs, cache)?;
             clear_staged_speculative_tokens(seqs);
             let seq_ids = seqs.iter().map(|seq| *seq.id()).collect::<Vec<_>>();
-            let Some(plan) = plan_speculative_step(target, &seq_ids, depth_hint) else {
+            let Some(plan) = plan_speculative_step(target, &seq_ids, depth_hint, is_prompt_batch)
+            else {
                 return Ok(false);
             };
             if plan.proposal_len == 0 {
@@ -236,9 +387,9 @@ where
             Ok(true)
         }
         StagedBatchState::None => {
+            let depth_hint = seqs.iter().find_map(|seq| seq.speculative_depth_hint());
             let seq_ids = seqs.iter().map(|seq| *seq.id()).collect::<Vec<_>>();
-            let Some(plan) =
-                plan_speculative_step(target, &seq_ids, seqs[0].speculative_depth_hint())
+            let Some(plan) = plan_speculative_step(target, &seq_ids, depth_hint, is_prompt_batch)
             else {
                 return Ok(false);
             };
@@ -297,6 +448,7 @@ where
 {
     let general_metadata = target.get_metadata();
     let use_async_pool = seqs.len() > 1;
+    let multiple_sequences = use_async_pool || mistralrs_quant::distributed::use_nccl();
 
     let mut active_indices = Vec::new();
     let mut sampled_tokens = Vec::new();
@@ -317,7 +469,7 @@ where
             rng.clone(),
             use_async_pool,
             false,
-            use_async_pool,
+            multiple_sequences,
         )
         .await?;
         let sampled_token = anchor.token;
@@ -400,18 +552,61 @@ where
         }));
     }
 
+    let verify_active_indices = prepared
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, prepared)| prepared.as_ref().map(|_| idx))
+        .collect::<Vec<_>>();
+    let sharded_vocab_bound =
+        sharded_verify_vocab_bound(target, logits, &verify_active_indices, staged_len);
+
     #[cfg(feature = "cuda")]
-    let mut device_verifications = {
-        let active_indices = prepared
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, prepared)| prepared.as_ref().map(|_| idx))
-            .collect::<Vec<_>>();
+    let sharded_fast_verifications = match sharded_vocab_bound {
+        Some(vocab_bound) => try_verify_sharded_packed_batch(ShardedPackedVerifyArgs {
+            seqs,
+            logits,
+            batched_logits,
+            prepared: &mut prepared,
+            active_indices: &verify_active_indices,
+            staged_len,
+            vocab_bound,
+            rng: &rng,
+        })?,
+        None => None,
+    };
+    #[cfg(not(feature = "cuda"))]
+    let sharded_fast_verifications: Option<Vec<Option<DeviceVerification>>> = None;
+
+    let fallback_full = if sharded_vocab_bound.is_some() && sharded_fast_verifications.is_none() {
+        Some(fetch_sharded_verify_full_logits(
+            target,
+            seqs.len(),
+            staged_len + 1,
+        )?)
+    } else {
+        None
+    };
+    let effective_logits = match &fallback_full {
+        Some((_, slices)) => slices.as_slice(),
+        None => logits,
+    };
+    #[cfg(feature = "cuda")]
+    let effective_batched = match &fallback_full {
+        Some((full_batched, _)) => Some(full_batched),
+        None => batched_logits,
+    };
+
+    #[cfg(feature = "cuda")]
+    let mut device_verifications = if let Some(aligned) = sharded_fast_verifications {
+        materialize_prepared_proposals(&mut prepared)?;
+        aligned
+    } else {
+        let active_indices = verify_active_indices;
         let inputs = active_indices
             .iter()
             .map(|&idx| GreedyDeviceVerifyInput {
                 seq: seqs[idx],
-                logits: &logits[idx],
+                logits: &effective_logits[idx],
             })
             .collect::<Vec<_>>();
         let verified = greedy_device_verify_batch(&inputs)?;
@@ -433,12 +628,12 @@ where
             sparse_indices.push(idx);
             sparse_inputs.push(SparseRejectionVerifyInput {
                 seq: seqs[idx],
-                logits: &logits[idx],
+                logits: &effective_logits[idx],
                 proposal: &prepared.proposal,
                 distribution: prepared.proposal_distribution.as_ref(),
             });
         }
-        let batched_target_logits = batched_logits.filter(|_| {
+        let batched_target_logits = effective_batched.filter(|_| {
             sparse_indices.len() == seqs.len() && sparse_indices.iter().copied().eq(0..seqs.len())
         });
         let pending_sparse = {
@@ -533,7 +728,7 @@ where
 
     let mut outcomes: Vec<Option<VerificationOutcome>> = Vec::with_capacity(seqs.len());
     let mut cache_outcomes: Vec<Option<SpeculativeCacheOutcome>> = Vec::with_capacity(seqs.len());
-    for (idx, (seq, logits)) in seqs.iter_mut().zip(logits.iter()).enumerate() {
+    for (idx, (seq, logits)) in seqs.iter_mut().zip(effective_logits.iter()).enumerate() {
         let Some(prepared) = prepared[idx].take() else {
             cache_outcomes.push(None);
             outcomes.push(None);
@@ -684,6 +879,52 @@ where
     )
 }
 
+struct UnstagedSubsetArgs<'a, 'b> {
+    seqs: &'a mut [&'b mut Sequence],
+    logits: &'a [Tensor],
+    unstaged_indices: &'a [usize],
+    prefix_cacher: &'a mut PrefixCacheManagerV2,
+    disable_eos_stop: bool,
+    rng: Arc<std::sync::Mutex<Isaac64Rng>>,
+}
+
+async fn sample_unstaged_subset<P>(target: &mut P, args: UnstagedSubsetArgs<'_, '_>) -> Result<()>
+where
+    P: SpeculativePipelineExt,
+{
+    let UnstagedSubsetArgs {
+        seqs,
+        logits,
+        unstaged_indices,
+        prefix_cacher,
+        disable_eos_stop,
+        rng,
+    } = args;
+    let general_metadata = target.get_metadata();
+    let use_async_pool = unstaged_indices.len() > 1;
+    let multiple_sequences = use_async_pool || mistralrs_quant::distributed::use_nccl();
+    for &idx in unstaged_indices {
+        let seq = &mut *seqs[idx];
+        let return_logprobs = seq.return_logprobs();
+        let eos_tok = seq.effective_eos_tokens(&general_metadata.eos_tok, disable_eos_stop);
+        let anchor = sample_sequence(
+            logits[idx].clone(),
+            seq,
+            return_logprobs,
+            eos_tok,
+            general_metadata.llg_factory.clone(),
+            general_metadata.max_seq_len,
+            rng.clone(),
+            use_async_pool,
+            false,
+            multiple_sequences,
+        )
+        .await?;
+        finish_or_add_toks_to_seq(target, prefix_cacher, seq, anchor, eos_tok, true).await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn propose_and_stage_batch<P, C>(
     target: &mut P,
@@ -718,12 +959,17 @@ where
     if active_indices.is_empty() {
         return Ok(());
     }
+    let is_prompt_batch = active_indices.iter().all(|&idx| seqs[idx].is_prompt());
     let seq_ids = active_indices
         .iter()
         .map(|idx| *seqs[*idx].id())
         .collect::<Vec<_>>();
-    let depth_hint = seqs[active_indices[0]].speculative_depth_hint();
-    let Some(plan) = plan.or_else(|| plan_speculative_step(target, &seq_ids, depth_hint)) else {
+    let depth_hint = active_indices
+        .iter()
+        .find_map(|&idx| seqs[idx].speculative_depth_hint());
+    let Some(plan) =
+        plan.or_else(|| plan_speculative_step(target, &seq_ids, depth_hint, is_prompt_batch))
+    else {
         target.speculative_bypass(&seq_ids)?;
         clear_active_staged(seqs, active_indices);
         return Ok(());
@@ -770,12 +1016,14 @@ where
             .iter()
             .map(|(batch_idx, accepted)| (*batch_idx, accepted + 1))
             .collect::<Vec<_>>();
-        let started = std::time::Instant::now();
-        target
-            .speculative_autotuner()
-            .lock()
-            .expect("speculative autotuner poisoned")
-            .begin_step(&seq_ids, proposal_len, started);
+        if !is_prompt_batch {
+            let started = std::time::Instant::now();
+            target
+                .speculative_autotuner()
+                .lock()
+                .expect("speculative autotuner poisoned")
+                .begin_step(&seq_ids, proposal_len, started);
+        }
         target.speculative_propose(SpeculativeProposeBatchCtx {
             proposal_len,
             sampled_tokens,
@@ -792,11 +1040,13 @@ where
     };
 
     let Some(proposal_batch) = proposal_batch else {
-        target
-            .speculative_autotuner()
-            .lock()
-            .expect("speculative autotuner poisoned")
-            .cancel_step();
+        if !is_prompt_batch {
+            target
+                .speculative_autotuner()
+                .lock()
+                .expect("speculative autotuner poisoned")
+                .cancel_step();
+        }
         target.speculative_bypass(&seq_ids)?;
         clear_active_staged(seqs, active_indices);
         return Ok(());
@@ -819,15 +1069,627 @@ where
         }
     }
     if !bypassed.is_empty() {
-        target
-            .speculative_autotuner()
-            .lock()
-            .expect("speculative autotuner poisoned")
-            .cancel_step();
+        if !is_prompt_batch {
+            target
+                .speculative_autotuner()
+                .lock()
+                .expect("speculative autotuner poisoned")
+                .cancel_step();
+        }
         target.speculative_bypass(&bypassed)?;
     }
 
     Ok(())
+}
+
+fn sharded_verify_vocab_bound<P: Pipeline>(
+    target: &P,
+    logits: &[Tensor],
+    active_indices: &[usize],
+    staged_len: usize,
+) -> Option<usize> {
+    if active_indices.is_empty() {
+        return None;
+    }
+    let tok_vocab = target
+        .get_metadata()
+        .tok_env()
+        .map(|env| env.tok_trie().vocab_size())
+        .or_else(|| target.tokenizer().map(|tok| tok.get_vocab_size(true)))
+        .unwrap_or(0);
+    if tok_vocab <= SHARDED_VERIFY_PACKED_COLS {
+        return None;
+    }
+    let expected_rows = staged_len + 1;
+    let all_packed = active_indices.iter().all(|&idx| {
+        let row = &logits[idx];
+        row.dtype() == DType::F32
+            && matches!(
+                *row.dims(),
+                [1, rows, cols] | [rows, cols]
+                    if rows == expected_rows && cols == SHARDED_VERIFY_PACKED_COLS
+            )
+    });
+    all_packed.then(|| tok_vocab.next_multiple_of(SHARDED_VERIFY_VOCAB_ALIGN))
+}
+
+fn fetch_sharded_verify_full_logits<P: SpeculativePipelineExt>(
+    target: &mut P,
+    batch_len: usize,
+    expected_rows: usize,
+) -> Result<(Tensor, Vec<Tensor>)> {
+    let prep = target
+        .speculative_prepare_propose(sharded_verify_full_logits_ctx())?
+        .ok_or_else(|| {
+            candle_core::Error::msg(
+                "sharded verify target did not materialize fallback full-vocab logits",
+            )
+        })?;
+    let full = prep
+        .as_ref()
+        .as_any()
+        .downcast_ref::<ShardedVerifyFullLogits>()
+        .ok_or_else(|| candle_core::Error::msg("unexpected sharded verify fallback payload"))?
+        .0
+        .clone();
+    if full.rank() != 3 || full.dim(0)? < batch_len || full.dim(1)? < expected_rows {
+        candle_core::bail!(
+            "sharded verify fallback logits shape {:?} smaller than expected [{batch_len}, {expected_rows}, vocab]",
+            full.dims()
+        );
+    }
+    let full = if full.dim(0)? > batch_len {
+        full.narrow(0, 0, batch_len)?
+    } else {
+        full
+    };
+    let full = if full.dim(1)? > expected_rows {
+        full.narrow(1, 0, expected_rows)?
+    } else {
+        full
+    };
+    let mut slices = Vec::with_capacity(batch_len);
+    for idx in 0..batch_len {
+        slices.push(full.i(idx)?);
+    }
+    Ok((full, slices))
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn decode_sharded_packed_greedy_rows(
+    packed_rows: &[Vec<f32>],
+    rows_per_seq: usize,
+    vocab_bound: usize,
+) -> Result<Vec<Vec<u32>>> {
+    if rows_per_seq == 0 || !packed_rows.len().is_multiple_of(rows_per_seq) {
+        candle_core::bail!(
+            "sharded greedy verify row count {} is not a multiple of {rows_per_seq}",
+            packed_rows.len()
+        );
+    }
+    let mut out = Vec::with_capacity(packed_rows.len() / rows_per_seq);
+    for seq_chunk in packed_rows.chunks_exact(rows_per_seq) {
+        let mut seq_tokens = Vec::with_capacity(rows_per_seq);
+        for row in seq_chunk {
+            if row.len() != SHARDED_VERIFY_PACKED_COLS {
+                candle_core::bail!(
+                    "sharded greedy verify row width {}, expected {SHARDED_VERIFY_PACKED_COLS}",
+                    row.len()
+                );
+            }
+            let raw_id = row[SHARDED_VERIFY_TOPK];
+            if !raw_id.is_finite() || raw_id < 0.0 || raw_id.fract() != 0.0 {
+                candle_core::bail!("invalid sharded verify top-1 token index {raw_id}");
+            }
+            let tok = raw_id as u32;
+            if (tok as usize) >= vocab_bound {
+                candle_core::bail!(
+                    "sharded verify top-1 token index {tok} exceeds vocab bound {vocab_bound}"
+                );
+            }
+            seq_tokens.push(tok);
+        }
+        out.push(seq_tokens);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "cuda")]
+struct ShardedPackedVerifyArgs<'a> {
+    seqs: &'a [&'a mut Sequence],
+    logits: &'a [Tensor],
+    batched_logits: Option<&'a Tensor>,
+    prepared: &'a mut [Option<PreparedVerification>],
+    active_indices: &'a [usize],
+    staged_len: usize,
+    vocab_bound: usize,
+    rng: &'a Arc<std::sync::Mutex<Isaac64Rng>>,
+}
+
+#[cfg(feature = "cuda")]
+struct ShardedPackedTopKRejectionLaunch {
+    packed_target_ptr: u64,
+    draft_ptr: u64,
+    q_ids_ptr: u64,
+    q_probs_ptr: u64,
+    temperature_ptr: u64,
+    top_k_ptr: u64,
+    top_p_ptr: u64,
+    min_p_ptr: u64,
+    accept_ptr: u64,
+    sample_ptr: u64,
+    batch: i32,
+    drafts: i32,
+    vocab: i32,
+    q_width: i32,
+}
+
+#[cfg(feature = "cuda")]
+impl candle_core::InplaceOp1 for ShardedPackedTopKRejectionLaunch {
+    fn name(&self) -> &'static str {
+        "sharded_sparse_rejection_topk"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _storage: &mut candle_core::CpuStorage,
+        _layout: &candle_core::Layout,
+    ) -> Result<()> {
+        candle_core::bail!("sharded_sparse_rejection_topk requires CUDA storage")
+    }
+
+    fn cuda_fwd(
+        &self,
+        storage: &mut candle_core::CudaStorage,
+        layout: &candle_core::Layout,
+    ) -> Result<()> {
+        use candle_core::backend::BackendStorage;
+        use candle_core::cuda_backend::cudarc::driver::DevicePtrMut;
+
+        let stream = storage.device().cuda_stream();
+        let outcomes = storage.as_cuda_slice_mut::<u32>()?;
+        let (outcomes_ptr, outcomes_guard) = outcomes.device_ptr_mut(&stream);
+        let outcomes_ptr = unsafe { (outcomes_ptr as *mut u32).add(layout.start_offset()) };
+        unsafe {
+            crate::cuda::ffi::sparse_rejection_topk_f32(
+                self.packed_target_ptr as *const f32,
+                self.draft_ptr as *const u32,
+                self.q_ids_ptr as *const u32,
+                self.q_probs_ptr as *const f32,
+                self.temperature_ptr as *const f32,
+                self.top_k_ptr as *const u32,
+                self.top_p_ptr as *const f32,
+                self.min_p_ptr as *const f32,
+                self.accept_ptr as *const f32,
+                self.sample_ptr as *const f32,
+                outcomes_ptr,
+                self.batch,
+                self.drafts,
+                self.vocab,
+                self.q_width,
+                SHARDED_VERIFY_TOPK as i32,
+                stream.cu_stream() as i64,
+            );
+        }
+        drop(outcomes_guard);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn contiguous_stacked_rows_ptr(rows: Vec<Tensor>) -> Result<(u64, Vec<Tensor>)> {
+    if rows.is_empty() {
+        candle_core::bail!("cannot stack empty tensor rows");
+    }
+    if rows.len() == 1 {
+        let one = rows[0].unsqueeze(0)?.contiguous()?;
+        let ptr = crate::cuda::qwen4_exp::dev_ptr(&one)?;
+        return Ok((ptr, vec![one]));
+    }
+    let first = &rows[0];
+    if first.is_contiguous() {
+        let first_ptr = crate::cuda::qwen4_exp::dev_ptr(first)?;
+        let dtype = first.dtype();
+        let elem_count = first.elem_count();
+        let row_bytes = (elem_count * dtype.size_in_bytes()) as u64;
+        let all_contiguous = rows.iter().enumerate().skip(1).all(|(i, row)| {
+            row.is_contiguous()
+                && row.dtype() == dtype
+                && row.elem_count() == elem_count
+                && crate::cuda::qwen4_exp::dev_ptr(row)
+                    .is_ok_and(|ptr| ptr == first_ptr + (i as u64) * row_bytes)
+        });
+        if all_contiguous {
+            return Ok((first_ptr, rows));
+        }
+    }
+    let stacked = Tensor::stack(&rows, 0)?.contiguous()?;
+    let ptr = crate::cuda::qwen4_exp::dev_ptr(&stacked)?;
+    Ok((ptr, vec![stacked]))
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn build_draft_tokens_tensor(
+    prepared: &[Option<PreparedVerification>],
+    group_seq_indices: &[usize],
+    staged_len: usize,
+    device: &candle_core::Device,
+) -> Result<Tensor> {
+    let mut all_device = true;
+    let mut all_host = true;
+    for &idx in group_seq_indices {
+        let prep = prepared[idx]
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::msg("missing prepared proposal"))?;
+        if prep.proposal.len() != staged_len {
+            candle_core::bail!(
+                "prepared proposal length {} does not match staged_len {}",
+                prep.proposal.len(),
+                staged_len
+            );
+        }
+        match &prep.proposal {
+            SpeculativeTokens::Device(tokens) => {
+                all_host = false;
+                if !tokens.device().same_device(device) {
+                    all_device = false;
+                }
+            }
+            SpeculativeTokens::Host(_) => {
+                all_device = false;
+            }
+        }
+    }
+    if all_device {
+        if group_seq_indices.len() == 1 {
+            let row = prepared[group_seq_indices[0]]
+                .as_ref()
+                .expect("checked above")
+                .proposal
+                .as_device()
+                .expect("checked above");
+            return row.unsqueeze(0)?.to_dtype(DType::U32)?.contiguous();
+        }
+        let rows = group_seq_indices
+            .iter()
+            .map(|&idx| {
+                prepared[idx]
+                    .as_ref()
+                    .expect("checked above")
+                    .proposal
+                    .as_device()
+                    .expect("checked above")
+                    .to_dtype(DType::U32)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Tensor::stack(&rows, 0)?.contiguous();
+    }
+    if all_host {
+        let mut flat = Vec::with_capacity(group_seq_indices.len() * staged_len);
+        for &idx in group_seq_indices {
+            let host = prepared[idx]
+                .as_ref()
+                .and_then(|prep| prep.proposal.as_host())
+                .expect("checked above");
+            flat.extend_from_slice(host);
+        }
+        return Tensor::from_vec(flat, (group_seq_indices.len(), staged_len), device);
+    }
+    let rows = group_seq_indices
+        .iter()
+        .map(|&idx| {
+            let prep = prepared[idx].as_ref().expect("checked above");
+            match &prep.proposal {
+                SpeculativeTokens::Device(tokens) if tokens.device().same_device(device) => {
+                    tokens.unsqueeze(0)?.to_dtype(DType::U32)
+                }
+                SpeculativeTokens::Device(tokens) => {
+                    Tensor::from_vec(tokens.to_vec1::<u32>()?, (1, staged_len), device)
+                }
+                SpeculativeTokens::Host(tokens) => {
+                    Tensor::from_vec(tokens.clone(), (1, staged_len), device)
+                }
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Tensor::cat(&rows, 0)?.contiguous()
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn split_combined_outcome_row(
+    row: &[u32],
+    outcome_width: usize,
+    staged_len: usize,
+) -> Result<([u32; 3], &[u32])> {
+    let expected = outcome_width + staged_len;
+    if row.len() != expected || outcome_width != 3 {
+        candle_core::bail!(
+            "combined sharded outcome row length {} does not match expected {}",
+            row.len(),
+            expected
+        );
+    }
+    Ok(([row[0], row[1], row[2]], &row[outcome_width..]))
+}
+
+#[cfg(feature = "cuda")]
+fn try_verify_sharded_packed_batch(
+    args: ShardedPackedVerifyArgs<'_>,
+) -> Result<Option<Vec<Option<DeviceVerification>>>> {
+    use crate::cuda::speculative_rejection::{
+        SPARSE_REJECTION_INVALID_VALUE, SPARSE_REJECTION_MAX_Q_WIDTH,
+        SPARSE_REJECTION_OUTCOME_WIDTH, SPARSE_REJECTION_STATUS_OK,
+    };
+    use rand::Rng;
+
+    let ShardedPackedVerifyArgs {
+        seqs,
+        logits,
+        batched_logits,
+        prepared,
+        active_indices,
+        staged_len,
+        vocab_bound,
+        rng,
+    } = args;
+
+    let rows_per_seq = staged_len + 1;
+    let mut greedy_indices = Vec::new();
+    let mut sparse_rows = Vec::new();
+
+    for &idx in active_indices {
+        let row_logits = &logits[idx];
+        if !row_logits.device().is_cuda() {
+            return Ok(None);
+        }
+        if super::verifier::can_greedy_device_verify(seqs[idx]) {
+            greedy_indices.push(idx);
+            continue;
+        }
+        let Some(plan) = super::verifier::sparse_rejection_plan(seqs[idx]) else {
+            return Ok(None);
+        };
+        if plan.top_k > SHARDED_VERIFY_TOPK {
+            return Ok(None);
+        }
+        let Some(prep) = prepared[idx].as_ref() else {
+            return Ok(None);
+        };
+        let q_width = match prep.proposal_distribution.as_ref() {
+            None => 1usize,
+            Some(SpeculativeProposalDistribution::SparseProbs(sparse)) => {
+                let [positions, width] = *sparse.token_ids().dims() else {
+                    return Ok(None);
+                };
+                if positions != staged_len
+                    || width == 0
+                    || width > SPARSE_REJECTION_MAX_Q_WIDTH
+                    || sparse.probs().dims() != [staged_len, width]
+                    || !sparse.token_ids().device().same_device(row_logits.device())
+                    || !sparse.probs().device().same_device(row_logits.device())
+                {
+                    return Ok(None);
+                }
+                width
+            }
+            Some(SpeculativeProposalDistribution::Logits(_)) => return Ok(None),
+        };
+        let is_deterministic = prep.proposal_distribution.is_none();
+        sparse_rows.push((idx, plan, is_deterministic, q_width));
+    }
+
+    let mut aligned = std::iter::repeat_with(|| None)
+        .take(seqs.len())
+        .collect::<Vec<Option<DeviceVerification>>>();
+
+    if !greedy_indices.is_empty() {
+        let packed_2d = if let Some(batched) = batched_logits.filter(|b| {
+            greedy_indices.len() == seqs.len()
+                && greedy_indices.iter().copied().eq(0..seqs.len())
+                && b.dims() == [seqs.len(), rows_per_seq, SHARDED_VERIFY_PACKED_COLS]
+                && b.is_contiguous()
+        }) {
+            batched.reshape((seqs.len() * rows_per_seq, SHARDED_VERIFY_PACKED_COLS))?
+        } else {
+            let parts = greedy_indices
+                .iter()
+                .map(|&idx| logits[idx].reshape((rows_per_seq, SHARDED_VERIFY_PACKED_COLS)))
+                .collect::<Result<Vec<_>>>()?;
+            if parts.len() == 1 {
+                parts[0].contiguous()?
+            } else {
+                Tensor::cat(&parts, 0)?.contiguous()?
+            }
+        };
+        let host_rows = packed_2d.to_vec2::<f32>()?;
+        let decoded = decode_sharded_packed_greedy_rows(&host_rows, rows_per_seq, vocab_bound)?;
+        for (idx, seq_tokens) in greedy_indices.into_iter().zip(decoded) {
+            aligned[idx] = Some(DeviceVerification::TargetTokens(seq_tokens));
+        }
+    }
+
+    if !sparse_rows.is_empty() {
+        let uniforms_by_pos = sparse_rows
+            .iter()
+            .map(|&(idx, _, _, _)| {
+                let seq_rng = seqs[idx].sampling_rng(rng);
+                let mut guard = seq_rng.lock().expect("could not lock rng mutex");
+                let accept = (0..staged_len)
+                    .map(|_| guard.random::<f32>())
+                    .collect::<Vec<_>>();
+                let sample = guard.random::<f32>();
+                (accept, sample)
+            })
+            .collect::<Vec<_>>();
+
+        let mut done = vec![false; sparse_rows.len()];
+        while let Some(seed_pos) = done.iter().position(|&d| !d) {
+            let (seed_idx, _, seed_det, seed_q_width) = sparse_rows[seed_pos];
+            let device = logits[seed_idx].device().clone();
+            let mut group_pos = Vec::new();
+            for (pos, &(idx, _, is_det, q_width)) in sparse_rows.iter().enumerate() {
+                if !done[pos]
+                    && is_det == seed_det
+                    && q_width == seed_q_width
+                    && logits[idx].device().same_device(&device)
+                {
+                    done[pos] = true;
+                    group_pos.push(pos);
+                }
+            }
+
+            let group_len = group_pos.len();
+            let group_seq_indices = group_pos
+                .iter()
+                .map(|&p| sparse_rows[p].0)
+                .collect::<Vec<_>>();
+
+            let packed_target = if let Some(batched) = batched_logits.filter(|b| {
+                group_len == seqs.len()
+                    && group_seq_indices.iter().copied().eq(0..seqs.len())
+                    && b.dims() == [seqs.len(), rows_per_seq, SHARDED_VERIFY_PACKED_COLS]
+                    && b.is_contiguous()
+            }) {
+                batched.reshape((group_len * rows_per_seq, SHARDED_VERIFY_PACKED_COLS))?
+            } else {
+                let parts = group_seq_indices
+                    .iter()
+                    .map(|&idx| logits[idx].reshape((rows_per_seq, SHARDED_VERIFY_PACKED_COLS)))
+                    .collect::<Result<Vec<_>>>()?;
+                if parts.len() == 1 {
+                    parts[0].contiguous()?
+                } else {
+                    Tensor::cat(&parts, 0)?.contiguous()?
+                }
+            };
+
+            let mut f32_host = Vec::with_capacity(group_len * (4 + staged_len));
+            for &p in &group_pos {
+                f32_host.push(sparse_rows[p].1.inverse_temperature);
+            }
+            for &p in &group_pos {
+                f32_host.push(sparse_rows[p].1.top_p);
+            }
+            for &p in &group_pos {
+                f32_host.push(sparse_rows[p].1.min_p);
+            }
+            for &p in &group_pos {
+                f32_host.extend_from_slice(&uniforms_by_pos[p].0);
+            }
+            for &p in &group_pos {
+                f32_host.push(uniforms_by_pos[p].1);
+            }
+
+            let mut top_k_host = Vec::with_capacity(group_len);
+            for &p in &group_pos {
+                let eff_top_k = if sparse_rows[p].1.top_k == 0 {
+                    SHARDED_VERIFY_TOPK
+                } else {
+                    sparse_rows[p].1.top_k
+                };
+                top_k_host.push(u32::try_from(eff_top_k).map_err(candle_core::Error::wrap)?);
+            }
+
+            let _htod_guard = device.as_cuda_device()?.enable_cuda_graph_htod_cache();
+            let f32_blob = Tensor::from_vec(f32_host, (group_len * (4 + staged_len),), &device)?;
+            let top_k_gpu = Tensor::from_vec(top_k_host, (group_len,), &device)?;
+            let draft_gpu =
+                build_draft_tokens_tensor(prepared, &group_seq_indices, staged_len, &device)?;
+
+            let inv_temps_gpu = f32_blob.narrow(0, 0, group_len)?;
+            let top_p_gpu = f32_blob.narrow(0, group_len, group_len)?;
+            let min_p_gpu = f32_blob.narrow(0, 2 * group_len, group_len)?;
+            let accept_gpu = f32_blob.narrow(0, 3 * group_len, group_len * staged_len)?;
+            let sample_gpu = f32_blob.narrow(0, group_len * (3 + staged_len), group_len)?;
+
+            let (q_ids_ptr, q_probs_ptr, _q_id_keep, _q_prob_keep) = if seed_det {
+                let q_ids = draft_gpu.reshape((group_len, staged_len, 1))?;
+                let q_probs = Tensor::ones((group_len, staged_len, 1), DType::F32, &device)?;
+                let ids_ptr = crate::cuda::qwen4_exp::dev_ptr(&q_ids)?;
+                let probs_ptr = crate::cuda::qwen4_exp::dev_ptr(&q_probs)?;
+                (ids_ptr, probs_ptr, vec![q_ids], vec![q_probs])
+            } else {
+                let mut id_rows = Vec::with_capacity(group_len);
+                let mut prob_rows = Vec::with_capacity(group_len);
+                for &idx in &group_seq_indices {
+                    let Some(SpeculativeProposalDistribution::SparseProbs(sp)) = prepared[idx]
+                        .as_ref()
+                        .and_then(|prep| prep.proposal_distribution.as_ref())
+                    else {
+                        candle_core::bail!("expected sparse distribution for sharded verify row");
+                    };
+                    id_rows.push(sp.token_ids().clone());
+                    prob_rows.push(sp.probs().clone());
+                }
+                let (ids_ptr, id_keep) = contiguous_stacked_rows_ptr(id_rows)?;
+                let (probs_ptr, prob_keep) = contiguous_stacked_rows_ptr(prob_rows)?;
+                (ids_ptr, probs_ptr, id_keep, prob_keep)
+            };
+
+            let outcomes = Tensor::zeros(
+                (group_len, SPARSE_REJECTION_OUTCOME_WIDTH),
+                DType::U32,
+                &device,
+            )?;
+            let launch = ShardedPackedTopKRejectionLaunch {
+                packed_target_ptr: crate::cuda::qwen4_exp::dev_ptr(&packed_target)?,
+                draft_ptr: crate::cuda::qwen4_exp::dev_ptr(&draft_gpu)?,
+                q_ids_ptr,
+                q_probs_ptr,
+                temperature_ptr: crate::cuda::qwen4_exp::dev_ptr(&inv_temps_gpu)?,
+                top_k_ptr: crate::cuda::qwen4_exp::dev_ptr(&top_k_gpu)?,
+                top_p_ptr: crate::cuda::qwen4_exp::dev_ptr(&top_p_gpu)?,
+                min_p_ptr: crate::cuda::qwen4_exp::dev_ptr(&min_p_gpu)?,
+                accept_ptr: crate::cuda::qwen4_exp::dev_ptr(&accept_gpu)?,
+                sample_ptr: crate::cuda::qwen4_exp::dev_ptr(&sample_gpu)?,
+                batch: i32::try_from(group_len).map_err(candle_core::Error::wrap)?,
+                drafts: i32::try_from(staged_len).map_err(candle_core::Error::wrap)?,
+                vocab: i32::try_from(vocab_bound).map_err(candle_core::Error::wrap)?,
+                q_width: i32::try_from(seed_q_width).map_err(candle_core::Error::wrap)?,
+            };
+            outcomes.inplace_op1(&launch)?;
+            let combined_rows = Tensor::cat(&[&outcomes, &draft_gpu], 1)?.to_vec2::<u32>()?;
+            drop((
+                packed_target,
+                f32_blob,
+                top_k_gpu,
+                draft_gpu,
+                _q_id_keep,
+                _q_prob_keep,
+            ));
+
+            for (&idx, row) in group_seq_indices.iter().zip(combined_rows) {
+                let ([accepted_count, continuation, status], draft_row) =
+                    split_combined_outcome_row(&row, SPARSE_REJECTION_OUTCOME_WIDTH, staged_len)?;
+                if let Some(prep) = prepared[idx].as_mut() {
+                    prep.proposal = SpeculativeTokens::Host(draft_row.to_vec());
+                }
+                if status != SPARSE_REJECTION_STATUS_OK {
+                    candle_core::bail!(
+                        "sharded sparse rejection failed with status {status} (accepted={accepted_count}, continuation={continuation})"
+                    );
+                }
+                let accepted_drafts =
+                    usize::try_from(accepted_count).map_err(candle_core::Error::wrap)?;
+                if accepted_count == SPARSE_REJECTION_INVALID_VALUE
+                    || continuation == SPARSE_REJECTION_INVALID_VALUE
+                    || accepted_drafts > staged_len
+                    || (continuation as usize) >= vocab_bound
+                {
+                    candle_core::bail!(
+                        "sharded sparse rejection invalid outcome: accepted={accepted_count}, continuation={continuation}, drafts={staged_len}, vocab={vocab_bound}"
+                    );
+                }
+                metrics::counter!("mistralrs_speculative_sparse_gpu_verify_total").increment(1);
+                aligned[idx] = Some(DeviceVerification::SparseRejection {
+                    accepted_drafts,
+                    continuation_token: continuation,
+                });
+            }
+        }
+    }
+
+    Ok(Some(aligned))
 }
 
 fn mark_batch_bypassed<P>(target: &mut P, seqs: &[&mut Sequence]) -> Result<()>
@@ -848,13 +1710,18 @@ fn clear_active_staged(seqs: &mut [&mut Sequence], active_indices: &[usize]) {
 mod tests {
     use std::cell::Cell;
 
-    use candle_core::{Device, Tensor};
+    use candle_core::{DType, Device, Tensor};
 
     use super::{
-        commit_then_publish_verified_batch, complete_after_preparation,
-        materialize_prepared_proposals, PreparedVerification,
+        build_draft_tokens_tensor, commit_then_publish_verified_batch, complete_after_preparation,
+        decode_sharded_packed_greedy_rows, is_sharded_verify_full_logits_request,
+        materialize_prepared_proposals, sharded_verify_full_logits_ctx, split_combined_outcome_row,
+        verify_row_count, PreparedVerification, ShardedVerifyFullLogits,
+        SHARDED_VERIFY_PACKED_COLS, SHARDED_VERIFY_TOPK,
     };
-    use crate::speculative::SpeculativeTokens;
+    use crate::speculative::{
+        SpeculativeProposePreparation, SpeculativeProposePrepareCtx, SpeculativeTokens,
+    };
 
     #[test]
     fn materializes_device_proposals_as_one_batch() -> candle_core::Result<()> {
@@ -922,5 +1789,110 @@ mod tests {
         )?;
         assert_eq!(events.into_inner(), vec!["commit", "publish"]);
         Ok(())
+    }
+
+    #[test]
+    fn sharded_verify_full_logits_sentinel_round_trips() {
+        assert!(is_sharded_verify_full_logits_request(
+            &sharded_verify_full_logits_ctx()
+        ));
+        let non_empty = SpeculativeProposePrepareCtx {
+            seq_ids: &[1],
+            base_lens: &[10],
+            target_rows: &[(0, 5)],
+        };
+        assert!(!is_sharded_verify_full_logits_request(&non_empty));
+    }
+
+    #[test]
+    fn boxed_sharded_verify_full_logits_downcasts_through_trait_object() -> candle_core::Result<()>
+    {
+        let logits = Tensor::zeros((2, 5, 256), DType::F32, &Device::Cpu)?;
+        let prep: Box<dyn SpeculativeProposePreparation> =
+            Box::new(ShardedVerifyFullLogits(logits));
+        let recovered = prep
+            .as_ref()
+            .as_any()
+            .downcast_ref::<ShardedVerifyFullLogits>()
+            .expect("boxed ShardedVerifyFullLogits must downcast via trait object");
+        assert_eq!(recovered.0.dims(), &[2, 5, 256]);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_sharded_packed_greedy_rows_extracts_global_top1_ids() -> candle_core::Result<()> {
+        let expected = [[12u32, 62_081, 180_000, 248_319, 7], [1, 2, 3, 4, 200_500]];
+        let mut packed = Vec::new();
+        for seq_ids in expected {
+            for id in seq_ids {
+                let mut row = vec![0.0f32; SHARDED_VERIFY_PACKED_COLS];
+                row[0] = 9.5;
+                row[SHARDED_VERIFY_TOPK] = id as f32;
+                packed.push(row);
+            }
+        }
+        let decoded = decode_sharded_packed_greedy_rows(&packed, 5, 250_000)?;
+        assert_eq!(decoded, vec![expected[0].to_vec(), expected[1].to_vec()]);
+
+        let mut bad = packed.clone();
+        bad[0][SHARDED_VERIFY_TOPK] = 250_000.0;
+        assert!(decode_sharded_packed_greedy_rows(&bad, 5, 250_000).is_err());
+        bad[0][SHARDED_VERIFY_TOPK] = 3.5;
+        assert!(decode_sharded_packed_greedy_rows(&bad, 5, 250_000).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_row_count_normalizes_rank_two_and_three_logits() -> candle_core::Result<()> {
+        let r3 = Tensor::zeros((1, 5, SHARDED_VERIFY_PACKED_COLS), DType::F32, &Device::Cpu)?;
+        let r2 = Tensor::zeros((5, SHARDED_VERIFY_PACKED_COLS), DType::F32, &Device::Cpu)?;
+        let r1 = Tensor::zeros((SHARDED_VERIFY_PACKED_COLS,), DType::F32, &Device::Cpu)?;
+        assert_eq!(verify_row_count(&r3), Some(5));
+        assert_eq!(verify_row_count(&r2), Some(5));
+        assert_eq!(verify_row_count(&r1), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn combined_outcome_and_draft_readback_decodes_both_device_and_host_rows(
+    ) -> candle_core::Result<()> {
+        let device = Device::Cpu;
+        let prepared = vec![
+            Some(PreparedVerification {
+                base_len: 10,
+                proposal: SpeculativeTokens::from_device(Tensor::new(
+                    &[11u32, 12, 13, 14],
+                    &device,
+                )?)?,
+                proposal_distribution: None,
+            }),
+            None,
+            Some(PreparedVerification {
+                base_len: 20,
+                proposal: SpeculativeTokens::Host(vec![21, 22, 23, 24]),
+                proposal_distribution: None,
+            }),
+        ];
+        let draft_gpu = build_draft_tokens_tensor(&prepared, &[0, 2], 4, &device)?;
+        let outcomes = Tensor::from_vec(vec![2u32, 99, 0, 4, 88, 0], (2, 3), &device)?;
+        let combined = Tensor::cat(&[&outcomes, &draft_gpu], 1)?.to_vec2::<u32>()?;
+
+        let (out0, drafts0) = split_combined_outcome_row(&combined[0], 3, 4)?;
+        assert_eq!(out0, [2, 99, 0]);
+        assert_eq!(drafts0, &[11, 12, 13, 14]);
+
+        let (out1, drafts1) = split_combined_outcome_row(&combined[1], 3, 4)?;
+        assert_eq!(out1, [4, 88, 0]);
+        assert_eq!(drafts1, &[21, 22, 23, 24]);
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_bootstrap_clamps_to_active_decode_proposal_width() {
+        assert_eq!(super::clamp_prompt_proposal_len(5, Some(4), true), 4);
+        assert_eq!(super::clamp_prompt_proposal_len(4, Some(5), true), 4);
+        assert_eq!(super::clamp_prompt_proposal_len(5, Some(0), true), 5);
+        assert_eq!(super::clamp_prompt_proposal_len(5, None, true), 5);
+        assert_eq!(super::clamp_prompt_proposal_len(5, Some(4), false), 5);
     }
 }

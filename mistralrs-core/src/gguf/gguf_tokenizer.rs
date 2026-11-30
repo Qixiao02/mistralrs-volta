@@ -51,6 +51,12 @@ const DEEPSEEK_V3_REGEXES: &[&str] = &[
     "[\\x{4e00}-\\x{9fa5}\\x{3040}-\\x{309f}\\x{30a0}-\\x{30ff}]+",
     "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
 ];
+// Byte for byte the regexes of the official DeepSeek-V4.1 tokenizer.json (raw CJK characters and CR/LF, no `\x{..}`)
+const JOYAI_LLM_REGEXES: &[&str] = &[
+    "\\p{N}{1,3}",
+    "[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+",
+    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+];
 const GPT4O_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const TEKKEN_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const GGML_TOKEN_TYPE_NORMAL: i32 = 1;
@@ -293,6 +299,7 @@ enum BpePreTokenizerKind {
     DeepSeekLlm,
     DeepSeekCoder,
     DeepSeekV3,
+    JoyAiLlm,
     Gpt4O,
     Tekken,
 }
@@ -369,6 +376,12 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         "deepseek-v3" | "hunyuan-dense" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::DeepSeekV3,
             regexes: DEEPSEEK_V3_REGEXES,
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
+        "joyai-llm" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::JoyAiLlm,
+            regexes: JOYAI_LLM_REGEXES,
             ignore_merges: false,
             normalize_nfc: false,
         },
@@ -732,7 +745,7 @@ mod tests {
     use candle_core::quantized::gguf_file::Value;
     use hf_hub::{api::sync::ApiBuilder, Repo, RepoType};
     use std::collections::HashMap;
-    use tokenizers::Tokenizer;
+    use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, Tokenizer};
 
     #[allow(dead_code)]
     #[derive(Debug)]
@@ -1174,6 +1187,7 @@ mod tests {
                 false,
                 3,
             ),
+            ("joyai-llm", BpePreTokenizerKind::JoyAiLlm, false, false, 3),
             ("hunyuan", BpePreTokenizerKind::Qwen2, false, false, 1),
             ("gpt-4o", BpePreTokenizerKind::Gpt4O, false, false, 1),
             ("tekken", BpePreTokenizerKind::Tekken, true, false, 1),
@@ -1238,6 +1252,278 @@ mod tests {
         let unknown = bpe_tokenizer(&test_bpe_props(Some("future-tokenizer"))).unwrap_err();
         assert!(unknown.to_string().contains("future-tokenizer"));
         assert!(unknown.to_string().contains("original tokenizer.json"));
+    }
+
+    // `pre_tokenizer` of the official DeepSeek-V4.1-Flash tokenizer.json
+    const DSV41_OFFICIAL_PRE_TOKENIZER: &str = r##"{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]}"##;
+
+    const DSV41_BOS: &str = "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>";
+    const DSV41_EOS: &str = "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>";
+    const DSV41_USER: &str = "<\u{ff5c}User\u{ff5c}>";
+    const DSV41_THINK: &str = "<think>";
+    const GGML_TYPE_CONTROL: i32 = 3;
+    const GGML_TYPE_USER_DEFINED: i32 = 4;
+
+    // GPT-2 byte-to-unicode table, indexed by byte
+    fn byte_level_alphabet() -> Vec<String> {
+        let mut bytes: Vec<u32> = (33..=126).chain(161..=172).chain(174..=255).collect();
+        let mut chars = bytes.clone();
+        let mut extra = 0;
+        for byte in 0..=255u32 {
+            if !bytes.contains(&byte) {
+                bytes.push(byte);
+                chars.push(256 + extra);
+                extra += 1;
+            }
+        }
+        let mut table = vec![String::new(); 256];
+        for (byte, ch) in bytes.into_iter().zip(chars) {
+            table[byte as usize] = char::from_u32(ch).unwrap().to_string();
+        }
+        table
+    }
+
+    // 256 byte tokens, then "34", "12", "123", then bos, eos, `<think>` (user-defined), `<|User|>` (control)
+    fn dsv41_like_metadata() -> HashMap<String, Value> {
+        let mut tokens = byte_level_alphabet();
+        let alphabet = tokens.clone();
+        let digit = |d: u8| alphabet[usize::from(b'0' + d)].clone();
+        tokens.extend([
+            digit(3) + &digit(4),
+            digit(1) + &digit(2),
+            digit(1) + &digit(2) + &digit(3),
+        ]);
+        let mut types = vec![1; tokens.len()];
+        for (token, ty) in [
+            (DSV41_BOS, GGML_TYPE_CONTROL),
+            (DSV41_EOS, GGML_TYPE_CONTROL),
+            (DSV41_THINK, GGML_TYPE_USER_DEFINED),
+            (DSV41_USER, GGML_TYPE_CONTROL),
+        ] {
+            tokens.push(token.to_string());
+            types.push(ty);
+        }
+        let string_array = |items: Vec<String>| {
+            Value::Array(items.into_iter().map(Value::String).collect::<Vec<_>>())
+        };
+        let merges = vec![
+            format!("{} {}", digit(3), digit(4)),
+            format!("{} {}", digit(1), digit(2)),
+            format!("{}{} {}", digit(1), digit(2), digit(3)),
+        ];
+        HashMap::from([
+            (
+                "tokenizer.ggml.model".to_string(),
+                Value::String("gpt2".to_string()),
+            ),
+            (
+                "tokenizer.ggml.pre".to_string(),
+                Value::String("joyai-llm".to_string()),
+            ),
+            ("tokenizer.ggml.tokens".to_string(), string_array(tokens)),
+            ("tokenizer.ggml.merges".to_string(), string_array(merges)),
+            (
+                "tokenizer.ggml.token_type".to_string(),
+                Value::Array(types.into_iter().map(Value::I32).collect()),
+            ),
+            ("tokenizer.ggml.bos_token_id".to_string(), Value::U32(259)),
+            ("tokenizer.ggml.eos_token_id".to_string(), Value::U32(260)),
+            (
+                "tokenizer.ggml.add_bos_token".to_string(),
+                Value::Bool(false),
+            ),
+        ])
+    }
+
+    fn pre_tokenized_pieces(tokenizer: &Tokenizer, text: &str) -> Vec<String> {
+        let mut pre = PreTokenizedString::from(text);
+        tokenizer
+            .get_pre_tokenizer()
+            .expect("pre-tokenizer")
+            .pre_tokenize(&mut pre)
+            .unwrap();
+        pre.get_splits(OffsetReferential::Original, OffsetType::Byte)
+            .into_iter()
+            .map(|(piece, _, _)| piece.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn joyai_llm_pre_tokenizer_matches_official_tokenizer_json() -> Result<()> {
+        let (tokenizer, _) = bpe_tokenizer(&test_bpe_props(Some("joyai-llm")))?;
+        let ours = serde_json::to_value(tokenizer.get_pre_tokenizer().expect("pre-tokenizer"))?;
+        let official: serde_json::Value = serde_json::from_str(DSV41_OFFICIAL_PRE_TOKENIZER)?;
+        assert_eq!(ours["type"], official["type"]);
+        let ours = ours["pretokenizers"].as_array().unwrap();
+        let official = official["pretokenizers"].as_array().unwrap();
+        assert_eq!(ours.len(), official.len());
+        for (index, (ours, official)) in ours.iter().zip(official).enumerate() {
+            if ours["type"] == "ByteLevel" {
+                assert_eq!(ours["add_prefix_space"], official["add_prefix_space"]);
+                assert_eq!(ours["use_regex"], official["use_regex"]);
+            } else {
+                assert_eq!(ours, official, "pre-tokenizer {index}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn joyai_llm_pre_tokenizer_splits_like_the_official_tokenizer() -> Result<()> {
+        let (tokenizer, _) = bpe_tokenizer(&test_bpe_props(Some("joyai-llm")))?;
+        // Expected pieces come from the official tokenizer.json (HF `tokenizers`), byte-level mapped
+        let cases: [(&str, &[&str]); 9] = [
+            ("1234567", &["123", "456", "7"]),
+            (
+                "ab\u{4e2d}\u{6587}cd",
+                &["ab", "\u{e4}\u{b8}\u{143}\u{e6}\u{138}\u{129}", "cd"],
+            ),
+            ("a   b", &["a", "\u{120}\u{120}", "\u{120}b"]),
+            ("x \n\ny", &["x", "\u{120}\u{10a}\u{10a}", "y"]),
+            (
+                "-the +x ,y",
+                &["-the", "\u{120}+", "x", "\u{120},", "y"],
+            ),
+            ("Hello, world!", &["Hello", ",", "\u{120}world", "!"]),
+            (
+                "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}123",
+                &[
+                    "\u{e3}\u{123}\u{135}\u{e3}\u{124}\u{135}\u{e3}\u{123}\u{ab}\u{e3}\u{123}\u{a1}\u{e3}\u{123}\u{af}",
+                    "123",
+                ],
+            ),
+            (
+                "it's 3.14 (ok)\r\n  end",
+                &[
+                    "it", "'s", "\u{120}", "3", ".", "14", "\u{120}(", "ok", ")\u{10d}\u{10a}",
+                    "\u{120}", "\u{120}end",
+                ],
+            ),
+            (
+                "caf\u{e9} e\u{301}",
+                &["caf\u{c3}\u{a9}", "\u{120}e\u{cc}\u{123}"],
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(pre_tokenized_pieces(&tokenizer, text), expected, "{text:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn joyai_llm_conversion_matches_specials_and_never_adds_bos() -> Result<()> {
+        let conversion = convert_gguf_metadata_to_hf_tokenizer(&dsv41_like_metadata())?;
+        assert_eq!(conversion.bos.as_deref(), Some(DSV41_BOS));
+        assert_eq!(conversion.eos.as_deref(), Some(DSV41_EOS));
+        let tokenizer = conversion.tokenizer;
+
+        let digit = |d: u32| 48 + d;
+        let text = format!("a{DSV41_THINK}12345{DSV41_USER}b");
+        let expected = vec![
+            u32::from(b'a'),
+            261,
+            258,
+            digit(4),
+            digit(5),
+            262,
+            u32::from(b'b'),
+        ];
+        for add_special_tokens in [false, true] {
+            let encoding = tokenizer
+                .encode_fast(text.as_str(), add_special_tokens)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(encoding.get_ids(), expected, "{add_special_tokens}");
+        }
+        assert_eq!(decode(&tokenizer, &expected, false)?, text);
+        assert_eq!(decode(&tokenizer, &expected, true)?, "a12345b");
+
+        let partial = tokenizer
+            .encode_fast("<\u{ff5c}User", false)
+            .map_err(anyhow::Error::msg)?;
+        assert!(partial.get_ids().iter().all(|id| *id < 256));
+        Ok(())
+    }
+
+    // Metadata of every `*-of-*.gguf` shard in `dir`; sparse placeholders that carry only the real headers work too
+    fn open_split_gguf_metadata(dir: &str) -> Result<HashMap<String, Value>> {
+        let mut shards = std::fs::read_dir(dir)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        shards.retain(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".gguf") && name.contains("-of-"))
+        });
+        shards.sort();
+        Ok(mistralrs_quant::GgufArchive::open(shards)?
+            .metadata()
+            .clone())
+    }
+
+    #[test]
+    #[ignore = "requires the official DeepSeek-V4.1 tokenizer.json, the GGUF shard directory, and tok_diff.py cases"]
+    fn dsv41_local_gguf_matches_official_tokenizer() -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            text: String,
+            ids: Vec<u32>,
+        }
+
+        let env = |key: &str| std::env::var(key).map_err(|_| anyhow::anyhow!("{key} is not set"));
+        let official = Tokenizer::from_file(env("MISTRALRS_DSV41_TOKENIZER_JSON")?)
+            .map_err(anyhow::Error::msg)?;
+        let metadata = open_split_gguf_metadata(&env("MISTRALRS_DSV41_GGUF_DIR")?)?;
+        let conversion = convert_gguf_metadata_to_hf_tokenizer(&metadata)?;
+        assert_eq!(conversion.bos.as_deref(), Some(DSV41_BOS));
+        assert_eq!(conversion.eos.as_deref(), Some(DSV41_EOS));
+        let gguf = conversion.tokenizer;
+
+        // A tokenizer.json next to the GGUF is accepted as is
+        let external = validate_external_gguf_tokenizer(official.clone(), &metadata)?;
+        assert_eq!(external.eos.as_deref(), Some(DSV41_EOS));
+
+        assert_eq!(gguf.get_vocab_size(true), official.get_vocab_size(true));
+        let official_added = official.get_added_tokens_decoder();
+        let gguf_added = gguf.get_added_tokens_decoder();
+        assert_eq!(official_added.len(), gguf_added.len());
+        for (id, token) in &official_added {
+            let ours = &gguf_added[id];
+            assert_eq!(ours.content, token.content, "added token {id}");
+            assert!(ours.special || !token.special, "added token {id}");
+        }
+        for id in 0..u32::try_from(gguf.get_vocab_size(true))? {
+            assert_eq!(gguf.id_to_token(id), official.id_to_token(id), "id {id}");
+            assert_eq!(
+                gguf.decode(&[id], false).map_err(anyhow::Error::msg)?,
+                official.decode(&[id], false).map_err(anyhow::Error::msg)?,
+                "decode of id {id}"
+            );
+        }
+
+        let cases: Vec<Case> = serde_json::from_str(&std::fs::read_to_string(env(
+            "MISTRALRS_DSV41_TOKENIZER_CASES",
+        )?)?)?;
+        for case in &cases {
+            for add_special_tokens in [false, true] {
+                let actual = gguf
+                    .encode_fast(case.text.as_str(), add_special_tokens)
+                    .map_err(anyhow::Error::msg)?;
+                assert_eq!(
+                    actual.get_ids(),
+                    case.ids,
+                    "{} ({add_special_tokens})",
+                    case.name
+                );
+            }
+            assert_eq!(
+                gguf.decode(&case.ids, false).map_err(anyhow::Error::msg)?,
+                case.text,
+                "{}",
+                case.name
+            );
+        }
+        Ok(())
     }
 
     #[test]

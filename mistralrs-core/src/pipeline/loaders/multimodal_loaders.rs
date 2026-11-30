@@ -130,8 +130,19 @@ pub trait MultimodalModel:
     fn cache(&self) -> &EitherCache;
     fn max_seq_len(&self) -> usize;
     fn config(&self) -> &ModelConfigMetadata;
+    fn configure_paged_aux(
+        &mut self,
+        _config: crate::paged_attention::PagedAttentionConfig,
+    ) -> candle_core::Result<()> {
+        Ok(())
+    }
     fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         Arc::new(self.config().clone())
+    }
+    fn host_session_auxiliary_owner(
+        &self,
+    ) -> Option<&dyn crate::paged_attention::session_snapshot::HostSessionAuxiliaryOwner> {
+        None
     }
     /// For a prompt without images. Requires batch size of 1!
     fn default_model_specific_args(&self, input_ids: &Tensor) -> Box<dyn Any>;
@@ -7303,7 +7314,7 @@ impl DeviceMappedModelLoader for Qwen3_5Loader {
         };
 
         Ok(Box::new(
-            HybridPagedKvCacheConfig::new(base, cfg.paged_kv_layers(mtp))
+            crate::vision_models::qwen3_5::paged_kv_config(base, cfg.paged_kv_layers(mtp))
                 .with_uniform_prefix_prefill_attention_features(Default::default()),
         ))
     }
@@ -7827,11 +7838,22 @@ impl MultimodalModelLoader for Qwen4ExpLoader {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn MultimodalModel + Send + Sync>> {
+        let is_gptx = self.is_gptx_for(config, &normal_loading_metadata)?;
+        #[cfg(feature = "v100")]
+        if crate::v100::enabled() {
+            return crate::v100::models::qwen4_exp::load(
+                config,
+                vb,
+                is_gptx,
+                normal_loading_metadata,
+                attention_mechanism,
+            );
+        }
         let cfg: Qwen4ExpConfig = serde_json::from_str(config)?;
         Ok(Box::new(Qwen4ExpModel::new(
             &cfg,
             vb,
-            self.is_gptx_for(config, &normal_loading_metadata)?,
+            is_gptx,
             normal_loading_metadata,
             attention_mechanism,
         )?))
@@ -8152,6 +8174,38 @@ impl DeviceMappedModelLoader for Qwen4ExpLoader {
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
+        #[cfg(feature = "v100")]
+        if crate::v100::enabled() {
+            let cfg: crate::v100::models::qwen4_exp::config::Config = serde_json::from_str(config)?;
+            let text = &cfg.text_config;
+            let qsa = text.qsa()?.ok_or_else(|| {
+                anyhow::Error::msg("Qwen4-Exp checkpoints without a QSA indexer are unsupported")
+            })?;
+            let base = ModelConfigMetadata {
+                max_seq_len: text.max_position_embeddings,
+                num_layers: text.num_hidden_layers + text.mtp_layers(cfg.mtp),
+                hidden_size: text.hidden_size,
+                num_kv_heads: text.num_key_value_heads,
+                num_attn_heads: text.num_attention_heads,
+                sliding_window: None,
+                k_head_dim: text.head_dim,
+                v_head_dim: text.head_dim,
+                kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+            };
+            let model = crate::v100::models::qwen4_exp::Qwen4ExpPagedConfig::new(
+                base,
+                &text.paged_layer_types(cfg.mtp),
+                qsa.aux_cache_elements_per_token(text.rot_dim()),
+                qsa.max_selected_tokens(),
+            );
+            let int8_requested =
+                crate::v100::models::qwen4_exp::config::raw_tail_requested() && !cfg.mtp;
+            return Ok(Box::new(if int8_requested {
+                model.with_v100_int8_paged_kv()
+            } else {
+                model
+            }));
+        }
         let cfg: Qwen4ExpConfig = serde_json::from_str(config)?;
         let text = &cfg.text_config;
         let qsa = text.qsa()?.ok_or_else(|| {
@@ -10058,6 +10112,117 @@ mod tests {
 
     fn matches_any(regexes: &[Regex], name: &str) -> bool {
         regexes.iter().any(|regex| regex.is_match(name))
+    }
+
+    fn qwen3_5_i8g64_config(head_dim: usize) -> String {
+        serde_json::json!({
+            "text_config": {
+                "head_dim": head_dim,
+                "vocab_size": 32,
+                "hidden_size": 5120,
+                "intermediate_size": 17408,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 4,
+                "hidden_act": "silu",
+                "max_position_embeddings": 8192,
+                "rms_norm_eps": 0.000001,
+                "rope_parameters": {"mrope_section": [11, 11, 10]},
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 48
+            },
+            "vision_config": {"out_hidden_size": 5120},
+            "image_token_id": 1,
+            "video_token_id": 2,
+            "vision_start_token_id": 3,
+            "vision_end_token_id": 4,
+            "tie_word_embeddings": false,
+            "quantization_config": null
+        })
+        .to_string()
+    }
+
+    fn qwen3_5_i8g64_runtime_base(head_dim: usize) -> ModelConfigMetadata {
+        ModelConfigMetadata {
+            max_seq_len: 8192,
+            num_layers: 4,
+            hidden_size: 5120,
+            num_kv_heads: 4,
+            num_attn_heads: 24,
+            sliding_window: None,
+            k_head_dim: head_dim,
+            v_head_dim: head_dim,
+            kv_cache_layout: crate::paged_attention::KvCacheLayout::StandardNoFlashInfer,
+        }
+    }
+
+    #[test]
+    fn qwen3_5_i8g64_loader_runtime_capabilities_match() -> Result<()> {
+        use crate::PagedCacheType;
+
+        let loader = Qwen3_5Loader.model_config(&qwen3_5_i8g64_config(256))?;
+        let runtime = crate::vision_models::qwen3_5::paged_kv_config(
+            qwen3_5_i8g64_runtime_base(256),
+            vec![false, false, false, true],
+        );
+        for config in [loader.as_ref(), &runtime as &dyn ModelConfigLike] {
+            assert!(config.supports_v100_int8_paged_kv());
+            assert!(!config.defaults_to_v100_int8_paged_kv());
+            assert_eq!(config.num_layers(), 4);
+            assert_eq!(config.num_kv_heads(), 4);
+            assert_eq!(config.k_head_dim(), 256);
+            assert_eq!(config.v_head_dim(), 256);
+            for layer in 0..4 {
+                assert_eq!(config.layer_has_paged_kv_cache(layer), layer == 3);
+            }
+            assert_eq!(
+                PagedCacheType::I8G64.bytes_per_token(DType::F16, config),
+                2112
+            );
+            for requested in [PagedCacheType::Auto, PagedCacheType::Native] {
+                let resolved = requested.resolve_for_model(DType::F16, config, &Device::Cpu, &[]);
+                assert_eq!(resolved, requested);
+                assert_eq!(resolved.to_dtype(DType::F16), DType::F16);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen3_5_i8g64_keeps_geometry_dtype_and_device_guards() -> Result<()> {
+        use crate::{paged_attention::KvCacheLayout, PagedCacheType};
+
+        let unsupported = Qwen3_5Loader.model_config(&qwen3_5_i8g64_config(128))?;
+        assert!(PagedCacheType::I8G64
+            .validate(DType::F16, unsupported.as_ref(), &Device::Cpu, &[])
+            .unwrap_err()
+            .contains("owned Standard D256"));
+        let mut base = qwen3_5_i8g64_runtime_base(256);
+        base.kv_cache_layout = KvCacheLayout::Mla {
+            kv_lora_rank: 256,
+            kpe_head_dim: 64,
+        };
+        let unsupported =
+            crate::vision_models::qwen3_5::paged_kv_config(base, vec![false, false, false, true]);
+        assert!(PagedCacheType::I8G64
+            .validate(DType::F16, &unsupported, &Device::Cpu, &[])
+            .unwrap_err()
+            .contains("owned Standard D256"));
+        let config = crate::vision_models::qwen3_5::paged_kv_config(
+            qwen3_5_i8g64_runtime_base(256),
+            vec![false, false, false, true],
+        );
+        assert!(PagedCacheType::I8G64
+            .validate(DType::BF16, &config, &Device::Cpu, &[])
+            .unwrap_err()
+            .contains("f16 activations"));
+        assert!(PagedCacheType::I8G64
+            .validate(DType::F16, &config, &Device::Cpu, &[])
+            .unwrap_err()
+            .contains("SM70 CUDA device"));
+        Ok(())
     }
 
     #[test]

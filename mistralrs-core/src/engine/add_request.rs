@@ -26,9 +26,118 @@ use crate::{
     StopTokens,
 };
 
-use super::{agentic_loop, Engine, TERMINATE_ALL_NEXT_STEP};
+use super::{
+    agentic_loop, prefill_token_cache::encode_prompt_cached, Engine, TERMINATE_ALL_NEXT_STEP,
+};
 
-fn tools_for_chat_template(
+const MIN_GENERATION_ROOM_TOKENS: usize = 1;
+const IDEFICS2_FAKE_IMAGE_TOKEN: &str = "<fake_token_around_image>";
+
+#[allow(clippy::too_many_arguments)]
+fn process_chat_messages_cached(
+    pipeline: &dyn crate::Pipeline,
+    messages: Vec<indexmap::IndexMap<String, crate::MessageContent>>,
+    add_generation_prompt: bool,
+    add_special_tokens: bool,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<crate::request::ReasoningEffort>,
+    tools: Vec<crate::Tool>,
+) -> anyhow::Result<(Vec<u32>, String)> {
+    let processor = pipeline.get_processor();
+    if matches!(
+        pipeline.category(),
+        ModelCategory::Diffusion | ModelCategory::Speech
+    ) || processor
+        .get_special_tokens()
+        .contains(&IDEFICS2_FAKE_IMAGE_TOKEN)
+    {
+        return processor.process(
+            pipeline,
+            messages,
+            add_generation_prompt,
+            add_special_tokens,
+            enable_thinking,
+            reasoning_effort,
+            tools,
+        );
+    }
+    let prompt = crate::pipeline::apply_chat_template(
+        pipeline,
+        messages,
+        add_generation_prompt,
+        enable_thinking,
+        reasoning_effort,
+        processor.template_action(),
+        tools,
+    )?;
+    let add_special_tokens = add_special_tokens
+        && !pipeline
+            .get_chat_template()
+            .and_then(|t| t.bos_tok())
+            .is_some_and(|bos| prompt.starts_with(&bos));
+    let tokenizer = anyhow::Context::with_context(pipeline.tokenizer(), || {
+        "Default `Processor::process` requires the model to have a tokenizer."
+    })?;
+    let tokens = encode_prompt_cached(&tokenizer, &prompt, add_special_tokens)?;
+    Ok((tokens, prompt))
+}
+
+fn validate_or_truncate_prompt_tokens(
+    category: &ModelCategory,
+    prompt_tokens: &mut Vec<u32>,
+    max_seq_len: usize,
+    truncate_sequence: bool,
+    sampling_max_len: Option<usize>,
+    request_id: usize,
+) -> Result<(), String> {
+    match category {
+        ModelCategory::Text | ModelCategory::Multimodal { .. } => {
+            if prompt_tokens.len() < max_seq_len {
+                return Ok(());
+            }
+            if !truncate_sequence || max_seq_len <= MIN_GENERATION_ROOM_TOKENS {
+                return Err(format!(
+                    "Prompt sequence length {} reaches or exceeds maximum context length {}, perhaps consider using `truncate_sequence`?",
+                    prompt_tokens.len(),
+                    max_seq_len
+                ));
+            }
+            let prompt_len = prompt_tokens.len();
+            let max_prompt_len = max_seq_len - MIN_GENERATION_ROOM_TOKENS;
+            let currently_over = prompt_len - max_prompt_len;
+            let sampling_max = sampling_max_len
+                .unwrap_or(MIN_GENERATION_ROOM_TOKENS)
+                .max(MIN_GENERATION_ROOM_TOKENS)
+                .min(max_prompt_len);
+            let tokens_to_keep = max_seq_len.saturating_sub(sampling_max);
+            let slice_start = prompt_len.saturating_sub(tokens_to_keep);
+            *prompt_tokens = prompt_tokens[slice_start..].to_vec();
+            warn!(
+                "Prompt for request {request_id} was {currently_over} tokens over the model prompt limit. The first {slice_start} tokens were truncated to make space for generation."
+            );
+            Ok(())
+        }
+        ModelCategory::Embedding => {
+            if prompt_tokens.len() <= max_seq_len {
+                return Ok(());
+            }
+            if !truncate_sequence || max_seq_len == 0 {
+                return Err(format!(
+                    "Prompt sequence length is greater than {max_seq_len}, perhaps consider using `truncate_sequence`?"
+                ));
+            }
+            let currently_over = prompt_tokens.len() - max_seq_len;
+            prompt_tokens.truncate(max_seq_len);
+            warn!(
+                "Prompt for request {request_id} was {currently_over} tokens over the model maximum length. The last {currently_over} tokens were truncated."
+            );
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn tools_for_chat_template(
     tools: Option<&[crate::Tool]>,
     tool_choice: Option<&ToolChoice>,
     format: Option<ToolCallFormat>,
@@ -81,7 +190,9 @@ impl Engine {
                     && !in_agentic_loop
                     && (has_search || has_tooling || has_agentic || has_input_files)
                 {
-                    agentic_loop::agentic_loop(self.clone(), *request).await;
+                    if !self.replica_role.follows {
+                        agentic_loop::agentic_loop(self.clone(), *request).await;
+                    }
                 } else if request.files.as_ref().is_some_and(|f| !f.is_empty()) {
                     // `request.files` is set but nothing would produce them. Reject rather than silently degrading to a plain chat.
                     let _ = request
@@ -134,7 +245,7 @@ impl Engine {
     }
 
     pub(super) async fn add_request(&self, mut request: NormalRequest) {
-        if request.response.is_closed() {
+        if self.client_channel_is_authoritative() && request.response.is_closed() {
             return;
         }
         let adapter_lease = match request.adapter.as_ref() {
@@ -306,27 +417,35 @@ impl Engine {
         };
         let mut added_seq = false;
 
-        let (mut prompt_tokens, prompt_text) = match request.messages {
-            RequestMessage::Chat {
-                messages,
-                enable_thinking,
-                reasoning_effort,
-            }
-            | RequestMessage::MultimodalChat {
-                images: _,
-                audios: _,
-                videos: _,
-                messages,
-                enable_thinking,
-                reasoning_effort,
-            } => {
+        let replicates_prompt = self.replicates_prompt(&request.messages);
+        let prepared = replicates_prompt
+            .then(|| self.take_replica_prompt(request.id))
+            .flatten();
+        let (mut prompt_tokens, prompt_text) = match (prepared, request.messages) {
+            (Some(prompt), _) => (prompt.tokens, prompt.text),
+            (
+                None,
+                RequestMessage::Chat {
+                    messages,
+                    enable_thinking,
+                    reasoning_effort,
+                }
+                | RequestMessage::MultimodalChat {
+                    images: _,
+                    audios: _,
+                    videos: _,
+                    messages,
+                    enable_thinking,
+                    reasoning_effort,
+                },
+            ) => {
                 let pipeline = &*get_mut_arcmutex!(self.pipeline);
                 let tools = tools_for_chat_template(
                     request.tools.as_deref(),
                     request.tool_choice.as_ref(),
                     preferred_tool_call_format,
                 );
-                let template = pipeline.get_processor().process(
+                let template = process_chat_messages_cached(
                     pipeline,
                     messages,
                     true,
@@ -352,8 +471,11 @@ impl Engine {
                     }
                 }
             }
-            RequestMessage::Completion { text, .. }
-            | RequestMessage::Embedding { prompt: text } => {
+            (
+                None,
+                RequestMessage::Completion { text, .. }
+                | RequestMessage::Embedding { prompt: text },
+            ) => {
                 let Some(tokenizer) = &get_mut_arcmutex!(self.pipeline).tokenizer() else {
                     request
                         .response
@@ -364,20 +486,19 @@ impl Engine {
                         .unwrap_or_else(|_| warn!("Receiver disconnected"));
                     return;
                 };
-                let prompt = tokenizer
-                    .encode_fast(text.clone(), true)
-                    .map_err(anyhow::Error::msg);
-                (
-                    handle_seq_error!(prompt, request.response)
-                        .get_ids()
-                        .to_vec(),
-                    text,
-                )
+                let prompt = encode_prompt_cached(tokenizer, &text, true);
+                (handle_seq_error!(prompt, request.response), text)
             }
-            RequestMessage::ImageGeneration { prompt, .. }
-            | RequestMessage::SpeechGeneration { prompt } => (vec![u32::MAX], prompt),
-            RequestMessage::CompletionTokens(it)
-            | RequestMessage::EmbeddingTokens { prompt: it } => {
+            (
+                None,
+                RequestMessage::ImageGeneration { prompt, .. }
+                | RequestMessage::SpeechGeneration { prompt },
+            ) => (vec![u32::MAX], prompt),
+            (
+                None,
+                RequestMessage::CompletionTokens(it)
+                | RequestMessage::EmbeddingTokens { prompt: it },
+            ) => {
                 let Some(tokenizer) = &get_mut_arcmutex!(self.pipeline).tokenizer() else {
                     request
                         .response
@@ -407,6 +528,9 @@ impl Engine {
                 (it, handle_seq_error!(prompt, request.response))
             }
         };
+        if replicates_prompt {
+            self.replicate_prompt_to_daemons(request.id, &prompt_tokens, &prompt_text);
+        }
         if prompt_tokens.is_empty() {
             request
                 .response
@@ -417,61 +541,28 @@ impl Engine {
                 .unwrap_or_else(|_| warn!("Receiver disconnected"));
             return;
         }
-        if request.response.is_closed() {
+        if self.client_channel_is_authoritative() && request.response.is_closed() {
             return;
         }
 
-        if matches!(
-            get_mut_arcmutex!(self.pipeline).category(),
-            ModelCategory::Text | ModelCategory::Multimodal { .. } | ModelCategory::Embedding
-        ) && prompt_tokens.len() > get_mut_arcmutex!(self.pipeline).get_metadata().max_seq_len
-        {
-            // text/vision => truncate from start
-            // embedding => truncate from end
-            let category = get_mut_arcmutex!(self.pipeline).category();
-            if !truncate_sequence {
-                request
-                    .response
-                    .send(Response::ValidationError(
-                        format!("Prompt sequence length is greater than {}, perhaps consider using `truncate_sequence`?", get_mut_arcmutex!(self.pipeline).get_metadata().max_seq_len).into(),
-                    ))
-                    .await
-                    .unwrap_or_else(|_| warn!("Receiver disconnected"));
-                return;
-            } else if matches!(
-                category,
-                ModelCategory::Text | ModelCategory::Multimodal { .. }
-            ) {
-                let prompt_len = prompt_tokens.len();
-                let max_len = get_mut_arcmutex!(self.pipeline).get_metadata().max_seq_len;
-                let currently_over = prompt_len - max_len;
-
-                // Reserve space for generation tokens
-                // If user specified max_len (generation length), reserve that many tokens (capped to max_len)
-                // Otherwise, reserve just 1 token minimum to allow at least some generation
-                let sampling_max = if let Some(sampling_max) = request.sampling_params.max_len {
-                    sampling_max.min(max_len)
-                } else {
-                    1
-                };
-
-                // Calculate how many prompt tokens to keep: max_len - sampling_max
-                // This ensures we have room for generation
-                let tokens_to_keep = max_len.saturating_sub(sampling_max);
-
-                // Safely calculate slice start position - keep the end of the prompt
-                let slice_start = prompt_len.saturating_sub(tokens_to_keep);
-
-                prompt_tokens = prompt_tokens[slice_start..].to_vec();
-                warn!("Prompt for request {} was {currently_over} tokens over the model maximum length. The first {slice_start} tokens were truncated to make space for generation.", request.id);
-            } else {
-                let prompt_len = prompt_tokens.len();
-                let max_len = get_mut_arcmutex!(self.pipeline).get_metadata().max_seq_len;
-                let currently_over = prompt_len - max_len;
-
-                prompt_tokens = prompt_tokens[..max_len].to_vec();
-                warn!("Prompt for request {} was {currently_over} tokens over the model maximum length. The last {currently_over} tokens were truncated to make space for generation.", request.id);
-            }
+        let (category, max_seq_len) = {
+            let pipeline = get_mut_arcmutex!(self.pipeline);
+            (pipeline.category(), pipeline.get_metadata().max_seq_len)
+        };
+        if let Err(err) = validate_or_truncate_prompt_tokens(
+            &category,
+            &mut prompt_tokens,
+            max_seq_len,
+            truncate_sequence,
+            request.sampling_params.max_len,
+            request.id,
+        ) {
+            request
+                .response
+                .send(Response::ValidationError(err.into()))
+                .await
+                .unwrap_or_else(|_| warn!("Receiver disconnected"));
+            return;
         }
 
         if let Some(defaults) = get_mut_arcmutex!(self.pipeline).generation_defaults() {
@@ -598,7 +689,7 @@ impl Engine {
 
         // Add sequences
         for response_index in 0..request.sampling_params.n_choices {
-            if request.response.is_closed() {
+            if self.client_channel_is_authoritative() && request.response.is_closed() {
                 return;
             }
             let factory = get_mut_arcmutex!(self.pipeline)
@@ -821,6 +912,15 @@ impl Engine {
                         } else {
                             crate::reasoning_parsers::TagReasoningContext::new_think_tags()
                         };
+                        // DeepSeek-V4.1 may open its DSML call block without closing the think block first
+                        let ctx = if chat_template.tool_call_format() == Some(ToolCallFormat::Dsml)
+                        {
+                            ctx.with_implicit_close_marker(
+                                crate::tools::parsers::dsml::CALLS_BLOCK_START,
+                            )
+                        } else {
+                            ctx
+                        };
                         seq.enable_reasoning(
                             crate::reasoning_parsers::ReasoningMode::TagBased,
                             Box::new(ctx),
@@ -869,7 +969,7 @@ impl Engine {
                     return;
                 }
             }
-            if request.response.is_closed() {
+            if self.client_channel_is_authoritative() && request.response.is_closed() {
                 return;
             }
 
@@ -891,15 +991,13 @@ impl Engine {
 
             let recurrent_slot_allocation = {
                 let pipeline = get_mut_arcmutex!(self.pipeline);
-                if !pipeline.get_metadata().no_kv_cache && pipeline.cache().is_hybrid() {
-                    let defer_initialization = pipeline.get_metadata().cache_config.is_some();
+                if !pipeline.get_metadata().no_kv_cache
+                    && pipeline.cache().is_hybrid()
+                    && !self.has_paged_attention
+                {
                     let mut hybrid_cache = pipeline.cache().hybrid();
                     let generation_before = hybrid_cache.recurrent_storage_generation();
-                    let slot = if defer_initialization {
-                        hybrid_cache.reserve_seq_uninitialized(*seq.id())
-                    } else {
-                        hybrid_cache.allocate_seq(*seq.id())
-                    };
+                    let slot = hybrid_cache.allocate_seq(*seq.id());
                     let storage_changed =
                         hybrid_cache.recurrent_storage_generation() != generation_before;
                     drop(hybrid_cache);
@@ -918,11 +1016,19 @@ impl Engine {
                 Ok(Some(slot_idx)) => seq.set_recurrent_state_idx(Some(slot_idx)),
                 Ok(None) => {}
                 Err(err) => {
+                    let group_stop = crate::distributed::group_stopping_device_error(&err);
                     request
                         .response
                         .send(Response::InternalError(err.into()))
                         .await
                         .unwrap_or_else(|_| warn!("Receiver disconnected"));
+                    if let Some(rendered) = group_stop {
+                        crate::distributed::fail_stop_after_responses(
+                            "recurrent slot allocation",
+                            &rendered,
+                        )
+                        .await;
+                    }
                     return;
                 }
             }
@@ -973,11 +1079,20 @@ impl Engine {
                                     }
                                 }
                                 drop(pipeline);
+                                let group_stop =
+                                    crate::distributed::group_stopping_device_error(&err);
                                 request
                                     .response
                                     .send(Response::InternalError(err.into()))
                                     .await
                                     .unwrap_or_else(|_| warn!("Receiver disconnected"));
+                                if let Some(rendered) = group_stop {
+                                    crate::distributed::fail_stop_after_responses(
+                                        "recurrent state restore",
+                                        &rendered,
+                                    )
+                                    .await;
+                                }
                                 return;
                             }
                         }
@@ -997,7 +1112,7 @@ impl Engine {
                 None => seq,
             };
 
-            if request.response.is_closed() {
+            if self.client_channel_is_authoritative() && request.response.is_closed() {
                 if let Some(slot_idx) = seq.recurrent_state_idx() {
                     let pipeline = get_mut_arcmutex!(self.pipeline);
                     if pipeline.cache().is_hybrid() {
@@ -1026,7 +1141,7 @@ impl Engine {
             Either::Left(messages) => {
                 let pipeline = &*get_mut_arcmutex!(self.pipeline);
                 let tools = request.tools.unwrap_or_default();
-                let template = pipeline.get_processor().process(
+                let template = process_chat_messages_cached(
                     pipeline,
                     messages,
                     request.add_generation_prompt,
@@ -1050,7 +1165,7 @@ impl Engine {
                     .response
                     .send(Ok(toks))
                     .await
-                    .expect("Sender disconnected unexpectedly!");
+                    .unwrap_or_else(|_| warn!("Receiver disconnected"));
             }
             Either::Right(text) => {
                 let pipeline = &*get_mut_arcmutex!(self.pipeline);
@@ -1068,13 +1183,13 @@ impl Engine {
                         return;
                     }
                 };
-                let toks = tokenizer.encode_fast(text, request.add_special_tokens);
-                let toks = match toks {
-                    Ok(tokenizer) => tokenizer,
+                let toks = match encode_prompt_cached(&tokenizer, &text, request.add_special_tokens)
+                {
+                    Ok(toks) => toks,
                     Err(e) => {
                         request
                             .response
-                            .send(Err(anyhow::Error::msg(e)))
+                            .send(Err(e))
                             .await
                             .unwrap_or_else(|_| warn!("Receiver disconnected"));
                         return;
@@ -1082,9 +1197,9 @@ impl Engine {
                 };
                 request
                     .response
-                    .send(Ok(toks.get_ids().to_vec()))
+                    .send(Ok(toks))
                     .await
-                    .expect("Sender disconnected unexpectedly!");
+                    .unwrap_or_else(|_| warn!("Receiver disconnected"));
             }
         };
     }
@@ -1121,7 +1236,7 @@ impl Engine {
             .response
             .send(Ok(txt))
             .await
-            .expect("Sender disconnected unexpectedly!");
+            .unwrap_or_else(|_| warn!("Receiver disconnected"));
     }
 }
 
@@ -1209,5 +1324,86 @@ mod tests {
         );
         assert_eq!(qwen_tools.len(), 1);
         assert_eq!(qwen_tools[0].function.name, "get_weather");
+    }
+
+    #[test]
+    fn text_prompt_equal_to_max_seq_len_is_rejected_or_truncated_for_generation() {
+        let mut exact = vec![10, 11, 12, 13];
+        assert!(validate_or_truncate_prompt_tokens(
+            &ModelCategory::Text,
+            &mut exact,
+            4,
+            false,
+            None,
+            0,
+        )
+        .is_err());
+
+        let mut fits = vec![10, 11, 12];
+        assert!(validate_or_truncate_prompt_tokens(
+            &ModelCategory::Text,
+            &mut fits,
+            4,
+            false,
+            None,
+            0,
+        )
+        .is_ok());
+        assert_eq!(fits, vec![10, 11, 12]);
+
+        let mut truncated = vec![10, 11, 12, 13];
+        assert!(validate_or_truncate_prompt_tokens(
+            &ModelCategory::Text,
+            &mut truncated,
+            4,
+            true,
+            None,
+            0,
+        )
+        .is_ok());
+        assert_eq!(truncated, vec![11, 12, 13]);
+
+        let mut embedding_exact = vec![10, 11, 12, 13];
+        assert!(validate_or_truncate_prompt_tokens(
+            &ModelCategory::Embedding,
+            &mut embedding_exact,
+            4,
+            false,
+            None,
+            0,
+        )
+        .is_ok());
+        assert_eq!(embedding_exact, vec![10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn cached_prompt_encoding_matches_direct_tokenizer_across_turns() {
+        let mut tokenizer = Tokenizer::new(
+            WordLevel::builder()
+                .vocab(AHashMap::from([
+                    ("<unk>".to_string(), 0),
+                    ("hello".to_string(), 1),
+                    ("world".to_string(), 2),
+                ]))
+                .unk_token("<unk>".to_string())
+                .build()
+                .unwrap(),
+        );
+        tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+        tokenizer.add_special_tokens(&[tokenizers::AddedToken::from("<|im_end|>", true)]);
+        let tokenizer = Arc::new(tokenizer);
+
+        let turn1 = format!("{}<|im_end|>hello", "hello world ".repeat(220));
+        let turn2 = format!("{turn1}<|im_end|>{}world", "world hello ".repeat(120));
+
+        for prompt in [&turn1, &turn2] {
+            let cached = encode_prompt_cached(&tokenizer, prompt, true).unwrap();
+            let direct = tokenizer
+                .encode_fast(prompt.as_str(), true)
+                .unwrap()
+                .get_ids()
+                .to_vec();
+            assert_eq!(cached, direct);
+        }
     }
 }

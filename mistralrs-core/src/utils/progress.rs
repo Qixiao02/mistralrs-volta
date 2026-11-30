@@ -230,6 +230,11 @@ where
         // } else {
         //     self.into_iter().map(f).collect()
         // }
+        #[cfg(feature = "v100")]
+        if crate::v100::enabled() {
+            return crate::v100::load_pool::load_pool()?
+                .install(|| self.into_par_iter().map(f).collect());
+        }
         self.into_iter().map(f).collect()
     }
 

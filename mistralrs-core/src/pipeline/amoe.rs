@@ -256,8 +256,12 @@ impl MetadataMixin for AnyMoePipeline {
     fn cleanup_cuda_graphs(&self) {
         get_mut_arcmutex!(self.target).cleanup_cuda_graphs()
     }
-    fn reclaim_cuda_graph_memory(&self, max_entries: usize) -> usize {
-        get_mut_arcmutex!(self.target).reclaim_cuda_graph_memory(max_entries)
+    fn reclaim_cuda_graph_memory(
+        &self,
+        max_entries: usize,
+        origin: crate::distributed::GraphReclaimOrigin,
+    ) -> usize {
+        get_mut_arcmutex!(self.target).reclaim_cuda_graph_memory(max_entries, origin)
     }
     fn generation_defaults(&self) -> Option<crate::ModelGenerationDefaults> {
         get_mut_arcmutex!(self.target).generation_defaults()
@@ -368,6 +372,12 @@ impl Pipeline for AnyMoePipeline {
             cached_tokens,
             state,
         )
+    }
+
+    fn paged_kv_auxiliary_block_store(
+        &self,
+    ) -> Option<Arc<dyn crate::paged_attention::PagedKvAuxiliaryBlockStore>> {
+        get_mut_arcmutex!(self.target).paged_kv_auxiliary_block_store()
     }
 
     fn speculative_prompt_chunk(

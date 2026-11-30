@@ -109,6 +109,14 @@ impl<T> AdmissionQueue<T> {
         self.shutdown.retain(keep);
     }
 
+    pub(super) fn peek_ordered(&self) -> Option<&T> {
+        self.ordered.front().map(|pending| &pending.request)
+    }
+
+    pub(super) fn pop_ordered(&mut self) -> Option<T> {
+        self.ordered.pop_front().map(|pending| pending.request)
+    }
+
     pub(super) fn pop_admissible(&mut self, active_sequences: usize) -> Option<T> {
         let pending = self.ordered.front()?;
         let admissible = match pending.class {

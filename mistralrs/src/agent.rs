@@ -234,7 +234,10 @@ impl<'a> AgentStream<'a> {
 
                                         // Accumulate tool calls
                                         if let Some(calls) = tool_calls {
-                                            accumulated_tool_calls.extend(calls.clone());
+                                            ToolCallResponse::merge_deltas(
+                                                accumulated_tool_calls,
+                                                calls,
+                                            );
                                         }
 
                                         // Check if done

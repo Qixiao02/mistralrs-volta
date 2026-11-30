@@ -56,8 +56,13 @@ pub async fn run_server(
     let matformer = runtime.matformer_selection();
     let original_model_id = model_id_of(&model_type).to_string();
     apply_quant_resolution(&mut model_type, &global.token_source, &matformer).await?;
-    let api_id_override =
-        (model_id_of(&model_type) != original_model_id).then_some(original_model_id);
+    let api_id_override = server
+        .served_model_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| (model_id_of(&model_type) != original_model_id).then_some(original_model_id));
     let model_selected = convert_to_model_selected(&model_type, &matformer)?;
     let (max_model_len, hf_config_overrides) = extract_hf_config_settings(&model_type);
 
@@ -83,7 +88,7 @@ pub async fn run_server(
         .with_model(model_selected)
         .with_max_seqs(runtime.max_seqs)
         .with_max_num_batched_tokens(runtime.max_num_batched_tokens)
-        .with_max_prefill_chunk_tokens(runtime.max_prefill_chunk_tokens)
+        .with_max_prefill_chunk_tokens(runtime.prefill_chunk_tokens())
         .with_max_decode_steps_before_prefill(runtime.max_decode_steps_before_prefill)
         .with_no_kv_cache(runtime.no_kv_cache)
         .with_token_source(global.token_source)

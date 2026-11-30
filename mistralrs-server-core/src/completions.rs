@@ -140,7 +140,12 @@ impl futures::Stream for CompletionStreamer {
                         )))))
                     }
                     Response::CompletionChunk(mut response) => {
-                        if response.choices.iter().all(|x| x.finish_reason.is_some()) {
+                        if self.record_choice_finishes(
+                            response
+                                .choices
+                                .iter()
+                                .map(|x| (x.index, x.finish_reason.is_some())),
+                        ) {
                             self.done_state = DoneState::SendingDone;
                         }
                         // Done now, just need to send the [DONE]
@@ -221,6 +226,7 @@ pub fn parse_request(
     if oairequest.max_tokens == Some(0) {
         anyhow::bail!("max_tokens must be at least 1.");
     }
+    crate::openai::validate_top_logprobs("logprobs", oairequest.logprobs)?;
 
     let stop_toks = convert_stop_tokens(oairequest.stop_seqs);
 
@@ -338,6 +344,7 @@ pub async fn completions(
     }
     let model_override = request_model_override(requested_model, &oairequest.model);
     let model_id = (oairequest.model != "default").then(|| oairequest.model.clone());
+    let expected_choices = oairequest.n_choices.max(1);
 
     let (request, is_streaming) = match parse_request(oairequest, state.clone(), tx) {
         Ok(x) => x,
@@ -355,13 +362,19 @@ pub async fn completions(
                 response
             }) as CompletionOnChunkCallback
         });
-        CompletionResponder::Sse(create_streamer_with_outcome(
+        let streamer = base_create_streamer(
             rx,
             state,
             on_chunk,
             None,
             stream_outcome.map(|Extension(handle)| handle),
-        ))
+        )
+        .with_expected_choices(expected_choices);
+        let keep_alive_interval = get_keep_alive_interval();
+        CompletionResponder::Sse(
+            Sse::new(streamer)
+                .keep_alive(KeepAlive::new().interval(Duration::from_millis(keep_alive_interval))),
+        )
     } else {
         process_non_streaming_response_with_model(&mut rx, state, model_override.as_deref()).await
     }

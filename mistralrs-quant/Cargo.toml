@@ -56,6 +56,7 @@ cutile = [
     "dep:cutile",
 ]
 nccl = ["cuda", "candle-core/nccl"]
+v100 = ["cuda"]
 metal = [
     "candle-core/metal",
     "candle-nn/metal",
@@ -94,7 +95,21 @@ mistralrs-metal-compile = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+clap.workspace = true
+sha2.workspace = true
 
 [[example]]
 name = "nvfp4_bench"
 required-features = ["cuda", "cutile"]
+
+[[example]]
+name = "gguf_v100_bench"
+required-features = ["v100"]
+
+[[test]]
+name = "gguf_v100"
+required-features = ["v100"]
+
+[[test]]
+name = "gguf_v100_runtime"
+required-features = ["v100"]

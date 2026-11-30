@@ -8,6 +8,9 @@ use crate::layers::Activation;
 #[cfg(feature = "cuda")]
 use candle_core::Shape;
 
+#[cfg(feature = "v100")]
+mod v100;
+
 #[cfg(feature = "cuda")]
 const CUDA_TOPK_CHUNK_SIZE: usize = 2048;
 #[cfg(feature = "cuda")]
@@ -277,6 +280,12 @@ pub fn moe_router_topk(
     selection_bias: Option<&Tensor>,
     expert_scale: Option<&Tensor>,
 ) -> Result<TopKOutput> {
+    #[cfg(feature = "v100")]
+    if let Some(topk) =
+        crate::v100::router_topk::router_topk(logits, &config, selection_bias, expert_scale)?
+    {
+        return Ok(topk);
+    }
     #[cfg(feature = "cuda")]
     if let Some(topk) =
         cuda_moe_router_topk_if_supported(logits, config, selection_bias, expert_scale)?
@@ -3246,7 +3255,6 @@ pub fn cuda_top1_logits_f32_cached(
 }
 
 #[cfg(feature = "cuda")]
-#[cfg(test)]
 pub(crate) fn cuda_top1_logits_f32_packed_batched_cached(
     input: &Tensor,
     cache: &mut Option<CudaTop1LogitsWorkspace>,

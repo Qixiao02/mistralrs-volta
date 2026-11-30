@@ -25,6 +25,24 @@ enum RecurrenceOutput {
     TokenMajor(Tensor),
 }
 
+/// The SM70 tensor-core chunked prefill of `v100` builds, when the shapes fit. Its output is token-major.
+#[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "v100"), allow(unused_variables))]
+fn v100_chunked_recurrence(
+    seq_len: usize,
+    inputs: RecurrenceInputs<'_>,
+    state: &mut Tensor,
+    slots: GdnStateSlots<'_>,
+    num_v_heads: usize,
+) -> Result<Option<RecurrenceOutput>> {
+    #[cfg(feature = "v100")]
+    if seq_len >= RECURRENCE_CHUNK_THRESHOLD {
+        return crate::cuda::gdn::v100::chunked_recurrence(inputs, state, slots, num_v_heads)
+            .map(|out| out.map(RecurrenceOutput::TokenMajor));
+    }
+    Ok(None)
+}
+
 #[cfg(feature = "cuda")]
 impl From<FusedPrefillOutput> for RecurrenceOutput {
     fn from(output: FusedPrefillOutput) -> Self {
@@ -491,6 +509,40 @@ fn recurrence_cuda_from_convolved(
         if let Some(output) = fused_prefill {
             output.into()
         } else {
+            #[cfg(feature = "v100")]
+            if cache.state_layout == RecurrentStateLayout::GdnKeyMajor
+                && seq_len >= RECURRENCE_CHUNK_THRESHOLD
+                && dtype == DType::F16
+            {
+                if let Some(out) = crate::cuda::gdn::v100::chunked_recurrence_convolved_f16(
+                    crate::cuda::gdn::v100::ConvolvedF16Prefill {
+                        mixed_qkv: &mixed_qkv,
+                        b: &b,
+                        a: &a,
+                        a_log: &a_log,
+                        dt_bias: &dt_bias,
+                        state: &mut state_flat,
+                        slots,
+                        batch_size,
+                        seq_len,
+                        num_k_heads: dims.num_k_heads,
+                        num_v_heads: dims.num_v_heads,
+                        head_k_dim: dims.head_k_dim,
+                        head_v_dim: dims.head_v_dim,
+                        tiled_v_heads: dims.v_head_layout == GdnVHeadLayout::Tiled,
+                    },
+                )? {
+                    return finish_recurrence(
+                        RecurrenceOutput::TokenMajor(out),
+                        state_flat,
+                        dims,
+                        batch_size,
+                        seq_len,
+                        cache,
+                        dtype,
+                    );
+                }
+            }
             let (q_bh, k_bh, v_bh, g_bh, beta_bh) =
                 crate::cuda::gdn::prepare_recurrence_inputs_cuda(
                     &mixed_qkv,
@@ -522,6 +574,10 @@ fn recurrence_cuda_from_convolved(
                         dtype,
                     )?,
                 )
+            } else if let Some(out) =
+                v100_chunked_recurrence(seq_len, inputs, &mut state_flat, slots, dims.num_v_heads)?
+            {
+                out
             } else if seq_len >= RECURRENCE_CHUNK_THRESHOLD && use_warp_prefill_recurrence(dims) {
                 RecurrenceOutput::BatchHeadMajor(
                     crate::cuda::gdn::warp_gated_delta_rule_recurrence_cuda(
@@ -615,30 +671,42 @@ fn recurrence_cuda(
         beta: &beta_bh,
     };
 
-    let out_bh = if cache.state_layout == RecurrentStateLayout::GdnValueMajor {
-        crate::cuda::gdn::vmajor_prefill_gated_delta_rule_recurrence_cuda(
+    let output = if cache.state_layout == RecurrentStateLayout::GdnValueMajor {
+        RecurrenceOutput::BatchHeadMajor(
+            crate::cuda::gdn::vmajor_prefill_gated_delta_rule_recurrence_cuda(
+                inputs,
+                &mut state_flat,
+                slots,
+                dtype,
+            )?,
+        )
+    } else if let Some(out) =
+        v100_chunked_recurrence(seq_len, inputs, &mut state_flat, slots, dims.num_v_heads)?
+    {
+        out
+    } else if seq_len >= RECURRENCE_CHUNK_THRESHOLD && use_warp_prefill_recurrence(dims) {
+        RecurrenceOutput::BatchHeadMajor(crate::cuda::gdn::warp_gated_delta_rule_recurrence_cuda(
             inputs,
             &mut state_flat,
             slots,
-            dtype,
-        )?
-    } else if seq_len >= RECURRENCE_CHUNK_THRESHOLD && use_warp_prefill_recurrence(dims) {
-        crate::cuda::gdn::warp_gated_delta_rule_recurrence_cuda(inputs, &mut state_flat, slots)?
+        )?)
     } else if seq_len >= RECURRENCE_CHUNK_THRESHOLD {
-        crate::cuda::gdn::chunked_gated_delta_rule_recurrence_cuda(inputs, &mut state_flat, slots)?
+        RecurrenceOutput::BatchHeadMajor(
+            crate::cuda::gdn::chunked_gated_delta_rule_recurrence_cuda(
+                inputs,
+                &mut state_flat,
+                slots,
+            )?,
+        )
     } else {
-        crate::cuda::gdn::gated_delta_rule_recurrence_cuda(inputs, &mut state_flat, slots)?
+        RecurrenceOutput::BatchHeadMajor(crate::cuda::gdn::gated_delta_rule_recurrence_cuda(
+            inputs,
+            &mut state_flat,
+            slots,
+        )?)
     };
 
-    finish_recurrence(
-        RecurrenceOutput::BatchHeadMajor(out_bh),
-        state_flat,
-        dims,
-        batch_size,
-        seq_len,
-        cache,
-        dtype,
-    )
+    finish_recurrence(output, state_flat, dims, batch_size, seq_len, cache, dtype)
 }
 
 #[cfg(feature = "metal")]

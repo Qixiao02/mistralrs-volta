@@ -3,7 +3,8 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{atomic::Ordering, Arc, Mutex},
+    str::FromStr,
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
 };
 
 use tracing::{info, warn};
@@ -13,12 +14,13 @@ use crate::{
     get_mut_arcmutex,
     paged_attention::{
         block_hash::{
-            adapter_generation_key, clamp_prefix_cache_hit_len, compute_block_hashes,
-            compute_new_block_hashes, BlockHash, MultiModalFeature,
+            adapter_generation_key, clamp_prefix_cache_hit_len,
+            compute_block_hashes_with_lookahead, compute_new_block_hashes_with_lookahead,
+            num_hashable_blocks, BlockHash, MultiModalFeature,
         },
         kv_cache_manager::KVCacheManager,
     },
-    pipeline::prompt_chunks::{build_prompt_chunk_plan, next_prompt_chunk_group, PromptChunkPlan},
+    pipeline::prompt_chunks::{next_prompt_chunk_group, CheckpointMargin, PromptChunkPlan},
     scheduler::{
         modality_signature, PagedPrefixCacheValidation, PagedPrefixCacheValidator, Scheduler,
         SchedulerOutput,
@@ -56,6 +58,129 @@ struct PromptBatch {
 
 /// Allow sequences to wait for 64 scheduling passes before warning of deprivation.
 const WAITING_TIMEOUT: usize = 64;
+
+/// `adaptive` (default), `shortest-remaining` or `round-robin`.
+const PREFILL_POLICY_ENV: &str = "MISTRALRS_PREFILL_POLICY";
+/// Adaptive runs shortest-remaining once the longest waiting prompt is this many times the shortest.
+const ADAPTIVE_DISPERSION_RATIO: usize = 2;
+/// Priority a prompt earns per prompt turn it was passed over: half of a 4096-token block.
+const AGING_TOKENS_PER_WAIT: usize = 4096 / 2;
+const PREFILL_CHUNK_FLOOR_ENV: &str = "MISTRALRS_PREFILL_CHUNK_FLOOR";
+const DEFAULT_BLOCK_ALIGNED_CHUNK_FLOOR: usize = 2048;
+const LARGE_KV_BLOCK_TOKENS: usize = 256;
+const LARGE_BLOCK_MAX_DECODE_BURST: usize = 4;
+const LONG_WAITING_PROMPT_TOKENS: usize = 2048;
+
+fn configured_prefill_chunk_floor() -> usize {
+    static FLOOR: OnceLock<usize> = OnceLock::new();
+    *FLOOR.get_or_init(|| match std::env::var(PREFILL_CHUNK_FLOOR_ENV) {
+        Ok(raw) => raw.trim().parse::<usize>().unwrap_or_else(|_| {
+            warn!(
+                "Invalid {PREFILL_CHUNK_FLOOR_ENV}={raw:?}, using {DEFAULT_BLOCK_ALIGNED_CHUNK_FLOOR}"
+            );
+            DEFAULT_BLOCK_ALIGNED_CHUNK_FLOOR
+        }),
+        Err(_) => DEFAULT_BLOCK_ALIGNED_CHUNK_FLOOR,
+    })
+}
+
+/// Each rank runs its own scheduler, so a policy must be a pure function of replicated state (no clocks).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PrefillPolicy {
+    RoundRobin,
+    /// Fewest uncomputed tokens first, minus an aging credit; the head keeps the cursor until it completes.
+    ShortestRemaining,
+    /// Shortest-remaining while the waiting prompt lengths are dispersed, round-robin when they are alike.
+    #[default]
+    Adaptive,
+}
+
+impl FromStr for PrefillPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "round-robin" | "rr" => Ok(Self::RoundRobin),
+            "shortest-remaining" | "srpt" => Ok(Self::ShortestRemaining),
+            "adaptive" | "auto" => Ok(Self::Adaptive),
+            other => Err(format!(
+                "unknown {PREFILL_POLICY_ENV}={other:?}, expected adaptive|round-robin|shortest-remaining"
+            )),
+        }
+    }
+}
+
+impl PrefillPolicy {
+    /// The concrete order for one scheduling turn; total prompt lengths, not remaining ones, so round-robin
+    /// progress alone never flips the choice.
+    fn resolve(self, prompt_lens: impl IntoIterator<Item = usize>) -> Self {
+        if self != Self::Adaptive {
+            return self;
+        }
+        let (shortest, longest) = prompt_lens
+            .into_iter()
+            .fold((usize::MAX, 0), |(lo, hi), len| (lo.min(len), hi.max(len)));
+        if longest >= shortest.max(1).saturating_mul(ADAPTIVE_DISPERSION_RATIO) {
+            Self::ShortestRemaining
+        } else {
+            Self::RoundRobin
+        }
+    }
+
+    pub(crate) fn from_env() -> Self {
+        static POLICY: OnceLock<PrefillPolicy> = OnceLock::new();
+        *POLICY.get_or_init(|| match std::env::var(PREFILL_POLICY_ENV) {
+            Ok(raw) => raw.parse().unwrap_or_else(|err: String| {
+                warn!("{err}");
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PromptRank {
+    seq_id: usize,
+    remaining: usize,
+    /// Prompt turns this sequence was a candidate but not scheduled.
+    waits: usize,
+}
+
+impl PromptRank {
+    /// Lower runs first; the id keeps the order total so every rank agrees on ties.
+    fn key(self) -> (i64, usize) {
+        let credit = self.waits.saturating_mul(AGING_TOKENS_PER_WAIT);
+        let score = i64::try_from(self.remaining)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(credit).unwrap_or(i64::MAX));
+        (score, self.seq_id)
+    }
+}
+
+/// Indices into `ranks` by ascending key, with the sequence `head` moved to the front when it is still present.
+fn shortest_remaining_order(ranks: &[PromptRank], head: Option<usize>) -> Vec<usize> {
+    let mut order = (0..ranks.len()).collect::<Vec<_>>();
+    order.sort_by_key(|&index| ranks[index].key());
+    if let Some(position) =
+        head.and_then(|head| order.iter().position(|&index| ranks[index].seq_id == head))
+    {
+        let index = order.remove(position);
+        order.insert(0, index);
+    }
+    order
+}
+
+pub(crate) struct WaitingL2Candidate {
+    pub seq_id: usize,
+    pub num_tokens: usize,
+    pub has_recurrent_slot: bool,
+    pub block_hashes: Vec<BlockHash>,
+    pub mm_features: Vec<MultiModalFeature>,
+    pub modality: u8,
+    pub lazy_prompt_allocation: bool,
+    pub max_first_chunk_tokens: usize,
+}
 
 pub struct PagedAttentionSchedulerOutput {
     /// Either ALL prompt or ALL completion.
@@ -111,11 +236,17 @@ pub struct PagedAttentionScheduler {
     prefill_has_per_sequence_state: bool,
     scheduler_visible_prompt_chunks: bool,
     prompt_chunks_require_block_alignment: bool,
+    chunk_floor: usize,
     prefix_policy: SpeculativePrefixCheckpointPolicy,
     decode_steps_since_prefill: usize,
     prompt_admission_epoch: bool,
     waiting_prompt_preemption_enabled: bool,
     next_prompt_sequence_id: Option<usize>,
+    prefill_policy: PrefillPolicy,
+    /// `prefill_policy` resolved against the last prompt candidates; never `Adaptive`.
+    active_prefill_policy: PrefillPolicy,
+    prompt_waits: HashMap<usize, usize>,
+    last_prompt_batch: Vec<usize>,
     completion_cursor: usize,
     /// Block hashes per sequence for prefix caching.
     /// Computed incrementally as sequences grow.
@@ -125,6 +256,8 @@ pub struct PagedAttentionScheduler {
     waiting_counts: HashMap<usize, usize>,
     finished_recurrent_slots: Vec<(usize, usize)>,
     preempted_sequence_ids: Vec<usize>,
+    last_known_free_recurrent_slot: bool,
+    finished_swapped_sequence_ids: Vec<usize>,
 }
 
 impl PagedAttentionScheduler {
@@ -133,22 +266,35 @@ impl PagedAttentionScheduler {
         assert!(config.max_num_batched_tokens > 0);
         assert!(config.max_prefill_chunk_tokens > 0);
         assert!(config.max_decode_steps_before_prefill > 0);
+        let prefill_policy = PrefillPolicy::from_env();
         info!(
             max_num_seqs = config.max_num_seqs,
             max_num_batched_tokens = config.max_num_batched_tokens,
             max_prefill_chunk_tokens = config.max_prefill_chunk_tokens,
             max_decode_steps_before_prefill = config.max_decode_steps_before_prefill,
+            ?prefill_policy,
             "Configured PagedAttention scheduler"
         );
+        let mut kv_cache_manager = KVCacheManager::new(
+            cache_config.num_gpu_blocks,
+            cache_config.block_size,
+            true,
+            cache_config.kv_cache_group_ids.clone(),
+        );
+        match kv_cache_manager.enable_kvmem_from_env() {
+            Ok(true) => info!(
+                physical_slots = kv_cache_manager
+                    .kvmem_slot_pool()
+                    .map_or(0, |pool| pool.capacity()),
+                "Enabled opt-in KVMem planner and logical-to-physical slot pool"
+            ),
+            Ok(false) => {}
+            Err(error) => warn!(%error, "Ignoring invalid KVMem configuration"),
+        }
         Self {
             waiting: VecDeque::new(),
             running: VecDeque::new(),
-            kv_cache_manager: Arc::new(tokio::sync::Mutex::new(KVCacheManager::new(
-                cache_config.num_gpu_blocks,
-                cache_config.block_size,
-                true,
-                cache_config.kv_cache_group_ids.clone(),
-            ))),
+            kv_cache_manager: Arc::new(tokio::sync::Mutex::new(kv_cache_manager)),
             block_size: cache_config.block_size,
             config,
             prefix_caching_enabled: true,
@@ -159,17 +305,24 @@ impl PagedAttentionScheduler {
             prefill_has_per_sequence_state: false,
             scheduler_visible_prompt_chunks: false,
             prompt_chunks_require_block_alignment: false,
+            chunk_floor: configured_prefill_chunk_floor(),
             prefix_policy: SpeculativePrefixCheckpointPolicy::default(),
             decode_steps_since_prefill: 0,
             prompt_admission_epoch: false,
             waiting_prompt_preemption_enabled: true,
             next_prompt_sequence_id: None,
+            prefill_policy,
+            active_prefill_policy: prefill_policy.resolve([]),
+            prompt_waits: HashMap::new(),
+            last_prompt_batch: Vec::new(),
             completion_cursor: 0,
             seq_block_hashes: HashMap::new(),
             seq_block_hash_revisions: HashMap::new(),
             waiting_counts: HashMap::new(),
             finished_recurrent_slots: Vec::new(),
             preempted_sequence_ids: Vec::new(),
+            last_known_free_recurrent_slot: true,
+            finished_swapped_sequence_ids: Vec::new(),
         }
     }
 
@@ -238,7 +391,8 @@ impl PagedAttentionScheduler {
             next_prompt_chunk_group(&plan_indices, &chunk_plans, require_uniform_query_len)
                 .expect("running prompt has uncomputed tokens");
 
-        let frontier_start = self.prompt_admission_epoch.then(|| chunk_plans[0][0].start);
+        let frontier_start =
+            (self.prompt_admission_epoch && !first_is_final).then(|| chunk_plans[0][0].start);
         let mut scheduled = VecDeque::new();
         let mut scheduled_chunks = Vec::new();
         let mut scheduled_tokens = 0usize;
@@ -272,7 +426,7 @@ impl PagedAttentionScheduler {
         let block_align = self
             .prompt_chunks_use_block_alignment()
             .then_some(self.block_size);
-        build_prompt_chunk_plan(
+        CheckpointMargin::for_max_seqs(self.config.max_num_seqs).chunk_plan(
             seq.get_toks().len(),
             seq.num_computed_tokens(),
             chunk_size,
@@ -284,6 +438,56 @@ impl PagedAttentionScheduler {
 
     fn prompt_chunks_use_block_alignment(&self) -> bool {
         self.prompt_chunks_require_block_alignment && self.prefix_caching_enabled
+    }
+
+    fn free_blocks_permit_chunk(&self, seq: &Arc<Mutex<Sequence>>, chunk_tokens: usize) -> bool {
+        let (seq_id, computed, total_len) = {
+            let guard = get_mut_arcmutex!(seq);
+            (*guard.id(), guard.num_computed_tokens(), guard.len())
+        };
+        let target_end = computed.saturating_add(chunk_tokens).min(total_len);
+        if target_end <= computed {
+            return true;
+        }
+        let kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+        let cur_blocks = kv_mgr.num_blocks_for_request(seq_id);
+        let req_blocks = target_end.div_ceil(self.block_size);
+        let needed_blocks = req_blocks.saturating_sub(cur_blocks);
+        let avail_blocks = if kv_mgr.has_request(seq_id) {
+            kv_mgr.num_free_blocks()
+        } else {
+            kv_mgr.num_unreserved_blocks()
+        };
+        needed_blocks <= avail_blocks
+    }
+
+    fn block_aligned_chunk_size(
+        &self,
+        candidates: &VecDeque<Arc<Mutex<Sequence>>>,
+        raw_chunk_size: usize,
+        single_chunk_size: usize,
+    ) -> usize {
+        if self.chunk_floor == 0
+            || single_chunk_size < self.chunk_floor
+            || !(self.prompt_chunks_use_block_alignment()
+                || self.block_size >= LARGE_KV_BLOCK_TOKENS)
+        {
+            return raw_chunk_size;
+        }
+        let aligned_floor = (self.chunk_floor / self.block_size * self.block_size)
+            .max(self.block_size)
+            .min(single_chunk_size);
+        if raw_chunk_size >= aligned_floor {
+            return raw_chunk_size;
+        }
+        let Some(front) = candidates.front() else {
+            return raw_chunk_size;
+        };
+        if self.free_blocks_permit_chunk(front, aligned_floor) {
+            aligned_floor
+        } else {
+            raw_chunk_size
+        }
     }
 
     fn supports_scheduler_visible_prompt_chunks(&self, seq: &Sequence) -> bool {
@@ -315,9 +519,15 @@ impl PagedAttentionScheduler {
         }
     }
 
-    fn select_prompt_batch(
+    #[cfg(test)]
+    fn select_prompt_batch(&mut self, candidates: VecDeque<Arc<Mutex<Sequence>>>) -> PromptBatch {
+        self.select_prompt_batch_with_validator(candidates, &mut None)
+    }
+
+    fn select_prompt_batch_with_validator(
         &mut self,
         mut candidates: VecDeque<Arc<Mutex<Sequence>>>,
+        prefix_validator: &mut Option<&mut dyn PagedPrefixCacheValidator>,
     ) -> PromptBatch {
         if candidates.is_empty() {
             self.next_prompt_sequence_id = None;
@@ -327,12 +537,28 @@ impl PagedAttentionScheduler {
                 chunks: None,
             };
         }
-        if let Some(position) = self.next_prompt_sequence_id.and_then(|sequence_id| {
-            candidates
-                .iter()
-                .position(|seq| *get_mut_arcmutex!(seq).id() == sequence_id)
-        }) {
-            candidates.rotate_left(position);
+        let policy = self
+            .prefill_policy
+            .resolve(candidates.iter().map(|seq| get_mut_arcmutex!(seq).len()));
+        if policy == PrefillPolicy::ShortestRemaining
+            && self.active_prefill_policy != PrefillPolicy::ShortestRemaining
+        {
+            // The round-robin cursor is not the shortest prompt, and the head would keep the cursor.
+            self.next_prompt_sequence_id = None;
+        }
+        self.active_prefill_policy = policy;
+        match policy {
+            PrefillPolicy::RoundRobin => {
+                if let Some(position) = self.next_prompt_sequence_id.and_then(|sequence_id| {
+                    candidates
+                        .iter()
+                        .position(|seq| *get_mut_arcmutex!(seq).id() == sequence_id)
+                }) {
+                    candidates.rotate_left(position);
+                }
+            }
+            PrefillPolicy::ShortestRemaining => self.order_shortest_remaining(&mut candidates),
+            PrefillPolicy::Adaptive => unreachable!("resolve never returns Adaptive"),
         }
         let rotation_candidates = candidates.clone();
         let first = candidates
@@ -377,15 +603,19 @@ impl PagedAttentionScheduler {
                     let seq = get_mut_arcmutex!(seq);
                     seq.return_raw_logits || seq.prefix_cache_len() > 0
                 });
-            let scheduled = self.bucket_and_preempt_sequences(
+            let scheduled = self.bucket_and_preempt_sequences_with_validator(
                 candidates,
                 BatchKind::Prompt,
                 require_uniform_length,
+                prefix_validator,
             );
             let chunk_size = if self.scheduler_visible_prompt_chunks {
                 None
             } else {
-                self.prompt_chunk_size(scheduled.len(), false)
+                self.prompt_chunk_size(scheduled.len(), false).map(|raw| {
+                    let single = self.prompt_chunk_size(1, false).unwrap_or(raw);
+                    self.block_aligned_chunk_size(&scheduled, raw, single)
+                })
             };
             self.advance_prompt_cursor(&rotation_candidates, &scheduled);
             return PromptBatch {
@@ -401,7 +631,8 @@ impl PagedAttentionScheduler {
                 let seq = get_mut_arcmutex!(seq);
                 modality_signature(&seq) == 0
             });
-        let chunk_size = self
+        let single_chunk_size = self.prompt_chunk_size(1, latency_bounded).unwrap();
+        let raw_chunk_size = self
             .prompt_chunk_size(
                 if pack_prompt_spans {
                     1
@@ -411,6 +642,8 @@ impl PagedAttentionScheduler {
                 latency_bounded,
             )
             .unwrap();
+        let chunk_size =
+            self.block_aligned_chunk_size(&candidates, raw_chunk_size, single_chunk_size);
         let chunk_plans = candidates
             .iter()
             .map(|seq| {
@@ -445,7 +678,11 @@ impl PagedAttentionScheduler {
             } else {
                 next_max_query_tokens.saturating_mul(scheduled.len() + 1)
             };
-            if pack_prompt_spans && next_tokens > token_budget {
+            if (pack_prompt_spans && next_tokens > token_budget)
+                || (!scheduled.is_empty()
+                    && chunk_size > raw_chunk_size
+                    && next_tokens > token_budget)
+            {
                 break;
             }
             scheduled_tokens = scheduled_tokens.saturating_add(chunk_tokens);
@@ -461,11 +698,78 @@ impl PagedAttentionScheduler {
         }
     }
 
+    fn order_shortest_remaining(&mut self, candidates: &mut VecDeque<Arc<Mutex<Sequence>>>) {
+        let ranks = candidates
+            .iter()
+            .map(|seq| {
+                let seq = get_mut_arcmutex!(seq);
+                let seq_id = *seq.id();
+                PromptRank {
+                    seq_id,
+                    remaining: seq.num_uncomputed_tokens(),
+                    waits: self.prompt_waits.get(&seq_id).copied().unwrap_or(0),
+                }
+            })
+            .collect::<Vec<_>>();
+        let live = ranks.iter().map(|rank| rank.seq_id).collect::<HashSet<_>>();
+        self.prompt_waits.retain(|seq_id, _| live.contains(seq_id));
+        let order = shortest_remaining_order(&ranks, self.next_prompt_sequence_id);
+        *candidates = order
+            .into_iter()
+            .map(|index| candidates[index].clone())
+            .collect();
+    }
+
+    fn advance_shortest_remaining(
+        &mut self,
+        candidates: &VecDeque<Arc<Mutex<Sequence>>>,
+        scheduled: &VecDeque<Arc<Mutex<Sequence>>>,
+    ) {
+        self.next_prompt_sequence_id = candidates.front().map(|seq| *get_mut_arcmutex!(seq).id());
+        self.last_prompt_batch = scheduled
+            .iter()
+            .map(|seq| *get_mut_arcmutex!(seq).id())
+            .collect();
+        let scheduled_ids = self
+            .last_prompt_batch
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
+        for seq in candidates {
+            let seq_id = *get_mut_arcmutex!(seq).id();
+            if !scheduled_ids.contains(&seq_id) {
+                self.credit_prompt_wait(seq_id);
+            }
+        }
+    }
+
+    fn credit_prompt_wait(&mut self, seq_id: usize) {
+        let waits = self.prompt_waits.entry(seq_id).or_default();
+        *waits = waits.saturating_add(1);
+    }
+
+    fn credit_omitted_prompt_tail(&mut self, first_omitted_sequence_id: usize) {
+        let Some(start) = self
+            .last_prompt_batch
+            .iter()
+            .position(|seq_id| *seq_id == first_omitted_sequence_id)
+        else {
+            return;
+        };
+        for seq_id in self.last_prompt_batch.split_off(start) {
+            self.credit_prompt_wait(seq_id);
+        }
+    }
+
     fn advance_prompt_cursor(
         &mut self,
         candidates: &VecDeque<Arc<Mutex<Sequence>>>,
         scheduled: &VecDeque<Arc<Mutex<Sequence>>>,
     ) {
+        if self.active_prefill_policy == PrefillPolicy::ShortestRemaining {
+            self.advance_shortest_remaining(candidates, scheduled);
+            return;
+        }
         self.next_prompt_sequence_id = candidates
             .iter()
             .find(|candidate| {
@@ -495,7 +799,7 @@ impl PagedAttentionScheduler {
             .sum::<usize>();
         if running_prompt_tokens > 0
             && running_prompt_tokens <= self.prefill_token_budget(true)
-            && self.decode_steps_since_prefill > 0
+            && (self.decode_steps_since_prefill > 0 || self.prompt_admission_epoch)
         {
             return false;
         }
@@ -512,22 +816,40 @@ impl PagedAttentionScheduler {
         }
 
         let has_prompt = has_running_prompt || has_waiting_prompt;
-        let max_decode_steps = if self.prompt_admission_epoch {
-            1
-        } else {
-            self.config.max_decode_steps_before_prefill
-        };
+        let max_decode_steps = self.effective_max_decode_steps_before_prefill();
         !has_prompt || self.decode_steps_since_prefill < max_decode_steps
+    }
+
+    fn has_waiting_long_prompt(&self) -> bool {
+        self.waiting
+            .iter()
+            .any(|seq| get_mut_arcmutex!(seq).len() >= LONG_WAITING_PROMPT_TOKENS)
+    }
+
+    fn effective_max_decode_steps_before_prefill(&self) -> usize {
+        if self.prompt_admission_epoch {
+            return 1;
+        }
+        let configured = self.config.max_decode_steps_before_prefill;
+        if self.block_size >= LARGE_KV_BLOCK_TOKENS || self.has_waiting_long_prompt() {
+            configured.min(LARGE_BLOCK_MAX_DECODE_BURST)
+        } else {
+            configured
+        }
     }
 
     fn waiting_prompt_fits_free_blocks(&self) -> bool {
         let Some(prompt) = self.waiting.front() else {
             return false;
         };
-        let prompt_blocks = get_mut_arcmutex!(prompt)
-            .get_toks()
-            .len()
-            .div_ceil(self.block_size);
+        let (prompt_len, has_recurrent_slot) = {
+            let seq = get_mut_arcmutex!(prompt);
+            (seq.get_toks().len(), seq.recurrent_state_idx().is_some())
+        };
+        if !has_recurrent_slot && !self.last_known_free_recurrent_slot {
+            return false;
+        }
+        let prompt_blocks = prompt_len.div_ceil(self.block_size);
         let decode_reserve = self
             .running
             .iter()
@@ -588,7 +910,8 @@ impl PagedAttentionScheduler {
             .filter(|seq| get_mut_arcmutex!(seq).is_completion())
             .cloned()
             .collect::<Vec<_>>();
-        rows.sort_by_key(|seq| get_mut_arcmutex!(seq).timestamp());
+        // Sort by replicated seq id, not local wall-clock timestamp, so TP ranks agree on order.
+        rows.sort_by_key(|seq| *get_mut_arcmutex!(seq).id());
         rows
     }
 
@@ -692,6 +1015,7 @@ impl PagedAttentionScheduler {
         self.waiting_counts.remove(&seq_id);
         self.seq_block_hashes.remove(&seq_id);
         self.seq_block_hash_revisions.remove(&seq_id);
+        self.finished_swapped_sequence_ids.push(seq_id);
         get_mut_arcmutex!(self.kv_cache_manager).free(seq_id);
 
         if responder.try_send(response).is_err() {
@@ -713,7 +1037,11 @@ impl PagedAttentionScheduler {
         num_tokens: usize,
         revision: u64,
     ) -> Option<BlockHashUpdate> {
-        let num_full_blocks = num_tokens / self.block_size;
+        let num_full_blocks = num_hashable_blocks(
+            num_tokens,
+            self.block_size,
+            self.prefix_policy.block_hash_lookahead(),
+        );
         match (
             self.seq_block_hash_revisions.get(&seq_id),
             self.seq_block_hashes.get(&seq_id),
@@ -742,16 +1070,18 @@ impl PagedAttentionScheduler {
         let Some(update) = self.block_hash_update(seq_id, tokens.len(), revision) else {
             return;
         };
+        let lookahead = self.prefix_policy.block_hash_lookahead();
         let adapter_key = adapter_generation_key(adapter_generation);
         match update {
             BlockHashUpdate::Rebuild => {
                 self.seq_block_hashes.insert(
                     seq_id,
-                    compute_block_hashes(
+                    compute_block_hashes_with_lookahead(
                         tokens,
                         self.block_size,
                         mm_features,
                         adapter_key.as_slice(),
+                        lookahead,
                     ),
                 );
                 self.seq_block_hash_revisions.insert(seq_id, revision);
@@ -761,24 +1091,41 @@ impl PagedAttentionScheduler {
                     .seq_block_hashes
                     .get_mut(&seq_id)
                     .expect("append requires existing block hashes");
-                let new_hashes = compute_new_block_hashes(
+                let new_hashes = compute_new_block_hashes_with_lookahead(
                     tokens,
                     self.block_size,
                     hashes,
                     mm_features,
                     adapter_key.as_slice(),
+                    lookahead,
                 );
                 hashes.extend(new_hashes);
             }
         }
     }
 
-    /// Select the oldest compatible bucket and preempt the other sequences.
+    #[cfg(test)]
     fn bucket_and_preempt_sequences(
         &mut self,
         sequences: VecDeque<Arc<Mutex<Sequence>>>,
         batch_kind: BatchKind,
         require_uniform_length: bool,
+    ) -> VecDeque<Arc<Mutex<Sequence>>> {
+        self.bucket_and_preempt_sequences_with_validator(
+            sequences,
+            batch_kind,
+            require_uniform_length,
+            &mut None,
+        )
+    }
+
+    /// Select the oldest compatible bucket and preempt the other sequences.
+    fn bucket_and_preempt_sequences_with_validator(
+        &mut self,
+        sequences: VecDeque<Arc<Mutex<Sequence>>>,
+        batch_kind: BatchKind,
+        require_uniform_length: bool,
+        prefix_validator: &mut Option<&mut dyn PagedPrefixCacheValidator>,
     ) -> VecDeque<Arc<Mutex<Sequence>>> {
         if sequences.len() <= 1 {
             return sequences;
@@ -841,7 +1188,7 @@ impl PagedAttentionScheduler {
             .map(|seq| *get_mut_arcmutex!(seq).id())
             .collect();
         for seq in rejected.into_iter().rev() {
-            self._preempt(seq);
+            self._preempt_with_validator(seq, prefix_validator);
         }
 
         self.running
@@ -891,6 +1238,9 @@ impl PagedAttentionScheduler {
             let seq = get_mut_arcmutex!(seq);
             (*seq.id(), seq.recurrent_state_idx())
         };
+        if let Some(validator) = prefix_validator.as_mut() {
+            validator.drop_swapped_sequence(sequence_id);
+        }
         let recurrent_state_released = if let (Some(slot_idx), Some(validator)) =
             (recurrent_state_idx, prefix_validator.as_mut())
         {
@@ -909,13 +1259,50 @@ impl PagedAttentionScheduler {
         self.finish_ignored_sequence(seq, response, recurrent_state_released);
     }
 
+    #[cfg(test)]
     fn enforce_completion_compatibility(&mut self) {
+        self.enforce_completion_compatibility_with_validator(&mut None);
+    }
+
+    fn enforce_completion_compatibility_with_validator(
+        &mut self,
+        prefix_validator: &mut Option<&mut dyn PagedPrefixCacheValidator>,
+    ) {
         let running = std::mem::take(&mut self.running);
-        self.running = self.bucket_and_preempt_sequences(
+        self.running = self.bucket_and_preempt_sequences_with_validator(
             running,
             BatchKind::Completion,
             self.requires_uniform_completion_batch,
+            prefix_validator,
         );
+    }
+
+    fn refresh_recurrent_slot_availability(
+        &mut self,
+        prefix_validator: &Option<&mut dyn PagedPrefixCacheValidator>,
+    ) {
+        self.last_known_free_recurrent_slot = prefix_validator
+            .as_ref()
+            .is_none_or(|v| !v.needs_recurrent_slot() || v.has_free_recurrent_slot());
+    }
+
+    fn rollback_newly_allocated_slot(
+        seq: &Arc<Mutex<Sequence>>,
+        seq_id: usize,
+        newly_allocated_slot: Option<usize>,
+        prefix_validator: &mut Option<&mut dyn PagedPrefixCacheValidator>,
+    ) {
+        let Some(slot_idx) = newly_allocated_slot else {
+            return;
+        };
+        if let Some(validator) = prefix_validator.as_mut() {
+            match validator.release_recurrent_state(seq_id, slot_idx) {
+                Ok(_) => get_mut_arcmutex!(seq).set_recurrent_state_idx(None),
+                Err(err) => {
+                    warn!("Failed to roll back recurrent slot {slot_idx} for sequence {seq_id}: {err}");
+                }
+            }
+        }
     }
 
     pub fn schedule(
@@ -923,6 +1310,12 @@ impl PagedAttentionScheduler {
         logger: &IntervalLogger,
         mut prefix_validator: Option<&mut dyn PagedPrefixCacheValidator>,
     ) -> PagedAttentionSchedulerOutput {
+        if let Some(validator) = prefix_validator.as_mut() {
+            for seq_id in std::mem::take(&mut self.finished_swapped_sequence_ids) {
+                validator.drop_swapped_sequence(seq_id);
+            }
+        }
+        self.refresh_recurrent_slot_availability(&prefix_validator);
         for seq in &self.running {
             let mut seq = get_mut_arcmutex!(seq);
             seq.set_speculative_depth_hint(None);
@@ -960,13 +1353,29 @@ impl PagedAttentionScheduler {
             let lazy_prompt_allocation = self.supports_scheduler_visible_prompt_chunks(&seq_guard);
             drop(seq_guard);
 
+            let swapped_meta = prefix_validator
+                .as_ref()
+                .and_then(|v| v.swapped_sequence_tokens(seq_id));
+            let resume_as_completion =
+                swapped_meta.is_some_and(|(swapped_computed, was_completion)| {
+                    was_completion || swapped_computed >= num_tokens
+                });
+            let required_kv_tokens = match swapped_meta {
+                Some((swapped_computed, _))
+                    if resume_as_completion && swapped_computed >= num_tokens =>
+                {
+                    num_tokens + 1
+                }
+                _ => num_tokens,
+            };
+
             // Reject prompts that can never fit instead of waiting out the starvation timeout.
             let total_token_capacity =
                 get_mut_arcmutex!(self.kv_cache_manager).num_usable_blocks() * self.block_size;
-            if num_tokens > total_token_capacity {
+            if required_kv_tokens > total_token_capacity {
                 self.reject_front_of_waiting(
                     format!(
-                        "Sequence {seq_id} with {num_tokens} tokens exceeds the total KV cache \
+                        "Sequence {seq_id} with {required_kv_tokens} tokens exceeds the total KV cache \
                          capacity of {total_token_capacity} tokens."
                     ),
                     "over_total_capacity",
@@ -975,13 +1384,192 @@ impl PagedAttentionScheduler {
                 continue;
             }
 
-            if (self.requires_uniform_prompt_batch || self.requires_uniform_media_batch)
+            if !resume_as_completion
+                && (self.requires_uniform_prompt_batch || self.requires_uniform_media_batch)
                 && !scheduled.is_empty()
                 && modality_signature(&*get_mut_arcmutex!(scheduled[0])) != new_seq_modality
             {
                 let seq = self.waiting.pop_front().unwrap();
                 for_waiting_again.push_back(seq);
                 continue;
+            }
+
+            let needs_new_recurrent_slot = get_mut_arcmutex!(seq).recurrent_state_idx().is_none()
+                && prefix_validator
+                    .as_ref()
+                    .is_some_and(|v| v.needs_recurrent_slot());
+            let mut counted_wait = false;
+            if needs_new_recurrent_slot
+                && !prefix_validator
+                    .as_ref()
+                    .expect("checked above")
+                    .has_free_recurrent_slot()
+            {
+                if !scheduled.is_empty() {
+                    break;
+                }
+                let timed_out = {
+                    let count = self.waiting_counts.entry(seq_id).or_insert(0);
+                    *count += 1;
+                    counted_wait = true;
+                    *count > WAITING_TIMEOUT
+                };
+                if !timed_out || !self.waiting_prompt_preemption_enabled {
+                    break;
+                }
+                let mut freed_slot = false;
+                while let Some(seq_to_preempt) = self.running.pop_back() {
+                    let preempted_id = *get_mut_arcmutex!(seq_to_preempt).id();
+                    let waiting_seq = self.waiting.pop_front().unwrap();
+                    self._preempt_with_validator(seq_to_preempt, &mut prefix_validator);
+                    self.waiting.push_front(waiting_seq);
+                    scheduled.retain(|s| *get_mut_arcmutex!(s).id() != preempted_id);
+                    if prefix_validator
+                        .as_ref()
+                        .is_some_and(|v| v.has_free_recurrent_slot())
+                    {
+                        freed_slot = true;
+                        break;
+                    }
+                }
+                if !freed_slot {
+                    self.fail_front_of_waiting(
+                        format!(
+                            "Sequence {seq_id} cannot be scheduled: recurrent state pool exhausted \
+                             even after preempting all running sequences."
+                        ),
+                        "recurrent_pool_exhausted",
+                        &mut prefix_validator,
+                    );
+                    continue;
+                }
+            }
+
+            if let Some((swapped_computed, _)) = swapped_meta {
+                let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+                let mut swap_alloc = kv_mgr.allocate_slots(seq_id, required_kv_tokens, &[]);
+                drop(kv_mgr);
+
+                if swap_alloc.is_none() {
+                    let timed_out = {
+                        let count = self.waiting_counts.entry(seq_id).or_insert(0);
+                        if !counted_wait {
+                            *count += 1;
+                        }
+                        *count > WAITING_TIMEOUT
+                    };
+                    if !timed_out || !self.waiting_prompt_preemption_enabled {
+                        break;
+                    }
+                    while let Some(seq_to_preempt) = self.running.pop_back() {
+                        let preempted_id = *get_mut_arcmutex!(seq_to_preempt).id();
+                        let waiting_seq = self.waiting.pop_front().unwrap();
+                        self._preempt_with_validator(seq_to_preempt, &mut prefix_validator);
+                        self.waiting.push_front(waiting_seq);
+                        scheduled.retain(|s| *get_mut_arcmutex!(s).id() != preempted_id);
+
+                        let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+                        swap_alloc = kv_mgr.allocate_slots(seq_id, required_kv_tokens, &[]);
+                        drop(kv_mgr);
+                        if swap_alloc.is_some() {
+                            break;
+                        }
+                    }
+                    if swap_alloc.is_none() {
+                        self.fail_front_of_waiting(
+                            format!(
+                                "Sequence {seq_id} with {required_kv_tokens} tokens cannot be swapped in: \
+                                 KV cache exhausted even after preempting all running sequences."
+                            ),
+                            "cache_exhausted",
+                            &mut prefix_validator,
+                        );
+                        continue;
+                    }
+                }
+
+                let allocated_block_ids = {
+                    let kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+                    kv_mgr
+                        .get_block_ids(seq_id)
+                        .map(<[usize]>::to_vec)
+                        .unwrap_or_default()
+                };
+                let swap_in_res = if let Some(validator) = prefix_validator.as_mut() {
+                    let mut seq_guard = get_mut_arcmutex!(seq);
+                    validator.swap_in_sequence(&mut seq_guard, &allocated_block_ids)
+                } else {
+                    Ok(false)
+                };
+                match swap_in_res {
+                    Ok(true) => {
+                        self.waiting_counts.remove(&seq_id);
+                        let mut seq_guard = get_mut_arcmutex!(seq);
+                        if resume_as_completion {
+                            seq_guard.set_state(SequenceState::RunningCompletion);
+                            seq_guard.set_prefix_cache_len(0);
+                            seq_guard.set_num_computed_tokens(swapped_computed);
+                        } else {
+                            seq_guard.set_state(SequenceState::RunningPrompt);
+                            seq_guard.set_prefix_cache_len(swapped_computed);
+                            seq_guard.set_num_computed_tokens(swapped_computed);
+                        }
+                        drop(seq_guard);
+
+                        let seq = self.waiting.pop_front().unwrap();
+                        self.running.push_back(seq.clone());
+                        if !resume_as_completion {
+                            scheduled.push_back(seq);
+                        }
+                        continue;
+                    }
+                    Ok(false) => {
+                        get_mut_arcmutex!(self.kv_cache_manager).free(seq_id);
+                        if (self.requires_uniform_prompt_batch || self.requires_uniform_media_batch)
+                            && !scheduled.is_empty()
+                            && modality_signature(&*get_mut_arcmutex!(scheduled[0]))
+                                != new_seq_modality
+                        {
+                            let seq = self.waiting.pop_front().unwrap();
+                            for_waiting_again.push_back(seq);
+                            continue;
+                        }
+                    }
+                    Err(err) => {
+                        get_mut_arcmutex!(self.kv_cache_manager).free(seq_id);
+                        self.fail_front_of_waiting(
+                            format!("Failed to swap in sequence {seq_id}: {err}"),
+                            "swap_in_failed",
+                            &mut prefix_validator,
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            let mut newly_allocated_slot = None;
+            if get_mut_arcmutex!(seq).recurrent_state_idx().is_none() {
+                if let Some(validator) = prefix_validator.as_mut() {
+                    if validator.needs_recurrent_slot() {
+                        match validator.ensure_recurrent_slot(seq_id) {
+                            Ok(Some(slot_idx)) => {
+                                get_mut_arcmutex!(seq).set_recurrent_state_idx(Some(slot_idx));
+                                newly_allocated_slot = Some(slot_idx);
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                self.fail_front_of_waiting(
+                                    format!(
+                                        "Failed to allocate recurrent slot for sequence {seq_id}: {err}"
+                                    ),
+                                    "recurrent_state",
+                                    &mut prefix_validator,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
 
             let seq_guard = get_mut_arcmutex!(seq);
@@ -1079,10 +1667,18 @@ impl PagedAttentionScheduler {
                 None => {
                     // Not enough blocks, check starvation
                     let count = self.waiting_counts.entry(seq_id).or_insert(0);
-                    *count += 1;
+                    if !counted_wait {
+                        *count += 1;
+                    }
 
                     if *count > WAITING_TIMEOUT {
                         if !self.waiting_prompt_preemption_enabled {
+                            Self::rollback_newly_allocated_slot(
+                                &seq,
+                                seq_id,
+                                newly_allocated_slot,
+                                &mut prefix_validator,
+                            );
                             break;
                         }
                         // A feasible sequence waits or evicts instead of failing on ordinary pressure.
@@ -1093,7 +1689,7 @@ impl PagedAttentionScheduler {
                             };
                             let preempted_id = *get_mut_arcmutex!(seq_to_preempt).id();
                             let waiting_seq = self.waiting.pop_front().unwrap();
-                            self._preempt(seq_to_preempt);
+                            self._preempt_with_validator(seq_to_preempt, &mut prefix_validator);
                             self.waiting.push_front(waiting_seq);
                             scheduled.retain(|seq| *get_mut_arcmutex!(seq).id() != preempted_id);
 
@@ -1121,6 +1717,12 @@ impl PagedAttentionScheduler {
                             ));
                         }
                     } else {
+                        Self::rollback_newly_allocated_slot(
+                            &seq,
+                            seq_id,
+                            newly_allocated_slot,
+                            &mut prefix_validator,
+                        );
                         break;
                     }
                 }
@@ -1167,7 +1769,8 @@ impl PagedAttentionScheduler {
         self.waiting.extend(for_waiting_again);
 
         if !scheduled.is_empty() {
-            let prompt_batch = self.select_prompt_batch(scheduled);
+            let prompt_batch =
+                self.select_prompt_batch_with_validator(scheduled, &mut prefix_validator);
             self.materialize_prompt_chunks(&prompt_batch);
 
             let PromptBatch {
@@ -1189,6 +1792,7 @@ impl PagedAttentionScheduler {
                 logger.set_num_waiting(self.waiting.len());
                 self.publish_kv_block_metrics();
                 self.decode_steps_since_prefill = 0;
+                self.refresh_recurrent_slot_availability(&prefix_validator);
 
                 return PagedAttentionSchedulerOutput {
                     scheduled: scheduled.into_iter().collect(),
@@ -1239,9 +1843,9 @@ impl PagedAttentionScheduler {
                 drop(kv_mgr);
                 if !self.running.is_empty() {
                     let seq_to_preempt = self.running.pop_back().unwrap();
-                    self._preempt(seq_to_preempt);
+                    self._preempt_with_validator(seq_to_preempt, &mut prefix_validator);
                 } else {
-                    self._preempt(seq.clone());
+                    self._preempt_with_validator(seq.clone(), &mut prefix_validator);
                     finished_with_break = true;
                     break;
                 }
@@ -1255,13 +1859,13 @@ impl PagedAttentionScheduler {
                 {
                     running.push_back(seq);
                 } else {
-                    self._preempt(seq);
+                    self._preempt_with_validator(seq, &mut prefix_validator);
                 }
             }
         }
         self.running = running;
 
-        self.enforce_completion_compatibility();
+        self.enforce_completion_compatibility_with_validator(&mut prefix_validator);
 
         self.running
             .iter()
@@ -1279,6 +1883,7 @@ impl PagedAttentionScheduler {
             logger.set_num_running(self.running.len());
             logger.set_num_waiting(self.waiting.len());
             self.publish_kv_block_metrics();
+            self.refresh_recurrent_slot_availability(&prefix_validator);
             return PagedAttentionSchedulerOutput {
                 scheduled: Vec::new(),
                 num_cached_tokens: Vec::new(),
@@ -1304,8 +1909,10 @@ impl PagedAttentionScheduler {
                 );
                 drop(seq_guard);
                 if let Some(block_hashes) = self.seq_block_hashes.get(&seq_id) {
+                    let cacheable = num_computed_tokens
+                        .saturating_sub(self.prefix_policy.block_hash_lookahead());
                     let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-                    kv_mgr.cache_blocks(seq_id, block_hashes, num_computed_tokens);
+                    kv_mgr.cache_blocks(seq_id, block_hashes, cacheable);
                 }
             }
         }
@@ -1316,6 +1923,7 @@ impl PagedAttentionScheduler {
         logger.set_num_running(self.running.len());
         logger.set_num_waiting(self.waiting.len());
         self.publish_kv_block_metrics();
+        self.refresh_recurrent_slot_availability(&prefix_validator);
 
         PagedAttentionSchedulerOutput {
             scheduled,
@@ -1323,6 +1931,234 @@ impl PagedAttentionScheduler {
             prompt_chunk_size: None,
             scheduled_prompt_chunks: None,
         }
+    }
+
+    pub(crate) fn prefix_policy(&self) -> SpeculativePrefixCheckpointPolicy {
+        self.prefix_policy
+    }
+
+    pub(crate) fn block_size_tokens(&self) -> usize {
+        self.block_size
+    }
+
+    fn estimated_prompt_chunk_cap(&self, latency_bounded: bool) -> usize {
+        if self.prefill_has_per_sequence_state {
+            self.prefill_token_budget(latency_bounded)
+                .min(self.config.max_prefill_chunk_tokens)
+        } else {
+            self.prompt_chunk_size(1, latency_bounded)
+                .unwrap_or(self.config.max_prefill_chunk_tokens)
+        }
+    }
+
+    pub(crate) fn first_prompt_chunk_end(
+        &self,
+        num_tokens: usize,
+        start_tokens: usize,
+        chunk_cap: usize,
+        modality: u8,
+        mm_features: &[MultiModalFeature],
+    ) -> usize {
+        if start_tokens >= num_tokens {
+            return num_tokens;
+        }
+        let block_align = self
+            .prompt_chunks_use_block_alignment()
+            .then_some(self.block_size);
+        CheckpointMargin::for_max_seqs(self.config.max_num_seqs)
+            .chunk_plan(
+                num_tokens,
+                start_tokens,
+                chunk_cap,
+                block_align,
+                self.prefix_policy.replay_for(modality),
+                mm_features,
+            )
+            .first()
+            .map_or(num_tokens, |chunk| chunk.end)
+    }
+
+    pub(crate) fn peek_waiting_l2_candidates(&mut self) -> Vec<WaitingL2Candidate> {
+        if !self.prefix_caching_enabled
+            || self.waiting.is_empty()
+            || self.running.len() >= self.config.max_num_seqs
+        {
+            return Vec::new();
+        }
+        self.update_prompt_admission_epoch();
+        if self.completion_is_due() {
+            return Vec::new();
+        }
+        let max_admit = self.config.max_num_seqs.saturating_sub(self.running.len());
+        let latency_bounded = self
+            .running
+            .iter()
+            .any(|seq| get_mut_arcmutex!(seq).is_completion());
+        let chunk_cap = self.estimated_prompt_chunk_cap(latency_bounded);
+        let waiting_snapshot: Vec<Arc<Mutex<Sequence>>> =
+            self.waiting.iter().take(max_admit).cloned().collect();
+        let mut out = Vec::new();
+        for seq in waiting_snapshot {
+            let (
+                seq_id,
+                num_tokens,
+                has_recurrent_slot,
+                mm_features,
+                modality,
+                lazy_prompt_allocation,
+                skip,
+            ) = {
+                let seq_guard = get_mut_arcmutex!(seq);
+                let skip = seq_guard.is_finished_paged_attn()
+                    || seq_guard.return_raw_logits
+                    || seq_guard.has_suffix_only_prefill_toks()
+                    || ((seq_guard.has_images()
+                        || seq_guard.has_audios()
+                        || seq_guard.has_videos())
+                        && seq_guard.mm_features().is_empty());
+                if !skip {
+                    self.ensure_block_hashes(
+                        *seq_guard.id(),
+                        seq_guard.get_toks(),
+                        seq_guard.mm_features(),
+                        seq_guard.adapter_generation(),
+                        seq_guard.block_hash_revision(),
+                    );
+                }
+                (
+                    *seq_guard.id(),
+                    seq_guard.get_toks().len(),
+                    seq_guard.recurrent_state_idx().is_some(),
+                    seq_guard.mm_features().to_vec(),
+                    modality_signature(&seq_guard),
+                    self.supports_scheduler_visible_prompt_chunks(&seq_guard),
+                    skip,
+                )
+            };
+            if skip {
+                continue;
+            }
+            let block_hashes = self
+                .seq_block_hashes
+                .get(&seq_id)
+                .cloned()
+                .unwrap_or_default();
+            if block_hashes.is_empty() {
+                continue;
+            }
+            let max_first_chunk_tokens = if lazy_prompt_allocation {
+                chunk_cap.min(num_tokens).max(1)
+            } else {
+                num_tokens
+            };
+            out.push(WaitingL2Candidate {
+                seq_id,
+                num_tokens,
+                has_recurrent_slot,
+                block_hashes,
+                mm_features,
+                modality,
+                lazy_prompt_allocation,
+                max_first_chunk_tokens,
+            });
+        }
+        out
+    }
+
+    pub(crate) fn estimated_unretained_blocks_needed(&mut self) -> usize {
+        self.update_prompt_admission_epoch();
+        let completion_due = self.completion_is_due();
+        let kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+        if completion_due {
+            let mut needed = 0usize;
+            for seq in &self.running {
+                let seq_guard = get_mut_arcmutex!(seq);
+                if !seq_guard.is_completion() || seq_guard.is_finished_paged_attn() {
+                    continue;
+                }
+                let seq_id = *seq_guard.id();
+                let staged = seq_guard.active_staged_speculative_len();
+                let target_tokens = if staged > 0 {
+                    seq_guard.len() + staged
+                } else if seq_guard.num_uncomputed_tokens() > 0 {
+                    seq_guard.len()
+                } else {
+                    seq_guard.len() + 1
+                };
+                let req_blocks = target_tokens.div_ceil(self.block_size);
+                let cur_blocks = kv_mgr.num_blocks_for_request(seq_id);
+                needed = needed.saturating_add(req_blocks.saturating_sub(cur_blocks));
+            }
+            return needed;
+        }
+
+        let latency_bounded = self
+            .running
+            .iter()
+            .any(|seq| get_mut_arcmutex!(seq).is_completion());
+        let chunk_cap = self.estimated_prompt_chunk_cap(latency_bounded);
+        let mut needed = 0usize;
+        for seq in &self.running {
+            let seq_guard = get_mut_arcmutex!(seq);
+            if !seq_guard.is_prompt() || seq_guard.is_finished_paged_attn() {
+                continue;
+            }
+            let seq_id = *seq_guard.id();
+            let next_end = if self.supports_scheduler_visible_prompt_chunks(&seq_guard) {
+                self.first_prompt_chunk_end(
+                    seq_guard.len(),
+                    seq_guard.num_computed_tokens(),
+                    chunk_cap,
+                    modality_signature(&seq_guard),
+                    seq_guard.mm_features(),
+                )
+            } else {
+                seq_guard.len()
+            };
+            let req_blocks = next_end.div_ceil(self.block_size);
+            let cur_blocks = kv_mgr.num_blocks_for_request(seq_id);
+            needed = needed.saturating_add(req_blocks.saturating_sub(cur_blocks));
+        }
+        if self.running.len() < self.config.max_num_seqs {
+            if let Some(front) = self.waiting.front() {
+                let seq_guard = get_mut_arcmutex!(front);
+                if !seq_guard.is_finished_paged_attn() {
+                    let seq_id = *seq_guard.id();
+                    let num_tokens = seq_guard.get_toks().len();
+                    let cached_tokens =
+                        if self.prefix_caching_enabled && !seq_guard.return_raw_logits {
+                            self.seq_block_hashes
+                                .get(&seq_id)
+                                .map(|hashes| {
+                                    kv_mgr
+                                        .get_computed_blocks(hashes, num_tokens)
+                                        .num_computed_tokens
+                                })
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                    let first_end = if self.supports_scheduler_visible_prompt_chunks(&seq_guard) {
+                        self.first_prompt_chunk_end(
+                            num_tokens,
+                            cached_tokens,
+                            chunk_cap,
+                            modality_signature(&seq_guard),
+                            seq_guard.mm_features(),
+                        )
+                    } else {
+                        num_tokens
+                    };
+                    let cached_blocks = cached_tokens / self.block_size;
+                    needed = needed.saturating_add(
+                        first_end
+                            .div_ceil(self.block_size)
+                            .saturating_sub(cached_blocks),
+                    );
+                }
+            }
+        }
+        needed
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -1341,6 +2177,14 @@ impl PagedAttentionScheduler {
             .set(kv_mgr.num_prefix_cached_blocks() as f64);
         metrics::gauge!("mistralrs_kv_cache_blocks_prefix_retained")
             .set(kv_mgr.num_retained_prefix_blocks() as f64);
+        if let Some(slot_pool) = kv_mgr.kvmem_slot_pool() {
+            metrics::gauge!("mistralrs_kvmem_physical_slots_used")
+                .set(slot_pool.num_used_slots() as f64);
+            metrics::gauge!("mistralrs_kvmem_physical_slots_free")
+                .set(slot_pool.num_free_slots() as f64);
+            metrics::gauge!("mistralrs_kvmem_logical_blocks_active")
+                .set(kv_mgr.num_active_logical_blocks() as f64);
+        }
     }
 
     pub fn free_finished_sequence_groups(&mut self) {
@@ -1383,26 +2227,42 @@ impl PagedAttentionScheduler {
                     .get(&id)
                     .map(Vec::as_slice)
                     .unwrap_or_default();
+                let cacheable =
+                    num_computed_tokens.saturating_sub(self.prefix_policy.block_hash_lookahead());
                 let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-                kv_mgr.cache_blocks(id, block_hashes, num_computed_tokens);
+                kv_mgr.cache_blocks(id, block_hashes, cacheable);
             }
         }
 
+        let had_finished = !finished.is_empty();
         let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
         for id in finished {
             kv_mgr.free(id);
             self.seq_block_hashes.remove(&id);
             self.seq_block_hash_revisions.remove(&id);
             self.waiting_counts.remove(&id);
+            self.finished_swapped_sequence_ids.push(id);
         }
         drop(kv_mgr);
+        if had_finished {
+            self.last_known_free_recurrent_slot = true;
+        }
         self.finished_recurrent_slots.clear();
         self.publish_kv_block_metrics();
     }
 }
 
 impl PagedAttentionScheduler {
+    #[cfg(test)]
     fn _preempt(&mut self, seq: Arc<Mutex<Sequence>>) {
+        self._preempt_with_validator(seq, &mut None);
+    }
+
+    fn _preempt_with_validator(
+        &mut self,
+        seq: Arc<Mutex<Sequence>>,
+        prefix_validator: &mut Option<&mut dyn PagedPrefixCacheValidator>,
+    ) {
         let mut seq_guard = get_mut_arcmutex!(seq);
         // Don't resurrect sequences that are already in a terminal state
         if seq_guard.is_finished_paged_attn() {
@@ -1412,12 +2272,10 @@ impl PagedAttentionScheduler {
         if seq_guard.active_staged_speculative_len() > 0 {
             metrics::counter!("mistralrs_speculative_staged_drops_total").increment(1);
         }
-        seq_guard.set_state(SequenceState::Waiting);
-        seq_guard.set_prefix_cache_len(0);
-        seq_guard.clear_staged_speculative_tokens();
         let seq_id = *seq_guard.id();
-        self.preempted_sequence_ids.push(seq_id);
         let num_computed_tokens = seq_guard.num_computed_tokens();
+        let was_completion = !seq_guard.is_prompt() || num_computed_tokens >= seq_guard.len();
+        seq_guard.clear_staged_speculative_tokens();
 
         self.ensure_block_hashes(
             seq_id,
@@ -1426,7 +2284,42 @@ impl PagedAttentionScheduler {
             seq_guard.adapter_generation(),
             seq_guard.block_hash_revision(),
         );
+        drop(seq_guard);
+
+        let block_ids = {
+            let kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+            if kv_mgr.kvmem_slot_pool().is_none() {
+                kv_mgr
+                    .get_block_ids(seq_id)
+                    .map(<[usize]>::to_vec)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let mut seq_guard = get_mut_arcmutex!(seq);
+        if let Some(validator) = prefix_validator.as_mut() {
+            if let Err(err) =
+                validator.swap_out_sequence(&mut seq_guard, &block_ids, was_completion)
+            {
+                warn!("Failed to swap out sequence {seq_id}: {err}");
+            }
+            if let Some(slot_idx) = seq_guard.recurrent_state_idx() {
+                match validator.release_recurrent_state(seq_id, slot_idx) {
+                    Ok(_) => seq_guard.set_recurrent_state_idx(None),
+                    Err(err) => {
+                        warn!(
+                            "Failed to release recurrent slot for preempted sequence {seq_id}: {err}"
+                        );
+                    }
+                }
+            }
+        }
+        seq_guard.set_state(SequenceState::Waiting);
+        seq_guard.set_prefix_cache_len(0);
         seq_guard.set_num_computed_tokens(0);
+        self.preempted_sequence_ids.push(seq_id);
         drop(seq_guard);
 
         let block_hashes = self
@@ -1438,7 +2331,9 @@ impl PagedAttentionScheduler {
         // Cache all full blocks and free, blocks stay in cache for LRU reuse
         let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
         if self.prefix_caching_enabled {
-            kv_mgr.cache_blocks(seq_id, block_hashes, num_computed_tokens);
+            let cacheable =
+                num_computed_tokens.saturating_sub(self.prefix_policy.block_hash_lookahead());
+            kv_mgr.cache_blocks(seq_id, block_hashes, cacheable);
         }
         kv_mgr.free(seq_id);
         drop(kv_mgr);
@@ -1462,7 +2357,7 @@ impl PagedAttentionScheduler {
     fn sort_running_by_priority_fcfs(&mut self) {
         self.running
             .make_contiguous()
-            .sort_by_key(|seq| get_mut_arcmutex!(seq).timestamp());
+            .sort_by_key(|seq| *get_mut_arcmutex!(seq).id());
     }
 }
 
@@ -1470,16 +2365,38 @@ impl Scheduler for PagedAttentionScheduler {
     fn add_seq(&mut self, seq: Sequence) {
         self.waiting.push_back(Arc::new(Mutex::new(seq)));
     }
-    fn cancel_closed_response_groups(&mut self) {
+    fn cancel_closed_response_groups(&mut self) -> Vec<usize> {
         self.running
             .iter()
             .chain(self.waiting.iter())
-            .for_each(|seq| {
+            .filter_map(|seq| {
                 let seq = get_mut_arcmutex!(seq);
-                if seq.response_is_closed() && !seq.is_finished_paged_attn() {
+                (seq.response_is_closed() && !seq.is_finished_paged_attn()).then(|| {
                     seq.set_state(SequenceState::Done(StopReason::Canceled));
+                    *seq.id()
+                })
+            })
+            .collect()
+    }
+    fn cancel_sequence_ids(&mut self, sequence_ids: &[usize]) -> Vec<usize> {
+        let mut missing = Vec::new();
+        for sequence_id in sequence_ids {
+            let found = self
+                .running
+                .iter()
+                .chain(self.waiting.iter())
+                .find(|seq| *get_mut_arcmutex!(seq).id() == *sequence_id);
+            match found {
+                Some(seq) => {
+                    let seq = get_mut_arcmutex!(seq);
+                    if !seq.is_finished_paged_attn() {
+                        seq.set_state(SequenceState::Done(StopReason::Canceled));
+                    }
                 }
-            });
+                None => missing.push(*sequence_id),
+            }
+        }
+        missing
     }
     fn schedule(
         &mut self,
@@ -1561,6 +2478,10 @@ impl Scheduler for PagedAttentionScheduler {
     }
 
     fn defer_prompt_tail(&mut self, first_omitted_sequence_id: usize) {
+        if self.active_prefill_policy == PrefillPolicy::ShortestRemaining {
+            self.credit_omitted_prompt_tail(first_omitted_sequence_id);
+            return;
+        }
         self.next_prompt_sequence_id = Some(first_omitted_sequence_id);
     }
 
@@ -1591,7 +2512,10 @@ impl Scheduler for PagedAttentionScheduler {
 mod tests {
     use super::*;
     use crate::{
-        paged_attention::{block_hash::MultimodalKind, PagedCacheType},
+        paged_attention::{
+            block_hash::{compute_block_hashes, MultimodalKind},
+            PagedCacheType,
+        },
         sampler::{Logprobs, Sampler},
         scheduler::IMAGE_MODALITY,
         sequence::{SeqStepType, SequenceGroup, SequenceRecognizer},
@@ -1601,7 +2525,7 @@ mod tests {
     use tokio::sync::{mpsc::channel, Mutex as TokioMutex};
 
     fn test_scheduler() -> PagedAttentionScheduler {
-        PagedAttentionScheduler::new(
+        let mut scheduler = PagedAttentionScheduler::new(
             PagedAttentionSchedulerConfig {
                 max_num_seqs: 8,
                 max_num_batched_tokens: 4096,
@@ -1614,7 +2538,9 @@ mod tests {
                 cache_type: PagedCacheType::Auto,
                 kv_cache_group_ids: vec![0],
             },
-        )
+        );
+        scheduler.prefill_policy = PrefillPolicy::RoundRobin;
+        scheduler
     }
 
     #[derive(Default)]
@@ -1716,9 +2642,10 @@ mod tests {
         Option<Vec<VideoInput>>,
     );
 
-    fn test_sequence_with_media_sender_and_group(
+    fn test_sequence_with_media_sender_group_and_timestamp(
         id: usize,
         len: usize,
+        timestamp: u128,
         input_media: TestSequenceMedia,
         tx: tokio::sync::mpsc::Sender<Response>,
         group: Arc<TokioMutex<SequenceGroup>>,
@@ -1743,7 +2670,7 @@ mod tests {
             vec![1; len],
             "prompt".to_string(),
             id,
-            id as u128,
+            timestamp,
             1,
             tx,
             sampler,
@@ -1775,6 +2702,39 @@ mod tests {
         );
         seq.set_state(SequenceState::RunningCompletion);
         Arc::new(Mutex::new(seq))
+    }
+
+    fn test_sequence_with_media_sender_and_group(
+        id: usize,
+        len: usize,
+        input_media: TestSequenceMedia,
+        tx: tokio::sync::mpsc::Sender<Response>,
+        group: Arc<TokioMutex<SequenceGroup>>,
+    ) -> Arc<Mutex<Sequence>> {
+        test_sequence_with_media_sender_group_and_timestamp(
+            id,
+            len,
+            id as u128,
+            input_media,
+            tx,
+            group,
+        )
+    }
+
+    fn test_sequence_with_timestamp(
+        id: usize,
+        len: usize,
+        timestamp: u128,
+    ) -> Arc<Mutex<Sequence>> {
+        let (tx, _rx) = channel(1);
+        test_sequence_with_media_sender_group_and_timestamp(
+            id,
+            len,
+            timestamp,
+            (None, None, None),
+            tx,
+            Arc::new(TokioMutex::new(SequenceGroup::new(1, false, true, None))),
+        )
     }
 
     fn test_sequence_with_media_and_sender(
@@ -2267,6 +3227,45 @@ mod tests {
         Scheduler::cancel_closed_response_groups(&mut scheduler);
 
         assert!(!scheduler.can_continue_decode_batch(&[10]));
+    }
+
+    #[test]
+    fn closed_response_scan_reports_the_cancelled_ids() {
+        let mut scheduler = test_scheduler();
+        let (seq, rx) = test_sequence_with_media_and_receiver(10, 4, None, None, None);
+        scheduler.running.push_back(seq);
+        drop(rx);
+
+        // The master ships exactly these ids, so a second scan must not report them again.
+        assert_eq!(
+            Scheduler::cancel_closed_response_groups(&mut scheduler),
+            vec![10]
+        );
+        assert!(Scheduler::cancel_closed_response_groups(&mut scheduler).is_empty());
+    }
+
+    #[test]
+    fn master_issued_ids_cancel_exactly_those_sequences() {
+        let mut scheduler = test_scheduler();
+        let (first, _first_rx) = test_sequence_with_media_and_receiver(10, 4, None, None, None);
+        let (second, _second_rx) = test_sequence_with_media_and_receiver(20, 4, None, None, None);
+        scheduler.running.push_back(first);
+        scheduler.running.push_back(second);
+
+        assert!(Scheduler::cancel_sequence_ids(&mut scheduler, &[10]).is_empty());
+        assert_eq!(
+            get_mut_arcmutex!(&scheduler.running[0]).getstate(),
+            SequenceState::Done(StopReason::Canceled)
+        );
+        assert_ne!(
+            get_mut_arcmutex!(&scheduler.running[1]).getstate(),
+            SequenceState::Done(StopReason::Canceled)
+        );
+        // An id this rank does not hold is a divergence its caller must abort on.
+        assert_eq!(
+            Scheduler::cancel_sequence_ids(&mut scheduler, &[99]),
+            vec![99]
+        );
     }
 
     #[test]
@@ -3261,6 +4260,25 @@ mod tests {
 
         assert!(scheduler.completion_is_due());
         scheduler.decode_steps_since_prefill = 1;
+        assert!(!scheduler.completion_is_due());
+    }
+
+    #[test]
+    fn admission_epoch_drains_short_cached_prefix_tails_before_decode() {
+        let mut scheduler = test_scheduler();
+        scheduler.scheduler_visible_prompt_chunks = true;
+        scheduler.config.max_prefill_chunk_tokens = 4096;
+        scheduler.prompt_admission_epoch = true;
+        scheduler.decode_steps_since_prefill = 0;
+
+        let decoding = test_sequence(0, 4);
+        get_mut_arcmutex!(decoding).set_state(SequenceState::RunningCompletion);
+        scheduler.running.push_back(decoding);
+
+        let short_tail = test_sequence(1, 1024);
+        get_mut_arcmutex!(short_tail).set_state(SequenceState::RunningPrompt);
+        scheduler.running.push_back(short_tail);
+
         assert!(!scheduler.completion_is_due());
     }
 
@@ -4283,6 +5301,40 @@ mod tests {
     }
 
     #[test]
+    fn completion_fcfs_order_uses_seq_id_not_wall_clock_timestamp() {
+        let logger = IntervalLogger::new(std::time::Duration::from_secs(3600), None);
+        for (ts_a, ts_b) in [(1000, 1000), (1000, 1001), (1001, 1000)] {
+            let mut scheduler = test_scheduler();
+            let seq_b = test_sequence_with_timestamp(2, 4, ts_b);
+            get_mut_arcmutex!(seq_b).set_num_computed_tokens(4);
+            let seq_a = test_sequence_with_timestamp(1, 4, ts_a);
+            {
+                let mut guard = get_mut_arcmutex!(seq_a);
+                guard.set_num_computed_tokens(4);
+                guard.set_staged_speculative(vec![10; 4], None);
+            }
+            // Shortest-remaining prefill can append id=1 after id=2; local clock skew must not diverge ranks.
+            scheduler.running.push_back(seq_b);
+            scheduler.running.push_back(seq_a);
+
+            let live_ids = scheduler
+                .live_completion_rows()
+                .iter()
+                .map(|seq| *get_mut_arcmutex!(seq).id())
+                .collect::<Vec<_>>();
+            assert_eq!(live_ids, vec![1, 2]);
+
+            let batch = scheduler.schedule(&logger, None);
+            let scheduled_ids = batch
+                .scheduled
+                .iter()
+                .map(|seq| *get_mut_arcmutex!(seq).id())
+                .collect::<Vec<_>>();
+            assert_eq!(scheduled_ids, vec![1]);
+        }
+    }
+
+    #[test]
     fn completion_depth_hint_breaks_ties_toward_shallower_drafts() {
         let rows = [6, 2]
             .into_iter()
@@ -4861,5 +5913,1162 @@ mod tests {
             get_mut_arcmutex!(media_scheduler.kv_cache_manager).num_reserved_blocks(),
             0
         );
+    }
+
+    fn rank(seq_id: usize, remaining: usize, waits: usize) -> PromptRank {
+        PromptRank {
+            seq_id,
+            remaining,
+            waits,
+        }
+    }
+
+    fn recurrent_scheduler(token_budget: usize, chunk_tokens: usize) -> PagedAttentionScheduler {
+        let mut scheduler = test_scheduler();
+        scheduler.scheduler_visible_prompt_chunks = true;
+        scheduler.prefill_has_per_sequence_state = true;
+        scheduler.config.max_num_seqs = 64;
+        scheduler.config.max_num_batched_tokens = token_budget;
+        scheduler.config.max_prefill_chunk_tokens = chunk_tokens;
+        scheduler
+    }
+
+    fn srpt_scheduler(token_budget: usize, chunk_tokens: usize) -> PagedAttentionScheduler {
+        let mut scheduler = recurrent_scheduler(token_budget, chunk_tokens);
+        scheduler.prefill_policy = PrefillPolicy::ShortestRemaining;
+        scheduler
+    }
+
+    fn prompt_candidate(id: usize, len: usize) -> Arc<Mutex<Sequence>> {
+        let seq = test_sequence(id, len);
+        get_mut_arcmutex!(seq).set_state(SequenceState::RunningPrompt);
+        seq
+    }
+
+    fn sequence_ids<'a>(seqs: impl IntoIterator<Item = &'a Arc<Mutex<Sequence>>>) -> Vec<usize> {
+        seqs.into_iter()
+            .map(|seq| *get_mut_arcmutex!(seq).id())
+            .collect()
+    }
+
+    fn run_prompt_turn(
+        scheduler: &mut PagedAttentionScheduler,
+        pool: &mut VecDeque<Arc<Mutex<Sequence>>>,
+    ) -> Vec<usize> {
+        let batch = scheduler.select_prompt_batch(pool.clone());
+        for (seq, chunk) in batch.scheduled.iter().zip(batch.chunks.as_ref().unwrap()) {
+            get_mut_arcmutex!(seq).set_num_computed_tokens(chunk.end);
+        }
+        pool.retain(|seq| get_mut_arcmutex!(seq).num_uncomputed_tokens() > 0);
+        sequence_ids(&batch.scheduled)
+    }
+
+    fn run_to_completion(
+        scheduler: &mut PagedAttentionScheduler,
+        pool: &mut VecDeque<Arc<Mutex<Sequence>>>,
+    ) -> Vec<Vec<usize>> {
+        let mut turns = Vec::new();
+        while !pool.is_empty() {
+            turns.push(run_prompt_turn(scheduler, pool));
+        }
+        turns
+    }
+
+    // Verbatim copy of the round-robin rotation and cursor, so the default policy cannot drift.
+    fn legacy_rotation(candidates: &mut VecDeque<Arc<Mutex<Sequence>>>, cursor: Option<usize>) {
+        if let Some(position) = cursor.and_then(|sequence_id| {
+            candidates
+                .iter()
+                .position(|seq| *get_mut_arcmutex!(seq).id() == sequence_id)
+        }) {
+            candidates.rotate_left(position);
+        }
+    }
+
+    fn legacy_next_cursor(
+        candidates: &VecDeque<Arc<Mutex<Sequence>>>,
+        scheduled: &VecDeque<Arc<Mutex<Sequence>>>,
+    ) -> Option<usize> {
+        candidates
+            .iter()
+            .find(|candidate| {
+                let candidate_id = *get_mut_arcmutex!(candidate).id();
+                scheduled
+                    .iter()
+                    .all(|seq| *get_mut_arcmutex!(seq).id() != candidate_id)
+            })
+            .map(|seq| *get_mut_arcmutex!(seq).id())
+    }
+
+    fn assert_round_robin_matches_legacy(
+        mut scheduler: PagedAttentionScheduler,
+        mut pool: VecDeque<Arc<Mutex<Sequence>>>,
+    ) -> usize {
+        assert_eq!(scheduler.prefill_policy, PrefillPolicy::RoundRobin);
+        let mut legacy_cursor = None;
+        let mut turns = 0;
+        while !pool.is_empty() {
+            let mut rotated = pool.clone();
+            legacy_rotation(&mut rotated, legacy_cursor);
+            let rotated_ids = sequence_ids(&rotated);
+
+            let batch = scheduler.select_prompt_batch(pool.clone());
+            let scheduled_ids = sequence_ids(&batch.scheduled);
+            assert_eq!(scheduled_ids, rotated_ids[..scheduled_ids.len()]);
+            legacy_cursor = legacy_next_cursor(&rotated, &batch.scheduled);
+            assert_eq!(scheduler.next_prompt_sequence_id, legacy_cursor);
+            assert!(scheduler.prompt_waits.is_empty());
+            assert!(scheduler.last_prompt_batch.is_empty());
+
+            for (seq, chunk) in batch.scheduled.iter().zip(batch.chunks.as_ref().unwrap()) {
+                get_mut_arcmutex!(seq).set_num_computed_tokens(chunk.end);
+            }
+            pool.retain(|seq| get_mut_arcmutex!(seq).num_uncomputed_tokens() > 0);
+            turns += 1;
+        }
+        turns
+    }
+
+    #[test]
+    fn prefill_policy_parses_known_spellings_and_defaults_to_adaptive() {
+        assert_eq!(PrefillPolicy::default(), PrefillPolicy::Adaptive);
+        for raw in ["adaptive", "auto"] {
+            assert_eq!(raw.parse(), Ok(PrefillPolicy::Adaptive));
+        }
+        for raw in ["round-robin", "rr"] {
+            assert_eq!(raw.parse(), Ok(PrefillPolicy::RoundRobin));
+        }
+        for raw in ["shortest-remaining", "srpt"] {
+            assert_eq!(raw.parse(), Ok(PrefillPolicy::ShortestRemaining));
+        }
+        let err = "shortest".parse::<PrefillPolicy>().unwrap_err();
+        assert!(err.contains(PREFILL_POLICY_ENV));
+        assert!(err.contains("\"shortest\""));
+        assert!("".parse::<PrefillPolicy>().is_err());
+    }
+
+    #[test]
+    fn round_robin_rotation_and_cursor_match_the_legacy_code() {
+        let mut recurrent = recurrent_scheduler(4096, 4096);
+        recurrent.prefill_policy = PrefillPolicy::RoundRobin;
+        let pool = [8192, 4096, 12288, 8192, 4096]
+            .into_iter()
+            .enumerate()
+            .map(|(id, len)| prompt_candidate(id, len))
+            .collect();
+        assert_eq!(assert_round_robin_matches_legacy(recurrent, pool), 9);
+
+        let mut packed = span_packing_scheduler();
+        packed.prefill_policy = PrefillPolicy::RoundRobin;
+        let pool = span_packing_prompts(&[1024; 10]);
+        assert_eq!(assert_round_robin_matches_legacy(packed, pool), 3);
+    }
+
+    #[test]
+    fn round_robin_interleaves_equal_prompts_so_they_finish_together() {
+        let mut scheduler = recurrent_scheduler(4096, 4096);
+        let mut pool = (0..3).map(|id| prompt_candidate(id, 8192)).collect();
+
+        assert_eq!(
+            run_to_completion(&mut scheduler, &mut pool),
+            vec![vec![0], vec![1], vec![2], vec![0], vec![1], vec![2]]
+        );
+    }
+
+    fn adaptive_scheduler() -> PagedAttentionScheduler {
+        let mut scheduler = recurrent_scheduler(4096, 4096);
+        scheduler.prefill_policy = PrefillPolicy::Adaptive;
+        scheduler
+    }
+
+    #[test]
+    fn adaptive_resolves_on_the_spread_of_total_prompt_lengths() {
+        use PrefillPolicy::{Adaptive, RoundRobin, ShortestRemaining};
+        assert_eq!(Adaptive.resolve([]), RoundRobin);
+        assert_eq!(Adaptive.resolve([8192]), RoundRobin);
+        assert_eq!(Adaptive.resolve([8192; 8]), RoundRobin);
+        assert_eq!(Adaptive.resolve([8192, 12288, 8192]), RoundRobin);
+        assert_eq!(Adaptive.resolve([8192, 16383]), RoundRobin);
+        assert_eq!(Adaptive.resolve([8192, 16384]), ShortestRemaining);
+        assert_eq!(
+            Adaptive.resolve([32768, 8192, 8192, 32768]),
+            ShortestRemaining
+        );
+        assert_eq!(Adaptive.resolve([0, 2]), ShortestRemaining);
+        assert_eq!(RoundRobin.resolve([8192, 65536]), RoundRobin);
+        assert_eq!(ShortestRemaining.resolve([8192; 4]), ShortestRemaining);
+    }
+
+    #[test]
+    fn adaptive_keeps_equal_prompts_interleaved_like_round_robin() {
+        let mut scheduler = adaptive_scheduler();
+        let mut pool = (0..3).map(|id| prompt_candidate(id, 8192)).collect();
+
+        assert_eq!(
+            run_to_completion(&mut scheduler, &mut pool),
+            vec![vec![0], vec![1], vec![2], vec![0], vec![1], vec![2]]
+        );
+    }
+
+    #[test]
+    fn adaptive_finishes_short_prompts_first_when_lengths_are_dispersed() {
+        let mut scheduler = adaptive_scheduler();
+        let mut pool = VecDeque::from([
+            prompt_candidate(0, 16384),
+            prompt_candidate(1, 4096),
+            prompt_candidate(2, 8192),
+        ]);
+
+        assert_eq!(
+            run_to_completion(&mut scheduler, &mut pool),
+            vec![
+                vec![1],
+                vec![2],
+                vec![2],
+                vec![0],
+                vec![0],
+                vec![0],
+                vec![0]
+            ]
+        );
+    }
+
+    #[test]
+    fn adaptive_serves_a_late_short_prompt_ahead_of_the_round_robin_cursor() {
+        let mut scheduler = adaptive_scheduler();
+        let mut pool = (0..3)
+            .map(|id| prompt_candidate(id, 16384))
+            .collect::<VecDeque<_>>();
+        assert_eq!(run_prompt_turn(&mut scheduler, &mut pool), vec![0]);
+        assert_eq!(run_prompt_turn(&mut scheduler, &mut pool), vec![1]);
+
+        pool.push_back(prompt_candidate(9, 4096));
+        assert_eq!(run_prompt_turn(&mut scheduler, &mut pool), vec![9]);
+        assert_eq!(run_prompt_turn(&mut scheduler, &mut pool), vec![0]);
+    }
+
+    #[test]
+    fn rank_key_credits_half_a_block_per_wait_and_breaks_ties_by_id() {
+        assert_eq!(rank(7, 8192, 0).key(), (8192, 7));
+        assert_eq!(rank(7, 8192, 3).key(), (8192 - 3 * 2048, 7));
+        assert_eq!(rank(7, 100, 4).key(), (100 - 4 * 2048, 7));
+        assert!(rank(1, 4096, 0).key() < rank(2, 4096, 0).key());
+        assert!(rank(9, 4096, 0).key() < rank(1, 8192, 0).key());
+        assert!(rank(9, 8192, 4).key() < rank(1, 4096, 0).key());
+        assert_eq!(rank(1, usize::MAX, 0).key().0, i64::MAX);
+        assert_eq!(rank(1, 0, usize::MAX).key().0, -i64::MAX);
+    }
+
+    #[test]
+    fn shortest_remaining_order_is_a_pure_function_of_the_ranks() {
+        let ranks = [
+            rank(3, 8192, 0),
+            rank(1, 4096, 0),
+            rank(2, 8192, 0),
+            rank(0, 16384, 5),
+        ];
+        let order = |ranks: &[PromptRank], head| {
+            shortest_remaining_order(ranks, head)
+                .into_iter()
+                .map(|index| ranks[index].seq_id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(order(&ranks, None), vec![1, 0, 2, 3]);
+        assert_eq!(order(&ranks, None), order(&ranks, None));
+        let mut reversed = ranks;
+        reversed.reverse();
+        assert_eq!(order(&reversed, None), vec![1, 0, 2, 3]);
+        assert_eq!(order(&ranks, Some(3)), vec![3, 1, 0, 2]);
+        assert_eq!(order(&ranks, Some(99)), vec![1, 0, 2, 3]);
+        assert_eq!(order(&[], Some(3)), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn shortest_remaining_finishes_short_prompts_before_long_ones() {
+        let mut scheduler = srpt_scheduler(4096, 4096);
+        let mut pool = VecDeque::from([
+            prompt_candidate(0, 16384),
+            prompt_candidate(1, 4096),
+            prompt_candidate(2, 8192),
+        ]);
+
+        assert_eq!(
+            run_to_completion(&mut scheduler, &mut pool),
+            vec![
+                vec![1],
+                vec![2],
+                vec![2],
+                vec![0],
+                vec![0],
+                vec![0],
+                vec![0]
+            ]
+        );
+    }
+
+    #[test]
+    fn equal_prompts_complete_one_at_a_time_in_id_order() {
+        let mut scheduler = srpt_scheduler(4096, 4096);
+        let mut pool = (0..4).rev().map(|id| prompt_candidate(id, 8192)).collect();
+
+        assert_eq!(
+            run_to_completion(&mut scheduler, &mut pool),
+            vec![
+                vec![0],
+                vec![0],
+                vec![1],
+                vec![1],
+                vec![2],
+                vec![2],
+                vec![3],
+                vec![3]
+            ]
+        );
+    }
+
+    #[test]
+    fn head_keeps_the_cursor_until_it_completes() {
+        let mut scheduler = srpt_scheduler(4096, 4096);
+        let mut pool = VecDeque::from([prompt_candidate(0, 16384), prompt_candidate(1, 16384)]);
+        assert_eq!(run_prompt_turn(&mut scheduler, &mut pool), vec![0]);
+        assert_eq!(scheduler.next_prompt_sequence_id, Some(0));
+
+        pool.push_back(prompt_candidate(2, 4096));
+        assert_eq!(
+            run_to_completion(&mut scheduler, &mut pool),
+            vec![
+                vec![0],
+                vec![0],
+                vec![0],
+                vec![2],
+                vec![1],
+                vec![1],
+                vec![1],
+                vec![1]
+            ]
+        );
+    }
+
+    #[test]
+    fn waits_only_track_the_current_candidates() {
+        let mut scheduler = srpt_scheduler(4096, 4096);
+        let mut pool = VecDeque::from([
+            prompt_candidate(0, 4096),
+            prompt_candidate(1, 8192),
+            prompt_candidate(2, 12288),
+        ]);
+
+        assert_eq!(run_prompt_turn(&mut scheduler, &mut pool), vec![0]);
+        assert_eq!(run_prompt_turn(&mut scheduler, &mut pool), vec![1]);
+        assert_eq!(scheduler.prompt_waits.get(&1), Some(&1));
+        assert_eq!(scheduler.prompt_waits.get(&2), Some(&2));
+
+        pool.retain(|seq| *get_mut_arcmutex!(seq).id() != 2);
+        assert_eq!(run_prompt_turn(&mut scheduler, &mut pool), vec![1]);
+        assert_eq!(scheduler.prompt_waits.get(&2), None);
+        assert_eq!(scheduler.prompt_waits.get(&1), Some(&1));
+    }
+
+    #[test]
+    fn aging_keeps_a_long_prompt_from_starving_behind_short_ones() {
+        const LONG_ID: usize = 0;
+        const LONG_TOKENS: usize = 61_440;
+        const SHORT_TOKENS: usize = 8192;
+        const CHUNK: usize = 4096;
+        let mut scheduler = srpt_scheduler(CHUNK, CHUNK);
+        let mut pool = VecDeque::from([prompt_candidate(LONG_ID, LONG_TOKENS)]);
+        let mut next_short_id = 1;
+        let mut long_turns = Vec::new();
+
+        for turn in 0.. {
+            if !pool
+                .iter()
+                .any(|seq| *get_mut_arcmutex!(seq).id() != LONG_ID)
+            {
+                pool.push_back(prompt_candidate(next_short_id, SHORT_TOKENS));
+                next_short_id += 1;
+            }
+            if run_prompt_turn(&mut scheduler, &mut pool).contains(&LONG_ID) {
+                long_turns.push(turn);
+            }
+            if !pool
+                .iter()
+                .any(|seq| *get_mut_arcmutex!(seq).id() == LONG_ID)
+            {
+                break;
+            }
+            assert!(turn < 1000, "long prompt starved");
+        }
+
+        let first = (LONG_TOKENS - SHORT_TOKENS) / AGING_TOKENS_PER_WAIT;
+        let last = first + LONG_TOKENS / CHUNK - 1;
+        assert_eq!(long_turns, (first..=last).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn two_schedulers_decide_identically_from_identical_state() {
+        let lengths = [12288, 4096, 8192, 8192, 16384, 4096];
+        let mut left = srpt_scheduler(4096, 4096);
+        let mut right = srpt_scheduler(4096, 4096);
+        let mut left_pool = lengths
+            .iter()
+            .enumerate()
+            .map(|(id, &len)| prompt_candidate(id, len))
+            .collect::<VecDeque<_>>();
+        let mut right_pool = lengths
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(id, &len)| prompt_candidate(id, len))
+            .collect::<VecDeque<_>>();
+
+        for turn in 0.. {
+            if turn == 3 {
+                left_pool.push_back(prompt_candidate(6, 4096));
+                right_pool.push_front(prompt_candidate(6, 4096));
+            }
+            let left_turn = run_prompt_turn(&mut left, &mut left_pool);
+            let right_turn = run_prompt_turn(&mut right, &mut right_pool);
+            assert_eq!(left_turn, right_turn);
+            assert_eq!(left.next_prompt_sequence_id, right.next_prompt_sequence_id);
+            assert_eq!(left.prompt_waits, right.prompt_waits);
+            if left_pool.is_empty() {
+                assert!(right_pool.is_empty());
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn final_chunks_still_merge_into_one_forward_under_shortest_remaining() {
+        let mut scheduler = srpt_scheduler(2048, 512);
+        scheduler.supports_packed_prefill = true;
+        scheduler.requires_uniform_prompt_batch = false;
+
+        let batch = scheduler.select_prompt_batch(VecDeque::from([
+            prompt_candidate(0, 1024),
+            prompt_candidate(1, 200),
+            prompt_candidate(2, 100),
+        ]));
+
+        assert_eq!(sequence_ids(&batch.scheduled), vec![2, 1]);
+        assert_eq!(
+            batch
+                .chunks
+                .unwrap()
+                .iter()
+                .map(|chunk| (chunk.start, chunk.end))
+                .collect::<Vec<_>>(),
+            vec![(0, 100), (0, 200)]
+        );
+        assert_eq!(scheduler.next_prompt_sequence_id, Some(2));
+        assert_eq!(scheduler.prompt_waits.get(&0), Some(&1));
+    }
+
+    #[test]
+    fn deferred_prompt_tail_earns_wait_credit_and_leaves_the_cursor_on_the_head() {
+        let mut scheduler = srpt_scheduler(12288, 4096);
+        scheduler.supports_packed_prefill = true;
+        scheduler.requires_uniform_prompt_batch = false;
+        let batch =
+            scheduler.select_prompt_batch((0..3).map(|id| prompt_candidate(id, 4096)).collect());
+        assert_eq!(sequence_ids(&batch.scheduled), vec![0, 1, 2]);
+
+        Scheduler::defer_prompt_tail(&mut scheduler, 1);
+
+        assert_eq!(scheduler.next_prompt_sequence_id, Some(0));
+        assert_eq!(scheduler.prompt_waits.get(&0), None);
+        assert_eq!(scheduler.prompt_waits.get(&1), Some(&1));
+        assert_eq!(scheduler.prompt_waits.get(&2), Some(&1));
+        assert_eq!(scheduler.last_prompt_batch, vec![0]);
+
+        Scheduler::defer_prompt_tail(&mut scheduler, 2);
+        assert_eq!(scheduler.prompt_waits.get(&2), Some(&1));
+    }
+
+    #[test]
+    fn schedule_keeps_running_the_head_prompt_only_under_shortest_remaining() {
+        let first_two_turns = |policy| {
+            let mut scheduler = test_scheduler();
+            scheduler.prefill_policy = policy;
+            scheduler.scheduler_visible_prompt_chunks = true;
+            scheduler.prefill_has_per_sequence_state = true;
+            scheduler.config.max_num_batched_tokens = 8;
+            scheduler.config.max_prefill_chunk_tokens = 8;
+            for id in 0..2 {
+                let seq = test_sequence(id, 32);
+                get_mut_arcmutex!(seq).set_state(SequenceState::Waiting);
+                scheduler.waiting.push_back(seq);
+            }
+            let logger = IntervalLogger::new(std::time::Duration::from_secs(3600), None);
+            (0..2)
+                .map(|_| {
+                    let output = scheduler.schedule(&logger, None);
+                    let chunks = output.scheduled_prompt_chunks.as_ref().unwrap();
+                    for (seq, chunk) in output.scheduled.iter().zip(chunks) {
+                        get_mut_arcmutex!(seq).set_num_computed_tokens(chunk.end);
+                    }
+                    sequence_ids(&output.scheduled)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            first_two_turns(PrefillPolicy::RoundRobin),
+            vec![vec![0], vec![1]]
+        );
+        assert_eq!(
+            first_two_turns(PrefillPolicy::ShortestRemaining),
+            vec![vec![0], vec![0]]
+        );
+    }
+
+    struct TestHybridPagedValidator {
+        cache_engine: crate::paged_attention::CacheEngine,
+        hybrid: Arc<Mutex<crate::kv_cache::HybridCache>>,
+        swapped_store: crate::paged_attention::kv_cache_manager::SwappedPagedStore,
+        block_size: usize,
+    }
+
+    impl TestHybridPagedValidator {
+        fn new(
+            block_size: usize,
+            num_gpu_blocks: usize,
+            recurrent_capacity: usize,
+        ) -> candle_core::Result<Self> {
+            use crate::kv_cache::{
+                HybridCache, HybridCacheConfig, HybridLayerType, RecurrentLayerConfig,
+                RecurrentStateSpec,
+            };
+            use crate::paged_attention::{
+                CacheEngine, HybridPagedKvCacheConfig, KvCacheLayout, ModelConfigMetadata,
+            };
+
+            let base_model = ModelConfigMetadata {
+                max_seq_len: 128,
+                num_layers: 2,
+                hidden_size: 16,
+                num_kv_heads: 2,
+                num_attn_heads: 2,
+                sliding_window: None,
+                k_head_dim: 8,
+                v_head_dim: 8,
+                kv_cache_layout: KvCacheLayout::Standard,
+            };
+            let hybrid_model = HybridPagedKvCacheConfig::new(base_model, vec![true, false]);
+            let cache_cfg = CacheConfig {
+                block_size,
+                num_gpu_blocks,
+                cache_type: PagedCacheType::Auto,
+                kv_cache_group_ids: vec![0],
+            };
+            let cache_engine = CacheEngine::new(
+                &hybrid_model,
+                &cache_cfg,
+                candle_core::DType::F32,
+                &candle_core::Device::Cpu,
+                vec![None; 2],
+            )?;
+
+            let mut hybrid = HybridCache::new(
+                HybridCacheConfig {
+                    layer_types: vec![HybridLayerType::Attention, HybridLayerType::Recurrent],
+                    max_seq_len: 128,
+                    recurrent: RecurrentLayerConfig {
+                        conv_dim: 4,
+                        conv_width: 3,
+                        state: RecurrentStateSpec::Gdn {
+                            heads: 2,
+                            key_dim: 4,
+                            value_dim: 4,
+                        },
+                        recurrent_dtype: Some(candle_core::DType::F32),
+                    },
+                },
+                candle_core::DType::F32,
+                &[candle_core::Device::Cpu, candle_core::Device::Cpu],
+            )?;
+            hybrid.reserve_recurrent_serving_layout(recurrent_capacity, 1, false)?;
+            hybrid.set_fixed_recurrent_capacity(true);
+
+            Ok(Self {
+                cache_engine,
+                hybrid: Arc::new(Mutex::new(hybrid)),
+                swapped_store: crate::paged_attention::kv_cache_manager::SwappedPagedStore::new(
+                    64 * 1024 * 1024,
+                ),
+                block_size,
+            })
+        }
+    }
+
+    impl PagedPrefixCacheValidator for TestHybridPagedValidator {
+        fn needs_recurrent_slot(&self) -> bool {
+            true
+        }
+
+        fn has_free_recurrent_slot(&self) -> bool {
+            get_mut_arcmutex!(self.hybrid).has_free_slot()
+        }
+
+        fn ensure_recurrent_slot(
+            &mut self,
+            sequence_id: usize,
+        ) -> candle_core::Result<Option<usize>> {
+            let mut hybrid = get_mut_arcmutex!(self.hybrid);
+            if !hybrid.has_free_slot() {
+                return Ok(None);
+            }
+            hybrid.reserve_seq_uninitialized(sequence_id).map(Some)
+        }
+
+        fn validate_prefix_cache_hit(
+            &mut self,
+            seq: &Sequence,
+            _block_hashes: &[BlockHash],
+            _cached_tokens: usize,
+            _block_size: usize,
+        ) -> candle_core::Result<PagedPrefixCacheValidation> {
+            let sequence_id = *seq.id();
+            let slot_idx = seq.recurrent_state_idx().ok_or_else(|| {
+                candle_core::Error::msg("missing recurrent slot before prefix validation")
+            })?;
+            let hybrid = Arc::clone(&self.hybrid);
+            Ok(PagedPrefixCacheValidation::staged(0, move |_| {
+                get_mut_arcmutex!(hybrid).reset_seq(sequence_id, slot_idx)
+            }))
+        }
+
+        fn release_recurrent_state(
+            &mut self,
+            sequence_id: usize,
+            slot_idx: usize,
+        ) -> candle_core::Result<bool> {
+            get_mut_arcmutex!(self.hybrid).release_seq(sequence_id, slot_idx)
+        }
+
+        fn swap_out_sequence(
+            &mut self,
+            seq: &mut Sequence,
+            block_ids: &[usize],
+            was_completion: bool,
+        ) -> candle_core::Result<bool> {
+            let mut hybrid = get_mut_arcmutex!(self.hybrid);
+            self.swapped_store.swap_out(
+                seq,
+                block_ids,
+                self.block_size,
+                was_completion,
+                Some(&self.cache_engine),
+                Some(&mut *hybrid),
+                None,
+            )
+        }
+
+        fn swapped_sequence_tokens(&self, sequence_id: usize) -> Option<(usize, bool)> {
+            self.swapped_store.peek_meta(sequence_id)
+        }
+
+        fn swap_in_sequence(
+            &mut self,
+            seq: &mut Sequence,
+            block_ids: &[usize],
+        ) -> candle_core::Result<bool> {
+            let mut hybrid = get_mut_arcmutex!(self.hybrid);
+            self.swapped_store.swap_in(
+                seq,
+                block_ids,
+                Some(&self.cache_engine),
+                Some(&mut *hybrid),
+                None,
+            )
+        }
+
+        fn drop_swapped_sequence(&mut self, sequence_id: usize) {
+            self.swapped_store.remove(sequence_id);
+        }
+    }
+
+    #[test]
+    fn deferred_recurrent_slots_admit_within_fixed_pool_without_arrival_oom(
+    ) -> candle_core::Result<()> {
+        let mut scheduler = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig {
+                max_num_seqs: 8,
+                max_num_batched_tokens: 4096,
+                max_prefill_chunk_tokens: 4096,
+                max_decode_steps_before_prefill: 4,
+            },
+            CacheConfig {
+                block_size: 8,
+                num_gpu_blocks: 32,
+                cache_type: PagedCacheType::Auto,
+                kv_cache_group_ids: vec![0],
+            },
+        );
+        scheduler.prefill_policy = PrefillPolicy::RoundRobin;
+        let mut validator = TestHybridPagedValidator::new(8, 32, 2)?;
+
+        let mut seqs = Vec::new();
+        for id in 0..8 {
+            let seq = test_sequence(id, 8);
+            {
+                let guard = get_mut_arcmutex!(seq);
+                guard.set_state(SequenceState::Waiting);
+                assert_eq!(guard.recurrent_state_idx(), None);
+            }
+            scheduler.waiting.push_back(seq.clone());
+            seqs.push(seq);
+        }
+
+        assert_eq!(get_mut_arcmutex!(validator.hybrid).recurrent_capacity(), 2);
+        assert_eq!(
+            get_mut_arcmutex!(validator.hybrid).recurrent_slots_used(),
+            0
+        );
+
+        let logger = IntervalLogger::new(std::time::Duration::from_secs(3600), None);
+        let first = scheduler.schedule(&logger, Some(&mut validator));
+        assert_eq!(sequence_ids(&first.scheduled), vec![0, 1]);
+        assert_eq!(get_mut_arcmutex!(seqs[0]).recurrent_state_idx(), Some(0));
+        assert_eq!(get_mut_arcmutex!(seqs[1]).recurrent_state_idx(), Some(1));
+        assert_eq!(scheduler.waiting.len(), 6);
+        for seq in &seqs[2..] {
+            assert_eq!(get_mut_arcmutex!(seq).recurrent_state_idx(), None);
+        }
+        assert_eq!(get_mut_arcmutex!(validator.hybrid).recurrent_capacity(), 2);
+        assert_eq!(get_mut_arcmutex!(validator.hybrid).num_free_slots(), 0);
+
+        for seq in &seqs[..2] {
+            get_mut_arcmutex!(seq).set_num_computed_tokens(8);
+        }
+
+        // Finish sequence 0 so its recurrent slot returns to the pool without resizing.
+        get_mut_arcmutex!(seqs[0]).set_state(SequenceState::Done(StopReason::Eos));
+        let finished_slots = Scheduler::get_finished_recurrent_slots(&scheduler);
+        assert_eq!(finished_slots, vec![(0, 0)]);
+        for (seq_id, slot_idx) in finished_slots {
+            assert!(validator.release_recurrent_state(seq_id, slot_idx)?);
+        }
+        scheduler.free_finished_sequence_groups();
+        scheduler.decode_steps_since_prefill = 1;
+
+        let second = scheduler.schedule(&logger, Some(&mut validator));
+        assert_eq!(sequence_ids(&second.scheduled), vec![2]);
+        assert_eq!(get_mut_arcmutex!(seqs[2]).recurrent_state_idx(), Some(0));
+        for seq in &seqs[3..] {
+            assert_eq!(get_mut_arcmutex!(seq).recurrent_state_idx(), None);
+        }
+        assert_eq!(get_mut_arcmutex!(validator.hybrid).recurrent_capacity(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn kv_block_shortage_rolls_back_newly_allocated_recurrent_slot() -> candle_core::Result<()> {
+        let mut scheduler = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig {
+                max_num_seqs: 4,
+                max_num_batched_tokens: 4096,
+                max_prefill_chunk_tokens: 4096,
+                max_decode_steps_before_prefill: 4,
+            },
+            CacheConfig {
+                block_size: 8,
+                num_gpu_blocks: 2,
+                cache_type: PagedCacheType::Auto,
+                kv_cache_group_ids: vec![0],
+            },
+        );
+        assert!(get_mut_arcmutex!(scheduler.kv_cache_manager)
+            .allocate_slots(99, 8, &[])
+            .is_some());
+        let mut validator = TestHybridPagedValidator::new(8, 2, 2)?;
+        let seq = test_sequence(5, 8);
+        get_mut_arcmutex!(seq).set_state(SequenceState::Waiting);
+        scheduler.waiting.push_back(seq.clone());
+
+        let logger = IntervalLogger::new(std::time::Duration::from_secs(3600), None);
+        let blocked = scheduler.schedule(&logger, Some(&mut validator));
+        assert!(blocked.scheduled.is_empty());
+        assert_eq!(get_mut_arcmutex!(seq).recurrent_state_idx(), None);
+        assert_eq!(get_mut_arcmutex!(validator.hybrid).num_free_slots(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn preemption_swaps_kv_and_gdn_state_to_host_ram_and_restores_into_new_slots(
+    ) -> candle_core::Result<()> {
+        use crate::kv_cache::{
+            HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType,
+            RecurrentLayerConfig, RecurrentStateSpec,
+        };
+        use candle_core::{DType, Device, Tensor};
+
+        let mut scheduler = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig {
+                max_num_seqs: 4,
+                max_num_batched_tokens: 4096,
+                max_prefill_chunk_tokens: 4096,
+                max_decode_steps_before_prefill: 4,
+            },
+            CacheConfig {
+                block_size: 8,
+                num_gpu_blocks: 5,
+                cache_type: PagedCacheType::Auto,
+                kv_cache_group_ids: vec![0],
+            },
+        );
+        scheduler.prefill_policy = PrefillPolicy::RoundRobin;
+        let mut validator = TestHybridPagedValidator::new(8, 5, 1)?;
+        let logger = IntervalLogger::new(std::time::Duration::from_secs(3600), None);
+
+        let seq_a = test_sequence(10, 12);
+        get_mut_arcmutex!(seq_a).set_state(SequenceState::Waiting);
+        scheduler.waiting.push_back(seq_a.clone());
+
+        let admit_a = scheduler.schedule(&logger, Some(&mut validator));
+        assert_eq!(sequence_ids(&admit_a.scheduled), vec![10]);
+        let slot_a_initial = get_mut_arcmutex!(seq_a).recurrent_state_idx().unwrap();
+        assert_eq!(slot_a_initial, 0);
+        let blocks_a_initial = get_mut_arcmutex!(scheduler.kv_cache_manager)
+            .get_block_ids(10)
+            .unwrap()
+            .to_vec();
+        assert_eq!(blocks_a_initial.len(), 2);
+
+        // Populate distinct KV tensors in CacheEngine and GDN state in HybridCache for sequence A.
+        let mut expected_kv = Vec::new();
+        {
+            let kv_caches = validator.cache_engine.get_kv_cache();
+            let (key_cache, value_cache) = &kv_caches[0];
+            let k_shape = key_cache.narrow(0, 0, 1)?.shape().clone();
+            let v_shape = value_cache.narrow(0, 0, 1)?.shape().clone();
+            for (logical_idx, &block_id) in blocks_a_initial.iter().enumerate() {
+                let k_vals = (0..k_shape.elem_count())
+                    .map(|i| (logical_idx as f32 + 1.0) * 100.0 + i as f32)
+                    .collect::<Vec<_>>();
+                let v_vals = (0..v_shape.elem_count())
+                    .map(|i| (logical_idx as f32 + 1.0) * 1000.0 + i as f32)
+                    .collect::<Vec<_>>();
+                key_cache.slice_set(
+                    &Tensor::from_vec(k_vals.clone(), &k_shape, &Device::Cpu)?,
+                    0,
+                    block_id,
+                )?;
+                value_cache.slice_set(
+                    &Tensor::from_vec(v_vals.clone(), &v_shape, &Device::Cpu)?,
+                    0,
+                    block_id,
+                )?;
+                expected_kv.push((k_vals, v_vals));
+            }
+        }
+
+        let (expected_conv, expected_rec) = {
+            let mut hybrid = get_mut_arcmutex!(validator.hybrid);
+            let HybridLayerCache::Recurrent(pool) = hybrid.get_mut(1).unwrap() else {
+                unreachable!()
+            };
+            let conv_shape = pool
+                .conv_state
+                .narrow(0, slot_a_initial, 1)?
+                .shape()
+                .clone();
+            let rec_shape = pool
+                .recurrent_state
+                .narrow(0, slot_a_initial, 1)?
+                .shape()
+                .clone();
+            let conv_vals = (0..conv_shape.elem_count())
+                .map(|i| 42.5 + i as f32)
+                .collect::<Vec<_>>();
+            let rec_vals = (0..rec_shape.elem_count())
+                .map(|i| 99.25 + i as f32)
+                .collect::<Vec<_>>();
+            pool.conv_state.slice_set(
+                &Tensor::from_vec(conv_vals.clone(), &conv_shape, &Device::Cpu)?,
+                0,
+                slot_a_initial,
+            )?;
+            pool.recurrent_state.slice_set(
+                &Tensor::from_vec(rec_vals.clone(), &rec_shape, &Device::Cpu)?,
+                0,
+                slot_a_initial,
+            )?;
+            (conv_vals, rec_vals)
+        };
+
+        {
+            let mut guard_a = get_mut_arcmutex!(seq_a);
+            guard_a.set_num_computed_tokens(12);
+            guard_a.set_state(SequenceState::RunningCompletion);
+        }
+
+        // Sequence B arrives and preempts A under tight recurrent and KV capacity.
+        let seq_b = test_sequence(20, 16);
+        get_mut_arcmutex!(seq_b).set_state(SequenceState::Waiting);
+        scheduler.waiting.push_back(seq_b.clone());
+        scheduler.waiting_counts.insert(20, WAITING_TIMEOUT);
+        scheduler.decode_steps_since_prefill = scheduler.config.max_decode_steps_before_prefill;
+
+        let SchedulerOutput::PagedAttention {
+            output: preempt_step,
+            preempted_sequence_ids,
+        } = Scheduler::schedule(&mut scheduler, &logger, Some(&mut validator))
+        else {
+            panic!("expected paged scheduler output");
+        };
+        assert_eq!(preempted_sequence_ids, vec![10]);
+        assert_eq!(sequence_ids(&preempt_step.scheduled), vec![20]);
+        assert_eq!(get_mut_arcmutex!(seq_a).recurrent_state_idx(), None);
+        assert!(get_mut_arcmutex!(scheduler.kv_cache_manager)
+            .get_block_ids(10)
+            .is_none());
+        assert_eq!(validator.swapped_store.len(), 1);
+        assert!(validator.swapped_store.total_bytes() > 0);
+        assert_eq!(validator.swapped_store.peek_meta(10), Some((12, true)));
+        assert_eq!(get_mut_arcmutex!(seq_b).recurrent_state_idx(), Some(0));
+
+        // Poison every physical KV block and recurrent slot 0 while B owns GPU memory.
+        {
+            let kv_caches = validator.cache_engine.get_kv_cache();
+            let (key_cache, value_cache) = &kv_caches[0];
+            let k_shape = key_cache.narrow(0, 0, 1)?.shape().clone();
+            let v_shape = value_cache.narrow(0, 0, 1)?.shape().clone();
+            for block_id in 0..5 {
+                key_cache.slice_set(
+                    &Tensor::full(-777.0f32, &k_shape, &Device::Cpu)?,
+                    0,
+                    block_id,
+                )?;
+                value_cache.slice_set(
+                    &Tensor::full(-777.0f32, &v_shape, &Device::Cpu)?,
+                    0,
+                    block_id,
+                )?;
+            }
+            let mut hybrid = get_mut_arcmutex!(validator.hybrid);
+            let HybridLayerCache::Recurrent(pool) = hybrid.get_mut(1).unwrap() else {
+                unreachable!()
+            };
+            let conv_shape = pool.conv_state.narrow(0, 0, 1)?.shape().clone();
+            let rec_shape = pool.recurrent_state.narrow(0, 0, 1)?.shape().clone();
+            pool.conv_state.slice_set(
+                &Tensor::full(-777.0f32, &conv_shape, &Device::Cpu)?,
+                0,
+                0,
+            )?;
+            pool.recurrent_state.slice_set(
+                &Tensor::full(-777.0f32, &rec_shape, &Device::Cpu)?,
+                0,
+                0,
+            )?;
+        }
+
+        // Finish B and pin A's original KV blocks and recurrent slot 0 so A must swap into
+        // completely different physical block IDs and recurrent slot 1.
+        get_mut_arcmutex!(seq_b).set_state(SequenceState::Done(StopReason::Eos));
+        assert!(validator.release_recurrent_state(20, 0)?);
+        scheduler.free_finished_sequence_groups();
+
+        let mut two_slot_hybrid = HybridCache::new(
+            HybridCacheConfig {
+                layer_types: vec![HybridLayerType::Attention, HybridLayerType::Recurrent],
+                max_seq_len: 128,
+                recurrent: RecurrentLayerConfig {
+                    conv_dim: 4,
+                    conv_width: 3,
+                    state: RecurrentStateSpec::Gdn {
+                        heads: 2,
+                        key_dim: 4,
+                        value_dim: 4,
+                    },
+                    recurrent_dtype: Some(DType::F32),
+                },
+            },
+            DType::F32,
+            &[Device::Cpu, Device::Cpu],
+        )?;
+        two_slot_hybrid.reserve_recurrent_serving_layout(2, 1, false)?;
+        two_slot_hybrid.set_fixed_recurrent_capacity(true);
+        assert_eq!(two_slot_hybrid.allocate_seq(99)?, 0);
+        validator.hybrid = Arc::new(Mutex::new(two_slot_hybrid));
+
+        {
+            let mut kv_mgr = get_mut_arcmutex!(scheduler.kv_cache_manager);
+            let mut release_holders = Vec::new();
+            for holder_id in 90..94 {
+                let allocated = kv_mgr.allocate_slots(holder_id, 8, &[]).unwrap();
+                assert_eq!(allocated.len(), 1);
+                if !blocks_a_initial.contains(&allocated[0]) {
+                    release_holders.push(holder_id);
+                }
+            }
+            assert_eq!(release_holders.len(), 2);
+            for holder_id in release_holders {
+                kv_mgr.free(holder_id);
+            }
+        }
+
+        let SchedulerOutput::PagedAttention {
+            output: resume_step,
+            preempted_sequence_ids: resume_preempted,
+        } = Scheduler::schedule(&mut scheduler, &logger, Some(&mut validator))
+        else {
+            panic!("expected paged scheduler output");
+        };
+        assert!(resume_preempted.is_empty());
+        assert_eq!(sequence_ids(&resume_step.scheduled), vec![10]);
+        assert_eq!(validator.swapped_store.len(), 0);
+
+        let slot_a_restored = get_mut_arcmutex!(seq_a).recurrent_state_idx();
+        assert_eq!(slot_a_restored, Some(1));
+        assert_ne!(slot_a_restored, Some(slot_a_initial));
+        assert_eq!(
+            get_mut_arcmutex!(seq_a).getstate(),
+            SequenceState::RunningCompletion
+        );
+        assert_eq!(get_mut_arcmutex!(seq_a).num_computed_tokens(), 12);
+
+        let blocks_a_restored = get_mut_arcmutex!(scheduler.kv_cache_manager)
+            .get_block_ids(10)
+            .unwrap()
+            .to_vec();
+        assert_eq!(blocks_a_restored.len(), 2);
+        assert!(blocks_a_restored
+            .iter()
+            .all(|block_id| !blocks_a_initial.contains(block_id)));
+
+        {
+            let kv_caches = validator.cache_engine.get_kv_cache();
+            let (key_cache, value_cache) = &kv_caches[0];
+            for (logical_idx, &block_id) in blocks_a_restored.iter().enumerate() {
+                let got_k = key_cache
+                    .narrow(0, block_id, 1)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let got_v = value_cache
+                    .narrow(0, block_id, 1)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                assert_eq!(got_k, expected_kv[logical_idx].0);
+                assert_eq!(got_v, expected_kv[logical_idx].1);
+            }
+        }
+
+        {
+            let hybrid = get_mut_arcmutex!(validator.hybrid);
+            let HybridLayerCache::Recurrent(pool) = hybrid.get(1).unwrap() else {
+                unreachable!()
+            };
+            let got_conv = pool
+                .conv_state
+                .narrow(0, 1, 1)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let got_rec = pool
+                .recurrent_state
+                .narrow(0, 1, 1)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(got_conv, expected_conv);
+            assert_eq!(got_rec, expected_rec);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn block_aligned_floor_prevents_concurrent_load_from_crushing_chunks() {
+        let mut scheduler = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig {
+                max_num_seqs: 16,
+                max_num_batched_tokens: 4096,
+                max_prefill_chunk_tokens: 4096,
+                max_decode_steps_before_prefill: 8,
+            },
+            CacheConfig {
+                block_size: 256,
+                num_gpu_blocks: 2048,
+                cache_type: PagedCacheType::Auto,
+                kv_cache_group_ids: vec![0],
+            },
+        );
+        scheduler.prefill_policy = PrefillPolicy::RoundRobin;
+        scheduler.scheduler_visible_prompt_chunks = true;
+        scheduler.prompt_chunks_require_block_alignment = true;
+        scheduler.chunk_floor = DEFAULT_BLOCK_ALIGNED_CHUNK_FLOOR;
+
+        let candidates: VecDeque<_> = (0..8).map(|id| prompt_candidate(id, 16_384)).collect();
+        let first = scheduler.select_prompt_batch(candidates.clone());
+        assert_eq!(first.chunk_size, Some(2048));
+        assert_eq!(sequence_ids(&first.scheduled), vec![0, 1]);
+        assert!(first
+            .chunks
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|chunk| (chunk.start, chunk.end) == (0, 2048)));
+
+        let second = scheduler.select_prompt_batch(candidates.clone());
+        assert_eq!(second.chunk_size, Some(2048));
+        assert_eq!(sequence_ids(&second.scheduled), vec![2, 3]);
+
+        // When free KV blocks cannot fit the 2048 floor, chunk sizing falls back cleanly.
+        {
+            let mut kv_mgr = get_mut_arcmutex!(scheduler.kv_cache_manager);
+            let leave_blocks = 4;
+            let consume = (kv_mgr.num_unreserved_blocks() - leave_blocks) * 256;
+            assert!(kv_mgr.allocate_slots(999, consume, &[]).is_some());
+        }
+        let tight = scheduler.select_prompt_batch(candidates);
+        assert_eq!(tight.chunk_size, Some(512));
+        assert_eq!(tight.scheduled.len(), 8);
+    }
+
+    #[test]
+    fn large_kv_blocks_and_waiting_long_prompts_cap_decode_burst_to_four() {
+        let mut large_block = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig {
+                max_num_seqs: 8,
+                max_num_batched_tokens: 4096,
+                max_prefill_chunk_tokens: 4096,
+                max_decode_steps_before_prefill: 8,
+            },
+            CacheConfig {
+                block_size: 256,
+                num_gpu_blocks: 512,
+                cache_type: PagedCacheType::Auto,
+                kv_cache_group_ids: vec![0],
+            },
+        );
+        large_block.scheduler_visible_prompt_chunks = true;
+        large_block.running.push_back(test_sequence(0, 256));
+        let running_prompt = prompt_candidate(1, 16_384);
+        large_block.running.push_back(running_prompt);
+
+        large_block.decode_steps_since_prefill = 3;
+        assert!(large_block.completion_is_due());
+        assert!(large_block.can_continue_decode_batch(&[0]));
+        large_block.decode_steps_since_prefill = 4;
+        assert!(!large_block.completion_is_due());
+        assert!(!large_block.can_continue_decode_batch(&[0]));
+
+        let mut waiting_long = test_scheduler();
+        for id in 0..waiting_long.config.max_num_seqs {
+            waiting_long.running.push_back(test_sequence(id, 4));
+        }
+        let queued = test_sequence(waiting_long.config.max_num_seqs, 4096);
+        get_mut_arcmutex!(queued).set_state(SequenceState::Waiting);
+        waiting_long.waiting.push_back(queued);
+        let ids: Vec<usize> = (0..waiting_long.config.max_num_seqs).collect();
+
+        waiting_long.decode_steps_since_prefill = 3;
+        assert!(waiting_long.completion_is_due());
+        assert!(waiting_long.can_continue_decode_batch(&ids));
+        waiting_long.record_decode_continuation();
+        assert_eq!(waiting_long.decode_steps_since_prefill, 4);
+        assert!(!waiting_long.completion_is_due());
+        assert!(!waiting_long.can_continue_decode_batch(&ids));
     }
 }

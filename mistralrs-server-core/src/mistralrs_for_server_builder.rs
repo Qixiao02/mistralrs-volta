@@ -184,7 +184,7 @@ pub struct MistralRsForServerBuilder {
     /// The Candle device to use for model execution (CPU, CUDA, Metal, etc.).
     device: Option<Device>,
 
-    /// Integer seed to ensure reproducible random number generation.
+    /// Initial accelerator tensor RNG seed; token sampling uses per-request seeds.
     seed: Option<u64>,
 
     /// Log all responses and requests to this file
@@ -376,13 +376,13 @@ impl MistralRsForServerBuilder {
         self
     }
 
-    /// Sets the random seed for deterministic model behavior.
+    /// Seeds the initial accelerator tensor RNG; CPU coordinators skip device seeding.
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = Some(seed);
         self
     }
 
-    /// Sets the random seed if provided.
+    /// Sets the initial accelerator tensor RNG seed if provided.
     pub fn with_seed_optional(mut self, seed: Option<u64>) -> Self {
         if let Some(seed) = seed {
             self = self.with_seed(seed);
@@ -1374,7 +1374,7 @@ impl MistralRsForServerBuilder {
             );
         }
 
-        if mistralrs_core::distributed::is_daemon() {
+        if mistralrs_core::distributed::follows_replica_stream() {
             mistralrs.run_daemon_replicator_forever();
         }
 
@@ -1402,10 +1402,26 @@ fn init_device(force_cpu: bool, seed: Option<u64>) -> Result<candle_core::Device
     };
 
     if let Some(seed) = seed {
-        device.set_seed(seed)?;
+        // NCCL uses a CPU coordinator, whose Candle backend has no seedable device RNG.
+        if !device.is_cpu() {
+            device.set_seed(seed)?;
+        }
     }
 
     Ok(device)
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::init_device;
+
+    #[test]
+    fn cpu_coordinator_accepts_an_optional_device_seed() -> anyhow::Result<()> {
+        for seed in [None, Some(0), Some(17), Some(u64::MAX)] {
+            assert!(init_device(true, seed)?.is_cpu());
+        }
+        Ok(())
+    }
 }
 
 /// Initializes the device mapping configuration for distributing model layers.

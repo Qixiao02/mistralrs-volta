@@ -466,8 +466,11 @@ pub fn sample_draft_rows(
             contexts.len()
         );
     }
+    if batch == 0 {
+        return Ok(Vec::new());
+    }
     #[cfg(feature = "cuda")]
-    if batch > 1 && logits.device().is_cuda() {
+    if logits.device().is_cuda() {
         let samplers = sequences
             .iter()
             .map(|seq| seq.sampler())

@@ -27,10 +27,50 @@ impl DecodeTokenSnapshot {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct PrefixCacheStats {
     hits: usize,
     total_sequences: usize,
+    glm_baseline_hits: u64,
+    glm_baseline_lookups: u64,
+}
+
+impl PrefixCacheStats {
+    fn with_current_baseline() -> Self {
+        let (glm_baseline_hits, glm_baseline_lookups) =
+            crate::models::glm5_next::prefix_cache::global_prefix_cache_stats();
+        Self {
+            hits: 0,
+            total_sequences: 0,
+            glm_baseline_hits,
+            glm_baseline_lookups,
+        }
+    }
+}
+
+fn glm_prefix_cache_delta(stats: &PrefixCacheStats) -> (u64, u64) {
+    let (cur_hits, cur_lookups) =
+        crate::models::glm5_next::prefix_cache::global_prefix_cache_stats();
+    (
+        cur_hits.saturating_sub(stats.glm_baseline_hits),
+        cur_lookups.saturating_sub(stats.glm_baseline_lookups),
+    )
+}
+
+fn compute_prefix_cache_hitrate(
+    seq_hits: usize,
+    seq_lookups: usize,
+    glm_hit_tokens: u64,
+    glm_lookup_tokens: u64,
+) -> Option<f64> {
+    if glm_lookup_tokens > 0 {
+        let clamped_hits = glm_hit_tokens.min(glm_lookup_tokens);
+        return Some(100.0 * clamped_hits as f64 / glm_lookup_tokens as f64);
+    }
+    if seq_lookups > 0 {
+        return Some(100.0 * seq_hits.min(seq_lookups) as f64 / seq_lookups as f64);
+    }
+    None
 }
 
 pub struct IntervalLogger {
@@ -59,7 +99,7 @@ impl IntervalLogger {
         interval: Duration,
         encoder_cache_counters: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
     ) -> Self {
-        let prefix_cache_stats = Arc::new(Mutex::new(PrefixCacheStats::default()));
+        let prefix_cache_stats = Arc::new(Mutex::new(PrefixCacheStats::with_current_baseline()));
         let tokens_processed = Arc::new(AtomicUsize::new(0));
         let prefill_tokens_processed = Arc::new(AtomicUsize::new(0));
         let decode_tokens_processed = Arc::new(AtomicUsize::new(0));
@@ -107,9 +147,10 @@ impl IntervalLogger {
                     continue;
                 }
 
-                let (prefix_cache_hits, total_new_seqs) = {
+                let (prefix_cache_hits, total_new_seqs, glm_hit_tokens, glm_lookup_tokens) = {
                     let stats = t_prefix_cache_stats.lock().unwrap();
-                    (stats.hits, stats.total_sequences)
+                    let (glm_hits, glm_lookups) = glm_prefix_cache_delta(&stats);
+                    (stats.hits, stats.total_sequences, glm_hits, glm_lookups)
                 };
                 if let (Some(hits), Some(misses)) = (&t_enc_hits, &t_enc_misses) {
                     metrics::counter!("mistralrs_encoder_cache_hits_total")
@@ -125,7 +166,13 @@ impl IntervalLogger {
                 let spec_draft_tokens = t_spec_draft_tokens.swap(0, Ordering::Relaxed);
                 let spec_accepted_tokens = t_spec_accepted_tokens.swap(0, Ordering::Relaxed);
 
-                if total_new_seqs != 0 && tokens_processed != 0 {
+                let prefix_hitrate = compute_prefix_cache_hitrate(
+                    prefix_cache_hits,
+                    total_new_seqs,
+                    glm_hit_tokens,
+                    glm_lookup_tokens,
+                );
+                if let Some(prefix_hitrate) = prefix_hitrate.filter(|_| tokens_processed != 0) {
                     let enc_cache_info =
                         if let (Some(ref hits), Some(ref misses)) = (&t_enc_hits, &t_enc_misses) {
                             let h = hits.load(Ordering::Relaxed);
@@ -164,7 +211,7 @@ impl IntervalLogger {
                         tokens_processed as f64 / interval.as_secs_f64(),
                         prefill_tokens_processed as f64 / interval.as_secs_f64(),
                         decode_tokens_processed as f64 / interval.as_secs_f64(),
-                        100. * prefix_cache_hits as f64 / total_new_seqs as f64,
+                        prefix_hitrate,
                     );
                 }
             }
@@ -199,7 +246,7 @@ impl IntervalLogger {
 
     /// Reset all counters to zero. Call after warmup/dummy runs to get clean stats.
     pub fn reset(&self) {
-        *self.prefix_cache_stats.lock().unwrap() = PrefixCacheStats::default();
+        *self.prefix_cache_stats.lock().unwrap() = PrefixCacheStats::with_current_baseline();
         self.tokens_processed.store(0, Ordering::Relaxed);
         self.prefill_tokens_processed.store(0, Ordering::Relaxed);
         self.decode_tokens_processed.store(0, Ordering::Relaxed);
@@ -300,7 +347,15 @@ impl IntervalLogger {
     /// Return cumulative prefix cache (hits, total_sequences).
     pub fn prefix_cache_stats(&self) -> (usize, usize) {
         let stats = self.prefix_cache_stats.lock().unwrap();
-        (stats.hits, stats.total_sequences)
+        let (glm_hits, glm_lookups) = glm_prefix_cache_delta(&stats);
+        if glm_lookups > 0 {
+            (
+                usize::try_from(glm_hits).unwrap_or(usize::MAX),
+                usize::try_from(glm_lookups).unwrap_or(usize::MAX),
+            )
+        } else {
+            (stats.hits, stats.total_sequences)
+        }
     }
 
     /// Return cumulative encoder cache (hits, misses), or `None` if no encoder cache exists.
@@ -472,6 +527,15 @@ mod tests {
             logger.sequence_capacity.load(Ordering::Relaxed),
             TEST_SEQUENCE_CAPACITY
         );
+    }
+
+    #[test]
+    fn prefix_cache_hitrate_incorporates_glm_token_stats() {
+        assert_eq!(compute_prefix_cache_hitrate(0, 0, 0, 0), None);
+        assert_eq!(compute_prefix_cache_hitrate(3, 4, 0, 0), Some(75.0));
+        assert_eq!(compute_prefix_cache_hitrate(0, 4, 6144, 8192), Some(75.0));
+        assert_eq!(compute_prefix_cache_hitrate(1, 4, 6144, 8192), Some(75.0));
+        assert_eq!(compute_prefix_cache_hitrate(0, 1, 4096, 4096), Some(100.0));
     }
 
     #[test]

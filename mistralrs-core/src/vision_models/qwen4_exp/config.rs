@@ -114,6 +114,9 @@ pub struct TextConfig {
     pub(crate) gdn_v_head_layout: GdnVHeadLayout,
     #[serde(default, rename = "_mistralrs_ple_hash")]
     pub(crate) ple_hash: Option<PleHashConstants>,
+    #[cfg(feature = "v100")]
+    #[serde(default)]
+    pub ple_embedding_dtype: Option<String>,
 }
 
 /// PLE hash constants stated outright (GGUF stores these rather than the seed they derive from).

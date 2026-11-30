@@ -98,12 +98,12 @@ __global__ void moe_gemm_vectorized_kernel(
     const int num_experts, const int topk, const int M, const int N,
     const int K) {
   // This block processes token at `token_idx`
-  const int token_idx = blockIdx.y;
+  const int token_idx = blockIdx.x;
   if (token_idx >= M)
     return;
 
   // This block computes a tile of N starting at `n_tile_start`
-  const int n_tile_start = blockIdx.x * BLOCK_N_TILE;
+  const int n_tile_start = blockIdx.y * BLOCK_N_TILE;
 
   // Thread index for N dimension
   const int tid_n = threadIdx.x;
@@ -112,8 +112,6 @@ __global__ void moe_gemm_vectorized_kernel(
 
   // This thread's global N-dimension index
   const int n = n_tile_start + tid_n;
-  if (n >= N)
-    return;
 
   const int token_id = sorted_token_ids[token_idx];
   const int expert = expert_ids[token_idx];
@@ -138,9 +136,7 @@ __global__ void moe_gemm_vectorized_kernel(
   // Layout: [BLOCK_N_TILE][BLOCK_K_TILE] for coalesced compute
   __shared__ T s_weights[BLOCK_N_TILE][BLOCK_K_TILE];
 
-  // This thread's accumulator
-  VecT acc;
-  vllm_rs::zero(acc);
+  float2 acc = make_float2(0.0f, 0.0f);
   LoadVecT zero_vec;
   zero_vec.x = zero_vec.y = zero_vec.z = zero_vec.w = 0.0f;
 
@@ -171,7 +167,7 @@ __global__ void moe_gemm_vectorized_kernel(
     // We parallelize the k-loading using `tid_k`
     for (int k_inner_vec = tid_k; k_inner_vec < k_vec_tile_size;
          k_inner_vec += BLOCK_K_THREADS) {
-      if (k_start_vec + k_inner_vec < k_vec_dim_size) {
+      if (n < N && k_start_vec + k_inner_vec < k_vec_dim_size) {
         reinterpret_cast<LoadVecT *>(s_weights[tid_n])[k_inner_vec] =
             reinterpret_cast<const LoadVecT *>(
                 weight_row)[k_start_vec + k_inner_vec];
@@ -186,22 +182,40 @@ __global__ void moe_gemm_vectorized_kernel(
     VecT *input_vec = reinterpret_cast<VecT *>(s_input);
     VecT *weight_vec = reinterpret_cast<VecT *>(s_weights[tid_n]);
 #pragma unroll
-    for (int k_vec = 0; k_vec < k_compute_vec_tile_size; ++k_vec) {
-      acc = __hfma2(input_vec[k_vec], weight_vec[k_vec], acc);
+    for (int k_vec = tid_k; k_vec < k_compute_vec_tile_size;
+         k_vec += BLOCK_K_THREADS) {
+      if constexpr (std::is_same<T, half>::value) {
+        float2 in_f2 = __half22float2(input_vec[k_vec]);
+        float2 w_f2 = __half22float2(weight_vec[k_vec]);
+        acc.x = __fmaf_rn(in_f2.x, w_f2.x, acc.x);
+        acc.y = __fmaf_rn(in_f2.y, w_f2.y, acc.y);
+      } else {
+        acc.x = __fmaf_rn(vllm::to_float(input_vec[k_vec].x),
+                          vllm::to_float(weight_vec[k_vec].x), acc.x);
+        acc.y = __fmaf_rn(vllm::to_float(input_vec[k_vec].y),
+                          vllm::to_float(weight_vec[k_vec].y), acc.y);
+      }
     }
+
+    __syncthreads();
   }
 
+  __shared__ float s_reduce[BLOCK_K_THREADS][BLOCK_N_TILE];
+  s_reduce[tid_k][tid_n] = acc.x + acc.y;
   __syncthreads();
 
-  // Finalize and Write Output
-  if (topk_weights) {
-    // Apply top-k weight scaling
+  if (tid_k == 0 && n < N) {
+    float res = 0.0f;
+#pragma unroll
+    for (int k = 0; k < BLOCK_K_THREADS; ++k) {
+      res += s_reduce[k][tid_n];
+    }
+    if (topk_weights) {
+      res *= topk_weights[token_id];
+    }
     T output_val;
-    vllm::from_float(output_val, vllm::to_float(__hadd(acc.x, acc.y)) *
-                                     topk_weights[token_id]);
-    output[token_id * N + n] = output_val;
-  } else {
-    output[token_id * N + n] = __hadd(acc.x, acc.y);
+    vllm::from_float(output_val, res);
+    output[(size_t)token_id * N + n] = output_val;
   }
 }
 
@@ -215,6 +229,10 @@ moe_gemm(const void *input,   // input [size_m or size_m / topk, size_k]
          int dtype, // 0=float16, 1=bf16
          cudaStream_t stream) {
 
+  if (size_m <= 0 || size_n <= 0 || size_k <= 0) {
+    return;
+  }
+
   // These tile sizes can be tuned based on GPU architecture and problem size
   constexpr int BLOCK_N_TILE = 64;
   constexpr int BLOCK_K_TILE = 64;
@@ -222,7 +240,7 @@ moe_gemm(const void *input,   // input [size_m or size_m / topk, size_k]
       8; // BLOCK_N_TILE * BLOCK_K_THREADS = 512 threads
 
   dim3 blocks(BLOCK_N_TILE, BLOCK_K_THREADS);
-  dim3 grids(CEILDIV(size_n, BLOCK_N_TILE), size_m);
+  dim3 grids(size_m, CEILDIV(size_n, BLOCK_N_TILE));
 
   // Note: No shared memory size needed in launch, as it's statically allocated.
   // If BLOCK_K_TILE or BLOCK_N_TILE were dynamic (template params),
@@ -230,10 +248,8 @@ moe_gemm(const void *input,   // input [size_m or size_m / topk, size_k]
 
   // Vectorization requires K to be divisible by the vector size
   int load_vec_size = (dtype == 2) ? 1 : vllm_rs::LoadVecSize<half>::value;
-  ASSERT_THROW(size_k % BLOCK_K_TILE == 0,
-               "size_k must be divisible by BLOCK_K_TILE");
   ASSERT_THROW(size_k % load_vec_size == 0,
-               "size_k must be divisible by vector size (2 for fp16/bf16)");
+               "size_k must be divisible by vector size (8 for fp16/bf16)");
 
   // Output is same type as input, so size is based on dtype
   // size_t output_bytes = (size_t)size_m * size_n * (dtype == 2 ? 4 : 2);

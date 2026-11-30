@@ -29,7 +29,6 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <mma.h>
-#include <vector>
 using namespace nvcuda::wmma;
 
 #define CEILDIV(x, y) (((x) + (y) - 1) / (y))
@@ -242,14 +241,19 @@ extern "C" void
 moe_gemm_wmma(const void *input,               // [size_m, size_k]
               const void *weights,             // [num_experts, size_n, size_k]
               const int32_t *sorted_token_ids, // [size_m] (Device)
-              const int32_t *expert_ids,       // [size_m * topk]
+              const int32_t *expert_ids,       // [size_m] (Device)
               const float *topk_weights, // [size_m] (Device, can be nullptr)
+              int32_t *expert_offsets,   // [num_experts + 1] (Device)
               void *output,              // [size_m, size_n]
               int num_experts, int topk, int size_m, int size_n, int size_k,
               int data_type, // 0 = half, 1 = bfloat16
               cudaStream_t stream) {
-  int32_t *expert_offsets;
-  cudaMallocAsync(&expert_offsets, (num_experts + 1) * sizeof(int32_t), stream);
+  if (num_experts <= 0 || size_m <= 0 || size_n <= 0 || size_k <= 0) {
+    return;
+  }
+  ASSERT_THROW(size_k % VEC_SIZE == 0,
+               "size_k must be divisible by vector size (8 for fp16/bf16)");
+
   calculate_expert_offsets(expert_ids, size_m, expert_offsets, num_experts,
                            stream);
 
@@ -278,8 +282,10 @@ moe_gemm_wmma(const void *input,               // [size_m, size_k]
         reinterpret_cast<const nv_bfloat16 *>(weights), sorted_token_ids,
         expert_offsets, topk_weights, reinterpret_cast<nv_bfloat16 *>(output),
         num_experts, topk, size_m, size_n, size_k);
+#else
+    fprintf(stderr, "moe_gemm_wmma: bfloat16 kernel is disabled.\n");
 #endif
+  } else {
+    fprintf(stderr, "moe_gemm_wmma: unsupported dtype.\n");
   }
-
-  cudaFreeAsync(expert_offsets, stream);
 }

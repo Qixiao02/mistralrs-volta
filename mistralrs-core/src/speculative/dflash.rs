@@ -29,8 +29,8 @@ use crate::utils::varbuilder_utils::{from_mmaped_safetensors, DeviceForLoadTenso
 
 #[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
 use crate::paged_attention::windowed_pool::{
-    WindowedKvBatch, WindowedKvBatchTensors, WindowedKvCheckpoint, WindowedKvPool,
-    WindowedKvPoolConfig, WindowedKvQuery,
+    WindowedKvBatch, WindowedKvBatchTensors, WindowedKvCheckpoint, WindowedKvCpuCheckpoint,
+    WindowedKvPool, WindowedKvPoolConfig, WindowedKvQuery,
 };
 #[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
 use crate::pipeline::cuda_graph::{
@@ -1309,7 +1309,7 @@ pub struct DFlashDraftModel {
     device: Device,
     ctx_cache: Mutex<HashMap<usize, SeqCtxCache>>,
     #[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
-    windowed_pool: Option<Mutex<WindowedKvPool>>,
+    windowed_pool: Option<Arc<Mutex<WindowedKvPool>>>,
     dormant_seqs: Mutex<HashSet<usize>>,
     // cos/sin for positions 0..ROPE_CACHE_LEN, [len, head_dim/2]
     rope_table: (Tensor, Tensor),
@@ -1320,6 +1320,13 @@ pub struct DFlashDraftModel {
 #[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
 struct DFlashPagedPrefixState {
     checkpoint: WindowedKvCheckpoint,
+    pool: Arc<Mutex<WindowedKvPool>>,
+}
+
+#[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
+struct DFlashCpuPagedPrefixState {
+    checkpoint: WindowedKvCpuCheckpoint,
+    pool: Arc<Mutex<WindowedKvPool>>,
 }
 
 #[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
@@ -1330,6 +1337,35 @@ impl PagedAuxiliaryPrefixState for DFlashPagedPrefixState {
 
     fn bytes(&self) -> usize {
         self.checkpoint.bytes()
+    }
+
+    fn to_cpu(&self) -> Result<Option<Arc<dyn PagedAuxiliaryPrefixState>>> {
+        let pool = self.pool.lock().expect("dflash windowed pool poisoned");
+        let checkpoint = pool.export_checkpoint_cpu(&self.checkpoint)?;
+        Ok(Some(Arc::new(DFlashCpuPagedPrefixState {
+            checkpoint,
+            pool: Arc::clone(&self.pool),
+        })))
+    }
+}
+
+#[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
+impl PagedAuxiliaryPrefixState for DFlashCpuPagedPrefixState {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn bytes(&self) -> usize {
+        self.checkpoint.bytes()
+    }
+
+    fn to_device(&self, _device: &Device) -> Result<Option<Arc<dyn PagedAuxiliaryPrefixState>>> {
+        let mut pool = self.pool.lock().expect("dflash windowed pool poisoned");
+        let checkpoint = pool.import_checkpoint_cpu(&self.checkpoint)?;
+        Ok(Some(Arc::new(DFlashPagedPrefixState {
+            checkpoint,
+            pool: Arc::clone(&self.pool),
+        })))
     }
 }
 
@@ -1767,6 +1803,8 @@ impl DFlashCudaGraphState {
         let stream = cuda_device.cuda_stream();
         let _memory_pool_guard =
             crate::pipeline::cuda_graph::prepare_cuda_graph_memory_pool(&stream)?;
+        #[cfg(feature = "v100")]
+        let _gguf_scope = mistralrs_quant::V100GgufCaptureScope::new(&stream)?;
         let restore_event_tracking =
             crate::pipeline::cuda_graph::disable_event_tracking_for_capture(&stream);
         let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
@@ -2434,11 +2472,11 @@ impl DFlashDraftModel {
                 self.head_dim,
             )?;
             let pages = config.pages_per_sequence();
-            self.windowed_pool = Some(Mutex::new(WindowedKvPool::new(
+            self.windowed_pool = Some(Arc::new(Mutex::new(WindowedKvPool::new(
                 config,
                 &self.device,
                 "dflash",
-            )?));
+            )?)));
             tracing::info!(
                 live_sequence_capacity,
                 retained_prefixes,
@@ -2779,8 +2817,8 @@ impl DFlashDraftModel {
             let Some(pool) = &self.windowed_pool else {
                 return Ok(None);
             };
-            let mut pool = pool.lock().expect("dflash windowed pool poisoned");
-            let state = pool.sequence(sequence_id).ok_or_else(|| {
+            let mut pool_guard = pool.lock().expect("dflash windowed pool poisoned");
+            let state = pool_guard.sequence(sequence_id).ok_or_else(|| {
                 candle_core::Error::msg(format!(
                     "DFlash sequence {sequence_id} has no context to checkpoint"
                 ))
@@ -2791,14 +2829,17 @@ impl DFlashDraftModel {
                     state.next_committed_pos
                 );
             }
-            if !pool.sequence_query_ready(sequence_id) {
+            if !pool_guard.sequence_query_ready(sequence_id) {
                 candle_core::bail!(
                     "DFlash sequence {sequence_id} is not ready at checkpoint boundary {cached_tokens}"
                 );
             }
-            let checkpoint = pool.snapshot_sequence(sequence_id)?;
+            let checkpoint = pool_guard.snapshot_sequence(sequence_id)?;
             metrics::counter!("mistralrs_speculative_prefix_cache_captures_total").increment(1);
-            Ok(Some(Arc::new(DFlashPagedPrefixState { checkpoint })))
+            Ok(Some(Arc::new(DFlashPagedPrefixState {
+                checkpoint,
+                pool: Arc::clone(pool),
+            })))
         }
         #[cfg(not(all(feature = "cuda", feature = "flash-attn", target_family = "unix")))]
         {

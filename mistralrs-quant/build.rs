@@ -79,6 +79,10 @@ include!("src/metal_kernels/source_set.rs");
 #[path = "src/build_support/cuda_headers.rs"]
 mod cuda_headers;
 
+#[cfg(feature = "v100")]
+#[path = "src/build_support/gguf.rs"]
+mod gguf_cuda;
+
 #[cfg(feature = "cuda")]
 #[path = "src/build_support/deepgemm_jit_bundle.rs"]
 mod deepgemm_jit_bundle;
@@ -256,6 +260,12 @@ fn main() -> Result<(), String> {
             excluded_files.push("*_cutlass_sm90.cu");
         }
         excluded_files.push("nvfp4_cutlass.cu");
+        excluded_files.push("v100_gguf_*.cu");
+        if cfg!(feature = "v100") {
+            println!("cargo:rerun-if-changed=kernels/v100/v100_island_allreduce.cu");
+        } else {
+            excluded_files.push("v100_*.cu");
+        }
         builder = builder.exclude(&excluded_files);
         let cutlass_commit =
             std::env::var(CUTLASS_COMMIT_ENV).unwrap_or_else(|_| CUTLASS_COMMIT.to_string());
@@ -282,6 +292,13 @@ fn main() -> Result<(), String> {
         builder
             .build_lib(prepare_cuda_archive(out_file))
             .expect("Build mistral quant lib failed!");
+        #[cfg(feature = "v100")]
+        gguf_cuda::build(
+            &out_dir,
+            &cuda_build_dir(&out_dir, "gguf-v100"),
+            &header_hash_arg,
+            &target,
+        )?;
         if deepgemm_fp8_sm90 {
             let deepgemm_source_hash_arg =
                 format!("-DMISTRALRS_DEEPGEMM_SOURCE_HASH=0x{deepgemm_source_hash:016x}");

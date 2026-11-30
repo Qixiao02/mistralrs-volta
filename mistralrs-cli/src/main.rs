@@ -34,6 +34,30 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 async fn main() -> Result<()> {
     candle_core::utils::init_global_threadpool();
     let cli = Cli::parse();
+    // Tensor-parallel workers re-run this binary with the same arguments, so they pick the same mode.
+    #[cfg(feature = "v100")]
+    if let Some(mode) = cli.global.v100 {
+        mistralrs_core::set_v100_enabled(mode == args::V100Mode::On);
+    }
+    // Workers re-run the same arguments too, so every rank of a stage knows which layers are its own.
+    if let Some(stage) = cli.global.pipeline_stage.clone() {
+        if let Err(other) = mistralrs_core::set_pipeline_stage(stage) {
+            anyhow::bail!("the pipeline stage was already set to something other than {other}");
+        }
+    }
+    // Workers re-run the same arguments, so every rank loads the same share of the model.
+    if let Some(options) = cli.global.deepseek41.clone() {
+        if let Err(other) = mistralrs_core::set_deepseek41_options(options) {
+            anyhow::bail!(
+                "the DeepSeek-V4.1 options were already set to something other than {other}"
+            );
+        }
+    }
+    if let Some(options) = cli.global.glm5_next.clone() {
+        if let Err(other) = mistralrs_core::set_glm5_next_options(options) {
+            anyhow::bail!("the GLM-5.3 options were already set to something other than {other}");
+        }
+    }
     init_tracing(cli.global.verbose);
 
     match cli.command {

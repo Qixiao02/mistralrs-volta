@@ -15,6 +15,8 @@ use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIter
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
+mod logit_audit;
+
 static DRY_SEQUENCE_BREAKERS: LazyLock<Vec<String>> =
     LazyLock::new(|| ["\n", ":", "\"", "*"].map(String::from).to_vec());
 const SUPPRESS_TOKEN_LOGIT_BIAS: f32 = -1.0e9;
@@ -703,11 +705,24 @@ impl Sampler {
         logits_bias: HashMap<u32, f32>,
         logits_processors: Vec<Arc<dyn CustomLogitsProcessor>>,
     ) -> anyhow::Result<Self> {
-        let temperature = if temperature.is_none_or(|v| v < 1e-7) {
-            None
-        } else {
-            temperature
-        };
+        let force_greedy = crate::perf_flags::force_greedy_enabled();
+        let (temperature, frequency_penalty, presence_penalty, repetition_penalty, dry_params) =
+            if force_greedy {
+                (None, None, None, None, None)
+            } else {
+                let temperature = if temperature.is_none_or(|v| v < 1e-7) {
+                    None
+                } else {
+                    temperature
+                };
+                (
+                    temperature,
+                    frequency_penalty,
+                    presence_penalty,
+                    repetition_penalty,
+                    dry_params,
+                )
+            };
         let dry_params = if let Some(ref tokenizer) = tokenizer {
             dry_params.map(|params| DrySamplingParamsInner::from(params, tokenizer))
         } else {
@@ -789,7 +804,9 @@ impl Sampler {
                 } else if !(has_top_p_filter || has_min_p_filter) {
                     CudaBatchSamplingKind::Categorical
                 } else {
-                    return None;
+                    CudaBatchSamplingKind::TopK {
+                        k: crate::ops::CUDA_TOPK_MAX_K,
+                    }
                 };
                 Some(CudaBatchSamplingPlan {
                     kind,
@@ -807,6 +824,11 @@ impl Sampler {
         &self,
         return_logprobs: bool,
     ) -> Option<CudaSpeculativeSamplingPlan> {
+        let has_top_p_filter = self.top_p > 0.0 && self.top_p < 1.0;
+        let has_min_p_filter = self.min_p > 0.0 && self.min_p < 1.0;
+        if self.top_k <= 0 && (has_top_p_filter || has_min_p_filter) {
+            return None;
+        }
         let plan = self.cuda_batch_sampling_plan(return_logprobs)?;
         let top_k = match plan.kind {
             CudaBatchSamplingKind::Greedy => return None,
@@ -1574,7 +1596,7 @@ impl Sampler {
     }
 
     #[cfg(feature = "cuda")]
-    fn cuda_top1_token(packed: [f32; 2]) -> Result<u32> {
+    pub(crate) fn cuda_top1_token(packed: [f32; 2]) -> Result<u32> {
         if !packed[0].is_finite()
             || !packed[1].is_finite()
             || packed[1] < 0.0
@@ -2181,7 +2203,8 @@ impl Sampler {
             }
         }
 
-        let logits = logits.to_vec1()?;
+        let mut logits = logits.to_vec1()?;
+        logit_audit::record(&mut logits, context, prompt_len)?;
         let mut logits = self.apply_penalties(logits, context, prompt_len)?;
         for processor in &self.logits_processors {
             logits = processor.apply(&logits, context)?;
@@ -2673,7 +2696,15 @@ mod tests {
 
         let mut filtered = unbounded;
         filtered.top_p = 0.9;
-        assert!(filtered.cuda_batch_sampling_plan(false).is_none());
+        let filtered_plan = filtered.cuda_batch_sampling_plan(false).unwrap();
+        assert!(matches!(
+            filtered_plan.kind,
+            CudaBatchSamplingKind::TopK {
+                k: crate::ops::CUDA_TOPK_MAX_K
+            }
+        ));
+        assert!(filtered.cuda_resident_sampling_plan(false).is_some());
+        assert!(filtered.cuda_speculative_sampling_plan(false).is_none());
     }
 
     #[cfg(feature = "cuda")]

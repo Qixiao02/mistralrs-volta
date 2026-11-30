@@ -27,7 +27,7 @@ impl CudaPeerAccess {
         if self.needs_host_stage(input.device(), dst) {
             input.to_device(&Device::Cpu)?.to_device(dst)
         } else {
-            input.to_device(dst)
+            crate::v100::ordered_to_device(input, dst)
         }
     }
 

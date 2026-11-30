@@ -21,6 +21,9 @@ use crate::{
 
 use super::Comm;
 
+#[cfg(feature = "v100")]
+mod v100;
+
 fn shard(dim: usize, rank: usize, world_size: usize) -> Shard {
     Shard::Simple {
         dim,
@@ -271,6 +274,22 @@ impl QuantMethod for RuntimeOutputLinear {
 
     fn get_qtensor(&self) -> Option<Arc<candle_core::quantized::QTensor>> {
         self.inner.get_qtensor()
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_gguf_f16(&self) -> bool {
+        self.inner.v100_gguf_f16()
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_gguf_forward_partial(&self, input: &Tensor) -> Result<Option<Tensor>> {
+        self.inner.v100_gguf_forward_partial(input)
+    }
+
+    // The plane's rows are the runtime rows forward_raw returns.
+    #[cfg(feature = "v100")]
+    fn v100_gguf_plane(&self) -> Option<crate::V100GgufPlane<'_>> {
+        self.inner.v100_gguf_plane()
     }
 
     #[cfg(all(feature = "cuda", has_marlin_kernels))]
@@ -923,6 +942,19 @@ impl RowParallelLayer {
         Ok(this)
     }
 
+    /// A bias-free row-parallel layer over a weight that already holds just this rank's input columns, for cuts
+    /// that no single shard describes.
+    pub fn from_rank_weight(
+        weight: Arc<dyn QuantMethod>,
+        comm: &Arc<crate::Comm>,
+    ) -> Arc<dyn QuantMethod> {
+        Arc::new(Self {
+            weight,
+            bias: None,
+            all_reduce: distributed::SumAllReduce::new(comm),
+        })
+    }
+
     #[allow(clippy::new_ret_no_self)]
     pub fn new_matformer(
         in_dim: usize,
@@ -1030,6 +1062,23 @@ impl QuantMethod for RowParallelLayer {
     }
 
     fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "v100")]
+        if !self.all_reduce.is_noop() {
+            if let Some(partial) = self.weight.v100_gguf_forward_partial(a)? {
+                let partial = partial.contiguous()?;
+                let output = if crate::distributed::ar_f16_fuse_enabled() {
+                    self.all_reduce.sum_all_reduce_to(&partial, a.dtype())?
+                } else {
+                    self.all_reduce
+                        .sum_all_reduce(&partial)?
+                        .to_dtype(a.dtype())?
+                };
+                return match &self.bias {
+                    Some(bias) => output.broadcast_add(bias),
+                    None => Ok(output),
+                };
+            }
+        }
         let mut xs = self.weight.forward_raw(a)?;
         if !self.all_reduce.is_noop() {
             let xs_contiguous = xs.contiguous()?;
@@ -1039,6 +1088,20 @@ impl QuantMethod for RowParallelLayer {
             xs = xs.broadcast_add(bias)?;
         }
         Ok(xs)
+    }
+
+    fn forward_no_reduce(&self, a: &Tensor) -> Result<Tensor> {
+        if self.bias.is_some() {
+            candle_core::bail!("RowParallelLayer::forward_no_reduce does not support a bias");
+        }
+        if let Some(t) = self.quantized_act_type() {
+            let original_ty = a.dtype();
+            self.weight
+                .forward_raw(&a.to_dtype(t)?)?
+                .to_dtype(original_ty)
+        } else {
+            self.weight.forward_raw(a)
+        }
     }
 
     fn add_delta_w(&self, delta: &Tensor) -> Result<Arc<dyn QuantMethod>> {
@@ -1178,6 +1241,11 @@ impl QuantMethod for RowParallelLayer {
         } else {
             None
         }
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_gguf_f16(&self) -> bool {
+        self.weight.v100_gguf_f16()
     }
 
     #[cfg(all(feature = "cuda", has_marlin_kernels))]
@@ -1842,6 +1910,20 @@ impl QuantMethod for ColumnParallelLayer {
         self.weight.get_qtensor()
     }
 
+    #[cfg(feature = "v100")]
+    fn v100_gguf_f16(&self) -> bool {
+        self.weight.v100_gguf_f16()
+    }
+
+    // Column shards need no collective, so only a bias of this layer would be skipped by a fused kernel.
+    #[cfg(feature = "v100")]
+    fn v100_gguf_plane(&self) -> Option<crate::V100GgufPlane<'_>> {
+        self.bias
+            .is_none()
+            .then(|| self.weight.v100_gguf_plane())
+            .flatten()
+    }
+
     #[cfg(all(feature = "cuda", has_marlin_kernels))]
     fn prepare_gguf_affine_raw(
         &self,
@@ -2390,6 +2472,16 @@ impl QuantMethod for ReplicatedLayer {
 
     fn get_qtensor(&self) -> Option<Arc<candle_core::quantized::QTensor>> {
         self.0.get_qtensor()
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_gguf_f16(&self) -> bool {
+        self.0.v100_gguf_f16()
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_gguf_plane(&self) -> Option<crate::V100GgufPlane<'_>> {
+        self.0.v100_gguf_plane()
     }
 
     #[cfg(all(feature = "cuda", has_marlin_kernels))]

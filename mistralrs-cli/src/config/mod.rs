@@ -226,6 +226,11 @@ impl GlobalOptionsToml {
             log: self.log.clone(),
             token_source,
             verbose: 0,
+            #[cfg(feature = "v100")]
+            v100: None,
+            pipeline_stage: None,
+            deepseek41: None,
+            glm5_next: None,
         })
     }
 }

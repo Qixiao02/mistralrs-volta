@@ -149,6 +149,12 @@ impl Qwen3_5Model {
         config: crate::speculative::MtpConfig,
         runtime: MtpRuntimeConfig,
     ) -> Result<Option<SpeculativeAttachInfo>> {
+        if self.text.lm_head_is_sharded() {
+            candle_core::bail!(
+                "DFlash drafting needs the full-vocabulary LM head; unset {} to keep it replicated",
+                super::vocab_tp::ENABLE_ENV
+            );
+        }
         let mut drafter = DFlashDraftModel::load(
             &config,
             DFlashLoadTarget {

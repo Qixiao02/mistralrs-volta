@@ -14,8 +14,20 @@ use crate::kv_cache::GDN_PENDING_KEY_BANK_COUNT;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) const GDN_PAD_SLOT: u32 = u32::MAX;
 
+#[cfg(all(feature = "cuda", feature = "v100"))]
+pub(crate) mod v100;
+
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 const GDN_DECODE_MIN_COMPUTE_MAJOR: i32 = 8;
+// SM70 runs the cooperative and pipelined decode kernels with plain copies in place of cp.async.
+#[cfg(any(feature = "cuda", test))]
+fn staged_decode_min_compute_major() -> i32 {
+    if crate::v100::enabled() {
+        7
+    } else {
+        GDN_DECODE_MIN_COMPUTE_MAJOR
+    }
+}
 pub(crate) const GDN_DECODE_K_DIM: usize = 128;
 pub(crate) const GDN_DECODE_V_DIM: usize = 128;
 #[cfg(any(feature = "cuda", test))]
@@ -392,7 +404,7 @@ fn decode_kernel_supported(kernel: GdnDecodeKernel, policy: GdnDecodePolicy) -> 
         GdnDecodeKernel::Baseline => policy.state_layout == RecurrentStateLayout::GdnKeyMajor,
         GdnDecodeKernel::Cooperative => {
             policy.state_layout == RecurrentStateLayout::GdnKeyMajor
-                && policy.compute_major >= GDN_DECODE_MIN_COMPUTE_MAJOR
+                && policy.compute_major >= staged_decode_min_compute_major()
                 && policy.vector_aligned
                 && policy.head_k_dim == GDN_DECODE_K_DIM
                 && policy
@@ -401,7 +413,7 @@ fn decode_kernel_supported(kernel: GdnDecodeKernel, policy: GdnDecodePolicy) -> 
         }
         GdnDecodeKernel::Pipelined => {
             policy.state_layout == RecurrentStateLayout::GdnKeyMajor
-                && policy.compute_major >= GDN_DECODE_MIN_COMPUTE_MAJOR
+                && policy.compute_major >= staged_decode_min_compute_major()
                 && policy.vector_aligned
                 && policy.head_k_dim == GDN_DECODE_K_DIM
                 && policy.head_v_dim >= GDN_DECODE_PIPELINED_V_TILE
@@ -5871,6 +5883,8 @@ mod dispatch_tests {
     use crate::kv_cache::RecurrentStateLayout;
 
     const TEST_SM_COUNT: usize = 132;
+    const TEST_SM70_COMPUTE_MAJOR: i32 = 7;
+    const TEST_UNSUPPORTED_COMPUTE_MAJOR: i32 = 6;
 
     fn sm90_policy(state_blocks: usize) -> GdnDecodePolicy {
         GdnDecodePolicy {
@@ -5945,10 +5959,20 @@ mod dispatch_tests {
     #[test]
     fn automatic_decode_dispatch_requires_a_supported_architecture_and_shape() {
         let mut unsupported = sm90_policy(12 * TEST_SM_COUNT);
-        unsupported.compute_major = 7;
+        unsupported.compute_major = TEST_UNSUPPORTED_COMPUTE_MAJOR;
         assert_eq!(
             automatic_decode_kernel(unsupported),
             GdnDecodeKernel::Baseline
+        );
+        let mut sm70 = unsupported;
+        sm70.compute_major = TEST_SM70_COMPUTE_MAJOR;
+        assert_eq!(
+            automatic_decode_kernel(sm70),
+            if crate::v100::enabled() {
+                GdnDecodeKernel::Pipelined
+            } else {
+                GdnDecodeKernel::Baseline
+            }
         );
         for compute_major in [8, 10, 12] {
             let mut supported = sm90_policy(12 * TEST_SM_COUNT);
@@ -6063,10 +6087,20 @@ mod dispatch_tests {
             GdnDecodeKernel::Baseline
         );
         let mut unsupported = policy;
-        unsupported.compute_major = 7;
+        unsupported.compute_major = TEST_UNSUPPORTED_COMPUTE_MAJOR;
         assert_eq!(
             select_decode_kernel(unsupported, Some(GdnDecodeKernel::Pipelined)),
             Err(GdnDecodeKernel::Pipelined)
+        );
+        let mut sm70 = policy;
+        sm70.compute_major = TEST_SM70_COMPUTE_MAJOR;
+        assert_eq!(
+            select_decode_kernel(sm70, Some(GdnDecodeKernel::Pipelined)),
+            if crate::v100::enabled() {
+                Ok(GdnDecodeKernel::Pipelined)
+            } else {
+                Err(GdnDecodeKernel::Pipelined)
+            }
         );
         let mut blackwell = policy;
         blackwell.compute_major = 12;

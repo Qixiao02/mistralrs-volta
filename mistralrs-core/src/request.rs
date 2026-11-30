@@ -14,7 +14,7 @@ use crate::{
     AgentPermission, AgentToolApprovalHandler, CodeExecutionPermission, CustomLogitsProcessor,
     DiffusionGenerationParams, Tool,
 };
-use std::{fmt::Debug, path::PathBuf, sync::Arc, time::Instant};
+use std::{borrow::Cow, fmt::Debug, path::PathBuf, sync::Arc, time::Instant};
 use tokio::sync::mpsc::Sender;
 
 pub type LlguidanceGrammar = llguidance::api::TopLevelGrammar;
@@ -40,10 +40,32 @@ pub enum ImageGenerationResponseFormat {
 
 pub type MessageContent = Either<String, Vec<IndexMap<String, Value>>>;
 
+/// Smallest integer reasoning budget.
+pub const MIN_REASONING_BUDGET: u8 = 1;
+/// Largest integer reasoning budget.
+pub const MAX_REASONING_BUDGET: u8 = 100;
+
+/// Integer reasoning budget for templates that take one; DeepSeek-V4.1 renders it as `Reasoning Effort: N`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReasoningBudget(u8);
+
+impl ReasoningBudget {
+    /// Returns the budget if it lies in `MIN_REASONING_BUDGET..=MAX_REASONING_BUDGET`.
+    pub const fn new(value: u8) -> Option<Self> {
+        if value >= MIN_REASONING_BUDGET && value <= MAX_REASONING_BUDGET {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
 /// Reasoning effort passed to chat templates. `none` is a parse-only alias for `off`.
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
-#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(eq, eq_int))]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReasoningEffort {
     /// Disable reasoning.
     Off,
@@ -55,23 +77,32 @@ pub enum ReasoningEffort {
     High,
     /// Maximum reasoning effort.
     XHigh,
+    /// Integer budget; templates without a numeric scale see the number itself.
+    Budget(ReasoningBudget),
 }
 
 impl ReasoningEffort {
     /// Return the canonical wire value.
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> Cow<'static, str> {
         match self {
-            Self::Off => "off",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
+            Self::Off => Cow::Borrowed("off"),
+            Self::Low => Cow::Borrowed("low"),
+            Self::Medium => Cow::Borrowed("medium"),
+            Self::High => Cow::Borrowed("high"),
+            Self::XHigh => Cow::Borrowed("xhigh"),
+            Self::Budget(budget) => Cow::Owned(budget.get().to_string()),
         }
     }
 
     /// Return whether this effort disables reasoning.
     pub const fn is_off(self) -> bool {
         matches!(self, Self::Off)
+    }
+}
+
+impl Serialize for ReasoningEffort {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
@@ -84,13 +115,8 @@ impl utoipa::PartialSchema for ReasoningEffort {
             ObjectBuilder::new()
                 .schema_type(SchemaType::Type(Type::String))
                 .description(Some(
-                    "Reasoning effort. `none` aliases `off`; `max` aliases `xhigh`.",
-                ))
-                .enum_values(Some(
-                    ["off", "none", "low", "medium", "high", "xhigh", "max"]
-                        .into_iter()
-                        .map(|value| Value::String(value.to_string()))
-                        .collect::<Vec<_>>(),
+                    "Reasoning effort: off, none, low, medium, high, xhigh, max, or an integer from 1 to 100 \
+                     for templates with a numeric budget. `none` aliases `off`; `max` aliases `xhigh`.",
                 ))
                 .build(),
         ))
@@ -102,13 +128,13 @@ impl utoipa::ToSchema for ReasoningEffort {}
 
 impl std::fmt::Display for ReasoningEffort {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(&self.as_str())
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "invalid reasoning effort `{value}`; expected one of: off, none, low, medium, high, xhigh, max"
+    "invalid reasoning effort `{value}`; expected one of: off, none, low, medium, high, xhigh, max, or an integer from 1 to 100"
 )]
 /// Error returned when a reasoning effort string is invalid.
 pub struct ReasoningEffortParseError {
@@ -119,12 +145,21 @@ impl std::str::FromStr for ReasoningEffort {
     type Err = ReasoningEffortParseError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.trim().to_ascii_lowercase().as_str() {
+        let normalized = value.trim().to_ascii_lowercase();
+        match normalized.as_str() {
             "off" | "none" => Ok(Self::Off),
             "low" => Ok(Self::Low),
             "medium" => Ok(Self::Medium),
             "high" => Ok(Self::High),
             "xhigh" | "max" => Ok(Self::XHigh),
+            digits if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => digits
+                .parse::<u8>()
+                .ok()
+                .and_then(ReasoningBudget::new)
+                .map(Self::Budget)
+                .ok_or_else(|| ReasoningEffortParseError {
+                    value: value.to_string(),
+                }),
             _ => Err(ReasoningEffortParseError {
                 value: value.to_string(),
             }),
@@ -137,8 +172,29 @@ impl<'de> Deserialize<'de> for ReasoningEffort {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
-        value.parse().map_err(serde::de::Error::custom)
+        struct EffortVisitor;
+
+        impl serde::de::Visitor<'_> for EffortVisitor {
+            type Value = ReasoningEffort;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a reasoning effort name or an integer budget")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                value.parse().map_err(E::custom)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                self.visit_str(&value.to_string())
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                self.visit_str(&value.to_string())
+            }
+        }
+
+        deserializer.deserialize_any(EffortVisitor)
     }
 }
 
@@ -201,11 +257,11 @@ pub enum RequestMessage {
     },
     CompletionTokens(Vec<u32>),
     MultimodalChat {
-        #[serde(skip)] // TODO
+        #[serde(with = "crate::multimodal_serde::images")]
         images: Vec<image::DynamicImage>,
-        #[serde(skip)] // TODO
+        #[serde(with = "crate::multimodal_serde::audios")]
         audios: Vec<AudioInput>,
-        #[serde(skip)]
+        #[serde(with = "crate::multimodal_serde::videos")]
         videos: Vec<VideoInput>,
         messages: Vec<IndexMap<String, MessageContent>>,
         enable_thinking: Option<bool>,
@@ -656,7 +712,7 @@ mod tests {
                 .parse::<ReasoningEffort>()
                 .unwrap_err()
                 .to_string(),
-            "invalid reasoning effort `extreme`; expected one of: off, none, low, medium, high, xhigh, max"
+            "invalid reasoning effort `extreme`; expected one of: off, none, low, medium, high, xhigh, max, or an integer from 1 to 100"
         );
         assert_eq!(
             serde_json::from_str::<ReasoningEffort>(r#"" NoNe ""#).unwrap(),
@@ -665,6 +721,58 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ReasoningEffort::XHigh).unwrap(),
             r#""xhigh""#
+        );
+    }
+
+    fn budget(value: u8) -> ReasoningEffort {
+        ReasoningEffort::Budget(ReasoningBudget::new(value).unwrap())
+    }
+
+    #[test]
+    fn reasoning_budgets_parse_between_one_and_one_hundred() {
+        for (input, expected) in [("1", 1), (" 50 ", 50), ("075", 75), ("100", 100)] {
+            assert_eq!(input.parse::<ReasoningEffort>().unwrap(), budget(expected));
+        }
+        for input in [
+            "0",
+            "101",
+            "256",
+            "-1",
+            "+50",
+            "5.0",
+            "",
+            "1e2",
+            "\u{665}\u{660}",
+        ] {
+            assert!(input.parse::<ReasoningEffort>().is_err(), "{input:?}");
+        }
+        assert_eq!(budget(37).as_str(), "37");
+        assert_eq!(budget(37).to_string(), "37");
+        assert!(!budget(37).is_off());
+        assert_eq!(serde_json::to_string(&budget(37)).unwrap(), r#""37""#);
+        assert_eq!(
+            serde_json::from_str::<ReasoningEffort>(r#""37""#).unwrap(),
+            budget(37)
+        );
+        assert_eq!(
+            serde_json::from_str::<ReasoningEffort>("37").unwrap(),
+            budget(37)
+        );
+        assert!(serde_json::from_str::<ReasoningEffort>("101").is_err());
+        assert!(serde_json::from_str::<ReasoningEffort>("-3").is_err());
+        assert!(serde_json::from_str::<ReasoningEffort>("2.5").is_err());
+    }
+
+    #[test]
+    fn reasoning_budgets_enable_thinking_like_any_level() {
+        let resolved = resolve_reasoning_controls(None, Some(budget(50))).unwrap();
+        assert!(resolved.enable_thinking);
+        assert_eq!(resolved.reasoning_effort, Some(budget(50)));
+        assert_eq!(
+            resolve_reasoning_controls(Some(false), Some(budget(50))),
+            Err(ReasoningControlError::EffortWithThinkingDisabled(budget(
+                50
+            )))
         );
     }
 

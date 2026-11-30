@@ -4,7 +4,7 @@ use candle_core::{DType, Device, DeviceLocation, Result, Tensor};
 
 use crate::pipeline::RecurrentBatchKind;
 
-use super::{GatedDeltaNet, GdnLayerCache};
+use super::{GatedDeltaNet, GdnForwardContext, GdnLayerCache};
 
 const PADDED_CORE_MAX_AMPLIFICATION_NUMERATOR: usize = 9;
 const PADDED_CORE_MAX_AMPLIFICATION_DENOMINATOR: usize = 8;
@@ -271,6 +271,7 @@ fn try_forward_uniform_packed_gdn(
     x: &Tensor,
     cache: &mut GdnLayerCache,
     layout: &PackedGdnLayout,
+    defer_output_reduce: bool,
 ) -> Result<Option<Tensor>> {
     let query_lens = layout.query_lens();
     let Some(shape) = uniform_packed_shape(query_lens, gdn.is_dynamic_lora_active()) else {
@@ -278,7 +279,17 @@ fn try_forward_uniform_packed_gdn(
     };
     let physical_tokens = x.dim(1)?;
     let x = reshape_packed_input(x, shape)?;
-    let output = gdn.forward(&x, cache, RecurrentBatchKind::Prefill)?;
+    let output = gdn.forward_with_context(
+        &x,
+        cache,
+        GdnForwardContext {
+            batch_kind: RecurrentBatchKind::Prefill,
+            checkpoint_lanes: 1,
+            transition_checkpoints: false,
+            stash_out: None,
+            defer_output_reduce,
+        },
+    )?;
     restore_packed_output(output, physical_tokens).map(Some)
 }
 
@@ -288,8 +299,20 @@ pub(crate) fn try_forward_grouped_packed_gdn(
     cache: &mut GdnLayerCache,
     layout: &PackedGdnLayout,
 ) -> Result<Option<Tensor>> {
+    try_forward_grouped_packed_gdn_ext(gdn, x, cache, layout, false)
+}
+
+pub(crate) fn try_forward_grouped_packed_gdn_ext(
+    gdn: &GatedDeltaNet,
+    x: &Tensor,
+    cache: &mut GdnLayerCache,
+    layout: &PackedGdnLayout,
+    defer_output_reduce: bool,
+) -> Result<Option<Tensor>> {
     let query_lens = layout.query_lens();
-    if let Some(output) = try_forward_uniform_packed_gdn(gdn, x, cache, layout)? {
+    if let Some(output) =
+        try_forward_uniform_packed_gdn(gdn, x, cache, layout, defer_output_reduce)?
+    {
         return Ok(Some(output));
     }
     if gdn.is_dynamic_lora_active() || query_lens.is_empty() {
@@ -312,7 +335,12 @@ pub(crate) fn try_forward_grouped_packed_gdn(
         );
     }
     let logical_batch = query_lens.len();
-    let projected = gdn.project(x, physical_batch, physical_tokens)?;
+    let projected = gdn.project(
+        x,
+        physical_batch,
+        physical_tokens,
+        RecurrentBatchKind::Prefill,
+    )?;
     if layout.cuda_ragged_transforms_supported(&projected.b) {
         if let Some(shape) = padded_core_shape(plan) {
             let padded_projection = projected.pad_core_packed(layout, shape.seq_len)?;
@@ -320,7 +348,7 @@ pub(crate) fn try_forward_grouped_packed_gdn(
                 gdn.forward_projected_padded_prefill_core(&padded_projection, cache, layout)?;
             let output = repack_padded_core_output(output, layout, physical_tokens)?;
             return gdn
-                .finish_projected_recurrent(output, projected.z)
+                .finish_projected_recurrent_ext(output, projected.z, defer_output_reduce)
                 .map(Some);
         }
     }
@@ -362,7 +390,7 @@ pub(crate) fn try_forward_grouped_packed_gdn(
     let next_recurrent_state =
         restore_logical_rows(next_recurrent_states, logical_batch, 0, "state")?;
     let output = restore_logical_rows(outputs, logical_batch, 1, "output")?;
-    let output = gdn.finish_projected_recurrent(output, projected.z)?;
+    let output = gdn.finish_projected_recurrent_ext(output, projected.z, defer_output_reduce)?;
     cache.conv_state = next_conv_state;
     cache.recurrent_state = next_recurrent_state;
     Ok(Some(output))

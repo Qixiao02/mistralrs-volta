@@ -123,6 +123,49 @@ fn main() {
 
         let compute_cap = builder.get_compute_cap().unwrap_or(80);
 
+        // The src/cuda glob is not recursive, so the V100 port's kernels are added explicitly.
+        #[cfg(feature = "v100")]
+        {
+            builder = builder.source_files([
+                "src/cuda/v100/dsv41_idx.cu",
+                "src/cuda/v100/ple_fp8.cu",
+                "src/cuda/v100/gdn_chunk.cu",
+                "src/cuda/v100/gdn_leapquant.cu",
+                "src/cuda/v100/hc_mix.cu",
+                "src/cuda/v100/dsv41_mhc.cu",
+                "src/cuda/v100/glm5_next_mhc.cu",
+                "src/cuda/v100/glm5_embed.cu",
+                "src/cuda/v100/glm5_kda.cu",
+                "src/cuda/v100/glm5_kda_verify.cu",
+                "src/cuda/v100/glm5_kda_leapquant.cu",
+                "src/cuda/v100/glm5_drafter.cu",
+                "src/cuda/v100/glm5_drafter_select.cu",
+                "src/cuda/v100/glm5_mla.cu",
+                "src/cuda/v100/glm5_moe_nvfp4.cu",
+                "src/cuda/v100/glm5_moe_prefill.cu",
+                "src/cuda/v100/glm5_comm_overlap.cu",
+                "src/cuda/v100/glm5_dense.cu",
+                "src/cuda/v100/glm5_mla_index.cu",
+                "src/cuda/v100/glm5_mla_tier.cu",
+                "src/cuda/v100/glm5_verify_rows.cu",
+                "src/cuda/v100/dsv41_engram.cu",
+                "src/cuda/v100/pp_mailbox.cu",
+                "src/cuda/v100/qsa_index.cu",
+                "src/cuda/v100/qsa_indexer.cu",
+                "src/cuda/v100/qsa_indexer_gemm.cu",
+                "src/cuda/v100/qsa_grouped.cu",
+                "src/cuda/v100/qsa_page4.cu",
+                "src/cuda/v100/qsa_decode_attn.cu",
+                "src/cuda/v100/qsa_gate.cu",
+                "src/cuda/v100/qsa_splitk.cu",
+                "src/cuda/v100/qsa_topk_long.cu",
+                "src/cuda/v100/dsv41_attn.cu",
+                "src/cuda/v100/dsv41_attn_prep.cu",
+                "src/cuda/v100/dsv41_dspark_proposal.cu",
+                "src/cuda/v100/dsv41_moe_mxfp4.cu",
+            ]);
+        }
+
         // Check if CUDA_COMPUTE_CAP < 80 and disable bf16 kernels if so.
         // bf16 WMMA operations and certain bf16 intrinsics are only available on sm_80+.
         if compute_cap < 80 {

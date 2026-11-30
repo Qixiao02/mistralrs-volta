@@ -4,7 +4,9 @@ mod peer;
 
 #[allow(unused_imports)]
 pub use mappers::NcclPipelineParallelMapper;
-pub use mappers::{DeviceMapper, DummyDeviceMapper, LayerDeviceMapper, NcclDeviceMapper};
+pub use mappers::{
+    DeviceMapper, DummyDeviceMapper, LayerDeviceMapper, NcclDeviceMapper, StagedMapper,
+};
 pub use mask::DeviceMappedMask;
 
 use std::sync::Arc;
@@ -190,7 +192,22 @@ impl DeviceMapSetting {
     pub fn dummy() -> Self {
         Self::Map(DeviceMapMetadata::dummy())
     }
+    /// The mapper for this process: with a pipeline stage declared, it also tells models which layers they own.
     pub fn into_mapper(
+        &self,
+        model_layers: usize,
+        device: &Device,
+        topology: Option<&Topology>,
+        all_devices: &[Device],
+    ) -> Result<Box<dyn DeviceMapper + Send + Sync>> {
+        let mapper = self.unstaged_mapper(model_layers, device, topology, all_devices)?;
+        match crate::pipeline_parallel::pipeline_stage() {
+            Some(stage) => Ok(Box::new(StagedMapper::new(mapper, stage.clone())?)),
+            None => Ok(mapper),
+        }
+    }
+
+    fn unstaged_mapper(
         &self,
         model_layers: usize,
         device: &Device,

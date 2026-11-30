@@ -120,16 +120,16 @@ __global__ void moe_gemv_kernel(
 
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      // Use native vector multiply, then convert to float for accumulation
-      // For half2: uses __hmul2, for bfloat162: uses equivalent intrinsics
       if constexpr (std::is_same<T, half>::value) {
-        half2 prod = __hmul2(in_v2[i], w_v2[i]);
-        sum += __low2float(prod) + __high2float(prod);
+        float2 in_f2 = __half22float2(in_v2[i]);
+        float2 w_f2 = __half22float2(w_v2[i]);
+        sum = __fmaf_rn(in_f2.x, w_f2.x, sum);
+        sum = __fmaf_rn(in_f2.y, w_f2.y, sum);
       } else {
-        // For BF16, convert each element to float and accumulate
-        // Note: __hmul2 doesn't work with bfloat162 on older CUDA versions
-        sum += vllm::to_float(in_v2[i].x) * vllm::to_float(w_v2[i].x);
-        sum += vllm::to_float(in_v2[i].y) * vllm::to_float(w_v2[i].y);
+        sum = __fmaf_rn(vllm::to_float(in_v2[i].x), vllm::to_float(w_v2[i].x),
+                        sum);
+        sum = __fmaf_rn(vllm::to_float(in_v2[i].y), vllm::to_float(w_v2[i].y),
+                        sum);
       }
     }
   }
@@ -177,6 +177,37 @@ __global__ void moe_gemv_kernel(
   }
 }
 
+template <int BLOCK_SIZE>
+static void launch_moe_gemv(const void *input, const void *weights,
+                            const int32_t *sorted_token_ids,
+                            const int32_t *expert_ids,
+                            const float *topk_weights, void *output,
+                            int num_experts, int topk, int size_m, int size_n,
+                            int size_k, int dtype, cudaStream_t stream) {
+  dim3 grid(size_n, size_m);
+  dim3 block(BLOCK_SIZE);
+
+  if (dtype == 0) {
+    moe_gemv_kernel<half, BLOCK_SIZE><<<grid, block, 0, stream>>>(
+        reinterpret_cast<const half *>(input),
+        reinterpret_cast<const half *>(weights), sorted_token_ids, expert_ids,
+        topk_weights, reinterpret_cast<half *>(output), num_experts, topk,
+        size_m, size_n, size_k);
+  }
+#ifndef NO_BF16_KERNEL
+  else if (dtype == 1) {
+    moe_gemv_kernel<nv_bfloat16, BLOCK_SIZE><<<grid, block, 0, stream>>>(
+        reinterpret_cast<const nv_bfloat16 *>(input),
+        reinterpret_cast<const nv_bfloat16 *>(weights), sorted_token_ids,
+        expert_ids, topk_weights, reinterpret_cast<nv_bfloat16 *>(output),
+        num_experts, topk, size_m, size_n, size_k);
+  }
+#endif
+  else {
+    fprintf(stderr, "moe_gemv: unsupported dtype.\n");
+  }
+}
+
 extern "C" void
 moe_gemv(const void *input,   // input [size_m or size_m / topk, size_k]
          const void *weights, // weights [num_experts, size_n, size_k]
@@ -187,29 +218,17 @@ moe_gemv(const void *input,   // input [size_m or size_m / topk, size_k]
          int dtype, // 0=float16, 1=bf16
          cudaStream_t stream) {
 
-  constexpr int BLOCK_SIZE = 256;
-
-  // Grid: (N, M) - one block per output element per token
-  dim3 grid(size_n, size_m);
-  dim3 block(BLOCK_SIZE);
-
-  if (dtype == 0) { // FP16
-    moe_gemv_kernel<half, BLOCK_SIZE><<<grid, block, 0, stream>>>(
-        reinterpret_cast<const half *>(input),
-        reinterpret_cast<const half *>(weights), sorted_token_ids, expert_ids,
-        topk_weights, reinterpret_cast<half *>(output), num_experts, topk,
-        size_m, size_n, size_k);
-  }
-#ifndef NO_BF16_KERNEL
-  else if (dtype == 1) { // BF16
-    moe_gemv_kernel<nv_bfloat16, BLOCK_SIZE><<<grid, block, 0, stream>>>(
-        reinterpret_cast<const nv_bfloat16 *>(input),
-        reinterpret_cast<const nv_bfloat16 *>(weights), sorted_token_ids,
-        expert_ids, topk_weights, reinterpret_cast<nv_bfloat16 *>(output),
-        num_experts, topk, size_m, size_n, size_k);
-  }
-#endif
-  else {
-    fprintf(stderr, "moe_gemv: unsupported dtype.\n");
+  if (size_k <= 512) {
+    launch_moe_gemv<64>(input, weights, sorted_token_ids, expert_ids,
+                        topk_weights, output, num_experts, topk, size_m, size_n,
+                        size_k, dtype, stream);
+  } else if (size_k <= 1024) {
+    launch_moe_gemv<128>(input, weights, sorted_token_ids, expert_ids,
+                         topk_weights, output, num_experts, topk, size_m,
+                         size_n, size_k, dtype, stream);
+  } else {
+    launch_moe_gemv<256>(input, weights, sorted_token_ids, expert_ids,
+                         topk_weights, output, num_experts, topk, size_m,
+                         size_n, size_k, dtype, stream);
   }
 }

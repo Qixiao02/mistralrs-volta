@@ -1,6 +1,15 @@
 use candle_core::{Result, Tensor};
 
 #[cfg(feature = "cuda")]
+const GEMV_THRESHOLD: i32 = 16;
+#[cfg(feature = "cuda")]
+const WMMA_THRESHOLD: i32 = 256;
+#[cfg(feature = "cuda")]
+const WMMA_TILE_ALIGN: i32 = 16;
+#[cfg(feature = "cuda")]
+const WMMA_VEC_ALIGN: usize = 8;
+
+#[cfg(feature = "cuda")]
 pub fn moe_gemm(
     input: &Tensor,
     weights: &Tensor,
@@ -24,7 +33,7 @@ pub fn moe_gemm(
         sorted_token_ids: &Tensor,
         experts_ids: &Tensor,
         topk: usize,
-        is_prefill: bool,
+        _is_prefill: bool,
     ) -> Result<Tensor> {
         let (mut size_m, size_k1) = input.dims2()?;
         if topk_weights.is_none() {
@@ -95,53 +104,98 @@ pub fn moe_gemm(
         let stream = dev.cuda_stream().cu_stream() as i64;
         use core::ffi::c_void;
 
-        // Threshold for using GEMV kernel (optimized for small batch sizes)
-        const GEMV_THRESHOLD: i32 = 8;
-
         let num_experts_i32 = i32::try_from(num_experts).expect("num_experts too large for i32");
         let topk_i32 = i32::try_from(topk).expect("topk too large for i32");
         let size_m_i32 = i32::try_from(size_m).expect("size_m too large for i32");
         let size_n_i32 = i32::try_from(size_n).expect("size_n too large for i32");
         let size_k_i32 = i32::try_from(size_k).expect("size_k too large for i32");
 
-        // Select kernel based on prefill/decode and batch size
-        // - Prefill (larger batches): use WMMA-based kernel for tensor core acceleration
-        // - Decode with small M (<=8): use GEMV kernel optimized for warp reductions
-        // - Decode with larger M: use standard moe_gemm kernel
-        let moe_func = if is_prefill {
-            crate::cuda::ffi::moe_gemm_wmma
-        } else if size_m_i32 <= GEMV_THRESHOLD {
-            crate::cuda::ffi::moe_gemv
-        } else {
-            crate::cuda::ffi::moe_gemm
-        };
+        let can_wmma = size_k_i32 % WMMA_TILE_ALIGN == 0
+            && size_n_i32 % WMMA_TILE_ALIGN == 0
+            && input_offset % WMMA_VEC_ALIGN == 0
+            && weights_offset % WMMA_VEC_ALIGN == 0;
+        let use_wmma = can_wmma && size_m_i32 >= WMMA_THRESHOLD;
 
-        unsafe {
-            moe_func(
-                input.slice(input_offset..).device_ptr(input.stream()).0 as *const c_void, // [size_m, size_k]
-                weights
-                    .slice(weights_offset..)
-                    .device_ptr(weights.stream())
-                    .0 as *const c_void, // [num_experts, size_n, size_k]
-                sorted_token_ids
-                    .slice(sti_offset..)
-                    .device_ptr(sorted_token_ids.stream())
-                    .0 as *const i32,
-                experts_ids
-                    .slice(ei_offset..)
-                    .device_ptr(experts_ids.stream())
-                    .0 as *const i32,
-                topk_weights_ptr,
-                output.device_ptr(output.stream()).0 as *mut c_void, // [size_m, size_n]
-                num_experts_i32,
-                topk_i32,
-                size_m_i32,
-                size_n_i32,
-                size_k_i32,
-                data_type, // 0=float16, 1=bf16 (for input/output)
-                stream,
-            );
+        let input_view = input.slice(input_offset..);
+        let weights_view = weights.slice(weights_offset..);
+        let sti_view = sorted_token_ids.slice(sti_offset..);
+        let ei_view = experts_ids.slice(ei_offset..);
+        let (input_ptr, _input_guard) = input_view.device_ptr(input.stream());
+        let (weights_ptr, _weights_guard) = weights_view.device_ptr(weights.stream());
+        let (sti_ptr, _sti_guard) = sti_view.device_ptr(sorted_token_ids.stream());
+        let (ei_ptr, _ei_guard) = ei_view.device_ptr(experts_ids.stream());
+        let (output_ptr, _output_guard) = output.device_ptr(output.stream());
+
+        if size_m_i32 <= GEMV_THRESHOLD {
+            unsafe {
+                crate::cuda::ffi::moe_gemv(
+                    input_ptr as *const c_void,
+                    weights_ptr as *const c_void,
+                    sti_ptr as *const i32,
+                    ei_ptr as *const i32,
+                    topk_weights_ptr,
+                    output_ptr as *mut c_void,
+                    num_experts_i32,
+                    topk_i32,
+                    size_m_i32,
+                    size_n_i32,
+                    size_k_i32,
+                    data_type,
+                    stream,
+                );
+            }
+        } else if use_wmma {
+            let expert_offsets = unsafe { dev.alloc::<i32>(num_experts + 1) }?;
+            {
+                let (offsets_ptr, _offsets_guard) =
+                    expert_offsets.device_ptr(expert_offsets.stream());
+                unsafe {
+                    crate::cuda::ffi::moe_gemm_wmma(
+                        input_ptr as *const c_void,
+                        weights_ptr as *const c_void,
+                        sti_ptr as *const i32,
+                        ei_ptr as *const i32,
+                        topk_weights_ptr,
+                        offsets_ptr as *mut i32,
+                        output_ptr as *mut c_void,
+                        num_experts_i32,
+                        topk_i32,
+                        size_m_i32,
+                        size_n_i32,
+                        size_k_i32,
+                        data_type,
+                        stream,
+                    );
+                }
+            }
+            drop(expert_offsets);
+        } else {
+            unsafe {
+                crate::cuda::ffi::moe_gemm(
+                    input_ptr as *const c_void,
+                    weights_ptr as *const c_void,
+                    sti_ptr as *const i32,
+                    ei_ptr as *const i32,
+                    topk_weights_ptr,
+                    output_ptr as *mut c_void,
+                    num_experts_i32,
+                    topk_i32,
+                    size_m_i32,
+                    size_n_i32,
+                    size_k_i32,
+                    data_type,
+                    stream,
+                );
+            }
         }
+
+        drop((
+            _input_guard,
+            _weights_guard,
+            _sti_guard,
+            _ei_guard,
+            _output_guard,
+        ));
 
         let output = candle::CudaStorage::wrap_cuda_slice(output, dev.clone());
         let output = Tensor::from((candle::Storage::Cuda(output), (size_m, size_n)));

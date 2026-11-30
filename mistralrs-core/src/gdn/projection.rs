@@ -6,7 +6,26 @@ use mistralrs_quant::{
 };
 use std::{ops::Range, sync::Arc};
 
+use crate::pipeline::RecurrentBatchKind;
+
 const RECURRENT_IDENTITY_GATE: f32 = f32::NEG_INFINITY;
+#[cfg(any(feature = "v100", test))]
+const PREFILL_PAD_ROWS: usize = 256;
+#[cfg(feature = "v100")]
+const PREFILL_PAD_ENV: &str = "MISTRALRS_V100_GDN_PREFILL_PAD256";
+
+#[cfg(any(feature = "v100", test))]
+fn prefill_pad_shape_supported(
+    batch_kind: RecurrentBatchKind,
+    batch_size: usize,
+    seq_len: usize,
+    dtype: candle_core::DType,
+) -> bool {
+    batch_kind == RecurrentBatchKind::Prefill
+        && batch_size == 1
+        && (mistralrs_quant::GGUF_DENSE_GEMV_MAX_TOKENS + 1..=PREFILL_PAD_ROWS).contains(&seq_len)
+        && dtype == candle_core::DType::F16
+}
 
 pub enum GdnInputProjection {
     Grouped {
@@ -20,6 +39,9 @@ pub enum GdnInputProjection {
         in_proj_a: Arc<dyn QuantMethod>,
         merged_qkv_z: Option<crate::ops::MergedDenseProjection>,
         merged_b_a: Option<crate::ops::MergedDenseProjection>,
+        /// All four of qkv, z, b and a from one GEMV.
+        #[cfg(feature = "v100")]
+        merged_qkvz_ba: Option<crate::ops::MergedDenseProjection>,
     },
     SplitQkvzGroupedBa {
         in_proj_qkv: Arc<dyn QuantMethod>,
@@ -107,6 +129,78 @@ impl GdnInputProjection {
         dims: &GdnDims,
         batch_size: usize,
         seq_len: usize,
+        batch_kind: RecurrentBatchKind,
+    ) -> Result<GdnProjection> {
+        #[cfg(feature = "v100")]
+        if self.prefill_pad_supported(x, batch_size, seq_len, batch_kind)?
+            && seq_len < PREFILL_PAD_ROWS
+        {
+            // A fixed token count keeps short prefill partitions on the same cuBLAS shape.
+            let padded = x.pad_with_zeros(1, 0, PREFILL_PAD_ROWS - seq_len)?;
+            return self
+                .forward_unpadded(&padded, dims, batch_size, PREFILL_PAD_ROWS)?
+                .narrow_tokens(seq_len);
+        }
+        #[cfg(not(feature = "v100"))]
+        let _ = batch_kind;
+        self.forward_unpadded(x, dims, batch_size, seq_len)
+    }
+
+    #[cfg(feature = "v100")]
+    fn prefill_pad_supported(
+        &self,
+        x: &Tensor,
+        batch_size: usize,
+        seq_len: usize,
+        batch_kind: RecurrentBatchKind,
+    ) -> Result<bool> {
+        use candle_core::cuda::cudarc::driver::sys::CUdevice_attribute;
+        use std::sync::OnceLock;
+
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var(PREFILL_PAD_ENV).as_deref() == Ok("1"))
+            || !crate::v100::enabled()
+            || !prefill_pad_shape_supported(batch_kind, batch_size, seq_len, x.dtype())
+            || !x.device().is_cuda()
+            || self.is_dynamic_lora_active()
+        {
+            return Ok(false);
+        }
+        let Self::Split {
+            in_proj_qkv,
+            in_proj_z,
+            in_proj_b,
+            in_proj_a,
+            ..
+        } = self
+        else {
+            return Ok(false);
+        };
+        if !in_proj_qkv.v100_gguf_f16()
+            || !in_proj_z.v100_gguf_f16()
+            || [in_proj_qkv, in_proj_z, in_proj_b, in_proj_a]
+                .iter()
+                .any(|projection| projection.stats_snapshot().is_some())
+        {
+            return Ok(false);
+        }
+        let stream = x.device().as_cuda_device()?.cuda_stream();
+        let context = stream.context();
+        let major = context
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .map_err(candle_core::Error::wrap)?;
+        let minor = context
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .map_err(candle_core::Error::wrap)?;
+        Ok((major, minor) == (7, 0))
+    }
+
+    fn forward_unpadded(
+        &self,
+        x: &Tensor,
+        dims: &GdnDims,
+        batch_size: usize,
+        seq_len: usize,
     ) -> Result<GdnProjection> {
         match self {
             Self::Grouped {
@@ -126,7 +220,21 @@ impl GdnInputProjection {
                 in_proj_a,
                 merged_qkv_z,
                 merged_b_a,
+                #[cfg(feature = "v100")]
+                merged_qkvz_ba,
             } => {
+                #[cfg(feature = "v100")]
+                if let Some(merged) = merged_qkvz_ba {
+                    let [mixed_qkv, mixed_z, mixed_b, mixed_a]: [Tensor; 4] =
+                        merged.forward(x)?.try_into().map_err(|_| {
+                            candle_core::Error::msg(
+                                "packed GDN QKV/Z/B/A returned the wrong output count",
+                            )
+                        })?;
+                    return GdnProjection::from_split(
+                        mixed_qkv, mixed_z, mixed_b, mixed_a, dims, batch_size, seq_len,
+                    );
+                }
                 let (mixed_qkv, mixed_z) = if let Some(merged_qkv_z) = merged_qkv_z {
                     let [mixed_qkv, mixed_z]: [Tensor; 2] =
                         merged_qkv_z.forward(x)?.try_into().map_err(|_| {
@@ -328,6 +436,23 @@ impl GdnConvInput {
 }
 
 impl GdnProjection {
+    #[cfg(any(feature = "v100", test))]
+    fn narrow_tokens(self, seq_len: usize) -> Result<Self> {
+        Ok(Self {
+            z: self.z.narrow(1, 0, seq_len)?,
+            b: self.b.narrow(1, 0, seq_len)?,
+            a: self.a.narrow(1, 0, seq_len)?,
+            conv_input: match self.conv_input {
+                GdnConvInput::Direct(source) => GdnConvInput::Direct(source.narrow(1, 0, seq_len)?),
+                GdnConvInput::Segmented { q, k, v } => GdnConvInput::Segmented {
+                    q: q.narrow(1, 0, seq_len)?,
+                    k: k.narrow(1, 0, seq_len)?,
+                    v: v.narrow(1, 0, seq_len)?,
+                },
+            },
+        })
+    }
+
     fn split_gate(
         gate: Tensor,
         batch_size: usize,
@@ -622,6 +747,145 @@ mod tests {
             v_per_group: 2,
             v_head_layout: GdnVHeadLayout::Grouped,
         }
+    }
+
+    #[test]
+    fn prefill_pad_shape_excludes_decode_speculation_and_batched_inputs() {
+        for seq_len in [9, 91, 123, 128, 160, 251, PREFILL_PAD_ROWS] {
+            assert!(prefill_pad_shape_supported(
+                RecurrentBatchKind::Prefill,
+                1,
+                seq_len,
+                DType::F16,
+            ));
+        }
+        for seq_len in [0, 1, 8, PREFILL_PAD_ROWS + 1, 8192] {
+            assert!(!prefill_pad_shape_supported(
+                RecurrentBatchKind::Prefill,
+                1,
+                seq_len,
+                DType::F16,
+            ));
+        }
+        for kind in [
+            RecurrentBatchKind::Decode,
+            RecurrentBatchKind::SpeculativeDecode,
+        ] {
+            assert!(!prefill_pad_shape_supported(kind, 1, 128, DType::F16));
+        }
+        for batch_size in [0, 2, 4] {
+            assert!(!prefill_pad_shape_supported(
+                RecurrentBatchKind::Prefill,
+                batch_size,
+                128,
+                DType::F16,
+            ));
+        }
+        for dtype in [DType::BF16, DType::F32] {
+            assert!(!prefill_pad_shape_supported(
+                RecurrentBatchKind::Prefill,
+                1,
+                128,
+                dtype,
+            ));
+        }
+    }
+
+    #[test]
+    fn prefill_pad_trim_preserves_strided_split_projection_prefixes() -> Result<()> {
+        let dev = Device::Cpu;
+        let dims = dims();
+        let width = dims.conv_dim + dims.value_dim + 2 * dims.num_v_heads + 2;
+        let packed = Tensor::from_vec(
+            (0..PREFILL_PAD_ROWS * width)
+                .map(|value| value as f32)
+                .collect::<Vec<_>>(),
+            (1, PREFILL_PAD_ROWS, width),
+            &dev,
+        )?;
+        let qkv = packed.narrow(2, 1, dims.conv_dim)?;
+        let z = packed.narrow(2, 1 + dims.conv_dim, dims.value_dim)?;
+        let b = packed.narrow(2, 1 + dims.conv_dim + dims.value_dim, dims.num_v_heads)?;
+        let a = packed.narrow(
+            2,
+            1 + dims.conv_dim + dims.value_dim + dims.num_v_heads,
+            dims.num_v_heads,
+        )?;
+        for seq_len in [9, 128, 251, PREFILL_PAD_ROWS] {
+            let projection = GdnProjection::from_split(
+                qkv.clone(),
+                z.clone(),
+                b.clone(),
+                a.clone(),
+                &dims,
+                1,
+                PREFILL_PAD_ROWS,
+            )?
+            .narrow_tokens(seq_len)?;
+            let conv = projection.conv_input(&dims, 1, seq_len)?;
+            for (actual, original) in [
+                (&conv, &qkv),
+                (&projection.z, &z),
+                (&projection.b, &b),
+                (&projection.a, &a),
+            ] {
+                assert_eq!(actual.dim(1)?, seq_len);
+                assert_eq!(actual.stride(), original.stride());
+                assert_eq!(
+                    actual.layout().start_offset(),
+                    original.layout().start_offset()
+                );
+                assert_eq!(
+                    actual.flatten_all()?.to_vec1::<f32>()?,
+                    original
+                        .narrow(1, 0, seq_len)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_pad_trim_preserves_segmented_projection_prefixes() -> Result<()> {
+        let dev = Device::Cpu;
+        let dims = dims();
+        let qkvz = Tensor::from_vec(
+            (0..PREFILL_PAD_ROWS * dims.qkvz_out_dim())
+                .map(|value| value as f32)
+                .collect::<Vec<_>>(),
+            (1, PREFILL_PAD_ROWS, dims.qkvz_out_dim()),
+            &dev,
+        )?;
+        let ba = Tensor::from_vec(
+            (0..PREFILL_PAD_ROWS * dims.ba_out_dim())
+                .map(|value| value as f32)
+                .collect::<Vec<_>>(),
+            (1, PREFILL_PAD_ROWS, dims.ba_out_dim()),
+            &dev,
+        )?;
+        let projection = GdnProjection::from_grouped(qkvz, ba, &dims, 1, PREFILL_PAD_ROWS)?;
+        let full_conv = projection.conv_input(&dims, 1, PREFILL_PAD_ROWS)?;
+        let expected_b = projection.b.narrow(1, 0, 123)?;
+        let expected_a = projection.a.narrow(1, 0, 123)?;
+        let expected_z = projection.z.narrow(1, 0, 123)?;
+        let trimmed = projection.narrow_tokens(123)?;
+        let conv = trimmed.conv_input(&dims, 1, 123)?;
+        assert_eq!(conv.dims(), &[1, 123, dims.conv_dim]);
+        for (actual, expected) in [
+            (conv, full_conv.narrow(1, 0, 123)?),
+            (trimmed.z, expected_z),
+            (trimmed.b, expected_b),
+            (trimmed.a, expected_a),
+        ] {
+            assert_eq!(actual.dims(), expected.dims());
+            assert_eq!(
+                actual.flatten_all()?.to_vec1::<f32>()?,
+                expected.flatten_all()?.to_vec1::<f32>()?
+            );
+        }
+        Ok(())
     }
 
     #[test]

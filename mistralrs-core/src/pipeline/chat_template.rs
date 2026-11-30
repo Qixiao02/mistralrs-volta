@@ -4,7 +4,11 @@ use anyhow::Result;
 use either::Either;
 use indexmap::IndexMap;
 use itertools::Itertools;
-use minijinja::{context, value::Kwargs, Environment, Error, ErrorKind, Value};
+use minijinja::{
+    context,
+    value::{Kwargs, ValueKind},
+    Environment, Error, ErrorKind, Value,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
@@ -441,6 +445,24 @@ impl serde_json::ser::Formatter for PythonCompactFormatter {
     }
 }
 
+/// pycompat's `dict.get` takes no default; Python templates pass one all the time.
+fn python_method_callback(
+    state: &minijinja::State,
+    value: &Value,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, Error> {
+    if let ("get", ValueKind::Map, [key, default]) = (method, value.kind(), args) {
+        let found = value.get_item(key)?;
+        return Ok(if found.is_undefined() {
+            default.clone()
+        } else {
+            found
+        });
+    }
+    minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
+}
+
 fn strftime_now(fmt: String) -> Result<String, minijinja::Error> {
     let date = chrono::Local::now();
     let date_string = date.format(&fmt).to_string();
@@ -474,6 +496,33 @@ fn iterates_tool_call_arguments(template: &str) -> bool {
     compact.contains("arguments|items") || compact.contains("arguments.items()")
 }
 
+const DEEPSEEK_V41_DSML_TOKEN: &str = "\u{ff5c}DSML\u{ff5c}";
+const DEEPSEEK_V41_EFFORT_PREFIX: &str = "Reasoning Effort: ";
+
+/// DeepSeek-V4.1 templates render a numeric reasoning budget and carry the DSML tool call tags.
+fn is_deepseek_v41_template(template: &str) -> bool {
+    template.contains(DEEPSEEK_V41_DSML_TOKEN) && template.contains(DEEPSEEK_V41_EFFORT_PREFIX)
+}
+
+/// Value of the template's `reasoning_effort`; undefined lets the template apply its own default.
+fn reasoning_effort_template_value(effort: Option<ReasoningEffort>, template: &str) -> Value {
+    let Some(effort) = effort else {
+        return Value::UNDEFINED;
+    };
+    if let ReasoningEffort::Budget(budget) = effort {
+        return Value::from(budget.get());
+    }
+    if !is_deepseek_v41_template(template) {
+        return Value::from(effort.as_str().into_owned());
+    }
+    // They take low/high/max or an integer, switch thinking off through enable_thinking only, and reject the rest
+    match effort {
+        ReasoningEffort::Off => Value::UNDEFINED,
+        ReasoningEffort::XHigh => Value::from("max"),
+        other => Value::from(other.as_str().into_owned()),
+    }
+}
+
 fn normalize_minijinja_compatibility(template: &str) -> String {
     template.replace(
         "namespace(name=tcid if tcid else '')",
@@ -490,6 +539,8 @@ fn template_tool_call_format(template: &str) -> Option<ToolCallFormat> {
         Some(ToolCallFormat::Gemma4)
     } else if is_liquid_tool_template(template) {
         Some(ToolCallFormat::Liquid)
+    } else if template.contains(crate::tools::parsers::dsml::CALLS_OPEN) {
+        Some(ToolCallFormat::Dsml)
     } else if template.contains("<|python_tag|>") {
         Some(ToolCallFormat::Llama)
     } else if template.contains("[TOOL_CALLS]") {
@@ -505,7 +556,26 @@ fn template_tool_call_format(template: &str) -> Option<ToolCallFormat> {
     }
 }
 
-fn parse_tool_call_arguments(messages: &mut [IndexMap<String, MessageContent>]) {
+/// How many JSON layers a tool call's `arguments` string may carry before it is an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArgumentLayers {
+    One,
+    /// DeepSeek-V4.1's encoder also unwraps a JSON string that holds the encoded object.
+    Two,
+}
+
+fn decode_arguments(raw: &str, layers: ArgumentLayers) -> Option<serde_json::Value> {
+    let mut value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    if let (ArgumentLayers::Two, serde_json::Value::String(inner)) = (layers, &value) {
+        value = serde_json::from_str(inner).ok()?;
+    }
+    value.is_object().then_some(value)
+}
+
+fn parse_tool_call_arguments(
+    messages: &mut [IndexMap<String, MessageContent>],
+    layers: ArgumentLayers,
+) {
     for message in messages.iter_mut() {
         let is_assistant = message
             .get("role")
@@ -527,10 +597,8 @@ fn parse_tool_call_arguments(messages: &mut [IndexMap<String, MessageContent>]) 
                 continue;
             };
             if let Some(serde_json::Value::String(json_str)) = func.get("arguments") {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_str) {
-                    if parsed.is_object() {
-                        func.insert("arguments".to_string(), parsed);
-                    }
+                if let Some(parsed) = decode_arguments(json_str, layers) {
+                    func.insert("arguments".to_string(), parsed);
                 }
             }
         }
@@ -723,7 +791,7 @@ pub fn apply_chat_template_to(
     let mut env = Environment::new();
 
     // enable python methods such as .strip()
-    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.set_unknown_method_callback(python_method_callback);
 
     // https://github.com/huggingface/transformers/blob/76a33a10923ccc1074917f6b6a1e719e626b7dc9/src/transformers/tokenization_utils_base.py#L1842
     env.set_lstrip_blocks(true);
@@ -777,13 +845,18 @@ pub fn apply_chat_template_to(
     let is_liquid_template = is_liquid_tool_template(&resolved_template);
 
     // HF templates expect tool_calls[].function.arguments as a mapping, not the OpenAI wire string
-    parse_tool_call_arguments(&mut messages);
+    let argument_layers = if is_deepseek_v41_template(&resolved_template) {
+        ArgumentLayers::Two
+    } else {
+        ArgumentLayers::One
+    };
+    parse_tool_call_arguments(&mut messages, argument_layers);
     if is_gemma4_template {
         preprocess_gemma4_tool_messages(&mut messages);
     } else if is_liquid_template {
         clear_assistant_tool_call_content(&mut messages);
     } else if iterates_tool_call_arguments(&resolved_template) {
-        parse_tool_call_arguments(&mut messages);
+        parse_tool_call_arguments(&mut messages, argument_layers);
     }
 
     let mut new_messages = Vec::new();
@@ -826,10 +899,8 @@ pub fn apply_chat_template_to(
     let date_string = date.format("%d, %B, %Y").to_string();
 
     let reasoning_controls = resolve_reasoning_controls(enable_thinking, reasoning_effort)?;
-    let reasoning_effort_value = reasoning_controls
-        .reasoning_effort
-        .map(|effort| Value::from(effort.as_str()))
-        .unwrap_or(Value::UNDEFINED);
+    let reasoning_effort_value =
+        reasoning_effort_template_value(reasoning_controls.reasoning_effort, &resolved_template);
 
     // Detect builtin tools from the tools list
     // Known builtin tools for GPT-OSS/Harmony format: "browser", "python"
@@ -1011,6 +1082,10 @@ mod tests {
             ),
             ("<｜tool▁call▁begin｜>function", ToolCallFormat::DeepSeek),
             ("<tool_call>{{ tool }}</tool_call>", ToolCallFormat::Qwen),
+            (
+                "write a \"<\u{ff5c}DSML\u{ff5c} calls>\" block",
+                ToolCallFormat::Dsml,
+            ),
             (
                 "<|start|>assistant<|channel|>commentary<|message|>",
                 ToolCallFormat::Harmony,
@@ -1221,6 +1296,138 @@ mod tests {
         assert_eq!(off, "off:off:disabled");
     }
 
+    const DSV41_BOS: &str = "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>";
+    const DSV41_EOS: &str = "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>";
+    const DSV41_LIKE_TEMPLATE: &str = "{{ bos_token }}Reasoning Effort: <\u{ff5c}DSML\u{ff5c}";
+
+    #[test]
+    fn deepseek_v41_effort_names_follow_the_template() {
+        let generic = "{{ reasoning_effort }}";
+        let cases = [
+            (ReasoningEffort::Off, Some("off"), None),
+            (ReasoningEffort::Low, Some("low"), Some("low")),
+            (ReasoningEffort::Medium, Some("medium"), Some("medium")),
+            (ReasoningEffort::High, Some("high"), Some("high")),
+            (ReasoningEffort::XHigh, Some("xhigh"), Some("max")),
+        ];
+        for (effort, generic_name, v41_name) in cases {
+            let name = |template: &str| {
+                let value = super::reasoning_effort_template_value(Some(effort), template);
+                (!value.is_undefined()).then(|| value.as_str().unwrap().to_string())
+            };
+            assert_eq!(name(generic).as_deref(), generic_name, "{effort}");
+            assert_eq!(name(DSV41_LIKE_TEMPLATE).as_deref(), v41_name, "{effort}");
+        }
+        for template in [generic, DSV41_LIKE_TEMPLATE] {
+            assert!(super::reasoning_effort_template_value(None, template).is_undefined());
+        }
+    }
+
+    #[test]
+    fn budgets_reach_every_template_as_integers() {
+        let budget = ReasoningEffort::Budget(crate::ReasoningBudget::new(37).unwrap());
+        for template in ["{{ reasoning_effort }}", DSV41_LIKE_TEMPLATE] {
+            let value = super::reasoning_effort_template_value(Some(budget), template);
+            assert_eq!(value.as_i64(), Some(37), "{template}");
+        }
+    }
+
+    fn render_with_messages(
+        template: &str,
+        messages: Vec<IndexMap<String, MessageContent>>,
+    ) -> String {
+        apply_chat_template_to(
+            messages,
+            true,
+            None,
+            None,
+            &ChatTemplateValue(Either::Left(template.to_string())),
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn dict_get_takes_a_default_like_python() {
+        let rendered = render_with_messages(
+            "{{ messages[0].get('role', 'z') }}|{{ messages[0].get('missing', 'z') }}|{{ messages[0].get('missing') is none }}",
+            vec![user_text_message("hi")],
+        );
+        assert_eq!(rendered, "user|z|true");
+    }
+
+    #[test]
+    fn minijinja_supports_the_constructs_the_deepseek_v41_template_relies_on() {
+        let roles = ["user", "skip", "user", "assistant"];
+        let messages = roles
+            .iter()
+            .map(|role| {
+                IndexMap::from([
+                    ("role".to_string(), Either::Left(role.to_string())),
+                    ("content".to_string(), Either::Left("x".to_string())),
+                ])
+            })
+            .collect();
+        let template = concat!(
+            "{%- set ns = namespace(out=[]) -%}",
+            "{%- for m in messages if m.role != 'skip' -%}",
+            "{%- set ns.out = ns.out + [dict(m, idx=loop.index0)] -%}",
+            "{%- endfor -%}",
+            "{{ ns.out | map(attribute='idx') | join(',') }}|{{ ns.out[:-1] | length }}|",
+            "{{ (5 is integer) ~ (true is boolean) ~ (5 is not boolean) }}|",
+            "{{ [{'o': 2}, {'o': 1}] | sort(attribute='o') | map(attribute='o') | join(',') }}|",
+            "{{ ('50' | int | string) == '50' }}",
+        );
+        assert_eq!(
+            render_with_messages(template, messages),
+            "0,1,2|2|truetruetrue|1,2|true"
+        );
+    }
+
+    #[test]
+    fn deepseek_v41_template_is_recognized_by_its_own_markers() {
+        assert!(super::is_deepseek_v41_template(DSV41_LIKE_TEMPLATE));
+        assert!(!super::is_deepseek_v41_template(
+            "Reasoning Effort: {{ x }}"
+        ));
+        assert!(!super::is_deepseek_v41_template("<\u{ff5c}DSML\u{ff5c}"));
+    }
+
+    #[test]
+    fn deepseek_v41_stops_on_eos_only() {
+        use ahash::AHashMap;
+        use tokenizers::models::wordlevel::WordLevel;
+
+        let vocab = [
+            DSV41_BOS,
+            DSV41_EOS,
+            "<\u{ff5c}\u{2581}pad\u{2581}\u{ff5c}>",
+            "<|EOT|>",
+        ]
+        .into_iter()
+        .zip(0u32..)
+        .map(|(token, id)| (token.to_string(), id))
+        .collect::<AHashMap<_, _>>();
+        let tokenizer = Tokenizer::new(
+            WordLevel::builder()
+                .vocab(vocab)
+                .unk_token(DSV41_BOS.to_string())
+                .build()
+                .unwrap(),
+        );
+        let template: ChatTemplate = serde_json::from_value(serde_json::json!({
+            "bos_token": DSV41_BOS,
+            "eos_token": DSV41_EOS,
+            "chat_template": DSV41_LIKE_TEMPLATE,
+        }))
+        .unwrap();
+
+        assert_eq!(calculate_eos_tokens(&template, None, &tokenizer), vec![1]);
+    }
+
     #[test]
     fn generation_config_exposes_sampling_defaults() {
         let config: GenerationConfig = serde_json::from_str(
@@ -1351,7 +1558,7 @@ mod tests {
             assert!(func.get("arguments").unwrap().is_string());
         }
 
-        super::parse_tool_call_arguments(&mut messages);
+        super::parse_tool_call_arguments(&mut messages, super::ArgumentLayers::One);
 
         // After: arguments should be a parsed object
         if let Some(Either::Right(ref tcs)) = messages[1].get("tool_calls") {
@@ -1362,6 +1569,32 @@ mod tests {
         } else {
             panic!("expected tool_calls");
         }
+    }
+
+    #[test]
+    fn double_encoded_arguments_unwrap_only_when_two_layers_are_allowed() {
+        use super::{decode_arguments, ArgumentLayers};
+
+        let object = r#"{"city":"Boston"}"#;
+        let double = serde_json::to_string(object).unwrap();
+        for layers in [ArgumentLayers::One, ArgumentLayers::Two] {
+            assert_eq!(
+                decode_arguments(object, layers).unwrap()["city"],
+                "Boston",
+                "{layers:?}"
+            );
+            assert!(decode_arguments("[1]", layers).is_none());
+            assert!(decode_arguments("not json", layers).is_none());
+        }
+        assert!(decode_arguments(&double, ArgumentLayers::One).is_none());
+        assert_eq!(
+            decode_arguments(&double, ArgumentLayers::Two).unwrap()["city"],
+            "Boston"
+        );
+        let triple = serde_json::to_string(&double).unwrap();
+        assert!(decode_arguments(&triple, ArgumentLayers::Two).is_none());
+        let not_an_object = serde_json::to_string("plain text").unwrap();
+        assert!(decode_arguments(&not_an_object, ArgumentLayers::Two).is_none());
     }
 
     #[test]
@@ -1423,6 +1656,213 @@ mod tests {
             _ => panic!("Expected Either::Right"),
         };
         assert_eq!(tool_responses[0]["name"], "unknown");
+    }
+
+    fn open_split_gguf_metadata(
+        dir: &str,
+    ) -> anyhow::Result<HashMap<String, candle_core::quantized::gguf_file::Value>> {
+        let mut shards = std::fs::read_dir(dir)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        shards.retain(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".gguf") && name.contains("-of-"))
+        });
+        shards.sort();
+        Ok(mistralrs_quant::GgufArchive::open(shards)?
+            .metadata()
+            .clone())
+    }
+
+    fn dsv41_local_template() -> anyhow::Result<(String, tokenizers::Tokenizer, ChatTemplate)> {
+        let dir = std::env::var("MISTRALRS_DSV41_GGUF_DIR")
+            .map_err(|_| anyhow::anyhow!("MISTRALRS_DSV41_GGUF_DIR is not set"))?;
+        let metadata = open_split_gguf_metadata(&dir)?;
+        let template = crate::gguf::get_gguf_chat_template_from_metadata(&metadata)?
+            .ok_or_else(|| anyhow::anyhow!("the GGUF has no chat template"))?;
+        let conversion = crate::gguf::convert_gguf_metadata_to_hf_tokenizer(&metadata)?;
+        let chat_template: ChatTemplate = serde_json::from_value(serde_json::json!({
+            "bos_token": conversion.bos,
+            "eos_token": conversion.eos,
+            "chat_template": template,
+        }))?;
+        Ok((template, conversion.tokenizer, chat_template))
+    }
+
+    #[test]
+    #[ignore = "requires the DeepSeek-V4.1 GGUF shard directory"]
+    fn dsv41_gguf_stops_on_eos_only_and_is_recognized() -> anyhow::Result<()> {
+        let (template, tokenizer, chat_template) = dsv41_local_template()?;
+        assert!(super::is_deepseek_v41_template(&template));
+        assert_eq!(chat_template.eos_tok().as_deref(), Some(DSV41_EOS));
+        assert_eq!(
+            calculate_eos_tokens(&chat_template, None, &tokenizer),
+            vec![1]
+        );
+        assert!(chat_template.uses_think_tags());
+        assert_eq!(chat_template.tool_call_format(), Some(ToolCallFormat::Dsml));
+        Ok(())
+    }
+
+    fn server_style_messages(messages: &[Value]) -> Vec<IndexMap<String, MessageContent>> {
+        messages
+            .iter()
+            .map(|message| {
+                message
+                    .as_object()
+                    .expect("message object")
+                    .iter()
+                    .map(|(key, value)| {
+                        let content = match value {
+                            Value::String(text) => Either::Left(text.clone()),
+                            Value::Array(items) => Either::Right(
+                                items
+                                    .iter()
+                                    .map(|item| {
+                                        item.as_object()
+                                            .expect("content object")
+                                            .iter()
+                                            .map(|(k, v)| (k.clone(), v.clone()))
+                                            .collect::<IndexMap<_, _>>()
+                                    })
+                                    .collect(),
+                            ),
+                            other => panic!("unsupported message field `{key}`: {other}"),
+                        };
+                        (key.clone(), content)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires the DeepSeek-V4.1 GGUF shard directory and the cases dumped by tmpl_diff.py"]
+    fn dsv41_gguf_template_matches_the_official_encoder() -> anyhow::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            messages: Vec<Value>,
+            #[serde(default)]
+            tools: Vec<Value>,
+            enable_thinking: Option<bool>,
+            reasoning_effort: Option<Value>,
+            expected: Option<String>,
+            expected_ids: Option<Vec<u32>>,
+        }
+
+        let (template, tokenizer, _) = dsv41_local_template()?;
+        let cases_path = std::env::var("MISTRALRS_DSV41_TEMPLATE_CASES")
+            .map_err(|_| anyhow::anyhow!("MISTRALRS_DSV41_TEMPLATE_CASES is not set"))?;
+        let cases: Vec<Case> = serde_json::from_str(&std::fs::read_to_string(cases_path)?)?;
+
+        let (mut compared, mut skipped) = (0, 0);
+        let mut failures: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for case in cases {
+            // The engine's Tool has no namespace field
+            if case
+                .tools
+                .iter()
+                .any(|tool| tool.get("namespace").is_some())
+            {
+                skipped += 1;
+                continue;
+            }
+            let tools = case
+                .tools
+                .iter()
+                .map(|tool| serde_json::from_value::<Tool>(tool.clone()))
+                .collect::<Result<Vec<_>, _>>()?;
+            // Named levels go through the typed API; anything else is injected as a literal the template sees as the variable
+            let (effort, prefix) = match (&case.reasoning_effort, case.enable_thinking) {
+                (None, _) => (None, String::new()),
+                (Some(Value::String(name)), None | Some(true))
+                    if matches!(name.as_str(), "low" | "high" | "max" | "medium") =>
+                {
+                    (Some(name.parse::<ReasoningEffort>()?), String::new())
+                }
+                (Some(Value::Number(number)), None | Some(true))
+                    if number
+                        .as_u64()
+                        .and_then(|value| u8::try_from(value).ok())
+                        .and_then(crate::ReasoningBudget::new)
+                        .is_some() =>
+                {
+                    (
+                        Some(number.to_string().parse::<ReasoningEffort>()?),
+                        String::new(),
+                    )
+                }
+                (Some(other), _) => (None, format!("{{%- set reasoning_effort = {other} -%}}")),
+            };
+            let rendered = apply_chat_template_to(
+                server_style_messages(&case.messages),
+                true,
+                case.enable_thinking,
+                effort,
+                &ChatTemplateValue(Either::Left(format!("{prefix}{template}"))),
+                Some(DSV41_BOS.to_string()),
+                Some(DSV41_EOS.to_string()),
+                None,
+                tools,
+            );
+            compared += 1;
+            let reason = match (&rendered, &case.expected) {
+                (Ok(actual), Some(expected)) if actual != expected => {
+                    let at = actual
+                        .chars()
+                        .zip(expected.chars())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let snippet = |text: &str| {
+                        text.chars()
+                            .skip(at.saturating_sub(20))
+                            .take(60)
+                            .collect::<String>()
+                    };
+                    failures
+                        .entry("prompt differs".to_string())
+                        .or_default()
+                        .push(format!(
+                            "{} @{at}: want {:?} got {:?}",
+                            case.name,
+                            snippet(expected),
+                            snippet(actual)
+                        ));
+                    None
+                }
+                (Ok(actual), Some(_)) => {
+                    let ids = tokenizer
+                        .encode_fast(actual.as_str(), false)
+                        .map_err(anyhow::Error::msg)?;
+                    case.expected_ids
+                        .as_deref()
+                        .is_some_and(|want| ids.get_ids() != want)
+                        .then(|| "token ids differ".to_string())
+                }
+                (Ok(_), None) => Some("rendered but the reference raises".to_string()),
+                (Err(error), Some(_)) => Some(format!("error: {error:#}")),
+                (Err(_), None) => None,
+            };
+            if let Some(reason) = reason {
+                failures.entry(reason).or_default().push(case.name);
+            }
+        }
+        println!(
+            "compared {compared}, skipped {skipped}, failed {}",
+            failures.values().map(Vec::len).sum::<usize>()
+        );
+        for (reason, names) in &failures {
+            println!(
+                "{} x{}: {}",
+                reason.chars().take(160).collect::<String>(),
+                names.len(),
+                names[..names.len().min(3)].join(", ")
+            );
+        }
+        assert!(failures.is_empty());
+        Ok(())
     }
 
     #[test]

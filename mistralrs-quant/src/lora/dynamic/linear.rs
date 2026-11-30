@@ -127,6 +127,29 @@ impl QuantMethod for DynamicLoraLinear {
         }
     }
 
+    #[cfg(feature = "v100")]
+    fn v100_gguf_f16(&self) -> bool {
+        self.base.v100_gguf_f16()
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_gguf_forward_partial(&self, input: &Tensor) -> Result<Option<Tensor>> {
+        if self.site_is_active() {
+            Ok(None)
+        } else {
+            self.base.v100_gguf_forward_partial(input)
+        }
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_gguf_plane(&self) -> Option<crate::V100GgufPlane<'_>> {
+        if self.site_is_active() {
+            None
+        } else {
+            self.base.v100_gguf_plane()
+        }
+    }
+
     #[cfg(all(feature = "cuda", has_marlin_kernels))]
     fn prepare_gguf_affine_raw(
         &self,

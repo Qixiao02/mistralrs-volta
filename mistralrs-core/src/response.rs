@@ -213,6 +213,8 @@ pub struct ChatCompletionChunkResponse {
     pub system_fingerprint: String,
     pub object: String,
     pub usage: Option<Usage>,
+    #[serde(skip)]
+    pub live_usage: Option<Usage>,
     /// Exact LoRA generation used for this chunk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter_generation: Option<String>,

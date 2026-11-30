@@ -4,9 +4,11 @@ mod fa3;
 mod flash_attn_sinks;
 mod flashinfer;
 mod gather_kv;
+mod int8_kv;
 mod mla;
 mod paged_attention;
 mod scale_update;
+mod v100;
 pub use cache::{copy_blocks, swap_blocks};
 use candle_core::cuda::cudarc::{
     self,
@@ -25,9 +27,16 @@ pub use flashinfer::{
     reshape_and_cache_flashinfer, FlashInferDecodeScratch,
 };
 pub use gather_kv::gather_kv_cache;
+pub use int8_kv::{v100_int8_kv_decode, v100_int8_kv_write, V100Int8KvDecode, V100Int8KvWrite};
 pub use mla::{concat_and_cache_mla, flashinfer_mla_decode, gather_mla_cache};
 pub use paged_attention::{paged_attention, reshape_and_cache};
 pub use scale_update::kv_scale_update;
+pub use v100::{
+    v100_flash_prefill, v100_flash_prefill_available, v100_flash_prefill_block_sparse,
+    v100_flash_prefill_paged, v100_flash_prefill_paged_int8, V100BlockSelect,
+    V100PagedFlashPrefill, V100_FLASH_PREFILL_BUILT, V100_FLASH_PREFILL_HEAD_DIMS,
+    V100_FLASH_PREFILL_MAX_BATCH_HEADS, V100_FLASH_PREFILL_PAGE_SIZE,
+};
 
 fn cache_input_layout(
     layout: &Layout,

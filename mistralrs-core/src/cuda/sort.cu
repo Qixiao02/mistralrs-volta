@@ -831,6 +831,137 @@ __global__ void bitonic_sort_kernel(T *arr, uint32_t *dst, int j, int k) {
   __syncthreads();
 }
 
+constexpr int ASORT_SMEM_MAX_COLS = 1024;
+constexpr int ASORT_GLOBAL_BLOCK = 256;
+
+template <typename T, bool ascending>
+__device__ __forceinline__ T asort_sentinel();
+
+template <> __device__ __forceinline__ float asort_sentinel<float, true>() {
+  return INFINITY;
+}
+template <> __device__ __forceinline__ float asort_sentinel<float, false>() {
+  return -INFINITY;
+}
+template <> __device__ __forceinline__ double asort_sentinel<double, true>() {
+  return HUGE_VAL;
+}
+template <> __device__ __forceinline__ double asort_sentinel<double, false>() {
+  return -HUGE_VAL;
+}
+template <>
+__device__ __forceinline__ uint8_t asort_sentinel<uint8_t, true>() {
+  return 0xffu;
+}
+template <>
+__device__ __forceinline__ uint8_t asort_sentinel<uint8_t, false>() {
+  return 0u;
+}
+template <>
+__device__ __forceinline__ uint32_t asort_sentinel<uint32_t, true>() {
+  return 0xffffffffu;
+}
+template <>
+__device__ __forceinline__ uint32_t asort_sentinel<uint32_t, false>() {
+  return 0u;
+}
+template <>
+__device__ __forceinline__ int64_t asort_sentinel<int64_t, true>() {
+  return INT64_MAX;
+}
+template <>
+__device__ __forceinline__ int64_t asort_sentinel<int64_t, false>() {
+  return INT64_MIN;
+}
+template <> __device__ __forceinline__ __half asort_sentinel<__half, true>() {
+  return __float2half(INFINITY);
+}
+template <> __device__ __forceinline__ __half asort_sentinel<__half, false>() {
+  return __float2half(-INFINITY);
+}
+template <>
+__device__ __forceinline__ __nv_bfloat16
+asort_sentinel<__nv_bfloat16, true>() {
+  return __float2bfloat16(INFINITY);
+}
+template <>
+__device__ __forceinline__ __nv_bfloat16
+asort_sentinel<__nv_bfloat16, false>() {
+  return __float2bfloat16(-INFINITY);
+}
+
+template <typename T, bool ascending>
+__global__ void bitonic_sort_smem_kernel(T *x, uint32_t *dst, const int ncols,
+                                         const int ncols_pad,
+                                         const bool inplace) {
+  extern __shared__ __align__(8) unsigned char smem_raw[];
+  T *s_vals = reinterpret_cast<T *>(smem_raw);
+  const size_t idx_off =
+      (static_cast<size_t>(ncols_pad) * sizeof(T) + 3u) & ~size_t(3u);
+  uint32_t *s_idx = reinterpret_cast<uint32_t *>(smem_raw + idx_off);
+
+  const int row = blockIdx.x;
+  const unsigned int i = threadIdx.x;
+  T *x_row = x + static_cast<size_t>(row) * ncols;
+  uint32_t *dst_row = dst + static_cast<size_t>(row) * ncols;
+
+  s_vals[i] = (static_cast<int>(i) < ncols) ? x_row[i]
+                                            : asort_sentinel<T, ascending>();
+  s_idx[i] = i;
+  __syncthreads();
+
+  for (unsigned int k = 2; k <= static_cast<unsigned int>(ncols_pad); k <<= 1) {
+    for (unsigned int j = k >> 1; j > 0; j >>= 1) {
+      const unsigned int ij = i ^ j;
+      if (ij > i) {
+        const bool dir = ascending ? ((i & k) == 0) : ((i & k) != 0);
+        if (dir ? (s_vals[i] > s_vals[ij]) : (s_vals[i] < s_vals[ij])) {
+          swap(s_vals[i], s_vals[ij]);
+          swap(s_idx[i], s_idx[ij]);
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  if (static_cast<int>(i) < ncols) {
+    if (inplace) {
+      x_row[i] = s_vals[i];
+    }
+    dst_row[i] = s_idx[i];
+  }
+}
+
+template <typename T, bool ascending>
+__global__ void asort_init_row_kernel(const T *__restrict__ x_row,
+                                      T *__restrict__ x_padded,
+                                      uint32_t *__restrict__ dst_padded,
+                                      const int ncols, const int ncols_pad) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= ncols_pad) {
+    return;
+  }
+  x_padded[idx] =
+      (idx < ncols) ? x_row[idx] : asort_sentinel<T, ascending>();
+  dst_padded[idx] = static_cast<uint32_t>(idx);
+}
+
+template <typename T>
+__global__ void asort_store_row_kernel(const T *__restrict__ x_padded,
+                                       const uint32_t *__restrict__ dst_padded,
+                                       T *__restrict__ x_row,
+                                       uint32_t *__restrict__ dst_row,
+                                       const int ncols, const bool inplace) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= ncols) {
+    return;
+  }
+  if (inplace) {
+    x_row[idx] = x_padded[idx];
+  }
+  dst_row[idx] = dst_padded[idx];
+}
+
 int next_power_of_2(int x) {
   int n = 1;
   while (n < x) {
@@ -839,62 +970,64 @@ int next_power_of_2(int x) {
   return n;
 }
 
+template <typename T, bool ASC>
+void launch_asort(void *x1, void *dst1, const int nrows, const int ncols,
+                  const bool inplace, const int64_t stream) {
+  if (nrows <= 0 || ncols <= 0) {
+    return;
+  }
+  T *x = reinterpret_cast<T *>(x1);
+  uint32_t *dst = reinterpret_cast<uint32_t *>(dst1);
+  const cudaStream_t custream = reinterpret_cast<cudaStream_t>(stream);
+  const int ncols_pad = next_power_of_2(ncols);
+
+  if (ncols_pad <= ASORT_SMEM_MAX_COLS) {
+    const size_t idx_off =
+        (static_cast<size_t>(ncols_pad) * sizeof(T) + 3u) & ~size_t(3u);
+    const size_t smem_bytes =
+        idx_off + static_cast<size_t>(ncols_pad) * sizeof(uint32_t);
+    bitonic_sort_smem_kernel<T, ASC>
+        <<<nrows, ncols_pad, smem_bytes, custream>>>(x, dst, ncols, ncols_pad,
+                                                     inplace);
+    return;
+  }
+
+  T *x_row_padded = nullptr;
+  uint32_t *dst_row_padded = nullptr;
+  cudaMallocAsync(reinterpret_cast<void **>(&x_row_padded),
+                  static_cast<size_t>(ncols_pad) * sizeof(T), custream);
+  cudaMallocAsync(reinterpret_cast<void **>(&dst_row_padded),
+                  static_cast<size_t>(ncols_pad) * sizeof(uint32_t), custream);
+  const int threads_per_block = 1024;
+  const int blocks_per_row =
+      (ncols_pad + threads_per_block - 1) / threads_per_block;
+  const int init_blocks =
+      (ncols_pad + ASORT_GLOBAL_BLOCK - 1) / ASORT_GLOBAL_BLOCK;
+  const int store_blocks =
+      (ncols + ASORT_GLOBAL_BLOCK - 1) / ASORT_GLOBAL_BLOCK;
+  for (int row = 0; row < nrows; row++) {
+    T *x_row = x + static_cast<size_t>(row) * ncols;
+    uint32_t *dst_row = dst + static_cast<size_t>(row) * ncols;
+    asort_init_row_kernel<T, ASC><<<init_blocks, ASORT_GLOBAL_BLOCK, 0, custream>>>(
+        x_row, x_row_padded, dst_row_padded, ncols, ncols_pad);
+    for (int k = 2; k <= ncols_pad; k <<= 1) {
+      for (int j = k >> 1; j > 0; j >>= 1) {
+        bitonic_sort_kernel<T, ASC>
+            <<<blocks_per_row, threads_per_block, 0, custream>>>(
+                x_row_padded, dst_row_padded, j, k);
+      }
+    }
+    asort_store_row_kernel<T><<<store_blocks, ASORT_GLOBAL_BLOCK, 0, custream>>>(
+        x_row_padded, dst_row_padded, x_row, dst_row, ncols, inplace);
+  }
+  cudaFreeAsync(x_row_padded, custream);
+  cudaFreeAsync(dst_row_padded, custream);
+}
+
 #define ASORT_OP(T, RUST_NAME, ASC)                                            \
   extern "C" void RUST_NAME(void *x1, void *dst1, const int nrows,             \
                             const int ncols, bool inplace, int64_t stream) {   \
-    T *x = reinterpret_cast<T *>(x1);                                          \
-    uint32_t *dst = reinterpret_cast<uint32_t *>(dst1);                        \
-    const cudaStream_t custream = (cudaStream_t)stream;                        \
-    int ncols_pad = next_power_of_2(ncols);                                    \
-    T *x_row_padded;                                                           \
-    uint32_t *dst_row_padded;                                                  \
-    cudaMallocAsync((void **)&x_row_padded, ncols_pad * sizeof(T), custream);  \
-    cudaMallocAsync((void **)&dst_row_padded, ncols_pad * sizeof(uint32_t),    \
-                    custream);                                                 \
-    uint32_t *indices_padded =                                                 \
-        (uint32_t *)malloc(ncols_pad * sizeof(uint32_t));                      \
-    for (int i = 0; i < ncols_pad; i++) {                                      \
-      indices_padded[i] = i;                                                   \
-    }                                                                          \
-    T *values_padded = (T *)malloc((ncols_pad - ncols) * sizeof(T));           \
-    for (int i = 0; i < ncols_pad - ncols; i++) {                              \
-      values_padded[i] =                                                       \
-          ASC ? std::numeric_limits<T>::max() : std::numeric_limits<T>::min(); \
-    }                                                                          \
-    int max_threads_per_block = 1024;                                          \
-    int threads_per_block =                                                    \
-        max_threads_per_block > ncols_pad ? ncols_pad : max_threads_per_block; \
-    int blocks_per_row =                                                       \
-        (ncols_pad + threads_per_block - 1) / threads_per_block;               \
-    for (int row = 0; row < nrows; row++) {                                    \
-      T *x_row = x + row * ncols;                                              \
-      uint32_t *dst_row = dst + row * ncols;                                   \
-      cudaMemcpyAsync(x_row_padded, x_row, ncols * sizeof(T),                  \
-                      cudaMemcpyDeviceToDevice, custream);                     \
-      if (ncols_pad - ncols > 0)                                               \
-        cudaMemcpyAsync(x_row_padded + ncols, values_padded,                   \
-                        (ncols_pad - ncols) * sizeof(T),                       \
-                        cudaMemcpyHostToDevice, custream);                     \
-      cudaMemcpyAsync(dst_row_padded, indices_padded,                          \
-                      ncols_pad * sizeof(uint32_t), cudaMemcpyHostToDevice,    \
-                      custream);                                               \
-      for (int k = 2; k <= ncols_pad; k <<= 1) {                               \
-        for (int j = k >> 1; j > 0; j = j >> 1) {                              \
-          bitonic_sort_kernel<T, ASC>                                          \
-              <<<blocks_per_row, threads_per_block, 0, custream>>>(            \
-                  x_row_padded, dst_row_padded, j, k);                         \
-        }                                                                      \
-      }                                                                        \
-      if (inplace)                                                             \
-        cudaMemcpyAsync(x_row, x_row_padded, ncols * sizeof(T),                \
-                        cudaMemcpyDeviceToDevice, custream);                   \
-      cudaMemcpyAsync(dst_row, dst_row_padded, ncols * sizeof(uint32_t),       \
-                      cudaMemcpyDeviceToDevice, custream);                     \
-    }                                                                          \
-    cudaFreeAsync(x_row_padded, custream);                                     \
-    cudaFreeAsync(dst_row_padded, custream);                                   \
-    free(indices_padded);                                                      \
-    free(values_padded);                                                       \
+    launch_asort<T, ASC>(x1, dst1, nrows, ncols, inplace, stream);             \
   }
 
 ASORT_OP(__nv_bfloat16, asort_asc_bf16, true)

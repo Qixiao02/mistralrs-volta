@@ -8,6 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::responses_types::{ResponseError, ResponseResource, ResponseStatus};
@@ -41,6 +42,7 @@ pub struct BackgroundTask {
     pub model: String,
     /// Cancellation flag
     pub cancel_requested: bool,
+    cancel_tx: watch::Sender<bool>,
 }
 
 impl BackgroundTask {
@@ -50,6 +52,7 @@ impl BackgroundTask {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        let (cancel_tx, _) = watch::channel(false);
 
         Self {
             id,
@@ -57,6 +60,7 @@ impl BackgroundTask {
             created_at,
             model,
             cancel_requested: false,
+            cancel_tx,
         }
     }
 
@@ -130,6 +134,9 @@ impl BackgroundTaskManager {
     pub fn mark_in_progress(&self, id: &str) -> bool {
         let mut tasks = self.tasks.write().unwrap();
         if let Some(task) = tasks.get_mut(id) {
+            if task.cancel_requested || matches!(task.state, BackgroundTaskState::Cancelled) {
+                return false;
+            }
             task.state = BackgroundTaskState::InProgress;
             true
         } else {
@@ -141,6 +148,9 @@ impl BackgroundTaskManager {
     pub fn mark_completed(&self, id: &str, response: ResponseResource) -> bool {
         let mut tasks = self.tasks.write().unwrap();
         if let Some(task) = tasks.get_mut(id) {
+            if task.cancel_requested || matches!(task.state, BackgroundTaskState::Cancelled) {
+                return false;
+            }
             task.state = BackgroundTaskState::Completed(response);
             true
         } else {
@@ -152,6 +162,9 @@ impl BackgroundTaskManager {
     pub fn mark_failed(&self, id: &str, error: ResponseError) -> bool {
         let mut tasks = self.tasks.write().unwrap();
         if let Some(task) = tasks.get_mut(id) {
+            if task.cancel_requested || matches!(task.state, BackgroundTaskState::Cancelled) {
+                return false;
+            }
             task.state = BackgroundTaskState::Failed(error);
             true
         } else {
@@ -168,10 +181,16 @@ impl BackgroundTaskManager {
                 BackgroundTaskState::Queued | BackgroundTaskState::InProgress
             ) {
                 task.cancel_requested = true;
+                let _ = task.cancel_tx.send(true);
                 return true;
             }
         }
         false
+    }
+
+    pub fn subscribe_cancel(&self, id: &str) -> Option<watch::Receiver<bool>> {
+        let tasks = self.tasks.read().unwrap();
+        tasks.get(id).map(|t| t.cancel_tx.subscribe())
     }
 
     /// Check if cancellation was requested for a task
@@ -234,6 +253,7 @@ impl Clone for BackgroundTask {
             created_at: self.created_at,
             model: self.model.clone(),
             cancel_requested: self.cancel_requested,
+            cancel_tx: self.cancel_tx.clone(),
         }
     }
 }
@@ -291,5 +311,27 @@ mod tests {
         assert!(manager.mark_cancelled(&id));
         let task = manager.get_task(&id).unwrap();
         assert!(matches!(task.state, BackgroundTaskState::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn cancel_wakes_subscriber_and_blocks_terminal_overwrite() {
+        let manager = BackgroundTaskManager::new();
+        let id = manager.create_task("test-model".to_string());
+        let mut rx = manager.subscribe_cancel(&id).unwrap();
+        assert!(!*rx.borrow());
+
+        assert!(manager.request_cancel(&id));
+        rx.changed().await.unwrap();
+        assert!(*rx.borrow());
+
+        let resp = ResponseResource::new(id.clone(), "test-model".to_string(), 0);
+        assert!(!manager.mark_in_progress(&id));
+        assert!(!manager.mark_completed(&id, resp));
+        assert!(!manager.mark_failed(&id, ResponseError::new("err", "fail")));
+        assert!(manager.mark_cancelled(&id));
+        assert!(matches!(
+            manager.get_task(&id).unwrap().state,
+            BackgroundTaskState::Cancelled
+        ));
     }
 }

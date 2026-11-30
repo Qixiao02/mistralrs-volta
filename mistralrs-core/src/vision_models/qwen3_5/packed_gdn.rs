@@ -3,7 +3,10 @@ use std::ops::Range;
 use candle_core::{Result, Tensor};
 
 use crate::{
-    gdn::{try_forward_grouped_packed_gdn, GatedDeltaNet, GdnLayerCache, PackedGdnLayout},
+    gdn::{
+        try_forward_grouped_packed_gdn_ext, GatedDeltaNet, GdnForwardContext, GdnLayerCache,
+        PackedGdnLayout,
+    },
     pipeline::{ModelForwardContext, RecurrentBatchKind},
 };
 
@@ -120,6 +123,17 @@ pub(crate) fn forward_packed_gdn(
     batch_kind: RecurrentBatchKind,
     layout: &PackedGdnLayout,
 ) -> Result<Tensor> {
+    forward_packed_gdn_ext(gdn, x, cache, batch_kind, layout, false)
+}
+
+pub(crate) fn forward_packed_gdn_ext(
+    gdn: &GatedDeltaNet,
+    x: &Tensor,
+    cache: &mut GdnLayerCache,
+    batch_kind: RecurrentBatchKind,
+    layout: &PackedGdnLayout,
+    defer_output_reduce: bool,
+) -> Result<Tensor> {
     if batch_kind != RecurrentBatchKind::Prefill {
         candle_core::bail!("Qwen3.5 packed GDN cannot run a decode batch");
     }
@@ -145,7 +159,9 @@ pub(crate) fn forward_packed_gdn(
         );
     }
 
-    if let Some(output) = try_forward_grouped_packed_gdn(gdn, x, cache, layout)? {
+    if let Some(output) =
+        try_forward_grouped_packed_gdn_ext(gdn, x, cache, layout, defer_output_reduce)?
+    {
         return Ok(output);
     }
 
@@ -165,7 +181,19 @@ pub(crate) fn forward_packed_gdn(
         };
         outputs.push(mistralrs_quant::with_lora_execution_row_range(
             segment.token_range.clone(),
-            || gdn.forward(&segment_x, &mut segment_cache, RecurrentBatchKind::Prefill),
+            || {
+                gdn.forward_with_context(
+                    &segment_x,
+                    &mut segment_cache,
+                    GdnForwardContext {
+                        batch_kind: RecurrentBatchKind::Prefill,
+                        checkpoint_lanes: 1,
+                        transition_checkpoints: false,
+                        stash_out: None,
+                        defer_output_reduce,
+                    },
+                )
+            },
         )?);
         next_conv_states.push(segment_cache.conv_state);
         next_recurrent_states.push(segment_cache.recurrent_state);

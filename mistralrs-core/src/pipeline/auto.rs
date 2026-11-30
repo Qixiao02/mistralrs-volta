@@ -33,6 +33,8 @@ pub struct AutoLoader {
     normal_builder: Mutex<Option<NormalLoaderBuilder>>,
     multimodal_builder: Mutex<Option<MultimodalLoaderBuilder>>,
     embedding_builder: Mutex<Option<EmbeddingLoaderBuilder>>,
+    glm5_next: Mutex<Option<super::glm5_next_hf::Glm5NextHfLoader>>,
+    deepseek41_hf: Mutex<Option<super::deepseek41_hf::Deepseek41HfLoader>>,
     loader: Mutex<Option<Box<dyn Loader>>>,
     hf_cache_path: Option<PathBuf>,
     hf_config_overrides: Option<super::HfConfigOverrides>,
@@ -159,6 +161,22 @@ impl AutoLoaderBuilder {
             .clone()
             .or(multimodal_cfg.hf_config_overrides.clone());
         let max_model_len = normal_cfg.max_model_len.or(multimodal_cfg.max_model_len);
+        let glm5_next = super::glm5_next_hf::Glm5NextHfLoader::new(
+            model_id.clone(),
+            tokenizer_json.clone(),
+            chat_template.clone(),
+            jinja_explicit.clone(),
+            max_model_len,
+            hf_cache_path.clone(),
+        );
+        let deepseek41_hf = super::deepseek41_hf::Deepseek41HfLoader::new(
+            model_id.clone(),
+            tokenizer_json.clone(),
+            chat_template.clone(),
+            jinja_explicit.clone(),
+            max_model_len,
+            hf_cache_path.clone(),
+        );
         let mut normal_builder = NormalLoaderBuilder::new(
             normal_cfg,
             chat_template.clone(),
@@ -209,6 +227,8 @@ impl AutoLoaderBuilder {
             normal_builder: Mutex::new(Some(normal_builder)),
             multimodal_builder: Mutex::new(Some(multimodal_builder)),
             embedding_builder: Mutex::new(Some(embedding_builder)),
+            glm5_next: Mutex::new(Some(glm5_next)),
+            deepseek41_hf: Mutex::new(Some(deepseek41_hf)),
             loader: Mutex::new(None),
             hf_cache_path,
             hf_config_overrides,
@@ -237,6 +257,8 @@ enum Detected {
     Embedding(Option<EmbeddingLoaderType>),
     Diffusion(DiffusionLoaderType),
     Speech(crate::speech_models::SpeechLoaderType),
+    Glm5Next,
+    Deepseek41Hf,
 }
 
 fn supports_dynamic_lora(detected: &Detected) -> bool {
@@ -453,6 +475,12 @@ impl AutoLoader {
             anyhow::bail!("Expected exactly one architecture in config");
         }
         let name = &cfg.architectures[0];
+        if name == super::glm5_next_hf::GLM5_NEXT_ARCHITECTURE {
+            return Ok(Detected::Glm5Next);
+        }
+        if name == super::deepseek41_hf::DEEPSEEK41_HF_ARCHITECTURE {
+            return Ok(Detected::Deepseek41Hf);
+        }
         if let Ok(tp) = MultimodalLoaderType::from_causal_lm_name(name) {
             return Ok(Detected::Multimodal(tp));
         }
@@ -520,6 +548,19 @@ impl AutoLoader {
                     cfg: None,
                 });
                 *guard = Some(loader);
+            }
+            Detected::Glm5Next => {
+                let loader = self.glm5_next.lock().unwrap().take().expect("loader taken");
+                *guard = Some(Box::new(loader));
+            }
+            Detected::Deepseek41Hf => {
+                let loader = self
+                    .deepseek41_hf
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("loader taken");
+                *guard = Some(Box::new(loader));
             }
         }
         Ok(())
@@ -649,12 +690,28 @@ mod tests {
             normal_builder: Mutex::new(None),
             multimodal_builder: Mutex::new(None),
             embedding_builder: Mutex::new(None),
+            glm5_next: Mutex::new(None),
+            deepseek41_hf: Mutex::new(None),
             loader: Mutex::new(None),
             hf_cache_path: None,
             hf_config_overrides: None,
             max_model_len: None,
             dynamic_lora_enabled: true,
         }
+    }
+
+    #[test]
+    fn deepseek41_hf_architecture_routes_to_native_hf_loader() {
+        let detected = detector()
+            .detect(&ConfigArtifacts {
+                contents: Some(r#"{"architectures":["DeepseekV41ForCausalLM"]}"#.to_string()),
+                sentence_transformers_present: false,
+                repo_files: Vec::new(),
+                remote_access_issue: None,
+            })
+            .unwrap();
+
+        assert!(matches!(detected, Detected::Deepseek41Hf));
     }
 
     #[test]

@@ -41,6 +41,8 @@ pub const GEMMA_THOUGHT_CLOSE_TAG: &str = "<unused95>";
 pub struct TagReasoningContext {
     open_tag: String,
     close_tag: String,
+    /// Text that ends a reasoning block without being consumed, for models that may start their answer unclosed.
+    implicit_close_marker: Option<String>,
     implicit_leading_reasoning_prefix: Option<String>,
     allow_implicit_leading_reasoning_prefix: bool,
     /// Optional prefix to strip from the start of each reasoning block
@@ -113,10 +115,17 @@ impl TagReasoningContext {
         ctx
     }
 
+    /// End a reasoning block at the first `marker` as well as at the close tag; the marker stays in the content.
+    pub fn with_implicit_close_marker(mut self, marker: &str) -> Self {
+        self.implicit_close_marker = Some(marker.to_string());
+        self
+    }
+
     fn with_tags(open: &str, close: &str) -> Self {
         Self {
             open_tag: open.to_string(),
             close_tag: close.to_string(),
+            implicit_close_marker: None,
             implicit_leading_reasoning_prefix: None,
             allow_implicit_leading_reasoning_prefix: false,
             reasoning_strip_prefix: None,
@@ -193,7 +202,18 @@ impl TagReasoningContext {
                 }
 
                 // Looking for close tag
-                if let Some(end_pos) = self.buffer.find(&*self.close_tag) {
+                let close_pos = self.buffer.find(&*self.close_tag);
+                let marker_pos = self
+                    .implicit_close_marker
+                    .as_deref()
+                    .and_then(|marker| self.buffer.find(marker))
+                    .filter(|marker| close_pos.is_none_or(|close| *marker < close));
+                if let Some(marker_pos) = marker_pos {
+                    let reasoning = self.buffer[..marker_pos].to_string();
+                    self.accumulated_reasoning.push_str(&reasoning);
+                    self.in_think_block = false;
+                    self.buffer = self.buffer[marker_pos..].to_string();
+                } else if let Some(end_pos) = close_pos {
                     // Found closing tag - extract reasoning content before it
                     let reasoning = self.buffer[..end_pos].to_string();
                     self.accumulated_reasoning.push_str(&reasoning);
@@ -204,7 +224,11 @@ impl TagReasoningContext {
                 } else {
                     // No complete closing tag found
                     // Check if buffer might contain a partial closing tag at the end
-                    let partial_len = self.potential_partial_tag_len_for(&self.close_tag);
+                    let partial_len = self.potential_partial_tag_len_for(&self.close_tag).max(
+                        self.implicit_close_marker
+                            .as_deref()
+                            .map_or(0, |marker| self.potential_partial_tag_len_for(marker)),
+                    );
                     if partial_len > 0 {
                         // Keep the potential partial tag in buffer, process the rest
                         let safe_len = self.buffer.len() - partial_len;
@@ -423,6 +447,10 @@ impl super::ReasoningParser for TagReasoningContext {
 
     fn reasoning_content(&self) -> Option<String> {
         Self::reasoning_content(self)
+    }
+
+    fn open_block_close_tag(&self) -> Option<&str> {
+        self.in_think_block.then_some(self.close_tag.as_str())
     }
 }
 
@@ -986,5 +1014,60 @@ mod tests {
             ctx.content(),
             Some("The answer starts immediately.".to_string())
         );
+    }
+
+    const MARKER: &str = "\n\n<CALLS>";
+
+    #[test]
+    fn implicit_close_marker_ends_reasoning_and_stays_in_content() {
+        for chunks in [
+            vec!["think about it\n\n<CALLS>body"],
+            vec!["think a", "bout it\n", "\n<CA", "LLS>body"],
+            vec![
+                "t", "h", "i", "n", "k", " ", "a", "b", "o", "u", "t", " ", "i", "t", "\n\n<",
+                "CALLS", ">body",
+            ],
+        ] {
+            let mut ctx =
+                TagReasoningContext::new_in_think_block().with_implicit_close_marker(MARKER);
+            for chunk in &chunks {
+                ctx.process_bytes(chunk.as_bytes());
+            }
+            ctx.finalize();
+            assert_eq!(
+                ctx.reasoning_content().as_deref(),
+                Some("think about it"),
+                "{chunks:?}"
+            );
+            assert_eq!(
+                ctx.content().as_deref(),
+                Some("\n\n<CALLS>body"),
+                "{chunks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn close_tag_before_the_marker_wins_and_a_late_close_is_swallowed() {
+        let mut ctx = TagReasoningContext::new_in_think_block().with_implicit_close_marker(MARKER);
+        ctx.process_text("r</think>x\n\n<CALLS>");
+        ctx.finalize();
+        assert_eq!(ctx.reasoning_content().as_deref(), Some("r"));
+        assert_eq!(ctx.content().as_deref(), Some("x\n\n<CALLS>"));
+
+        let mut ctx = TagReasoningContext::new_in_think_block().with_implicit_close_marker(MARKER);
+        ctx.process_text("r\n\n<CALLS></think>tail");
+        ctx.finalize();
+        assert_eq!(ctx.reasoning_content().as_deref(), Some("r"));
+        assert_eq!(ctx.content().as_deref(), Some("\n\n<CALLS>tail"));
+    }
+
+    #[test]
+    fn marker_is_ignored_without_configuration() {
+        let mut ctx = TagReasoningContext::new_in_think_block();
+        ctx.process_text("r\n\n<CALLS>x");
+        ctx.finalize();
+        assert_eq!(ctx.reasoning_content().as_deref(), Some("r\n\n<CALLS>x"));
+        assert_eq!(ctx.content(), None);
     }
 }

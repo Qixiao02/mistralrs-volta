@@ -23,6 +23,7 @@ pub mod cublaslt;
 mod cuda_headers;
 #[cfg(all(feature = "cuda", feature = "cutile"))]
 pub mod cutile;
+mod dense_fake_quant;
 pub mod distributed;
 mod dummy;
 pub mod f8q8;
@@ -33,6 +34,9 @@ mod gguf;
 mod gptq;
 mod hqq;
 mod imatrix;
+#[cfg(all(test, not(all(feature = "v100", feature = "nccl"))))]
+#[path = "v100/island_allreduce.rs"]
+mod island_allreduce_tests;
 mod isq_executor;
 mod lora;
 #[cfg(feature = "cuda")]
@@ -47,6 +51,84 @@ mod scalar_fp8;
 mod unquantized;
 mod uqff;
 mod utils;
+#[cfg(feature = "v100")]
+mod v100;
+#[cfg(feature = "v100")]
+pub use v100::gemv::{
+    forward as v100_dense_gemv, forward_split as v100_dense_gemv_split,
+    glu_forward as v100_glu_gemv, quantize_linear_w8 as v100_quantize_linear_w8,
+    w8_dense as v100_w8_dense, w8_dense_split as v100_w8_dense_split,
+    w8_enabled as v100_w8_enabled, w8_glu_gemv as v100_w8_glu_gemv, V100W8Linear,
+    V100_DENSE_MAX_TOKENS, V100_DENSE_W8_ENV, V100_W8_KERNEL_MAX_TOKENS,
+};
+#[cfg(feature = "v100")]
+pub use v100::gguf::dsv41_dense::{
+    gate_up_clamped_silu as v100_dsv41_gate_up, gemv as v100_dsv41_gemv,
+    grouped_gemv as v100_dsv41_grouped_gemv, GroupedDense as V100Dsv41GroupedDense,
+};
+#[cfg(feature = "v100")]
+pub use v100::gguf::dsv41_moe::{
+    moe_decode_layers as v100_dsv41_moe_decode, moe_forward as v100_dsv41_moe_forward,
+    route_sum as v100_dsv41_route_sum, swiglu_tail as v100_dsv41_swiglu_tail,
+    BalancedGateUp as V100Dsv41BalancedGateUp,
+    BalancedStagedExperts as V100Dsv41BalancedStagedExperts, ColdLayer as V100Dsv41ColdLayer,
+    ColdRing as V100Dsv41ColdRing, ColdRingStats as V100Dsv41ColdRingStats,
+    ExpertCacheStats as V100Dsv41ExpertCacheStats, StagedExperts as V100Dsv41StagedExperts,
+    PREFILL_CHUNK_TOKENS as V100_DSV41_PREFILL_CHUNK_TOKENS,
+};
+#[cfg(feature = "v100")]
+pub use v100::gguf::glm5_moe::{
+    decode as v100_glm5_moe_decode_order, moe_decode_layers as v100_glm5_moe_decode,
+    moe_forward as v100_glm5_moe_forward, moe_forward_order as v100_glm5_moe_forward_order,
+    route_sum as v100_glm5_route_sum, swiglu_tail as v100_glm5_swiglu_tail,
+    ExpertCacheStats as V100Glm5ExpertCacheStats, Glm5MoeOrder as V100Glm5MoeOrder,
+    Glm5StagedExperts as V100Glm5StagedExperts, DEFAULT_SWIGLU_LIMIT as V100_GLM5_SWIGLU_LIMIT,
+    PREFILL_CHUNK_TOKENS as V100_GLM5_PREFILL_CHUNK_TOKENS,
+};
+#[cfg(feature = "v100")]
+#[doc(hidden)]
+pub use v100::gguf::iq::benchmark_reference as v100_gguf_iq_benchmark_reference;
+#[cfg(feature = "v100")]
+pub use v100::gguf::moe::{
+    expert_glu as v100_gguf_expert_glu, expert_moe as v100_gguf_expert_moe,
+    gate_up_silu as v100_gguf_gate_up_silu, moe_decode_layers as v100_gguf_moe_decode,
+    silu_mul as v100_silu_mul, PlaneMemory as V100GgufPlaneMemory, V100GgufPlane,
+};
+#[cfg(feature = "v100")]
+pub use v100::gguf::runtime::{
+    retain_graph_tensors as v100_retain_capture_tensors, CaptureScope as V100GgufCaptureScope,
+    GraphResources as V100GgufGraphResources,
+};
+#[cfg(feature = "v100")]
+pub use v100::gguf::{PreparedQ8 as V100GgufQ8, Q8Executor as V100GgufQ8Executor};
+#[cfg(all(feature = "v100", feature = "nccl"))]
+pub use v100::island_allreduce::{
+    pin_thread_for_rank as v100_pin_thread_for_rank, DualIslandStreamComm,
+};
+#[cfg(feature = "v100")]
+pub use v100::moe_front::{
+    moe_front as v100_moe_front, router_topk_softmax as v100_router_topk_softmax,
+    MoeFront as V100MoeFront,
+};
+#[cfg(feature = "v100")]
+pub use v100::nvfp4::{
+    moe_decode_layers as v100_nvfp4_moe_decode,
+    purge_prefill_workspaces as v100_nvfp4_purge_prefill_workspaces,
+    weighted_route_sum as v100_weighted_route_sum, SharedExpert as V100SharedExpert,
+    V100MoeDecodeFront, V100_MOE_SHARED_TC_HANDOFF_TOKENS,
+};
+#[cfg(feature = "v100")]
+pub use v100::{
+    argmax_last_dim as v100_argmax_last_dim, decode_chunk_tokens as v100_decode_chunk_tokens,
+    device_ptr as v100_device_ptr, enabled as v100_enabled,
+    gather_peers_wrc_16b as v100_gather_peers_wrc_16b,
+    gather_peers_wrc_16b_ptrs as v100_gather_peers_wrc_16b_ptrs,
+    ordered_sum_f32 as v100_ordered_sum_f32, ordered_sum_f32_into as v100_ordered_sum_f32_into,
+    ordered_sum_f32_ptrs as v100_ordered_sum_f32_ptrs, set_enabled as v100_set_enabled,
+    sm70 as v100_sm70, transpose_wrc_16b as v100_transpose_wrc_16b,
+    try_argmax_last_dim as v100_try_argmax_last_dim, warn_fallback_once as v100_warn_fallback_once,
+    V100GatherPeers, ENABLE_ENV as V100_ENABLE_ENV,
+};
 mod vector_fp8;
 
 use gptq::gptq_linear;
@@ -74,6 +156,32 @@ pub trait QuantizedWeightSource: Send + Sync {
         shard: Shard,
     ) -> Result<Option<Arc<dyn QuantMethod>>>;
 
+    /// `load_linear` with the weight's bytes placed as `residency` says; only sources that can keep a weight off the device
+    /// take anything but the default.
+    fn load_linear_resident(
+        &self,
+        key: &str,
+        device: &Device,
+        shard: Shard,
+        residency: gguf::residency::ExpertResidency,
+    ) -> Result<Option<Arc<dyn QuantMethod>>> {
+        if residency != gguf::residency::ExpertResidency::Device {
+            candle_core::bail!("this weight source cannot place `{key}` as {residency}");
+        }
+        self.load_linear(key, device, shard)
+    }
+
+    /// Bytes of the pinned host plane `load_linear_resident` makes for `key` cut as `shard`, without reading it; `None`
+    /// when the source cannot say.
+    fn pinned_plane_bytes(&self, _key: &str, _shard: Shard) -> Result<Option<usize>> {
+        Ok(None)
+    }
+
+    /// Tells the source that the bytes of `key` have been copied out and may leave the page cache.
+    fn release_source_pages(&self, _key: &str) -> Result<()> {
+        Ok(())
+    }
+
     fn load_optional_tensor(&self, name: &str, device: &Device) -> Result<Option<Tensor>>;
 
     fn shard_alignment(&self, key: &str) -> Result<usize>;
@@ -85,6 +193,18 @@ pub trait QuantizedWeightSource: Send + Sync {
     /// Exact resident bytes of the bound weights, when the source knows them; device mapping
     /// falls back to the pack-factor estimate otherwise.
     fn resident_layer_bytes(&self, _dtype: DType) -> Result<Option<ResidentLayerBytes>> {
+        Ok(None)
+    }
+
+    /// The linear whose rows (`dim` 0) or input columns (`dim` 1) are `ranges` of the stored weight joined in
+    /// order, for shards one offset can't describe; `None` when the source can't cut it losslessly.
+    fn load_linear_ranges(
+        &self,
+        _key: &str,
+        _device: &Device,
+        _dim: usize,
+        _ranges: &[std::ops::Range<usize>],
+    ) -> Result<Option<Arc<dyn QuantMethod>>> {
         Ok(None)
     }
 }
@@ -110,6 +230,24 @@ impl<T: QuantizedWeightSource + ?Sized> QuantizedWeightSource for Arc<T> {
         (**self).load_linear(key, device, shard)
     }
 
+    fn load_linear_resident(
+        &self,
+        key: &str,
+        device: &Device,
+        shard: Shard,
+        residency: gguf::residency::ExpertResidency,
+    ) -> Result<Option<Arc<dyn QuantMethod>>> {
+        (**self).load_linear_resident(key, device, shard, residency)
+    }
+
+    fn pinned_plane_bytes(&self, key: &str, shard: Shard) -> Result<Option<usize>> {
+        (**self).pinned_plane_bytes(key, shard)
+    }
+
+    fn release_source_pages(&self, key: &str) -> Result<()> {
+        (**self).release_source_pages(key)
+    }
+
     fn load_optional_tensor(&self, name: &str, device: &Device) -> Result<Option<Tensor>> {
         (**self).load_optional_tensor(name, device)
     }
@@ -128,6 +266,16 @@ impl<T: QuantizedWeightSource + ?Sized> QuantizedWeightSource for Arc<T> {
 
     fn resident_layer_bytes(&self, dtype: DType) -> Result<Option<ResidentLayerBytes>> {
         (**self).resident_layer_bytes(dtype)
+    }
+
+    fn load_linear_ranges(
+        &self,
+        key: &str,
+        device: &Device,
+        dim: usize,
+        ranges: &[std::ops::Range<usize>],
+    ) -> Result<Option<Arc<dyn QuantMethod>>> {
+        (**self).load_linear_ranges(key, device, dim, ranges)
     }
 }
 
@@ -158,6 +306,9 @@ pub use blockwise_fp8::{
     blockwise_fp8_moe, fp8_blockwise_dequantize, fp8_blockwise_quantize,
     fused_add_rms_norm_quantized, fused_add_rms_norm_quantized_with_normalized, BlockwiseFP8Linear,
 };
+pub use dense_fake_quant::{
+    fake_quant_int8, DenseFakeQuant, DenseFamily, FakeQuantSpec, QuantError, DENSE_FAKE_INT8_ENV,
+};
 pub use distributed::{
     layers::{
         compute_kv_shard, compute_n_kv_groups, validate_tp_head_layout, ColumnParallelLayer,
@@ -179,8 +330,19 @@ pub use fp8_config::{
 pub use gemv::gemv;
 pub use gemv::{should_use_gemv, GEMV_CONTROLLER};
 pub use gguf::archive::{
-    GgufArchive, GgufDType, GgufEndian, GgufShardInfo, GgufTensorData, GgufTensorInfo, GgufVersion,
+    GgufArchive, GgufDType, GgufEndian, GgufHeader, GgufHeaderTensor, GgufShardInfo,
+    GgufTensorData, GgufTensorInfo, GgufVersion,
 };
+pub use gguf::capability::{
+    q8_route as gguf_q8_route, q8_slab_rows as gguf_q8_slab_rows, DenseGemv as GgufDenseGemv,
+    DenseKernel as GgufDenseKernel, ExpertCopy as GgufExpertCopy,
+    ExpertSchedule as GgufExpertSchedule, ExpertSlab as GgufExpertSlab, IqPolicy as GgufIqPolicy,
+    IqProfile as GgufIqProfile, MoeSchedule as GgufMoeSchedule, PrefillGemm as GgufPrefillGemm,
+    Q8Backend as GgufQ8Backend, Q8Route as GgufQ8Route,
+    DENSE_GEMV_MAX_TOKENS as GGUF_DENSE_GEMV_MAX_TOKENS, Q8_DEFAULT_DEQUANT_BYTES,
+};
+pub use gguf::codecs::affine::{Q8Matrix as GgufQ8Matrix, Q8Planes as GgufQ8Planes};
+pub use gguf::codecs::iq::decode_block as gguf_iq_decode_block;
 pub use gguf::cpu::cpu_indexed_moe_forward;
 #[cfg(feature = "cuda")]
 pub use gguf::cuda::{
@@ -198,10 +360,28 @@ pub use gguf::fast_mmq::{
     grouped_from_glu_pair as grouped_moe_mmq_from_glu_pair, grouped_pair as grouped_moe_mmq_pair,
     grouped_pair_packed as grouped_moe_mmq_pair_packed, supports as supports_mmq,
 };
+pub use gguf::host_pages::{
+    anon_huge_page_bytes as gguf_anon_huge_page_bytes, HostPages as GgufHostPages,
+};
+pub use gguf::inventory::{
+    inspect_archive as inspect_gguf_archive, inspect_header as inspect_gguf_header,
+    DtypeInventory as GgufDtypeInventory, GgufInventory, InventoryOptions as GgufInventoryOptions,
+    Q8SampleCheck as GgufQ8SampleCheck, TensorInventory as GgufTensorInventory,
+    TensorRole as GgufTensorRole, TpAxisCandidate as GgufTpAxisCandidate,
+    TpAxisStatus as GgufTpAxisStatus,
+};
+pub use gguf::packed::{PackedGguf, PackedWeight as GgufPackedWeight};
+pub use gguf::reference::q8_matmul as gguf_q8_reference_matmul;
+pub use gguf::residency::{
+    check_host_pin_budget as gguf_check_host_pin_budget, ExpertResidency as GgufExpertResidency,
+    HOST_PIN_RESERVE_BYTES as GGUF_HOST_PIN_RESERVE_BYTES,
+};
 pub use gguf::GgufMatMul;
 pub use gguf::{
     GgufBindingMap, GgufBindingResolver, GgufTensorBackend, GgufTensorBinding, GgufWeightSource,
 };
+#[cfg(feature = "v100")]
+pub use gguf::{V100Q8Memory as V100GgufQ8Memory, Q8_MODE_ENV as V100_GGUF_Q8_MODE_ENV};
 pub use gptq::GptqLayer;
 pub use hqq::{HqqAxis, HqqBits, HqqConfig, HqqLayer};
 pub use imatrix::{CollectedImatrixData, ImatrixLayerStats};
@@ -1822,6 +2002,11 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
     /// Callers should use `forward` instead.
     fn forward_raw(&self, a: &Tensor) -> Result<Tensor>;
 
+    /// Like `forward`, but leaves a row-parallel layer's reduction to the caller.
+    fn forward_no_reduce(&self, a: &Tensor) -> Result<Tensor> {
+        self.forward(a)
+    }
+
     /// Compute gather matmul of `self` and `a`. `self` should contain the weights.
     /// Automatically casts to the required quantization activation type and back.
     ///
@@ -1861,6 +2046,16 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
     /// Used for direct kernel access in grouped MoE prefill and CPU fused GEMV paths.
     fn get_qtensor(&self) -> Option<Arc<candle_core::quantized::QTensor>> {
         None
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_gguf_f16(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_gguf_forward_partial(&self, _input: &Tensor) -> Result<Option<Tensor>> {
+        Ok(None)
     }
 
     #[cfg(all(feature = "cuda", has_marlin_kernels))]
@@ -1904,6 +2099,23 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
 
     #[doc(hidden)]
     fn nvfp4_input_calibration(&self) -> Option<Nvfp4InputCalibration<'_>> {
+        None
+    }
+
+    /// Stacked NVFP4 experts `(weight, scales, global_scales)` that the SM70 W4A16 kernels can read directly.
+    #[cfg(feature = "v100")]
+    fn v100_nvfp4_experts(&self) -> Option<(&Tensor, &Tensor, &Tensor)> {
+        None
+    }
+
+    /// A bias-free GGUF weight (dense or stacked experts) whose row-tiled plane the SM70 fused kernels read in place.
+    #[cfg(feature = "v100")]
+    fn v100_gguf_plane(&self) -> Option<V100GgufPlane<'_>> {
+        None
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_w8_linear(&self) -> Option<&V100W8Linear> {
         None
     }
 
@@ -2012,6 +2224,14 @@ pub fn try_forward_with_shared_quantized_activation(
     a: &Tensor,
     methods: &[&dyn QuantMethod],
 ) -> Result<Option<Vec<Tensor>>> {
+    #[cfg(feature = "v100")]
+    if methods.iter().any(|method| method.v100_gguf_f16()) {
+        return methods
+            .iter()
+            .map(|method| method.forward(a))
+            .collect::<Result<Vec<_>>>()
+            .map(Some);
+    }
     let Some(first) = methods.first() else {
         return Ok(Some(Vec::new()));
     };
@@ -2090,6 +2310,12 @@ pub fn try_forward_fused_quantized_glu(
             || projection.stats_snapshot().is_some()
         {
             return Ok(None);
+        }
+        #[cfg(feature = "v100")]
+        if projection.v100_gguf_f16() {
+            return projection
+                .forward(&fused_glu(gate, value, activation)?)
+                .map(Some);
         }
         if let Some(quantized) = projection.try_quantize_glu(gate, value, activation)? {
             return projection.forward_quantized(&quantized).map(Some);
@@ -2181,6 +2407,21 @@ pub fn try_fused_quantized_ffn(
     }
     if !matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32) {
         return Ok(None);
+    }
+
+    // Ahead of the shared-activation path, which takes every GGUF projection on its own (phase B nsys: the shared
+    // expert ran two split GEMVs and fused_glu a layer instead of the fused GLU).
+    #[cfg(feature = "v100")]
+    if down.v100_gguf_f16() {
+        let fused = match activation {
+            GluActivationType::Silu => v100::gguf::moe::gate_up_silu(xs, gate, up)?,
+            _ => None,
+        };
+        let intermediate = match fused {
+            Some(intermediate) => intermediate,
+            None => fused_glu(&gate.forward(xs)?, &up.forward(xs)?, activation)?,
+        };
+        return down.forward(&intermediate).map(Some);
     }
 
     if let Some(outputs) = try_forward_with_shared_quantized_activation(xs, &[gate, up])? {
@@ -2286,6 +2527,13 @@ pub fn try_fused_quantized_gate_up(
     }
     if !matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32) {
         return Ok(None);
+    }
+
+    #[cfg(feature = "v100")]
+    if matches!(activation, GluActivationType::Silu) {
+        if let Some(out) = v100::gguf::moe::gate_up_silu(xs, gate, up)? {
+            return Ok(Some(out));
+        }
     }
 
     if let Some(outputs) = try_forward_with_shared_quantized_activation(xs, &[gate, up])? {

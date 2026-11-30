@@ -1,15 +1,30 @@
 pub mod archive;
+pub mod capability;
+pub mod codecs;
 pub mod cpu;
 #[cfg(feature = "cuda")]
 pub(crate) mod cuda;
+#[cfg(any(test, feature = "v100"))]
+pub(crate) mod expert_cache;
+#[cfg(any(test, feature = "v100"))]
+pub(crate) mod expert_copy;
 #[cfg(feature = "cuda")]
 pub mod fast_mmq;
 #[cfg(feature = "cuda")]
 pub mod fast_mmvq;
 #[cfg(feature = "cuda")]
 mod ffi;
+pub mod host_pages;
+pub mod inventory;
+pub mod packed;
 #[cfg(all(feature = "cuda", has_marlin_kernels))]
 mod packed_affine;
+pub mod reference;
+pub mod residency;
+#[cfg(feature = "v100")]
+mod v100;
+#[cfg(feature = "v100")]
+pub use v100::{Memory as V100Q8Memory, Q8_MODE_ENV};
 mod weight_source;
 
 pub use weight_source::{
@@ -45,6 +60,8 @@ pub struct GgufMatMul {
     pub(crate) w: QMatMul,
     pub(crate) b: Option<Tensor>,
     stats: crate::ImatrixLayerStats,
+    #[cfg(feature = "v100")]
+    v100_q8: Option<Arc<crate::v100::gguf::runtime::RuntimeQ8>>,
     #[cfg(all(feature = "cuda", has_marlin_kernels))]
     packed_affine: OnceLock<Option<Arc<packed_affine::PackedAffine>>>,
     #[cfg(all(feature = "cuda", has_marlin_kernels))]
@@ -122,6 +139,8 @@ impl GgufMatMul {
             w,
             b,
             stats,
+            #[cfg(feature = "v100")]
+            v100_q8: None,
             #[cfg(all(feature = "cuda", has_marlin_kernels))]
             packed_affine: OnceLock::new(),
             #[cfg(all(feature = "cuda", has_marlin_kernels))]
@@ -425,6 +444,14 @@ impl QuantMethod for GgufMatMul {
     }
 
     fn dequantize_w(&self) -> Result<Tensor> {
+        #[cfg(feature = "v100")]
+        if let Some(runtime) = &self.v100_q8 {
+            return self
+                .w
+                .dequantize_f16()?
+                .to_dtype(DType::F32)?
+                .to_device(runtime.device());
+        }
         match &self.w {
             QMatMul::QTensor(weight) if weight.dtype() == GgmlDType::Q8_1 => {
                 weight.dequantize(&weight.device())
@@ -434,11 +461,19 @@ impl QuantMethod for GgufMatMul {
     }
 
     fn embedding_forward_raw(&self, ids: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "v100")]
+        if let Some(runtime) = &self.v100_q8 {
+            return runtime.embedding(ids);
+        }
         self.w.embedding(ids)
     }
 
     fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
         self.stats.process(a)?;
+        #[cfg(feature = "v100")]
+        if let Some(runtime) = &self.v100_q8 {
+            return self.add_bias(runtime.forward(a)?);
+        }
         #[cfg(all(feature = "cuda", has_marlin_kernels))]
         {
             if let Some(out) = self.packed_affine_forward(a)? {
@@ -516,10 +551,30 @@ impl QuantMethod for GgufMatMul {
     }
 
     fn get_qtensor(&self) -> Option<Arc<candle_core::quantized::QTensor>> {
+        #[cfg(feature = "v100")]
+        if self.v100_q8.is_some() {
+            return None;
+        }
         match &self.w {
             candle_core::quantized::QMatMul::QTensor(qt) => Some(qt.clone()),
             _ => None,
         }
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_gguf_f16(&self) -> bool {
+        self.v100_q8.is_some()
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_gguf_forward_partial(&self, input: &Tensor) -> Result<Option<Tensor>> {
+        let Some(runtime) = &self.v100_q8 else {
+            return Ok(None);
+        };
+        self.stats.process(input)?;
+        runtime
+            .forward_partial(&input.to_dtype(DType::F16)?)
+            .map(Some)
     }
 
     #[cfg(all(feature = "cuda", has_marlin_kernels))]
@@ -541,6 +596,10 @@ impl QuantMethod for GgufMatMul {
     }
 
     fn quantized_act_type(&self) -> Option<DType> {
+        #[cfg(feature = "v100")]
+        if self.v100_q8.is_some() {
+            return Some(DType::F16);
+        }
         #[cfg(feature = "cuda")]
         {
             if self.uses_fast_mmvq() {
@@ -571,6 +630,10 @@ impl QuantMethod for GgufMatMul {
     }
 
     fn add_delta_w(&self, delta: &Tensor) -> Result<Arc<dyn QuantMethod>> {
+        #[cfg(feature = "v100")]
+        if self.v100_q8.is_some() {
+            return self.v100_add_delta(delta);
+        }
         match self {
             Self {
                 w: QMatMul::Tensor(w),
@@ -608,6 +671,10 @@ impl QuantMethod for GgufMatMul {
     }
 
     fn dtype_and_device(&self) -> (DType, candle_core::Device) {
+        #[cfg(feature = "v100")]
+        if let Some(runtime) = &self.v100_q8 {
+            return (DType::F16, runtime.device().clone());
+        }
         match &self.w {
             QMatMul::QTensor(q) => (DType::F32, q.device()),
             QMatMul::Tensor(t) | QMatMul::TensorF16(t) => (t.dtype(), t.device().clone()),
@@ -615,6 +682,16 @@ impl QuantMethod for GgufMatMul {
     }
 
     fn plan_isq(&self, request: &crate::IsqRequest) -> Result<crate::IsqPlanParams> {
+        #[cfg(feature = "v100")]
+        if let Some(runtime) = &self.v100_q8 {
+            return Ok(crate::plan_weight_isq(
+                DType::F16,
+                runtime.device().clone(),
+                self.w_shape(),
+                request,
+                true,
+            ));
+        }
         let (dtype, device, shape) = match &self.w {
             QMatMul::QTensor(q) => (DType::F32, q.device(), q.shape().dims().to_vec()),
             QMatMul::Tensor(t) | QMatMul::TensorF16(t) => {
@@ -638,6 +715,10 @@ impl QuantMethod for GgufMatMul {
         imatrix_weight: Option<Vec<f32>>,
         guard: QuantizeOntoGuard,
     ) -> Result<Arc<dyn QuantMethod>> {
+        #[cfg(feature = "v100")]
+        if self.v100_q8.is_some() {
+            return self.v100_apply_isq(dtype, device, n_quantized, imatrix_weight, guard);
+        }
         if let Some(dtype) = dtype {
             if imatrix_weight.is_none() {
                 if let QMatMul::QTensor(q) = &self.w {

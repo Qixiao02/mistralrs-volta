@@ -27,11 +27,18 @@ mod cutlass_tests;
     has_nvfp4_cutlass_sm121_kernels
 ))]
 mod cutlass_random_tests;
+#[cfg(feature = "v100")]
+mod v100;
+#[cfg(feature = "v100")]
+use v100::w4a16 as v100_w4a16;
 
 const FP4_VALUES: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
 const FP4_MAX: f32 = 6.0;
 const FP8_MAX: f32 = 448.0;
+const GLOBAL_SCALE_FLOOR: f32 = 1e-12;
 const VALUES_PER_BYTE: usize = 2;
+const FP4_NIBBLE_BITS: u32 = 4;
+const FP4_NIBBLE_MASK: u8 = (1 << FP4_NIBBLE_BITS) - 1;
 pub(crate) const NVFP4_ACTIVATION_SCHEME: crate::ActivationQuantizationScheme =
     crate::ActivationQuantizationScheme {
         dtype: DType::U8,
@@ -59,6 +66,8 @@ pub struct Nvfp4Layer {
     input_global_scale: Option<f32>,
     // Value equality is safe only for private calibration allocations.
     input_scale_immutable: bool,
+    #[cfg(feature = "v100")]
+    v100_lane_major: bool,
     #[cfg(all(feature = "cuda", feature = "cutile", has_nvfp4_cutlass_sm121_kernels))]
     native: Option<cutlass::State>,
 }
@@ -91,6 +100,74 @@ impl Nvfp4Layer {
         Self::from_normalized_parts(parts, false)
     }
 
+    /// Online-quantizes a `[experts, rows, k]` CPU weight stack into W4A16 NVFP4 on `device`.
+    pub fn quantize_experts_onto(w: &Tensor, device: &Device) -> Result<Self> {
+        use rayon::prelude::*;
+
+        let (experts, rows, k) = w.dims3()?;
+        if !k.is_multiple_of(NVFP4_BLOCK_SIZE) {
+            candle_core::bail!("NVFP4 expert k={k} must be divisible by {NVFP4_BLOCK_SIZE}");
+        }
+        let vals = w
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let n_rows = experts * rows;
+        let packed_k = k / VALUES_PER_BYTE;
+        let scale_k = k / NVFP4_BLOCK_SIZE;
+        let mut weight = vec![0u8; n_rows * packed_k];
+        let mut scales = vec![F8E4M3::from_f32(0.0); n_rows * scale_k];
+        let mut global_scales = vec![1.0f32; n_rows];
+
+        weight
+            .par_chunks_mut(packed_k)
+            .zip(scales.par_chunks_mut(scale_k))
+            .zip(global_scales.par_iter_mut())
+            .enumerate()
+            .for_each(|(r, ((w_row, s_row), gs_out))| {
+                let src = &vals[r * k..(r + 1) * k];
+                let row_amax = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                if row_amax == 0.0 {
+                    *gs_out = 1.0;
+                    return;
+                }
+                let gs = (row_amax / (FP4_MAX * FP8_MAX)).max(GLOBAL_SCALE_FLOOR);
+                *gs_out = gs;
+                let inv_gs = 1.0 / gs;
+                for b in 0..scale_k {
+                    let blk = &src[b * NVFP4_BLOCK_SIZE..(b + 1) * NVFP4_BLOCK_SIZE];
+                    let blk_amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let s_fp8 = F8E4M3::from_f32(((blk_amax / FP4_MAX) * inv_gs).min(FP8_MAX));
+                    s_row[b] = s_fp8;
+                    let denom = s_fp8.to_f32() * gs;
+                    if denom == 0.0 {
+                        continue;
+                    }
+                    let inv_denom = 1.0 / denom;
+                    let dst = &mut w_row[b * (NVFP4_BLOCK_SIZE / VALUES_PER_BYTE)..];
+                    for j in 0..(NVFP4_BLOCK_SIZE / VALUES_PER_BYTE) {
+                        let lo = quantize_fp4_nibble(blk[2 * j] * inv_denom);
+                        let hi = quantize_fp4_nibble(blk[2 * j + 1] * inv_denom);
+                        dst[j] = lo | (hi << FP4_NIBBLE_BITS);
+                    }
+                }
+            });
+
+        let weight = Tensor::from_vec(weight, (experts, rows, packed_k), device)?;
+        let scales = Tensor::from_vec(scales, (experts, rows, scale_k), device)?;
+        let global_scales = Tensor::from_vec(global_scales, (experts, rows), device)?;
+        Self::from_parts(Nvfp4LayerParts {
+            weight,
+            scales,
+            global_scales,
+            input_scale: None,
+            activation: Nvfp4ActivationMode::None,
+            bias: None,
+            dtype: DType::F16,
+        })
+    }
+
     fn from_normalized_parts(
         mut parts: Nvfp4LayerParts,
         input_scale_immutable: bool,
@@ -117,7 +194,7 @@ impl Nvfp4Layer {
             }
         }
         #[cfg(not(all(feature = "cuda", feature = "cutile")))]
-        if parts.weight.device().is_cuda() {
+        if parts.weight.device().is_cuda() && !v100_w4a16(parts.weight.device()) {
             candle_core::bail!("NVFP4 CUDA inference requires the cuda and cutile features");
         }
         if parts.weight.device().is_metal() {
@@ -192,11 +269,15 @@ impl Nvfp4Layer {
             input_scale_immutable,
             #[cfg(all(feature = "cuda", feature = "cutile", has_nvfp4_cutlass_sm121_kernels))]
             native,
+            #[cfg(feature = "v100")]
+            v100_lane_major: false,
         };
         #[cfg(all(feature = "cuda", feature = "cutile"))]
         if layer.parts.weight.device().is_cuda() {
             crate::cutile::register_nvfp4_shape(layer.gemm_args(), layer.parts.dtype)?;
         }
+        #[cfg(feature = "v100")]
+        let layer = layer.into_v100_layout()?;
         Ok(layer)
     }
 
@@ -236,9 +317,12 @@ impl Nvfp4Layer {
         if !vb.contains_tensor(spec.scale_names.weight) {
             return crate::make_dummy_or_error("nvfp4_linear", &vb, &[spec.scale_names.weight]);
         }
-        Ok(Arc::new(Self::load(
-            in_dim, out_dim, spec, bias, hints, vb,
-        )?))
+        let layer = Self::load(in_dim, out_dim, spec, bias, hints, vb)?;
+        #[cfg(feature = "v100")]
+        if v100_w4a16(layer.parts.weight.device()) {
+            return layer.into_v100_dense();
+        }
+        Ok(Arc::new(layer))
     }
 
     pub fn load_stacked(
@@ -434,6 +518,10 @@ impl Nvfp4Layer {
             .iter()
             .map(|layer| layer.parts.weight.dim(0))
             .collect::<Result<Vec<_>>>()?;
+        #[cfg(feature = "v100")]
+        if v100_w4a16(packed.parts.weight.device()) {
+            return packed.into_v100_dense_group(rows_per_rank).map(Some);
+        }
         let mut constituents = Vec::with_capacity(layers.len());
         let mut offset = 0;
         for &rows in &rows_per_rank {
@@ -672,7 +760,7 @@ impl Nvfp4Layer {
             .to_vec1::<f32>()?;
         let mut values = Vec::with_capacity(packed.len() * VALUES_PER_BYTE);
         for byte in packed {
-            for nibble in [byte & 15, byte >> 4] {
+            for nibble in [byte & FP4_NIBBLE_MASK, byte >> FP4_NIBBLE_BITS] {
                 let value_index = values.len();
                 let scale = scales[value_index / NVFP4_BLOCK_SIZE];
                 values.push(unpack_fp4(nibble) * scale);
@@ -680,6 +768,47 @@ impl Nvfp4Layer {
         }
         Tensor::from_vec(values, shape, self.parts.weight.device())
     }
+
+    #[cfg(any(feature = "v100", test))]
+    fn dequantize_f16(&self) -> Result<Tensor> {
+        let packed = self
+            .parts
+            .weight
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<u8>()?;
+        let scales = self
+            .parts
+            .scales
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<F8E4M3>()?;
+        let global_scales = self
+            .parts
+            .global_scales
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let k = self.parts.weight.dim(D::Minus1)? * VALUES_PER_BYTE;
+        let mut values = Vec::with_capacity(packed.len() * VALUES_PER_BYTE);
+        for byte in packed {
+            for nibble in [byte & FP4_NIBBLE_MASK, byte >> FP4_NIBBLE_BITS] {
+                let i = values.len();
+                values.push(half::f16::from_f32(
+                    unpack_fp4(nibble)
+                        * scales[i / NVFP4_BLOCK_SIZE].to_f32()
+                        * global_scales[i / k],
+                ));
+            }
+        }
+        Tensor::from_vec(values, self.logical_shape(), self.parts.weight.device())
+    }
+}
+
+#[cfg(not(feature = "v100"))]
+#[cfg_attr(all(feature = "cuda", feature = "cutile"), allow(dead_code))]
+fn v100_w4a16(_device: &Device) -> bool {
+    false
 }
 
 fn dequant_scale(scale: f32, convention: ScaleConvention) -> Result<f32> {
@@ -699,6 +828,23 @@ fn unpack_fp4(bits: u8) -> f32 {
         -magnitude
     } else {
         magnitude
+    }
+}
+
+fn quantize_fp4_nibble(value: f32) -> u8 {
+    let magnitude = value.abs().min(FP4_MAX);
+    let mut best = 0u8;
+    for (i, &candidate) in FP4_VALUES.iter().enumerate().skip(1) {
+        let error = (magnitude - candidate).abs();
+        let current = (magnitude - FP4_VALUES[best as usize]).abs();
+        if error < current || (error == current && i % 2 == 0) {
+            best = i as u8;
+        }
+    }
+    if value.is_sign_negative() && best != 0 {
+        best | 8
+    } else {
+        best
     }
 }
 
@@ -803,6 +949,14 @@ impl QuantMethod for Nvfp4Layer {
         if indices.elem_count() == 0 {
             return Tensor::zeros(output_shape, x.dtype(), x.device());
         }
+        #[cfg(feature = "v100")]
+        if v100_w4a16(x.device()) {
+            let x = x.contiguous()?.reshape((tokens, input_routes, k))?;
+            let indices = indices.contiguous()?.reshape((tokens, topk))?;
+            return self
+                .v100_gather_forward(&x, &indices)?
+                .reshape(output_shape);
+        }
         #[cfg(all(feature = "cuda", feature = "cutile"))]
         if x.device().is_cuda() {
             let x = x.contiguous()?.reshape((tokens, input_routes, k))?;
@@ -851,6 +1005,15 @@ impl QuantMethod for Nvfp4Layer {
 
     fn nvfp4_input_calibration(&self) -> Option<Nvfp4InputCalibration<'_>> {
         Some(Nvfp4InputCalibration { layer: self })
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_nvfp4_experts(&self) -> Option<(&Tensor, &Tensor, &Tensor)> {
+        (self.v100_lane_major && self.parts.bias.is_none()).then_some((
+            &self.parts.weight,
+            &self.parts.scales,
+            &self.parts.global_scales,
+        ))
     }
 
     fn activation_quantization_global_scale(&self) -> Option<f32> {
@@ -1004,6 +1167,14 @@ impl QuantMethod for Nvfp4Layer {
         guard: QuantizeOntoGuard,
     ) -> Result<Arc<dyn QuantMethod>> {
         if dtype.is_none() {
+            // Rebuilding from lane-major parts would repack them a second time.
+            #[cfg(feature = "v100")]
+            if self.v100_lane_major {
+                if !self.parts.weight.device().same_device(&device) {
+                    candle_core::bail!("v100 NVFP4 experts stay on the device they were built on");
+                }
+                return Ok(self);
+            }
             return Ok(Arc::new(Self::from_normalized_parts(
                 Nvfp4LayerParts {
                     weight: self.parts.weight.to_device(&device)?,
@@ -1043,6 +1214,50 @@ impl QuantizedSerde for Nvfp4Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f16_dense_decode_preserves_nibbles_and_row_scales() -> Result<()> {
+        const ROWS: usize = 2;
+        const K: usize = 2 * NVFP4_BLOCK_SIZE;
+        const PACKED: [u8; 8] = [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe];
+        const DECODED: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        const SCALES: [f32; 4] = [0.5, 3.0, 4.0, 0.0];
+        const GLOBALS: [f32; ROWS] = [1.003, 0.125];
+        let layer = Nvfp4Layer::from_parts(Nvfp4LayerParts {
+            weight: Tensor::from_vec(
+                PACKED.repeat(ROWS * K / (2 * PACKED.len())),
+                (ROWS, K / 2),
+                &Device::Cpu,
+            )?,
+            scales: Tensor::from_vec(
+                SCALES.map(F8E4M3::from_f32).to_vec(),
+                (ROWS, K / NVFP4_BLOCK_SIZE),
+                &Device::Cpu,
+            )?,
+            global_scales: Tensor::new(&GLOBALS, &Device::Cpu)?,
+            input_scale: None,
+            activation: Nvfp4ActivationMode::None,
+            bias: None,
+            dtype: DType::BF16,
+        })?;
+        let decoded = layer.dequantize_f16()?;
+        assert_eq!(decoded.dtype(), DType::F16);
+        assert_eq!(decoded.dims(), &[ROWS, K]);
+        let values = decoded.flatten_all()?.to_vec1::<half::f16>()?;
+        for (i, value) in values.iter().enumerate() {
+            let expected = half::f16::from_f32(
+                DECODED[i % DECODED.len()] * SCALES[i / NVFP4_BLOCK_SIZE] * GLOBALS[i / K],
+            );
+            assert_eq!(value.to_bits(), expected.to_bits());
+        }
+        assert!(
+            values[NVFP4_BLOCK_SIZE + 1].to_f32()
+                != half::bf16::from_f32(values[NVFP4_BLOCK_SIZE + 1].to_f32()).to_f32()
+        );
+        Ok(())
+    }
 
     #[test]
     fn strided_checkpoint_views_are_materialized_at_construction() -> Result<()> {
@@ -1236,6 +1451,36 @@ mod tests {
             .nvfp4_input_calibration()
             .unwrap()
             .matches(unknown.nvfp4_input_calibration().unwrap()));
+        Ok(())
+    }
+
+    #[test]
+    fn quantize_experts_onto_roundtrip() -> Result<()> {
+        let mut vals = Vec::with_capacity(2 * 4 * 32);
+        for i in 0..(2 * 4 * 32) {
+            let v = if i < 32 {
+                0.0
+            } else {
+                ((i as f32 * 0.37).sin()) * 2.5
+            };
+            vals.push(v);
+        }
+        let w = Tensor::from_vec(vals.clone(), (2, 4, 32), &Device::Cpu)?;
+        let layer = Nvfp4Layer::quantize_experts_onto(&w, &Device::Cpu)?;
+        let deq = layer
+            .dequantize_w()?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert!(deq[..32].iter().all(|&v| v == 0.0));
+        let mut sq_err = 0.0f64;
+        let mut sq_ref = 0.0f64;
+        for (&a, &b) in deq.iter().zip(&vals) {
+            sq_err += f64::from(a - b).powi(2);
+            sq_ref += f64::from(b).powi(2);
+        }
+        let rel_rmse = (sq_err / sq_ref).sqrt();
+        assert!(rel_rmse < 0.12, "NVFP4 roundtrip rel_rmse={rel_rmse}");
         Ok(())
     }
 }
