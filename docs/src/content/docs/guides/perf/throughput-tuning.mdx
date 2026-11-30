@@ -87,6 +87,20 @@ Concurrency beyond a few sequences is the main reason to care about paged attent
 - With paged attention (default on CUDA): continuous batching against the block pool, block-level prefix sharing, and the CUDA decode-graph and FlashInfer (NVIDIA's attention-kernel library) fast paths.
 - Without it (Metal, CPU, or `--paged-attn off`): the default scheduler is first-come-first-served and batches running sequences by equal length; sequences at other lengths wait their turn and accumulate priority.
 
+### DeepSeek-V4.1 on V100
+
+On a full CUDA model with the fast attention and FFN backends and eager decoding, set
+`MISTRALRS_V100_DSV41_BATCHED_DECODE=1` to enable two- to four-row decode batches.
+Each row keeps its own sparse index candidates across interleaved attention layers.
+Also set `MISTRALRS_V100_DSV41_RAGGED_DECODE=1` to let the default scheduler combine
+requests at different decode positions. Each request keeps its own attention state.
+Start the server with `--max-seqs 4` when evaluating this configuration. Measure
+independent prompts and their individual time to first token as well as total output throughput.
+
+For token-level diagnostics, set `MISTRALRS_TRACE_SELECTED_TOKEN_IDS=1` and add
+`mistralrs_token_ids=info` to `RUST_LOG`. Each event records the rank, sequence ID,
+one-based generation position, and committed token ID from the existing sampler.
+
 ## Prefix caching
 
 Prefix caching skips prefill for tokens the engine has already processed, which is most valuable for multi-turn chat and shared system prompts.

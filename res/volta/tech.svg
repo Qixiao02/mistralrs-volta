@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 144" width="1200" height="144" role="img" aria-label="v0.1.0 十大核心能力：原生 NVFP4 + W8 TC、I8G64 + R4I8 2.56x、512K-1M 冷热分层、融合 AR + HC + Norm、PLD+DF2 / MTP4 图、奇偶全图与零重捕桶、PP2xTP4 与双岛 TP8、统一 L1+L2 锁页 LRU、SPARSE_TOPK GPU 采样、21/21 混沌容错守护" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#070C17"/><stop offset="1" stop-color="#0F1B30"/></linearGradient>
+  <filter id="pillBloom" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="2" result="b"/><feComponentTransfer in="b" result="db"><feFuncA type="linear" slope=".5"/></feComponentTransfer><feMerge><feMergeNode in="db"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+</defs>
+<g>
+  <rect x="0" y="2" width="224" height="60" rx="30" fill="url(#bg)" stroke="#2F5A1A" stroke-width="1.5"/>
+  <g transform="translate(18 18)" filter="url(#pillBloom)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M7 7 H21 V21 H7 Z M11 11 H17 V17 H11 Z M10 3 V7 M14 3 V7 M18 3 V7 M10 21 V25 M14 21 V25 M18 21 V25 M3 10 H7 M3 14 H7 M3 18 H7 M21 10 H25 M21 14 H25 M21 18 H25" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="60" y="38" font-size="14.5" fill="#E6EDF7" font-weight="600">原生 NVFP4 + W8 TC</text>
+
+  <rect x="244" y="2" width="224" height="60" rx="30" fill="url(#bg)" stroke="#22324F" stroke-width="1.5"/>
+  <g transform="translate(262 18)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M4 7 C4 3 24 3 24 7 V21 C24 25 4 25 4 21 Z M4 7 C4 11 24 11 24 7 M4 14 C4 18 24 18 24 14" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="304" y="38" font-size="14.5" fill="#E6EDF7" font-weight="600">I8G64 + R4I8 2.56×</text>
+
+  <rect x="488" y="2" width="224" height="60" rx="30" fill="url(#bg)" stroke="#22324F" stroke-width="1.5"/>
+  <g transform="translate(506 18)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M2 14 C7 5 21 5 26 14 C21 23 7 23 2 14 Z M14 10 A4 4 0 1 0 14 18 A4 4 0 0 0 14 10" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="548" y="38" font-size="14.5" fill="#E6EDF7" font-weight="600">512K–1M 冷热分层</text>
+
+  <rect x="732" y="2" width="224" height="60" rx="30" fill="url(#bg)" stroke="#1E5670" stroke-width="1.5"/>
+  <g transform="translate(750 18)"><circle cx="14" cy="14" r="19" fill="#0A2233"/><path d="M11 17 L17 11 M9 13 L6 16 A4.2 4.2 0 0 0 12 22 L15 19 M19 15 L22 12 A4.2 4.2 0 0 0 16 6 L13 9" fill="none" stroke="#22D3EE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="792" y="38" font-size="14.5" fill="#E6EDF7" font-weight="600">融合 AR+HC+Norm</text>
+
+  <rect x="976" y="2" width="224" height="60" rx="30" fill="url(#bg)" stroke="#2F5A1A" stroke-width="1.5"/>
+  <g transform="translate(994 18)" filter="url(#pillBloom)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M4 6 L12 14 L4 22 M14 6 L22 14 L14 22" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="1036" y="38" font-size="14.5" fill="#E6EDF7" font-weight="600">PLD+DF2 / MTP4 图</text>
+
+  <rect x="0" y="82" width="224" height="60" rx="30" fill="url(#bg)" stroke="#22324F" stroke-width="1.5"/>
+  <g transform="translate(18 98)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M5 23 A2.5 2.5 0 1 0 5 18 A2.5 2.5 0 0 0 5 23 M14 10 A2.5 2.5 0 1 0 14 5 A2.5 2.5 0 0 0 14 10 M23 23 A2.5 2.5 0 1 0 23 18 A2.5 2.5 0 0 0 23 23 M7 19 L12 10 M16 10 L21 19 M8 21 H20" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="60" y="118" font-size="14.5" fill="#E6EDF7" font-weight="600">奇偶全图与零重捕</text>
+
+  <rect x="244" y="82" width="224" height="60" rx="30" fill="url(#bg)" stroke="#22324F" stroke-width="1.5"/>
+  <g transform="translate(262 98)"><circle cx="14" cy="14" r="19" fill="#0A2233"/><path d="M3 8 H12 V20 H3 Z M16 8 H25 V20 H16 Z M12 14 H16" fill="none" stroke="#22D3EE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="304" y="118" font-size="14.5" fill="#E6EDF7" font-weight="600">PP2×TP4 与双岛 TP8</text>
+
+  <rect x="488" y="82" width="224" height="60" rx="30" fill="url(#bg)" stroke="#1E5670" stroke-width="1.5"/>
+  <g transform="translate(506 98)" filter="url(#pillBloom)"><circle cx="14" cy="14" r="19" fill="#0A2233"/><path d="M14 3 L25 9 L14 15 L3 9 Z M3 14 L14 20 L25 14 M3 19 L14 25 L25 19" fill="none" stroke="#22D3EE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="548" y="118" font-size="14.5" fill="#E6EDF7" font-weight="600">统一 L1+L2 锁页 LRU</text>
+
+  <rect x="732" y="82" width="224" height="60" rx="30" fill="url(#bg)" stroke="#2F5A1A" stroke-width="1.5"/>
+  <g transform="translate(750 98)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M4 7 H24 M4 14 H18 M4 21 H22" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="792" y="118" font-size="14.5" fill="#E6EDF7" font-weight="600">SPARSE_TOPK GPU 采</text>
+
+  <rect x="976" y="82" width="224" height="60" rx="30" fill="url(#bg)" stroke="#22324F" stroke-width="1.5"/>
+  <g transform="translate(994 98)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M14 2 L24 6 V13 C24 19 20 24 14 26 C8 24 4 19 4 13 V6 Z M10 14 L13 17 L19 10" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="1036" y="118" font-size="14.5" fill="#E6EDF7" font-weight="600">21/21 混沌容错守护</text>
+</g>
+</svg>

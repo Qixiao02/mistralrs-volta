@@ -82,7 +82,7 @@ CUDA devices with unified memory, such as DGX Spark and Jetson, use available sy
 Two more flags tune the cache itself:
 
 - `--pa-block-size <n>`: block size (default 32).
-- `--pa-cache-type`: KV cache quantization (`auto` or `f8e4m3`). This is separate from model-weight quantization (`--quant`/`--isq`); the two are chosen independently.
+- `--pa-cache-type`: KV cache type (`auto`, `native`, `f8e4m3` or `i8g64`). `native` stores the cache in the activation dtype. `auto` is `native` except for Qwen3.8-Flash-Next on V100, where it is the packed `i8g64` cache (int8 with one f16 scale per 64 values, 7,104 B per token and rank against 13,056 B). This is separate from model-weight quantization (`--quant`/`--isq`); the two are chosen independently.
 
 Scheduler memory and latency are controlled independently:
 

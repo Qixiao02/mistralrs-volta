@@ -30,13 +30,13 @@ quant = "4"
 | `command` | string | both | `"serve"` or `"run"`. |
 | `default_model_id` | string | serve | Model id treated as the default. Must match one of the `[[models]]` entries. |
 | `thinking` | bool | run | Legacy thinking toggle (alias: `enable_thinking`). If both reasoning controls are omitted, thinking defaults on. Maps to `--thinking` on `mistralrs run`. |
-| `reasoning_effort` | string | run | `off`, `low`, `medium`, `high`, or `xhigh`; `none` aliases `off`. Omit to leave effort unspecified. Maps to `--reasoning-effort`. |
+| `reasoning_effort` | string | run | `off`, `low`, `medium`, `high`, `xhigh`, or an integer from 1 to 100 for templates with a numeric budget; `none` aliases `off`. Omit to leave effort unspecified. Maps to `--reasoning-effort`. |
 
 ## `[global]` section
 
 | Field | CLI flag | Default | Purpose |
 |---|---|---|---|
-| `seed` | `--seed` | not set | Sampling seed. |
+| `seed` | `--seed` | not set | Initial accelerator tensor RNG seed; CPU/NCCL coordinators skip device seeding. |
 | `log` | `-l`, `--log` | not set | Log file for requests/responses. |
 | `token_source` | `--token-source` | `cache` | Token source string (`literal:<token>`, `env:<var>`, `path:<file>`, `cache`, `none`). |
 

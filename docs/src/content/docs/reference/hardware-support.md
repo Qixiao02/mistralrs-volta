@@ -18,7 +18,9 @@ Use this page to check whether a prebuilt binary exists for your accelerator. If
 
 ## NVIDIA compute capabilities
 
-The minimum supported NVIDIA GPU is **Ampere (compute capability 8.0)**. Turing (`sm75`: RTX 20-series, GTX 16-series, Tesla T4) and older are not supported by current prebuilts.
+The minimum NVIDIA GPU supported by current prebuilts is **Ampere (compute capability 8.0)**. Turing (`sm75`: RTX 20-series, GTX 16-series, Tesla T4) and older are not supported by current prebuilts.
+
+This branch also has a separately qualified V100 (`sm70`) source-build path for specific F16/NVFP4 model layouts. See [V100 long-context inference](/guides/perf/v100-long-context/) for build features, supported configurations, cache tradeoffs and measured limits. This does not add a V100 prebuilt artifact.
 
 | Compute capability | Architecture | Representative GPUs |
 |---|---|---|

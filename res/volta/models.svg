@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 236" width="1200" height="236" role="img" aria-label="主力支持模型（v0.1.0）：GLM-5.3-Flash NVFP4（8 卡 PP2xTP4 与 TP8 双拓扑，Waves 1A-2A + BOUNDARY=25，B=8 公共 451-473 tok/s，HTTP 峰 600 tok/s，E2E +51%，P99 -42%，334K 零 OOM）；Qwen3.8-Flash-Next NVFP4（4 卡 TP4+MTP4+L1/L2 LRU，Waves 5-10，B=1 212-248 tok/s 峰 274.6，B=4 592.6，B=8 公共 859.5 / E2E 672.6 tok/s 反超 1Cat 1.5.4）" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#070C17"/><stop offset="1" stop-color="#0F1B30"/></linearGradient>
+  <linearGradient id="accG" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#76B900"/></linearGradient>
+  <linearGradient id="accC" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#38BDF8"/><stop offset="1" stop-color="#0284C7"/></linearGradient>
+  <filter id="cardBloom" x="-10%" y="-10%" width="120%" height="120%"><feGaussianBlur stdDeviation="2.5" result="b"/><feComponentTransfer in="b" result="db"><feFuncA type="linear" slope=".45"/></feComponentTransfer><feMerge><feMergeNode in="db"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+</defs>
+
+<!-- Card 1: GLM-5.3-Flash NVFP4 -->
+<rect x="0" y="4" width="588" height="226" rx="18" fill="url(#bg)" stroke="#2F5A1A" stroke-width="1.5"/>
+<rect x="24" y="28" width="5" height="24" rx="2.5" fill="url(#accG)" filter="url(#cardBloom)"/>
+<text x="40" y="46" font-size="21" fill="#F8FAFC" font-weight="800">GLM-5.3-Flash NVFP4</text>
+<rect x="442" y="25" width="122" height="26" rx="13" fill="#0F2A12" stroke="#3F7A1E"/>
+<text x="503" y="42" font-size="13" fill="#B8F347" text-anchor="middle" font-weight="700">v0.1.0 主力旗舰</text>
+
+<text x="26" y="76" font-size="14" fill="#94A8C7">45 层稀疏注意力 + KDA 线性混合 MoE（288 专家）· 约 195 GB</text>
+
+<rect x="26" y="92" width="130" height="28" rx="14" fill="#112236" stroke="#29486E"/><text x="91" y="111" font-size="13.5" fill="#7FE3F5" text-anchor="middle" font-weight="700">PP2×TP4 / TP8</text>
+<rect x="166" y="92" width="94" height="28" rx="14" fill="#0F2A12" stroke="#2F5A1A"/><text x="213" y="111" font-size="13.5" fill="#A6E22E" text-anchor="middle" font-weight="600">文本 + 图片</text>
+<rect x="270" y="92" width="132" height="28" rx="14" fill="#112236" stroke="#29486E"/><text x="336" y="111" font-size="13.5" fill="#CBD5E1" text-anchor="middle" font-weight="600">BOUNDARY=25/23</text>
+<rect x="412" y="92" width="150" height="28" rx="14" fill="#0F2A12" stroke="#2F5A1A"/><text x="487" y="111" font-size="13.5" fill="#A6E22E" text-anchor="middle" font-weight="600">Waves 1A–2A</text>
+
+<line x1="26" y1="138" x2="562" y2="138" stroke="#18253E"/>
+<text x="26" y="164" font-size="14.5" fill="#E6EDF7">• B=8 公共 <tspan fill="#B8F347" font-weight="700">451~473 tok/s</tspan>（HTTP 峰 <tspan fill="#7FE3F5" font-weight="700">600</tspan> · Greedy <tspan fill="#B8F347" font-weight="700">619.6</tspan>），P99 降 42%</text>
+<text x="26" y="190" font-size="14.5" fill="#E6EDF7">• 8 路 E2E <tspan fill="#B8F347" font-weight="700">+51.0%</tspan> · 代码单流 <tspan fill="#7FE3F5" font-weight="700">204.3 tok/s</tspan> · 70K/256K 命中 0.24 / 0.58 s</text>
+<text x="26" y="215" font-size="13.5" fill="#94A8C7">• 奇偶全图 + SPARSE_TOPK=128 + WarmNextPrompt + PinnedSlab 334K 零 OOM</text>
+
+<!-- Card 2: Qwen3.8-Flash-Next NVFP4 -->
+<rect x="612" y="4" width="588" height="226" rx="18" fill="url(#bg)" stroke="#1E5670" stroke-width="1.5"/>
+<rect x="636" y="28" width="5" height="24" rx="2.5" fill="url(#accC)" filter="url(#cardBloom)"/>
+<text x="652" y="46" font-size="21" fill="#F8FAFC" font-weight="800">Qwen3.8-Flash-Next NVFP4</text>
+<rect x="1062" y="25" width="114" height="26" rx="13" fill="#0B2436" stroke="#1D6485"/>
+<text x="1119" y="42" font-size="13" fill="#7FE3F5" text-anchor="middle" font-weight="700">v0.1.0 4卡旗舰</text>
+
+<text x="638" y="76" font-size="14" fill="#94A8C7">支持原版 RadixArk 与 Swift-1.5 微调权重（同架构同形状共享全部 V100 内核）</text>
+
+<rect x="638" y="92" width="116" height="28" rx="14" fill="#112236" stroke="#29486E"/><text x="696" y="111" font-size="13.5" fill="#7FE3F5" text-anchor="middle" font-weight="700">4 × V100 TP4</text>
+<rect x="764" y="92" width="122" height="28" rx="14" fill="#0F2A12" stroke="#2F5A1A"/><text x="825" y="111" font-size="13.5" fill="#A6E22E" text-anchor="middle" font-weight="600">MTP4 自推进</text>
+<rect x="896" y="92" width="128" height="28" rx="14" fill="#112236" stroke="#29486E"/><text x="960" y="111" font-size="13.5" fill="#CBD5E1" text-anchor="middle" font-weight="600">L1+L2 LRU</text>
+<rect x="1034" y="92" width="120" height="28" rx="14" fill="#0B2436" stroke="#1D6485"/><text x="1094" y="111" font-size="13.5" fill="#7FE3F5" text-anchor="middle" font-weight="600">Waves 5–10</text>
+
+<line x1="638" y1="138" x2="1174" y2="138" stroke="#18253E"/>
+<text x="638" y="164" font-size="14" fill="#E6EDF7">• B=1 <tspan fill="#7FE3F5" font-weight="700">212~248</tspan> (峰 <tspan fill="#B8F347" font-weight="700">274.6</tspan>) · B=4 <tspan fill="#7FE3F5" font-weight="700">592.6</tspan> · B=8 公共 <tspan fill="#B8F347" font-weight="700">859.5 tok/s</tspan></text>
+<text x="638" y="190" font-size="14.5" fill="#E6EDF7">• B=8 E2E <tspan fill="#B8F347" font-weight="700">672.6 tok/s</tspan> (反超 1Cat 1.5.4) · 16K B=1 TTFT <tspan fill="#7FE3F5" font-weight="700">163 ms</tspan></text>
+<text x="638" y="215" font-size="13.5" fill="#94A8C7">• 128K 冷预填 9,092 · 16/16 检索全过 · GDN LeapQuant + L2 恢复 627 块</text>
+</svg>

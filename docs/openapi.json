@@ -91,6 +91,9 @@
         "responses": {
           "200": {
             "description": "Server is healthy"
+          },
+          "503": {
+            "description": "An engine has not moved for longer than its stall report limit"
           }
         }
       }
@@ -3050,7 +3053,7 @@
               },
               {
                 "$ref": "#/components/schemas/ReasoningEffort",
-                "description": "Reasoning effort level for models and templates that support it.\nValid values are \"off\", \"low\", \"medium\", \"high\", and \"xhigh\".\n\"none\" is accepted as an alias for \"off\"."
+                "description": "Reasoning effort level for models and templates that support it.\nValid values are \"off\", \"low\", \"medium\", \"high\", and \"xhigh\", or an integer from 1 to 100\n(as a string or a number) for templates with a numeric budget such as DeepSeek-V4.1.\n\"none\" is accepted as an alias for \"off\"."
               }
             ]
           },
@@ -4887,6 +4890,31 @@
           "code_interpreter"
         ]
       },
+      "OpenAiFunctionNamespace": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "The `namespace` of a function tool, as DeepSeek-V4.1's encoder takes it: a name, or a name with a description."
+      },
       "OpenAiFunctionToolType": {
         "type": "string",
         "enum": [
@@ -4934,6 +4962,26 @@
         "enum": [
           "namespace"
         ]
+      },
+      "OpenAiNamespacedFunctionTool": {
+        "type": "object",
+        "description": "A function tool with a `namespace`; the model sees it as `<namespace>::<name>`.",
+        "required": [
+          "type",
+          "function",
+          "namespace"
+        ],
+        "properties": {
+          "function": {
+            "$ref": "#/components/schemas/Function"
+          },
+          "namespace": {
+            "$ref": "#/components/schemas/OpenAiFunctionNamespace"
+          },
+          "type": {
+            "$ref": "#/components/schemas/ToolType"
+          }
+        }
       },
       "OpenAiResponsesFunctionTool": {
         "type": "object",
@@ -5096,6 +5144,9 @@
       },
       "OpenAiTool": {
         "oneOf": [
+          {
+            "$ref": "#/components/schemas/OpenAiNamespacedFunctionTool"
+          },
           {
             "$ref": "#/components/schemas/Tool"
           },
@@ -6876,16 +6927,7 @@
       },
       "ReasoningEffort": {
         "type": "string",
-        "description": "Reasoning effort. `none` aliases `off`; `max` aliases `xhigh`.",
-        "enum": [
-          "off",
-          "none",
-          "low",
-          "medium",
-          "high",
-          "xhigh",
-          "max"
-        ]
+        "description": "Reasoning effort: off, none, low, medium, high, xhigh, max, or an integer from 1 to 100 for templates with a numeric budget. `none` aliases `off`; `max` aliases `xhigh`."
       },
       "ReasoningSummary": {
         "type": "string",

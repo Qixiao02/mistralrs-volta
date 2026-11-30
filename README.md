@@ -1,278 +1,529 @@
-<a name="top"></a>
-<!--
-<h1 align="center">
-  mistral.rs
-</h1>
--->
-
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="res/banner-dark.gif">
-    <source media="(prefers-color-scheme: light)" srcset="res/banner-light.gif">
-    <img src="res/banner-dark.png" alt="mistral.rs - Fast, flexible LLM inference." width="100%" style="max-width: 800px;">
-  </picture>
+
+<img src="res/volta/banner.svg" alt="mistralrs-volta v0.1.2：Tesla V100 (SM70) 专属高速推理引擎，支持 4 卡单机 MTP4 与 8 卡 PP2×TP4 / 双岛 TP8 协同" width="100%">
+
+<br/>
+
+**让无 FP8 / BF16 硬件的 Tesla V100 原生高速运行 256K–1M 超长上下文 NVFP4 大模型**
+
+基于 [mistral.rs](https://github.com/EricLBuehler/mistral.rs) · 双旗舰主力：**GLM-5.3-Flash NVFP4**（8 卡 PP2×TP4 & 双岛 TP8）· **Qwen3.8-Flash-Next NVFP4**（4 卡 TP4+MTP4）
+
+![Version](https://img.shields.io/badge/version-v0.1.2-A6E22E?style=flat-square)
+![GPU](https://img.shields.io/badge/GPU-Tesla%20V100%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white)
+![CUDA](https://img.shields.io/badge/CUDA-12.8%20%2B%20NCCL-22D3EE?style=flat-square)
+![API](https://img.shields.io/badge/API-OpenAI%20%7C%20Responses%20%7C%20Claude-38BDF8?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)
+
+<br/>
+
+<img src="res/volta/stats.svg" alt="v0.1.0 核心性能对比：GLM-5.3-Flash 8卡 PP2xTP4 并发 B=8 公共窗口 451-473 tok/s（HTTP 峰值 556-600 tok/s，Greedy 619.6 tok/s），B=8 端到端 +45.7%~+51.0%，P99 ITL 降 42% 至 62.6 ms，PLD+DFlash2 单流 204.3 tok/s；Qwen3.8-Flash-Next 4卡 TP4+MTP4+L1/L2 LRU 实测 B=1 212-248 tok/s（2s 峰值 274.6），B=4 592.6，B=8 公共窗口 848.3-859.5 tok/s / 全程 E2E 672.6 tok/s 反超 1Cat 1.5.4-dev；21/21 四环境压测零 OOM 与零 DMAR" width="100%">
+
+<sub>注：卡片内均为同机实测前后对比；GLM-5.3 `v0.1.0` `B=8`（公共 `451.1–473.2`、HTTP 峰值 `556–600`、E2E `+51.0%`）、`Qwen3.8` `v0.1.0` `TP4+MTP4+L1/L2 LRU`（EnvC `212.3/226.3/592.6` 与 16K `B=1` `247.8`、`B=8` `859.5` / E2E `672.6 tok/s`）与 `v0.0.8`/`v0.0.9` HTTP 数据均出自发布验收与同机端到端对比；测试驱动矩阵峰值仅用于横向对照说明。完整出处与口径见 <a href="res/volta/DATA-SOURCES.md">数据来源清单</a>。</sub>
+
+<br/><br/>
+
+<img src="res/volta/tech.svg" alt="v0.1.0 十大核心能力：原生 NVFP4 + W8 TC、I8G64 + R4I8 2.56x、512K-1M 冷热分层、融合 AR+HC+Norm、PLD+DF2 / MTP4 图、奇偶全图与零重捕、PP2xTP4 与双岛 TP8、统一 L1+L2 锁页 LRU、SPARSE_TOPK GPU 采样、21/21 混沌容错守护" width="100%">
+
+<br/>
+
+[30 秒选型](#-30-秒选型指南) · [快速开始](#-快速开始) · [v0.1.2 核心技术特性](#-v012-稳定性加固与-sm70-核心技术特性) · [实测性能](#-实测性能) · [内存 KV 与 L2 LRU](#3-i8g64-kv-显存节省与主机内存host-ram缓存配置全解) · [架构与代码](#-架构与代码地图) · [已知边界](#-已知边界) · [文档索引](#-文档索引)
+
 </div>
 
-<p align="center">
-  | <a href="https://docs.mistralrs.dev/"><b>Documentation</b></a> | <a href="https://docs.mistralrs.dev/quickstart/"><b>Quickstart</b></a> | <a href="https://docs.mistralrs.dev/reference/supported-models/"><b>Supported models</b></a> | <a href="https://crates.io/crates/mistralrs"><b>Rust SDK</b></a> | <a href="https://docs.mistralrs.dev/guides/python/getting-started/"><b>Python SDK</b></a> | <a href="https://discord.gg/SZrecqK8qw"><b>Discord</b></a> |
-</p>
+---
 
-<p align="center">
-  <a href="https://github.com/EricLBuehler/mistral.rs/stargazers">
-    <img src="https://img.shields.io/github/stars/EricLBuehler/mistral.rs?style=social&label=Star" alt="GitHub stars">
-  </a>
-</p>
+## 🎯 30 秒选型指南
 
-## Latest
+本项目聚焦两款在 Tesla V100（SM70）上完成全栈内核重铸与四环境混沌验证的旗舰 NVFP4 模型，开箱提供兼容 OpenAI（`/v1/chat/completions`、`/v1/completions`、`/v1/responses`）与 Anthropic（`/v1/messages`）的 HTTP 服务、`--served-model-name`、`continuous_usage_stats` / `cached_tokens`、Schema 流式工具调用与内置 Web UI（`/ui`）：
 
-- **Muse Glimmer 30B**: native text, image, and video inference with ATEM tool calling, reasoning controls, LoRA, ISQ/UQFF, and companion-projector GGUF loading. [Model notes](https://docs.mistralrs.dev/guides/models/model-family-notes/#muse-glimmer)
-- **GGUF loading**: load a local file with `-f`, or select a published artifact with `--quant`. Tokenizer, configuration, and multimodal projector files are discovered when the available metadata identifies them unambiguously. [Guide](https://docs.mistralrs.dev/guides/models/run-gguf/)
-- **OpenAI-compatible Skills**: upload `/v1/skills` bundles and reference them from Responses requests for reusable procedures, helper scripts, and local data. [Guide](https://docs.mistralrs.dev/guides/agents/skills/)
-- **OpenAI-compatible file inputs**: upload `/v1/files`, attach Responses `input_file` or Chat `file` parts, and mount request files into shell/code sessions. [Guide](https://docs.mistralrs.dev/guides/agents/file-inputs/)
-- **DiffusionGemma**: block-diffusion text generation. Fully integrated: paged attention, prefix caching, ISQ, multimodal, and tool calling. [Guide](https://docs.mistralrs.dev/guides/models/use-block-diffusion/)
-- **Anthropic Messages API**: `mistralrs serve` now exposes Anthropic-compatible `/v1/messages` and `/v1/messages/count_tokens` endpoints alongside the OpenAI-compatible `/v1` API. [Guide](https://docs.mistralrs.dev/guides/serve/anthropic-messages-api/)
-- **v0.8.2 CUDA performance**: paged-attention and MoE optimizations deliver strong results on GB10, B200, and H100 SXM. [Benchmarks](#benchmarks)
-- **Agentic runtime**: web search, local Python code execution, shell execution, OpenAI-compatible Skills, session management, and custom tool hooks. [Guide](https://docs.mistralrs.dev/guides/agents/)
-- **Gemma 4**: full multimodal: text, image, video, and audio input. [Supported models](https://docs.mistralrs.dev/reference/supported-models/) | [Video setup](https://docs.mistralrs.dev/guides/models/video-setup/)
+<p align="center"><img src="res/volta/models.svg" alt="双旗舰模型 v0.1.0：GLM-5.3-Flash NVFP4 (8卡 PP2xTP4 BOUNDARY=25/23 & TP8 Waves 1A-2A) 与 Qwen3.8-Flash-Next NVFP4 (4卡 TP4+MTP4+L1/L2 LRU Waves 5-10)" width="100%"></p>
 
-## Benchmarks
+| 维度 | 🟢 GLM-5.3-Flash NVFP4（含 `Sage-S2.1-Flash` W4A16） | 🔵 Qwen3.8-Flash-Next NVFP4（含 `Swift-1.5` / `RadixArk`） |
+| --- | --- | --- |
+| **硬件拓扑** | **8 × V100-SXM2-32GB**（双岛 `PP2×TP4` 或单阶 `TOPOLOGY=tp8`） | **4 × V100-SXM2-32GB**（单 4 卡 NVLink 岛，`TP4 + MTP4`） |
+| **模型结构** | 45 层（34 层 KDA + 11 层 DSA MLA），288 专家 MoE，权重 ~195 GB | 48 层（12 QSA + 36 GDN）+ 512 专家 + FP8 PLE（0 B 显存）+ `MTP4` |
+| **输入模态** | 文本 + 图片（24 层视觉编码器 TP 切分） | 文本为主，支持视觉塔扩展（`VISION=1`） |
+| **生成速度 `[M]`** | `B=8` 公共 **`451.1–473.2`**（HTTP 峰 **`556–600`** / Greedy **`619.6`**）· `B=8` E2E **`+51.0%`** · P99 **`62.6 ms` (`-42%`)** · `pld+DF2` **`192.1–204.3 tok/s`** | `B=1` **`212.3–247.8`**（2s 峰 **`274.6`**）· `B=4` **`592.6`** · `B=8` 公共 **`848.3–859.5`** / E2E **`672.6 tok/s`**（反超 `1Cat 1.5.4`） |
+| **预填 / 首字 `[M]`** | 8 路预填 **`5,882`**（HTTP 峰 **`7,223`**）· 矩阵峰 **`7,978 tok/s`** · 70K/256K 命中 **`0.24 s / 0.58 s`** · 就绪 **`51 s`** | 16K 8 路冷预填 **`7,982.2 tok/s`** · `B=1` TTFT **`163 ms`** · 128K 冷预填 **`9,092 tok/s`** · **16/16 大海捞针全过** |
+| **显存与 L2 LRU** | `PinnedSlabArena`（`gpu_cache=2048` 溢流 / `gpu_cache=0` Host-First）+ `ColdLatentTier` 512K–1M + 334K 0 OOM | `I8G64` (~105 万词 GPU 池) + `LeapQuant-R4I8` + **统一 KV/QSA/GDN `L1+L2 LRU`（实测恢复 627 块 / 20,064 tok）** |
+| **适合场景** | 8 卡高并发 Agent、代码编辑、多轮工具调用、超长图文缓存（256K–1M） | 4 卡高吞吐 Agent / 代码服务、长文档高频前缀复用与超低尾延迟响应 |
+
+> **选型提示**：同架构、同形状且采用标准 NVIDIA ModelOpt `NVFP4` / `W4A16_NVFP4`（每 16 个值一组 `E4M3` scale）的模型均可原生适配（如 `GLM-5.3-Flash` 与标准导出的 `Sage-S2.1-Flash`、`Qwen3.8-Flash-Next` 与 `Swift-1.5`）；第三方自定义压缩格式（如 `csf_32x2_v1` 或 `MXFP8` 稠密壳）需先离线解包为标准 `F8_E4M3` + `BF16` 张量再加载。
+
+---
+
+## 🚀 快速开始
+
+### 1. 环境要求与源码构建
+
+- **硬件与系统**：Linux x86_64，4 × 或 8 × NVIDIA Tesla V100-SXM2-32GB（NVLink 拓扑，建议 `ulimit -l unlimited`）
+- **工具链**：CUDA 12.x（实测 12.8.93，含 `nvcc`）、NCCL 2.27.5、Rust stable
+
+```bash
+# 编译只启用 V100 (sm_70) 内核的二进制；默认针对本机 CPU，可按需切换 portable 脚本
+cargo build --release -p mistralrs-cli --bin mistralrs --features "cuda v100 nccl"
+```
+
+如需构建跨机便携二进制（x86-64-v3），可在编译命令前设置 `RUSTFLAGS="-C target-cpu=x86-64-v3"` 并随目标环境的 CUDA 12.x / NCCL 运行时库分发。
+
+---
+
+### 2. GLM-5.3-Flash NVFP4（8 卡 `PP2×TP4` 与 `TP8` 一键运维）
+
+`glm5-serve.sh` 支持双岛两阶流水（`TOPOLOGY=pp2, BOUNDARY=25/23`）与单阶 8 卡张量并行（`TOPOLOGY=tp8`）两种一键托管模式，内置健康探测与整组安全退出，默认监听 `127.0.0.1:8196`（详细参数见 [glm5-serve 运维手册](scripts/v100/glm5-serve/README.md)）：
+
+```bash
+cd scripts/v100/glm5-serve
+cp glm5-serve.env.example glm5-serve.env   # 填写 BIN（mistralrs 路径）与 MODEL_DIR
+
+# 【v0.1.2 推荐主力生产档 Profile A（PP2×TP4）】：Waves 1A-2A + BOUNDARY=25 + gpu_cache=2048 + kda_state=f32 + PLD+DFlash2
+# （8 路并发预填 5,882-7,223 tok/s，B=8 公共 451-473 / HTTP 峰 600 tok/s，B=8 E2E +51.0%，P99 ITL 62.6 ms）
+TOPOLOGY=pp2 BOUNDARY=25 SERVED_MODEL_NAME=GLM-5.3-Flash \
+GLM5_PP_MULTI_SPEC_MAX_SLOTS=8 GLM5_SPEC_TREE=off GLM5_MIXED_PREFILL_ROWS=4096 \
+GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_shared=4096,gpu_cache=2048,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,drafter=/models/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph,kda_state=f32" \
+MISTRALRS_ADAPTIVE_SPEC_K=1 MISTRALRS_MAX_THINK_TOKENS=2048 \
+MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
+./glm5-serve.sh start
+
+# 【极致多路 256K 省显存档 Profile B（PP2×TP4）】：最大显存余量（BOUNDARY=23 + gpu_cache=0 + kda_state=leapquant,kda_ckpt=r4i8）
+TOPOLOGY=pp2 BOUNDARY=23 SERVED_MODEL_NAME=GLM-5.3-Flash \
+GLM5_PP_MULTI_SPEC_MAX_SLOTS=8 GLM5_SPEC_TREE=off GLM5_MIXED_PREFILL_ROWS=4096 \
+GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_shared=1024,gpu_cache=0,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,drafter=/models/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph,kda_state=leapquant,kda_ckpt=r4i8" \
+MISTRALRS_ADAPTIVE_SPEC_K=1 MISTRALRS_MAX_THINK_TOKENS=2048 \
+MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
+./glm5-serve.sh start
+
+# 【单阶极速档 Profile C（TOPOLOGY=tp8）】：8 卡均匀显存 + 代码编辑单流峰值 204.3 tok/s（默认 NVL 安全 P2P）
+TOPOLOGY=tp8 GPUS_TP8=0,1,2,3,4,5,6,7 SERVED_MODEL_NAME=GLM-5.3-Flash \
+GLM5_NEXT="kv=i8g64,load=direct,decode=graph,gpu_cache=0,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,drafter=/models/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph,kda_state=f32" \
+MISTRALRS_ADAPTIVE_SPEC_K=1 MISTRALRS_MAX_THINK_TOKENS=2048 \
+MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
+./glm5-serve.sh start
+```
+
+常用运维与对话测试命令：
+
+```bash
+./glm5-serve.sh status --deep    # 退出码 0 表示健康；--deep 会真实执行一次 4 token 探针请求
+./glm5-serve.sh stop             # 整组优雅退出并回收全部 8 张卡显存与共享内存
+
+curl http://127.0.0.1:8196/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "GLM-5.3-Flash",
+  "messages": [{"role": "user", "content": "用三句话总结 Transformer 与线性注意力的分工"}],
+  "max_tokens": 1024
+}'
+```
+
+> **提示**：启用 `load=direct` 下，`PP2×TP4` 暖页缓存启动至 `HEALTH 200` 仅需 **51 s**（首次冷盘直读 **73 s**，较全量读取 `256 s` 快 `3.51×`）。启用 `pld=auto` 与 `MISTRALRS_ADAPTIVE_SPEC_K=1` 后，引擎在代码/RAG 场景优先零开销命中提示词 n-gram，并在开放问答场景自动动态切换 `spec_k`（`7 <-> 3 <-> 1`）。
+
+---
+
+### 3. Qwen3.8-Flash-Next NVFP4（4 卡单机 `TP4 + MTP4 + L1/L2 LRU` 启动）
+
+4 × V100（如 GPU 0–3 或 4–7）以 TP4 单节点模式启动，`v0.1.0` 默认激活 **Waves 5–10 全栈 SM70 核 + 4 步 GPU `MtpChainGraph` + `GDN LeapQuant-R4I8` + 统一 L1+L2 LRU（PinnedSlabArena）**，结合 **`TOKIO_WORKER_THREADS=4` / `RAYON_NUM_THREADS=8`** 并行预分词与 `--prefix-cache-n 16`，实测 `EnvC` 达 `B=1` `212.3/226.3 tok/s`、`B=4` `592.6 tok/s`，16K `T=0.6` 对标 `1Cat 1.5.4` 达 **`B=1` `247.8`（峰 `274.6`）、`B=8` 公共 `859.5` / 全程 E2E `672.6 tok/s`**：
+
+```bash
+ulimit -l unlimited
+
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1,2,3 \
+TOKIO_WORKER_THREADS=4 RAYON_NUM_THREADS=8 \
+MISTRALRS_V100=1 MISTRALRS_CUDA_GRAPHS=1 MISTRALRS_V100_PLE_MAP=1 \
+MISTRALRS_V100_GDN_LEAPQUANT=1 MISTRALRS_V100_PUSH_ALLREDUCE=1 \
+MISTRALRS_PAGED_SWAP_MIB=16384 MISTRALRS_PAGED_L2_CACHE_MIB=16384 \
+MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
+./target/release/mistralrs serve --host 0.0.0.0 -p 8196 \
+  -m /path/to/Qwen3.8-Flash-Next-NVFP4 \
+  --served-model-name Qwen3.8-Next-Flash --dtype f16 --pa-cache-type i8g64 \
+  --pa-context-len 262144 --max-seq-len 131072 --max-batch-size 8 --max-seqs 8 \
+  --prefix-cache-n 16 --max-num-batched-tokens 4096 --max-prefill-chunk-tokens 4096 \
+  --mtp --mtp-n-predict 4
+```
+
+> **提示**：`--prefix-cache-n` 必须大于 `0`（推荐 `16`），`L1+L2 LRU`（Paged KV + QSA + 36 层 GDN）才会激活；若主机内存较紧凑，可将 `MISTRALRS_PAGED_L2_CACHE_MIB` 调至 `4096`。思考内容返回在 `reasoning_content`，正文在 `content`；Web 界面位于 `http://127.0.0.1:8196/ui`。
 
 <details>
-<summary><b>v0.8.2 CUDA benchmarks</b></summary>
+<summary><b>展开：v0.1.2 关键运行参数说明表与 0.0.4 历史一键发布包部署脚本</b></summary>
 
-Mean tokens per second across prompt lengths and decode depths from 128 to 16384 tokens. Decode uses 256 generated tokens. See the full [v0.8.2 report](releases/v0.8.2/report.md) for commands, model revisions, host metadata, and appendix tables.
+#### 核心开关一览（v0.1.2）
 
-**Q8 prefill TPS: mistral.rs UQFF q8 vs llama.cpp GGUF Q8_0**
+| 变量 / 参数 | 作用说明 | 默认 / 推荐值 |
+| --- | --- | --- |
+| `TOPOLOGY=pp2 \| tp8` | `pp2` 为双岛 2 阶流水（`BOUNDARY=25` 推荐生产并发、`23` 极限省显存）；`tp8` 为单阶 8 卡张量并行（默认 `NCCL_P2P_LEVEL=NVL` 防严格 IOMMU 故障） | 生产推荐 `pp2`（`BOUNDARY=25`） |
+| `--served-model-name` / `SERVED_MODEL_NAME` | 对外暴露干净的 OpenAI/Anthropic 模型名（如 `GLM-5.3-Flash` / `Qwen3.8-Next-Flash`），支持 `continuous_usage_stats` 与 `cached_tokens` | 推荐设置 |
+| `kv=i8g64` / `--pa-cache-type i8g64` | 分组 INT8 KV 缓存（每 64 个元素共享 1 个 f16 缩放），显存节省约 **1.84×** | 默认推荐开启 |
+| `gpu_cache=2048 \| 0` + `ram_cache=auto` | GLM-5.3 L1+L2 前缀策略：`2048` 保 GPU L1 热点且平滑溢出至 `PinnedSlabArena`（`v0.1.0` 默认）；`0` 为纯 Host-First 释放 ~5.2 GiB/卡 | Profile A 设 `2048` / Profile B,C 设 `0` |
+| `kda_state=f32 \| leapquant` | GLM-5.3 KDA 状态格式：`f32` 在充裕显存下零重正交税冲峰值吞吐；`leapquant,kda_ckpt=r4i8` 压缩 2.56× 省显存 | Profile A,C 设 `f32` / Profile B 设 `leapquant` |
+| `GLM5_SPEC_TREE=off \| auto` | 是否在多并发时启用 16 节点树状 verify；并发 `B=8` 下建议 `off` 保尾延迟，单流可开 `auto` | 多并发默认 `off` |
+| `pld=auto` + `drafter=...,spec_k=7,drafter_exec=graph` | 混合 Prompt Lookup Decoding + TP4 W8 DFlash2 + `SPARSE_TOPK=128` 混采 GPU 闭环 | Profile A/B/C 默认开启 |
+| `--prefix-cache-n 16` + `MISTRALRS_PAGED_L2_CACHE_MIB` | Qwen3.8 激活统一 Paged KV + QSA + 36 层 GDN **L1+L2 LRU** 主机锁页缓存（`16384` MiB 跑满 16K/32K，最小推荐 `4096`） | `--prefix-cache-n 16` + `16384` / `4096` |
+| `MISTRALRS_V100_GDN_LEAPQUANT=1` + `--mtp --mtp-n-predict 4` | Qwen3.8 开启 GDN R4I8 压缩（`B<=16` 自动走 6 槽 `GDN_FAST_RING`）+ 4 步 GPU `MtpChainGraph` | `TP4+MTP4` 生产默认开启 |
+| `MISTRALRS_PAGED_SWAP_MIB=16384` | Qwen3.8 PagedAttention + 36 层 GDN `PinnedSlabArena` 异步换页整机 4 卡总额上限（MiB；设 `0` 关闭） | 默认 `16384` |
+| `TOKIO_WORKER_THREADS=4` / `RAYON_NUM_THREADS=8` | 配合 `IDLE_WAVE_COALESCE`（6 ms）与并行预分词消除 8 并发到达毛刺 | `Qwen3.8` 推荐导出 |
+| `MISTRALRS_ENGINE_STALL_REPORT_S / STOP_S` | 步进卡死超时后 `/health` 返回 `503`，超时达阈值整组退出码 `70` | `120` / `600` |
 
-| Model | Hardware | mistral.rs | llama.cpp |
-|---|---|---:|---:|
-| Gemma 4 E4B | GB10 | 7395.7 | 3973.7 |
-| Gemma 4 E4B | B200 | 27705.6 | 11992.4 |
-| Gemma 4 E4B | H100 SXM | 26220.6 | 11702.1 |
-| Gemma 4 26B-A4B | GB10 | 2947.0 | 2178.5 |
-| Gemma 4 26B-A4B | B200 | 12725.3 | 8503.4 |
-| Gemma 4 26B-A4B | H100 SXM | 12362.3 | 8055.1 |
+#### 0.0.4 Swift 文本历史便携包参考步骤
 
-**Q8 decode TPS: mistral.rs UQFF q8 vs llama.cpp GGUF Q8_0**
+```bash
+sha256sum -c SHA256SUMS.txt
+tar xzf mistralrs-v100-0.0.4-linux-x86_64.tar.gz
+cd mistralrs-v100-0.0.4
+./prepare-model.sh /path/to/Swift-1.5-Qwen3.8-Flash-Next-NVFP4
+GPUS=0,1,2,3 ./check-env.sh
+GPUS=0,1,2,3 MAX_SEQS=4 PREFIX_CACHE_N=0 CACHE_TYPE=i8g64 ./start.sh --daemon
+./smoke-test.sh
+```
 
-| Model | Hardware | mistral.rs | llama.cpp |
-|---|---|---:|---:|
-| Gemma 4 E4B | GB10 | 44.1 | 40.5 |
-| Gemma 4 E4B | B200 | 241.4 | 194.4 |
-| Gemma 4 E4B | H100 SXM | 223.1 | 183.0 |
-| Gemma 4 26B-A4B | GB10 | 46.8 | 46.4 |
-| Gemma 4 26B-A4B | B200 | 210.9 | 192.2 |
-| Gemma 4 26B-A4B | H100 SXM | 199.8 | 183.9 |
-
-**BF16 prefill TPS: mistral.rs BF16 vs vLLM BF16**
-
-| Model | Hardware | mistral.rs | vLLM |
-|---|---|---:|---:|
-| Gemma 4 E4B | GB10 | 5838.9 | 5812.9 |
-| Gemma 4 E4B | B200 | 43547.8 | 39431.2 |
-| Gemma 4 E4B | H100 SXM | 35852.2 | 39293.7 |
-| Gemma 4 26B-A4B | GB10 | 592.2 | 3878.6 |
-| Gemma 4 26B-A4B | B200 | 3467.3 | 28532.8 |
-| Gemma 4 26B-A4B | H100 SXM | 2766.0 | 26295.9 |
-
-**BF16 decode TPS: mistral.rs BF16 vs vLLM BF16**
-
-| Model | Hardware | mistral.rs | vLLM |
-|---|---|---:|---:|
-| Gemma 4 E4B | GB10 | 25.1 | 18.8 |
-| Gemma 4 E4B | B200 | 202.6 | 196.2 |
-| Gemma 4 E4B | H100 SXM | 174.4 | 153.0 |
-| Gemma 4 26B-A4B | GB10 | 26.9 | 23.2 |
-| Gemma 4 26B-A4B | B200 | 159.6 | 220.2 |
-| Gemma 4 26B-A4B | H100 SXM | 138.7 | 148.0 |
+完整 V100 启动脚本参数表见 [部署脚本手册](scripts/v100/README.md)。
 
 </details>
 
-## Why mistral.rs?
+---
 
-- **Automatic model loading**: Architecture, weight format, and chat template are detected for supported Hugging Face models and GGUF files, with flags available for explicit selection.
-- **True multimodality**: Text, vision, video, and audio, speech generation, image generation, and embeddings in one engine.
-- **Quantization selection**: `--quant` selects a matching artifact from GGUF repositories. For other Hugging Face repositories, it uses a prebuilt UQFF when available and otherwise applies ISQ. [Docs](https://docs.mistralrs.dev/guides/quantization/quantize-a-model/)
-- **OpenAI + Anthropic compatible serving**: The same `mistralrs serve` process exposes OpenAI-compatible `/v1` endpoints and Anthropic-compatible Messages endpoints.
-- **Prometheus metrics**: `mistralrs serve` exposes a `/metrics` endpoint in Prometheus format, recording per-request counts and latency labeled by method, route, and status. [Docs](https://docs.mistralrs.dev/reference/http-api/)
-- **Built-in web UI**: Served at `/ui` by default. Shows reasoning, code execution, plots, and files inline. Edit any message and the new branch runs with its own Python state. Pass `--no-ui` to disable.
-- **Hardware-aware**: `mistralrs tune` recommends quantization and device mapping from the model config and your detected hardware.
-- **Flexible SDKs**: Python package and Rust crate to build your projects.
-- **Native agentic support**: built-in [agentic loop](https://docs.mistralrs.dev/guides/agents/) with web search, local Python code execution, shell execution, OpenAI-compatible Skills, session management, and custom tool hooks.
+## ✨ v0.1.2 稳定性加固与 SM70 核心技术特性
 
-## Quick Start
+从 `v0.0.8` 迈向 `v0.1.0 -> v0.1.2`，我们在 `v0.1.0` 攻克**高并发随机采样断崖、MTP4/DFlash2 全 GPU 自推进全图化、循环状态 2.56× 压缩与统一 L1+L2 LRU**（`21/21` 四环境 `0 OOM / 0 panic / 0 DMAR`）的基础上，进一步于 `v0.1.1` 修复分组检查点布局，并在 `v0.1.2` 完成**引擎调度、前缀缓存、runner/PP2 通信与 HTTP/SSE 断连回收全链路抗挂死加固**，通过 **53/53 V100 CUDA 单元测试 + 8 卡 6 波实机混沌压测**：
 
-### Install
+### v0.0.8 -> v0.1.2 核心工程演进
 
-**Linux/macOS:**
-```bash
-curl -fsSL https://mistralrs.dev/install.sh | sh
-```
+| 里程碑与模块 | 核心工程落地内容 | 实测收益 `[M]` |
+| --- | --- | --- |
+| **`v0.1.2` 全链路稳定性与抗挂死加固** | 加固引擎调度/抢占与客户端断连清理、GLM-5.3/PP2 runner IPC 报错传递、PagedAttention L1+L2 LRU 与 QSA/GDN 生命周期校验、`glm5_embed::supports_head_norm` 越界保护、`MISTRALRS_V100=0` LeapQuant 状态解包门控、`/v1/messages/count_tokens`、`top_logprobs` 边界校验与后台 `/v1/responses` 取消 | CPU `2,492 + 166` 全过；V100 CUDA **`53/53`** (`V100=1`) + **`5/5`** (`V100=0`) + **`18/18`** 3× TP4 复测全过；8 卡 6 波混沌压测 **`14.541 s` `ok: true`**（`0` panic / `exit 70` / `CUDA_ERROR` / 新增 `Xid`） |
+| **`v0.1.1` 分组检查点热修** | 统一 `HostCheckpoint` 为分组块布局并补齐 `parse_layout` 校验，消除 `gpu_cache=2048` 并发长序列溢出降级后命中直接恢复路径导致的 `invalid host KDA recurrent dims -> exit 70` | `host_checkpoint_grouped_layout_*` 与 `v100_cuda_interleaved_layers_*` 双模式验证通过 |
+| **GLM-5.3 Waves 1A–2A & `BOUNDARY=25` 调优 (`v0.1.0`)** | **1A**：`MultiVerifyGraph` 补全 `B=1..8` 含奇数（`3,5,7`）LRU 消除图颠簸；**1B**：`SPARSE_TOPK=128` 零溢出选词 + `pack_sampled_drafter_out_kernel` 合并混采 D2H；**1C**：单趟中段 KDA/MLA 检查点（`midchunk=5,120`）、Mempool 保护与 `ColdLatentTier` `latent_store(1,1)` 修复；**2A**：跨请求 `WarmNextPrompt` 流水超前；主力档调整为 `BOUNDARY=25, gpu_cache=2048, kda_state=f32` | 8 路 `T=0.6` 并发预填 **`5,881.7–5,897.7 tok/s`**（HTTP 峰 **`7,000–7,223`**）；`B=8` 公共 **`451.1–473.2`**（HTTP 峰 **`556–600`**）、E2E **`379.9–393.9`**（**`+45.7%~+51.0%`**）；**P99 ITL `109.0 -> 62.6–63.1 ms` (`-42%`)** |
+| **Qwen3.8 Waves 5–10 与统一 L1+L2 LRU (`v0.1.0`)** | 打穿 `MAX_TOKENS=8` / `GEMV_MAX_ROUTES=200` / 4 步 CPU 同步 / `35.75 MiB` 全词表 AllGather 四重悬崖：`hc_mix.cu` `M<=64` 融合 `AR+HC+Norm`、`v100_dense_tc.cuh` K128 + `B=2..6` 修复、8 行分组 MoE、5-Query QSA 共享 KV、`GDN_FAST_RING`、4 步 GPU `MtpChainGraph`、零重捕 `32,768` 图桶 + `6 ms` 聚批、跨 KV/QSA/GDN `L2PrefixCache` | `EnvC` `B=1` **`212.3`**（`+43%`）/ **`226.3`**（`+30%`）、`B=4` **`592.6 tok/s`**（`+76%`）；L2 恢复 **`627` 块 (`20,064 tok`)**；16K `T=0.6` 对标 `1Cat 1.5.4`：**`B=1` `247.8` (峰 `274.6`)、`B=8` 公共 `859.5` / E2E `672.6 tok/s`**，零运行时图重捕 |
+| **`LeapQuant-R4I8` & 静态 `MultiVerifyGraph` (`v0.0.9`)** | Rank-4 FP16 + 逐通道 INT8 压缩 34 层 KDA 与 36 层 GDN（`2.56×`）；GLM `MultiVerifyGraph` + `MultiDrafterGraphs` + Two-Gear `<think>`（`16->32` 行）；Qwen 首开 `CudaMtpSparseAccumulator`；`--served-model-name`、`cached_tokens` 与 `ToolChoice::Required` | 消除 ~1,400 次主机核启动；GLM `B=8` Greedy 峰 **`552–619.6 tok/s`**；`ColdLatentTier` 与混沌风暴全稳态守护 |
+| **`PinnedSlabArena` 零 OOM & `ColdLatentTier` (`v0.0.8`)** | 进程级 `2 MiB / 4 KiB` 锁页 DMA（`MADV_NOHUGEPAGE` + `CUevent`）；`gpu_cache=0,ram_cache=auto` 释放 ~5.2 GiB/卡；`pld=auto` + `tool_json_draft`；Strict-IOMMU 安全 `TOPOLOGY=tp8` | ~70K 命中 **`0.242 s` (`302,569.6 tok/s`)**；4 路 `334,448 tok` 0 OOM；`pld=auto` 代码编辑 **`204.32 tok/s`** (`2.43×`) |
 
-**Windows (PowerShell):**
-```powershell
-irm https://mistralrs.dev/install.ps1 | iex
-```
+### 八大 SM70 核心技术特性概览
 
-Downloads a self-contained prebuilt binary for your platform (Metal on Apple Silicon; per-GPU CUDA or CPU on Linux; CPU on Windows), falling back to a source build if none matches. Standard acceleration needs no Rust or CUDA toolkit. Optional cuTile acceleration requires NVIDIA's separately installed `tileiras` tool.
+围绕 Tesla V100（SM70）的物理硬件约束与多并发投机推理数据流瓶颈，本项目在架构、算子与调度层实现了以下核心能力：
 
-[Manual installation, accelerator details & other platforms](https://docs.mistralrs.dev/quickstart/)
+| 技术方向 | 解决的核心瓶颈 | 核心机制与关键实现 |
+| --- | --- | --- |
+| **1. 跨岛非对称流水与双槽异步信箱** | 双岛 PCIe 仅 12 GB/s、块间等待 64.2 ms、切分失衡 | `split = 23 / BOUNDARY=25`、PTX `st.release.sys` 信箱、`CopyLane + RecvLane` |
+| **2. 行无关验证与 TP4 W8 DFlash2** | cuBLAS 随 `M` 漂移致投机分叉；初代草稿占 2.19 GiB | `glm5_dense.cu` 固定蝶形树 `0 ulp`、TP4 W8、`pld=auto`、`tool_json_draft` |
+| **3. 寄存器内 `mma.m8n8k4` 算子栈** | SM70 超 128 reg/thread 腰斩驻留；smem 解包慢 24% | NVFP4 位移反量化、64-row 2-M-group 寄存器复用、QSA 8-Query 并集 |
+| **4. `I8G64` KV、零显存 PLE 与换出** | FP8 翻转深层 MoE 路由；47.7 GB PLE；长会抢占状态 | `__byte_perm(0x80)` 快速解包、PLE `mmap+mlock`、`SwappedSlot`/`SwappedPagedStore` |
+| **5. 4 MiB Push AR 与分片直读** | 16 MiB 块 4 段同步；同进程 IPC 201；256 s 全量加载 | 4 MiB 1-Shot Push AR、`peer.rs` 裸指针 P2P、`pread` 字节直读 (`51s/73s`) |
+| **6. `PinnedSlab`、`ColdTier` 与 L1+L2 LRU** | 长文高并发爆显存、>264K 物理墙、Qwen L1 逐出重算 | `2 MiB/4 KiB` 锁页 Slab、`ColdLatentTier` 修复、统一 KV/QSA/GDN `L2PrefixCache` |
+| **7. `LeapQuant` 与 GLM Waves 1A–2A** | 奇偶图抖动、Stochastic `-28%` 断崖、跨请求空泡 | `LeapQuant-R4I8` vs `f32`、奇偶全图、`SPARSE_TOPK=128`、`WarmNextPrompt`、`BOUNDARY=25` |
+| **8. Qwen3.8 MTP4 Waves 5–10 全栈破壁** | `MAX_TOKENS=8` 退化、MTP 4 步同步、重捕风暴 | `hc_mix` `M<=64`、`v100_dense_tc` + `B=2..6` 修复、8 行 MoE、5-Query QSA、`MtpChainGraph` |
 
-### Run Your First Model
+<details>
+<summary><b>展开：v0.1.2 / v0.1.1 / v0.1.0 验证门禁与历史发布摘要</b></summary>
 
-```bash
-# Interactive chat
-mistralrs run -m Qwen/Qwen3-4B
+#### v0.1.2 构建与验证门禁
 
-# One-shot prompt (no interactive session)
-mistralrs run -m Qwen/Qwen3-4B -i "What is the capital of France?"
+- **全量门禁实测**：`cargo fmt --all -- --check` / `cargo check --workspace --tests` 通过；CPU `prefix_cache` `17/17` 通过（全量 `mistralrs-core` `2492` + `mistralrs-server-core` `166` + `7` doc-tests）；V100-SXM2-32GB 真卡 CUDA 单测 **`53/53`** (`MISTRALRS_V100=1`, `158.92 s`) + **`5/5`** (`MISTRALRS_V100=0`, `3.31 s`) + 3× TP4 复测 **`18/18`**。
+- **8 卡 `GLM-5.3-Flash` 实机混沌压测**：6 波端到端混沌压测总耗时 **`14.541 s`**（`ok: true`，含 `api_contracts`、`concurrent_agentic`、`midstream_abort`、`slow_reader_backpressure`、`cache_eviction_pressure` ×16、`final_sanity` `greedy_deterministic: true`），`0` panic / `exit 70` / `CUDA_ERROR` / 新增 `NVRM: Xid`。
 
-# One-shot with an image
-mistralrs run -m google/gemma-4-E4B-it --image photo.jpg -i "Describe this image"
+#### v0.1.1（2026-11-22）
 
-# Run a local GGUF or select a published 4-bit GGUF
-mistralrs run -f /path/to/model.gguf
-mistralrs run -m unsloth/Qwen3.5-4B-GGUF --quant 4
+- 修复并发长序列溢出降级后 `HostCheckpoint` 分组布局与直接恢复交错布局不一致引发的 `invalid host KDA recurrent dims` -> 整组 `exit 70` 问题。
 
-# Agentic REPL: search + code execution + shell from the terminal
-mistralrs run --agent -m Qwen/Qwen3-4B
+#### v0.1.0 构建与验证门禁
 
-# Start an API server with the built-in web UI
-mistralrs serve -m google/gemma-4-E4B-it
-```
+- **自动化门禁实测**：`cargo check --tests` / `cargo fmt` 全绿；CPU 单元测试（`spec_multi` 11/11、`mid_boundary_checkpoint` 1/1、`lookahead_tests` 19/19、`l2_prefix_cache` 5/5）与 SM70 CUDA 单测（`shard_topk128`、`mid_chunk_checkpoint`、`cross_prompt_warm_next_*`）全过；容器 `glibc 2.35`（Ubuntu 22.04）与 Ubuntu 24.04 运行验证全过。
+- **四环境实机边界与混沌验收**：**`21/21 PASS`**（`EnvA_PP2xTP4` `9/9`、`EnvA_Submodes` `4/4`、`EnvB_TP8` `2/2`、`EnvC_Qwen38_TP4_MTP4_L1L2` `6/6`），全套 **`0` panic / `0` OOM / `0` illegal-address / `0` `DMAR` 故障**。
 
-For the server command, visit `http://localhost:1234/ui` for the web chat interface. OpenAI-compatible clients use `http://localhost:1234/v1`; Anthropic-compatible clients use `http://localhost:1234`.
+#### v0.0.9（2026-11-18）
 
-### The `mistralrs` CLI
+- 引入 `LeapQuant-R4I8` 循环状态压缩（2.56×）、`MultiVerifyGraph` + `MultiDrafterGraphs` + `prefetched_multi` + Two-Gear `<think>`（`B=8` Greedy 峰 **`552–619.6 tok/s`**、Stoch `412–454 tok/s`）、`Qwen3.8` `CudaMtpSparseAccumulator`、`--served-model-name`、`cached_tokens` 与 `ToolChoice::Required`。
 
-The CLI uses the same `run`, `serve`, and `bench` commands for model repositories, local directories, and GGUF files.
+#### v0.0.8（2026-11-14）
 
-- **Auto-detection**: Automatically detects model architecture, quantization format, and chat template
-- **All-in-one**: Single binary for chat, server, benchmarks, and web UI (`run`, `serve`, `bench`)
-- **Hardware-aware tuning**: `mistralrs tune` recommends quantization and device mapping for your model and hardware
-- **Model formats**: Hugging Face checkpoints, [GGUF files](https://docs.mistralrs.dev/guides/models/run-gguf/), and [UQFF quantizations](https://docs.mistralrs.dev/reference/uqff-format/)
+- 引入 `PinnedSlabArena` Host-First 彻底根治长文高并发显存溢出（~70K 命中 `0.242 s`，4 路 `334K` 0 OOM）、`pld=auto` + DFlash2 混合推测（`204.32 tok/s`）、`tool_json_draft`、`ColdLatentTier` 512K–1M 与 Strict-IOMMU 安全 `TOPOLOGY=tp8`。
 
-```bash
-# Recommend settings for your hardware and emit a config file
-mistralrs tune -m Qwen/Qwen3-4B --emit-config config.toml
+#### v0.0.7 & v0.0.6（2026-11-12）
 
-# Run using the generated config
-mistralrs from-config -f config.toml
+- `v0.0.7`：TP4 W8 DFlash2 `DrafterMegaGraph`（178.1 tok/s）、`SwappedSlot` / `SwappedPagedStore` 16 GiB 换出、4 MiB Push AR 与流式工具调用；`v0.0.6`：首次接入 GLM-5.3 8 卡 PP2×TP4 服务、73 s 直读与 `prompt_ids=replicated` 0.58 s 恢复。
 
-# Diagnose system issues (CUDA, Metal, Hugging Face connectivity)
-mistralrs doctor
-```
+#### v0.0.4（2026-10-18）
 
-[Full CLI documentation](https://docs.mistralrs.dev/reference/cli/)
+- 完成 Qwen3.8-Flash-Next P1/P2/P3 长上下文预填、4K/32K/128K/256K 共 **16/16 大海捞针精确检索全过**。
 
-<details open>
-  <summary><b>UI Demo</b></summary>
-  <br>
-  <img src="https://raw.githubusercontent.com/EricLBuehler/mistral.rs/master/res/ui.gif" alt="UI Demo" />
 </details>
 
-## What Makes It Fast
+---
 
-**Performance**
-- Continuous batching support by default on all devices.
-- CUDA with FlashAttention V2/V3, Metal, and [multi-GPU/distributed inference](https://docs.mistralrs.dev/guides/perf/distributed-inference/)
-- [PagedAttention](https://docs.mistralrs.dev/guides/perf/paged-attention/) for high throughput continuous batching on CUDA or Apple Silicon, prefix caching (including multimodal)
+## 📊 实测性能
 
-**Quantization** ([full docs](https://docs.mistralrs.dev/reference/quantization-types/))
-- [In-situ quantization (ISQ)](https://docs.mistralrs.dev/guides/quantization/quantize-a-model/) for Hugging Face models
-- [GGUF](https://docs.mistralrs.dev/reference/gguf-support/) (2-8 bit), GPTQ, AWQ, HQQ, FP8, BNB support
-- ⭐ [Per-layer topology](https://docs.mistralrs.dev/guides/perf/topology/): Fine-tune quantization per layer for optimal quality/speed
-- ⭐ Auto-select fastest quant method for your hardware
+> 阅读口径约定：每张图/表均标注模型、硬件、版本、配置与测量链路（**"HTTP 服务"**为经过 `mistralrs serve` 与调度器的端到端请求，**"测试驱动"**为内核直接驱动的矩阵压测）。所有对比均为同机实测**优化前后自身对照**，详尽出处见 [DATA-SOURCES.md](res/volta/DATA-SOURCES.md)。
 
-**Flexibility**
-- [LoRA & X-LoRA](https://docs.mistralrs.dev/guides/customize/lora-adapters/) with per-request LoRA selection and X-LoRA adapter mixing
-- AnyMoE: Create mixture-of-experts on any base model
-- [Multiple models](https://docs.mistralrs.dev/guides/serve/multiple-models/): Load/unload at runtime
+### 1. GLM-5.3-Flash NVFP4（8 × V100：`PP2×TP4` 与双岛 `TP8`）
 
-**Agentic Features**
-- Integrated [tool calling](https://docs.mistralrs.dev/guides/agents/tool-calling-basics/) with grammar enforcement and strict schema mode
-- ⭐ Server-side [agentic loop](https://docs.mistralrs.dev/guides/agents/tool-calling-basics/): auto-execute tools and feed results back
-- ⭐ [Python code execution](https://docs.mistralrs.dev/guides/agents/enable-code-execution/): persistent Jupyter-like sessions with matplotlib capture and multimodal feedback
-- ⭐ [Shell execution](https://docs.mistralrs.dev/guides/agents/enable-shell/): persistent command-line sessions with sandboxing and approval controls
-- ⭐ [OpenAI-compatible Skills](https://docs.mistralrs.dev/guides/agents/skills/): uploaded skill bundles for Responses API agents
-- ⭐ [OpenAI-compatible file inputs](https://docs.mistralrs.dev/guides/agents/file-inputs/): `/v1/files`, Responses `input_file`, Chat `file`, and workdir mounts
-- ⭐ [Web search integration](https://docs.mistralrs.dev/guides/agents/web-search/) with embedding-based ranking
-- ⭐ [Tool dispatch URL](https://docs.mistralrs.dev/guides/agents/tool-calling-basics/): POST tool calls to your own endpoint
-- ⭐ [MCP client](https://docs.mistralrs.dev/guides/agents/connect-mcp-server/): Connect to external tools via Process, HTTP, or WebSocket
-- Python/Rust [tool callbacks](https://docs.mistralrs.dev/guides/agents/tool-calling-basics/) for custom execution
+硬件：8 × V100-SXM2-32GB（双 4 卡 NVLink 岛，岛间 PCIe）· 架构：45 层（34 KDA + 11 DSA MLA，前 3 层稠密，288 专家 top-8）· 默认 KV：`I8G64`。
 
-[Full feature documentation](https://docs.mistralrs.dev/)
+#### 🔹 `v0.1.0` Waves 1A–2A 8 路并发与四环境混沌实测 (`PP2×TP4 BOUNDARY=25`)
 
-## Supported Models
+在 `v0.1.0` 生产推荐档（`BOUNDARY=25, gpu_cache=2048, kda_state=f32, GLM5_SPEC_TREE=off, pld=auto + DFlash2`）下的同机端到端 HTTP 实测与边界混沌验收：
 
-Text, multimodal, speech, image generation, and embedding models across 45+ architectures. The **[supported models reference](https://docs.mistralrs.dev/reference/supported-models/)** is the single source of truth: it explains how to check whether your model's `config.json` is supported, lists every architecture with copy-paste run commands, and is generated directly from the engine's loader registry so it never drifts.
+| `v0.1.0` 实测场景（8 × V100 HTTP 端到端） | 关键测量指标 `[M]` | 相比基线提升 / 边界状态 |
+| --- | --- | --- |
+| **8 路并发 (`T=0.6, top_p=0.95`)** | 8 路预填 **`5,881.7–5,897.7 tok/s`**（线上 HTTP 峰 **`7,000–7,223 tok/s`**）· `B=1` **`125–135.6 tok/s`** | 跨请求 `WarmNextPrompt` + 单趟中段检查点 |
+| **`B=8` 并发 Decode 公共窗口 & 峰值 (`T=0.6`)** | `B=8` 公共窗口 **`451.1–473.2 tok/s`** · 引擎峰值 **`518.8–524.6`** · 线上 HTTP 峰 **`556–600 tok/s`** | `v0.0.9` Greedy 峰 **`552–619.6 tok/s`** |
+| **`B=8` 全程 E2E 与 P99 词间尾延迟 (`T=0.6`)** | `B=8` E2E **`379.9–393.9 tok/s`**（基线 `260.8 tok/s`）· **P99 ITL `62.6–63.1 ms`**（基线 `109.0 ms`） | **E2E `+45.7% ~ +51.0%`** · **P99 ITL `-42%`** |
+| **`EnvA` (`9/9`)：奇偶斜坡、混采、30x 风暴与 244K** | 就绪 `56.2 s` (`min_free=6,962 MiB`)；风暴后 `B=8` Greedy **`517.4`** / `T=0.6` **`494.5 tok/s`**；`128K` `20.6 s` / `244K` `40.9 s` (`min_free=3,080 MiB`) | `gpu_cache=2048` 溢流 `237,920 -> L2 14,336 tok`；`dmar_delta=0` |
+| **`EnvA_Submodes` (`4/4`) & `EnvB_TP8` (`2/2`)** | `ColdLatentTier(16K)` `20,392`-tok **`HTTP 200`** · `MAX_THINK=48` 通过 · `TP8 NVL` `64.2 s` 就绪 + 超限 `HTTP 400` | `21/21` 全环境 **0 OOM / 0 panic / 0 DMAR** |
 
-[Supported models reference](https://docs.mistralrs.dev/reference/supported-models/) | [Request a new model](https://github.com/EricLBuehler/mistral.rs/issues/156)
+#### 🔹 `v0.0.8` 双拓扑 HTTP 端到端实测对照（`PP2×TP4` vs `TP8`, Host-First `gpu_cache=0`）
 
-## Python SDK
+同一 8 × V100 主机上开启纯 Host-First（`BOUNDARY=23, gpu_cache=0, ram_cache=auto`）的双拓扑特性对比：
 
-```bash
-pip install mistralrs
-```
+| 实测指标（`v0.0.8` HTTP 端到端） | `PP2×TP4`（`TOPOLOGY=pp2, BOUNDARY=23`） | `TP8`（`TOPOLOGY=tp8, NCCL_P2P_LEVEL=NVL`） | 选型建议与说明 |
+| --- | --- | --- | --- |
+| **整机启动至 READY**（8 ranks + ViT + DFlash2） | **51 s**（冷盘直读 73 s） | **77 s**（`0.1.0` 实测 64.2 s） | `PP2×TP4` 切分与初始化更快 |
+| **每卡空余显存**（`kv_tokens=524288, gpu_cache=0`） | Stage 0 **9.11 GiB** / Stage 1 **5.59 GiB** | 8 卡均匀 **7.12 GiB / 卡** | Host-First 释放 ~5.2 GiB/卡 |
+| **`B=1` 开放生成 / 代码编辑 (`pld=auto` + DFlash2)** | 开放 **83.89** / 代码 **192.11 tok/s** | 开放 **83.98** / 代码 **204.32 tok/s (`2.43×`)** | `TP8` 单阶单流代码峰值最高 |
+| **`ToolChoice::Auto` Schema 工具调用** | **166.67 tok/s**（`0.373 s`） | **171.72 tok/s**（`0.357 s`） | `tool_json_draft` 确定性合成 JSON |
+| **`B=4` 并发投机 / HTTP 冷预填 (`~70K`)** | **213.75 tok/s** / **3,820.1–4,092.2 tok/s** | 200.48 tok/s / 2,327.0 tok/s | 高并发与长预填优先推荐 `PP2×TP4` |
+| **~70K 锁页缓存热命中**（部分 / 精确） | **32,095.6**（`2.280 s`）/ **302,569.6 tok/s**（`0.242 s`） | **23,693.4** / **250,499.1 tok/s**（`0.286 s`） | `PinnedSlabArena` 亚秒级恢复 |
+| **Issue #5 超长并发压测与硬件安全** | 单流 `256K`（`70.3 s`）/ 4 路 **`334,448 tok`**（`80.6 s`）**0 OOM** | 全套 **0 `DMAR` 硬件拦截故障** | 超限干净返回 `HTTP 400` |
 
-In-process inference from Python: load a model with `Runner` and send OpenAI-shaped requests, no server required. Accelerator-specific wheels (CUDA, Metal, MKL, Accelerate) are listed in the getting-started guide.
+#### 🔹 DFlash2 推测解码：HTTP 服务与四类提示矩阵对照
 
-[Get started](https://docs.mistralrs.dev/guides/python/getting-started/) | [API reference](https://docs.mistralrs.dev/reference/python/) | [Examples](examples/python)
+Stage 1 启用 **TP4 W8 草稿模型 + 单图 Mega-Graph**：纯 DFlash2（`spec_k=7`）单流 HTTP 达 **178.1 tok/s**，叠加 `pld=auto` 后代码编辑达 **192.11–204.32 tok/s**（草稿显存 **~562 MiB/卡**，释放 ~1.63 GiB/卡）。推荐配合 `MISTRALRS_ADAPTIVE_SPEC_K=1` 自适应调档。
 
-## Rust SDK
+<p align="center"><img src="res/volta/glm-dflash2.svg" alt="GLM-5.3-Flash NVFP4 v0.1.0 DFlash2 与 PLD 推测解码实测：HTTP 单流 B=1 135.6、ToolChoice Schema 171.7、纯 DFlash2 178.1、PLD+DFlash2 代码 192.1 到 204.3 tok/s；GSM8K k=7 达 164.1 tok/s (2.04x)、math 162.6 (2.03x)、coding 149.2 (1.80x)、mixed k=3 为 98.0 (1.18x)" width="100%"></p>
 
-```bash
-cargo add mistralrs
-```
+<details>
+<summary><b>展开：DFlash2 推测解码完整实测表（k=3 / 5 / 7，接受长度与轮次耗时）</b></summary>
 
-Embed the engine in a Rust application with the high-level `mistralrs` crate.
+测试驱动矩阵测量（与单流贪心输出 72/72 逐字一致）；`tok/s` 为整组墙钟吞吐，每轮 ms 为单轮（起草 + 验证）中位数：
 
-[Get started](https://docs.mistralrs.dev/guides/rust/getting-started/) | [docs.rs](https://docs.rs/mistralrs) | [Crate](https://crates.io/crates/mistralrs) | [Examples](mistralrs/examples)
+| 提示集 | `k` | 推测吞吐 (tok/s) | 非推测基线 `b1` | 加速比 | 每轮耗时 (ms) | 平均接受长度 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `mixed`（开放混合） | 3 | 98.0 | 83.3 | **1.18x** | 24.37 | 2.43 |
+| `mixed`（开放混合） | 5 | 90.3 | 83.3 | 1.08x | 28.88 | 2.64 |
+| `mixed`（开放混合） | 7 | 81.3 | 83.3 | 0.98x | 32.92 | 2.70 |
+| `coding`（代码生成） | 3 | 134.9 | 82.9 | 1.63x | 24.46 | 3.38 |
+| `coding`（代码生成） | 5 | 148.3 | 82.9 | 1.79x | 29.04 | 4.41 |
+| `coding`（代码生成） | 7 | 149.2 | 82.9 | **1.80x** | 33.08 | 5.05 |
+| `math`（数学推理） | 3 | 139.3 | 80.3 | 1.74x | 24.74 | 3.70 |
+| `math`（数学推理） | 5 | 153.8 | 80.3 | 1.92x | 29.38 | 4.85 |
+| `math`（数学推理） | 7 | 162.6 | 80.3 | **2.03x** | 33.42 | 5.85 |
+| `gsm`（GSM8K） | 3 | 139.3 | 80.6 | 1.73x | 24.70 | 3.67 |
+| `gsm`（GSM8K） | 5 | 157.3 | 80.6 | 1.95x | 29.30 | 4.92 |
+| `gsm`（GSM8K） | 7 | 164.1 | 80.6 | **2.04x** | 33.27 | 5.83 |
 
-## Docker
+</details>
 
-Prebuilt CPU and CUDA images are published to GHCR. Pull commands, tags, and Kubernetes notes are in the [Docker guide](https://docs.mistralrs.dev/guides/deploy/docker/).
+#### 🔹 `v0.1.0` 全链路解锁、长文预填与 256K 前缀缓存对照
 
-## Documentation
+`v0.1.0` 在 `PP2×TP4`（`BOUNDARY=25`）下将 HTTP 8 路并发解码 E2E 推至 **393.9 tok/s（+51.0%）**、公共窗口 **473.2 tok/s**、HTTP 峰值 **600 tok/s**、P99 ITL **62.6 ms（-42%）**，8 路 HTTP 预填达 **5,898–7,223 tok/s**；在非推测稀疏 MLA 1K–256K 稳态对照中单流仅微降至 `78.3 tok/s`、`2 × 2` 微批达 `279.7 tok/s`；256K 热前缀恢复首字仅 **0.58 s**（较冷算 `39.25 s` 快 **67.7×**），`v0.1.0` `EnvA` `36K` 首字 `5.24 s -> 0.39 s -> 0.09 s`。
 
-For complete documentation, see the **[Documentation](https://docs.mistralrs.dev/)**.
+<p align="center"><img src="res/volta/glm-decode.svg" alt="GLM-5.3-Flash NVFP4 v0.1.0 解码吞吐演进与 256K 稳态：左 HTTP B=8 E2E 260.8 升至 393.9 (+51%)、公共 473.2、HTTP 峰 600、Greedy 峰 619.6 tok/s，P99 降 42% 至 62.6 ms；右 1K-256K 非推测单流 84.8 到 78.3 tok/s、4 并发 214.9 到 194.7、2x2 微批 279.7 到 260.9" width="100%"></p>
 
-**Quick Links:**
-- [Quickstart](https://docs.mistralrs.dev/quickstart/) - Install, first run, first serve
-- [CLI Reference](https://docs.mistralrs.dev/reference/cli/) - All commands and options
-- [Anthropic Messages API](https://docs.mistralrs.dev/guides/serve/anthropic-messages-api/) - Anthropic-compatible Messages, streaming, tool use, and token counting
-- [HTTP API](https://docs.mistralrs.dev/reference/http-api/) - OpenAI-compatible and Anthropic-compatible endpoints
-- [Quantization](https://docs.mistralrs.dev/reference/quantization-types/) - ISQ, GGUF, GPTQ, and more
-- [Multi-GPU and Distributed](https://docs.mistralrs.dev/guides/perf/distributed-inference/) - NCCL TP, P2P layer mapping, multi-node, and ring
-- [MCP Integration](https://docs.mistralrs.dev/guides/agents/connect-mcp-server/) - MCP integration documentation
-- [Troubleshooting](https://docs.mistralrs.dev/reference/troubleshooting/) - Common issues and solutions
-- [Environment variables](https://docs.mistralrs.dev/reference/environment-variables/) - Environment variables for configuration
-
-## Citation
-
-If you use mistral.rs in your research, please cite:
-
-```bibtex
-@misc{mistralrs,
-  author = {Buehler, Eric},
-  title = {{mistral.rs}: Fast, flexible {LLM} inference},
-  year = {2024},
-  url = {https://github.com/EricLBuehler/mistral.rs}
-}
-```
-
-Citation metadata is available in [CITATION.cff](CITATION.cff).
-
-## Contributing
-
-Contributions welcome! Please [open an issue](https://github.com/EricLBuehler/mistral.rs/issues) to discuss new features or report bugs. If you want to add a new model, please contact us via an issue and we can coordinate.
-
-## Credits
-
-This project would not be possible without the excellent work at [Candle](https://github.com/huggingface/candle). Thank you to all [contributors](https://github.com/EricLBuehler/mistral.rs/graphs/contributors)!
-
-mistral.rs is not affiliated with Mistral AI.
-
-<p align="right">
-  <a href="#top">Back to Top</a>
+<p align="center">
+  <img src="res/volta/glm-prefill.svg" alt="GLM-5.3-Flash NVFP4 v0.1.0 预填吞吐实测：左 HTTP 从 v0.0.8 2,327/4,092 升至 v0.1.0 8路稳态 5,898 与峰值 7,223 tok/s（EnvA 128K 20.6s / 244K 40.9s）；右 PP2xTP4 内核三代矩阵 4x64K 7,978、4x256K 7,340 tok/s" width="100%">
+  <br/><br/>
+  <img src="res/volta/glm-ttft.svg" alt="GLM-5.3-Flash NVFP4 v0.1.0 前缀缓存首 token 延迟：v0.1.0 EnvA 36K 5.24 -> 0.39 -> 0.09 s；v0.0.8 70K Host-First 0.242 s (302.6K tok/s)；256K 冷算 39.25 s -> local 1.423 s -> replicated 0.58 s (快 67.7x)" width="100%">
 </p>
+
+<details>
+<summary><b>展开：1K–256K 常规解码矩阵、预填三轮对照、256K 热恢复与启动实测完整明细表</b></summary>
+
+#### 1) 1K–256K 常规解码矩阵（测试驱动，CUDA Graph 贪心，无推测）
+
+| 上下文 | 单流 (tok/s) | 4 并发合计 (tok/s) | 4 并发 2 组微批合计 (tok/s) |
+| --- | ---: | ---: | ---: |
+| 1K | 84.8 (11.79 ms) | 214.9 (18.61 ms) | **279.7 (14.30 ms)** |
+| 8K | 82.2 (12.16 ms) | 208.2 (19.21 ms) | 270.8 (14.77 ms) |
+| 32K | 80.3 (12.45 ms) | 204.6 (19.55 ms) | 265.6 (15.06 ms) |
+| 128K | 79.3 (12.61 ms) | 200.1 (19.99 ms) | **260.9 (15.33 ms)** |
+| 256K | **78.3 (12.77 ms)** | **194.7 (20.54 ms)** | — |
+
+#### 2) 预填吞吐三轮演进（tok/s，括号内为墙钟毫秒，测试驱动，`I8G64` KV）
+
+| 批配置 | `opt=baseline` | 融合算子与分片索引 | 跨岛双槽 `P0+P1+RecvLane` |
+| --- | ---: | ---: | ---: |
+| 1 × 8K | 4,108 (1,994) | 4,842 (1,692) | **6,113 (1,340)** |
+| 1 × 32K | 5,315 (6,165) | 5,977 (5,482) | **7,217 (4,540)** |
+| 1 × 128K | 5,250 (24,967) | 6,424 (20,403) | **7,681 (17,064)** |
+| 1 × 256K | 4,711 (55,650) | 6,264 (41,851) | **7,439 (35,241)** |
+| 4 × 64K | 5,528 (47,418) | 6,514 (40,245) | **7,978 (32,860)** |
+| 4 × 128K | 4,820 (108,774) | 6,491 (80,775) | **7,847 (66,815)** |
+| 4 × 256K | 3,907 (268,385) | 6,122 (171,284) | **7,340 (142,862)** |
+
+#### 3) HTTP 256K 前缀缓存热命中 & 8 卡直读启动实测
+
+| 提示长度 | 冷请求 | 主机层 `local` | 主机层 `replicated` | 单阶段 KV 恢复（批传前 -> 后） |
+| --- | ---: | ---: | ---: | ---: |
+| 16K | 2.88 s | 0.112 s | **0.055 s** | 21 ms -> **14 ms** |
+| 64K | 9.56 s | 0.360 s | **0.149 s** | 85 ms -> **25–27 ms** |
+| 256K | 39.25 s | 1.423 s | **0.580 s** | 202 ms -> **103–111 ms** |
+
+- **8 卡就绪耗时**：`load=reference` 整张读取 **`256 s`**（RSS `62–70.6 GiB`）-> `load=direct` 冷盘直读 **`73 s`**（RSS `1.35–2.17 GiB`，减 97%）-> 暖页含 ViT+DFlash2 **`51 s`** (`PP2`)。
+
+</details>
+
+---
+
+### 2. Qwen3.8-Flash-Next NVFP4（4 × V100 `TP4 + MTP4 + L1/L2 LRU`）
+
+#### 🔹 `v0.1.0` Waves 5–10 与 `L1+L2 LRU` 全链路实测（对照 `v0.0.9` 与 `1Cat 1.5.4-dev`）
+
+在 `4 × V100-SXM2-32GB`（`TP4 + MTP4 + GDN LeapQuant` + 统一 `L1+L2 LRU`）上，`v0.1.0` 彻底打破 `MAX_TOKENS=8`、`GEMV_MAX_ROUTES=200` 与 `MTP4` 同步悬崖：
+
+1. **四卡生产边界验收 (`EnvC_Qwen38_TP4_MTP4_L1L2_v010`, `L2=4096 MiB`, `--prefix-cache-n 16`) `[M]`**：
+   - `B=1` 贪心解码：**`212.3 tok/s`**（相对 `v0.0.9` `148.5 tok/s` **`+43%`**）
+   - `B=1` 随机采样 (`T=0.7`)：**`226.3 tok/s`**（相对 `v0.0.9` `174.1 tok/s` **`+30%`**）
+   - `B=4` 混合贪心+随机并发：**`592.6 tok/s`**（相对 `v0.0.9` `337.2 tok/s` **`+76%`**）
+   - `32K` / `96K` TTFT：**`3.90 s` / `11.28 s`**（原 `4.18 s` / `13.65 s`）；`L1+L2 LRU` 实测 `demotions=5, hits=0->1, promoted=0->627 blocks (20,064 tokens), l2_entries=6`；`ToolChoice::Required` 与 `16x` 断连风暴全过。
+
+2. **Wave 8 -> Wave 10A -> Wave 10B 对标 `1Cat-vllm-1.5.4-Dev`（同机对照，`16K`, `T=0.6`, `MTP4`, `L2=16384 MiB`）`[M]`**：
+
+| 实测指标（`T=0.6`, 16K, MTP4） | Wave 8 基线 | Wave 10A (纯 Rust 数据流) | Wave 10B (`+v100_dense_tc.cuh`) | `1Cat-vllm-1.5.4-Dev` |
+| --- | ---: | ---: | ---: | ---: |
+| **Stage 1 冷预填充聚合吞吐** | `7,870.4 tok/s` (`15.33 s`) | `7,967.4 tok/s` (`15.15 s`) | **`7,982.2 tok/s` (`15.12 s`)** | `4,814.5 tok/s` |
+| **Stage 2 `B=1` TTFT / Chunk P50–P99** | `235.1 ms` · `17.4/18.2 ms` | `188.2 ms` · `16.4/17.1 ms` | **`163.0 ms` · `16.3/16.9 ms`** | `923 ms` · `15.3/19.6 ms` |
+| **Stage 2 `B=1` Avg / E2E / Peak 2s** | `222.8 / 217.3 / 251.3 tok/s` | **`247.8 / 242.4 / 274.6 tok/s`** | `231.5 / 227.4 / 264.6 tok/s` | `258.4 / 231.5 / 283.5 tok/s` |
+| **Stage 3 `B=8` TTFT avg / max** | `1.75 s / 2.43 s` | `0.91 s / 1.13 s` | **`0.90 s / 1.10 s`** | `1.42 s / 2.03 s` |
+| **Stage 3 `B=8` 公共窗口解码吞吐** | `797.3 tok/s` (`14.70 s`) | **`859.5 tok/s` (`14.25 s`)** | `848.3 tok/s` (`14.40 s`) | `807.6 tok/s` |
+| **Stage 3 `B=8` 全程端到端 (`16,384 tok`)** | `591.2 tok/s` (`27.71 s`) | `654.1 tok/s` (`25.05 s`) | **`672.6 tok/s` (`24.36 s`)** | `654.5 tok/s` (`25.03 s`) |
+| **Stage 3 `B=8` 单流 min / avg / max & P99** | `81.0 / 100.5 / 128.2` · `36.8 ms` | `85.0 / 108.5 / 138.2` · **`34.7 ms`** | **`87.9 / 110.9 / 138.3`** · `34.8 ms` | `86.3 / 103.7 / 127.8` · `44.2 ms` |
+| **短请求 `B=1 / B=2 / B=4 / B=8` 步长中位** | `16.43 / 22.06 / 25.54 / 29.85 ms` | `15.96 / 20.91 / 23.95 / 28.05 ms` | **`15.49 / 18.83 / 22.22 / 28.32 ms`** | — |
+
+> 运行态 Prometheus 核验：Wave 10A（`capture=16`, `replay=1446`, `sparse_gpu_verify == speculative_drafts == 5814`）与 Wave 10B（`capture=16`, `replay=1482`, `sparse_gpu_verify == speculative_drafts == 5852`）均达成 **0 次运行时图重捕** 与 **100% GPU 分片稀疏验证命中**。
+
+<p align="center"><img src="res/volta/swift-compare.svg" alt="Qwen3.8-Flash-Next NVFP4 v0.1.0 Waves 8-10B 同机对标 1Cat-vllm-1.5.4-Dev：冷预填 7,982.2 vs 4,814.5 (+65.8%)、B=1 TTFT 163 ms vs 923 ms (-82.3%)、B=8 公共 859.5 vs 807.6 (+6.4%)、B=8 全程 E2E 672.6 vs 654.5 tok/s、P99 Chunk 34.7 vs 44.2 ms，零运行时图重捕" width="100%"></p>
+
+#### 🔹 `EnvC` 全链路跃升与 32K–256K 超长上下文基线（`16/16` 大海捞针全过）
+
+<p align="center"><img src="res/volta/perf.svg" alt="Qwen3.8-Flash-Next NVFP4 v0.1.0 EnvC 跃升与 256K 基线：左 EnvC v0.0.9 至 v0.1.0 B=1 Greedy 148.5->212.3 (+43%), Stoch 174.1->226.3 (+30%), B=4 337.2->592.6 (+76%)，L2 恢复 627 块；右 32K-256K 冷预填 8,475 至 9,092 tok/s，非推测解码 110.72 至 103.31 tok/s，16/16 检索全过" width="100%"></p>
+
+<details>
+<summary><b>展开：Qwen3.8-Flash-Next 非推测 8K–256K 基线表与 16/16 检索记录</b></summary>
+
+测试模型：`Swift-1.5-Qwen3.8-Flash-Next-NVFP4`（TP4，关闭 MTP，4 路 PLE + QSA 64K 稀疏路由，P3 native 实测基线）：
+
+| 上下文规模 | 冷提示词输入 (tokens) | 端到端首字 TTFT | 有效预填速度 | 自然文本暖前缀双轮均值 Decode |
+| --- | ---: | ---: | ---: | ---: |
+| **8K** | 8,192 | — | — | **110.72 tok/s**（110.69 / 110.74） |
+| **32K** | 32,528 | 3.8381 s | **8,475.0 tok/s** | 109.2 tok/s（预填同轮观测） |
+| **64K** | 65,528 | 7.2424 s | **9,047.9 tok/s** | 107.7 tok/s（预填同轮观测） |
+| **128K** | 126,978 | 13.9663 s | **9,091.8 tok/s** | **106.90 tok/s**（106.92 / 106.88） |
+| **256K** | 261,028 / 260,095 | 29.2787 s | **8,915.3 tok/s** | **103.31 tok/s**（103.11 / 103.51，仅降 **6.7%**） |
+
+- **超长精度**：4K / 32K / 128K / 256K 四个深度共 **16/16 大海捞针精确检索全部通过**。
+
+</details>
+
+---
+
+### 3. `I8G64` KV 显存节省与主机内存（Host-RAM）缓存配置全解
+
+V100 没有硬件 FP8，常规 `FP16` KV 会在长对话并发时迅速吃光 32 GiB 显存。`mistralrs-volta` 默认启用自研 `I8G64` 分组 INT8 KV（显存压缩比 **1.84×**）、`LeapQuant-R4I8` 循环状态压缩（**2.56×**），并通过 **`PinnedSlabArena` 统一 L1+L2 LRU（KV + QSA + GDN）** 与 **`ColdLatentTier` 冷热分层**彻底突破单机 32 GiB 限制：
+
+| 主力模型 | 常规 FP16 KV（单卡/token） | **`I8G64` INT8 KV（单卡/token）** | 循环状态 / 压缩 | GPU 实测容量 / 空余 | 主机内存协同机制 |
+| --- | ---: | ---: | --- | --- | --- |
+| **GLM-5.3-Flash NVFP4**（Stage 1 紧卡 / Stage 0 / TP8） | 6,528 B | **3,552 B**（Stage 0 为 `2,960 B`，TP8 为 `6,512 B`） | 34 层 KDA (`f32` 主力冲吞吐 / `LeapQuant-R4I8` **2.56×** 省显存) | 最大 **~171 万**槽；`v0.1.0` `min_free=6,962 MiB` | `PinnedSlabArena` (`gpu_cache=2048` 溢流 / `0` Host-First) + `SwappedSlot` + `ColdLatentTier`（512K–1M） |
+| **Qwen3.8-Flash-Next NVFP4**（纯文本） | 13,056 B | **7,104 B** | 36 层 GDN (`GDN_FAST_RING` `B<=16` 无损 6 槽 / `LeapQuant-R4I8` **2.56×**) | **~105 万**（可同时驻留 **4 × 256K**） | **`L1+L2 LRU` (`l2_prefix_cache.rs`: 跨 Paged KV + QSA + GDN 升降级)** + `SwappedPagedStore` |
+
+#### 🔹 如何设置 KV / 状态卸载与 L2 LRU 主机内存池？
+
+1. **GLM-5.3-Flash NVFP4（8 卡 `PP2×TP4` 或 `TP8`）**：
+   - **推荐主力档**：使用 **`BOUNDARY=25` + `gpu_cache=2048,ram_cache=auto,kda_state=f32`**——在 GPU 侧保留 `2,048` 块 L1 热点池，溢出部分与冷前缀自动经 `PinnedSlabArena` 无损降级/恢复到主机 RAM；极紧多路 `256K` 负载时切至 **`BOUNDARY=23` + `gpu_cache=0,kda_state=leapquant,kda_ckpt=r4i8`**。当单序列超过 `264K`（或设 `GLM5_ACTIVE_HOT_KV_TOKENS`）时，`ColdLatentTier` 自动把冷潜变量块映射至主机 `DEVICEMAP` 支撑 **512K–1M** 上下文。
+2. **Qwen3.8-Flash-Next NVFP4（4 卡 TP4）**：
+   - **`MISTRALRS_PAGED_SWAP_MIB=16384`** 控制 Paged KV + 36 层 GDN 抢占换出整机 4 卡总额（等效 4 GiB/卡，设 `0` 关闭）；
+   - **`MISTRALRS_PAGED_L2_CACHE_MIB=16384`（或 `4096`）+ `--prefix-cache-n 16`** 开启统一 **L1 GPU + L2 Host-RAM LRU 前缀缓存**（切记 `--prefix-cache-n` 必须 `&gt; 0`，否则 L1+L2 前缀缓存均不激活！）。
+
+#### 🔹 容量换算与主机恢复实测
+
+<details>
+<summary><b>展开：GLM-5.3 与 Qwen3.8 Host-RAM 配额容量换算表及 PCIe 恢复带宽实测</b></summary>
+
+1. **GLM-5.3-Flash（Stage 1 最紧卡每 1K token 块 `3.47 MiB`，每 `16K` 附带约 `17.43 MiB` KDA/Ring 断点，均摊约 `4.56 MiB / 1K tokens / rank`）**
+
+| `ram_cache`（每 rank） | 8 卡总内存 | 实用可缓存上下文（含断点） | 相当于完整 **256K** 前缀 |
+| --- | ---: | ---: | ---: |
+| `1024`（1 GiB / rank） | 8 GiB | **~224K tokens** | ≈ 1 份完整 256K |
+| `4096`（4 GiB / rank） | 32 GiB | **~899K tokens** | ≈ 3–4 份完整 256K |
+| `16384`（16 GiB / rank） | 128 GiB | **~3.60M tokens** | **≈ 14–18 份**完整 256K |
+
+> 注：并发爆池休眠 `SwappedSlot` 下每 `1K tokens` 仅占 `0.87 MiB / rank` + 固定 KDA 状态（`f32` 或经 `LeapQuant-R4I8` 压缩 2.56×）；`gpu_cache=2048` 溢出实测稳定承接 `237,920 tok`（L2 恢复 `14,336 tok`、`min_free=3,600 MiB`）。
+
+2. **Qwen3.8-Flash-Next（`I8G64` Paged KV 单卡 `7,104 B / tok`；换出 36 层 GDN 状态约 `28 MiB / 卡 / 序列`）**
+
+| `MISTRALRS_PAGED_SWAP_MIB` / `L2_CACHE_MIB` | 等效每卡 | 4 卡总池 | 说明 / 实测效果 |
+| --- | ---: | ---: | --- |
+| `4096` | 1 GiB / 卡 | 4 GiB | 约 144K 换出；`EnvC` 开启 `--prefix-cache-n 16` 下实测 L2 恢复 **`627` 块 (`20,064 tok`)** |
+| `16384`（推荐） | 4 GiB / 卡 | 16 GiB | 可无损换出 2 路完整 256K；Wave 10A/10B 16K 压测全流程零重捕复现 |
+| `32768` / `65536` | 8 / 16 GiB / 卡 | 32 / 64 GiB | 支持 4–9 路完整 256K 会话无损休眠或大规模多轮前缀热复用 |
+
+3. **主机内存恢复速度 `[M]`**：四卡共用 PCIe 上行 **~12 GB/s**（每 rank `2.6–3.1 GB/s`，单卡独传 `5 GB/s`），GLM-5.3 `256K` 批量恢复仅 **103–111 ms**、端到端 TTFT **`0.58 s`**（冷算 `39.25 s`），`~70K` Host-First 精确命中 **`0.242 s` (`302,569.6 tok/s`)**。
+
+</details>
+
+---
+
+## 🔧 架构与代码地图
+
+<p align="center"><img src="res/volta/arch.svg" alt="mistralrs-volta v0.1.0 架构图：客户端经 OpenAI/Claude 接口进入 mistralrs serve 6ms 波次聚批、L1/L2 LRU DMA 与全图自推进中枢，下发至 4 卡 TP4+MTP4（Qwen3.8 Waves 5-10）或 8 卡 PP2xTP4/TP8（GLM-5.3 Waves 1A-2A）" width="100%"></p>
+
+以下核心模块均针对 Tesla V100（SM70）重写并在当前 `v0.1.2` 发布分支源码树核对路径：
+
+| 模块职责 | 核心设计 | 源码位置 |
+| --- | --- | --- |
+| **NVFP4 / MoE & W8 TC 算子** | `mma.m8n8k4` 寄存器解码、8 行分组 MoE (`routes<=640`) 与 K128 / 2x Dense TC（`B=2..6` 修复） | [`nvfp4.rs`](mistralrs-quant/src/v100/nvfp4.rs) · [`v100_dense_tc.cuh`](mistralrs-quant/kernels/v100/v100_dense_tc.cuh) |
+| **`MtpChainGraph` & `DFlash2` 图推** | Qwen 4 步 GPU 自推进链与分片零 AllGather 头；GLM `pld=auto` + TP4 W8 奇偶全图 | [`builtin_mtp.rs`](mistralrs-core/src/speculative/builtin_mtp.rs) · [`driver.rs`](mistralrs-core/src/speculative/driver.rs) · [`spec_multi.rs`](mistralrs-core/src/models/glm5_next/spec_multi.rs) |
+| **`SPARSE_TOPK` 混采与 Argmax** | `SPARSE_TOPK=128` 零溢出选词、GPU 格点游走与 `pack_sampled_drafter_out` 合并 D2H | [`glm5_drafter_select.cu`](mistralrs-core/src/cuda/v100/glm5_drafter_select.cu) · [`argmax.rs`](mistralrs-quant/src/v100/argmax.rs) |
+| **融合 `AR+HC+Norm` & 4 MiB AR** | `hc_mix.cu` `M<=64` 融合 NVLink AR+HC+Norm（消 480 自旋）、双频重叠与双岛 AR | [`hc_mix.cu`](mistralrs-core/src/cuda/v100/hc_mix.cu) · [`push_allreduce.rs`](mistralrs-quant/src/v100/push_allreduce.rs) · [`comm_overlap.rs`](mistralrs-core/src/v100/comm_overlap.rs) |
+| **统一 `L1+L2 LRU` 与 `PinnedSlab`** | `2 MiB/4 KiB` 锁页 Slab DMA；跨 Paged KV + QSA + 36 层 GDN 统一 `L2PrefixCache` | [`l2_prefix_cache.rs`](mistralrs-core/src/paged_attention/l2_prefix_cache.rs) · [`pinned_arena.rs`](mistralrs-core/src/cuda/pinned_arena.rs) · [`kvmem.rs`](mistralrs-core/src/paged_attention/kvmem.rs) |
+| **512K–1M 稀疏 & `LeapQuant` 状态** | 5-Query QSA TC 核、`ColdLatentTier` 零拷贝冷层、`LeapQuant-R4I8` (`2.56×`) 与单趟检查点 | [`qsa_grouped.cu`](mistralrs-core/src/cuda/v100/qsa_grouped.cu) · [`cold_tier.rs`](mistralrs-core/src/models/glm5_next/mla/cold_tier.rs) · [`kda.rs`](mistralrs-core/src/models/glm5_next/kda.rs) |
+| **PP2 流水、`WarmNext` & 直读加载** | `BOUNDARY=25/23`、`pp_scaled` 异步信箱、`WarmNextPrompt` 跨请求预取与按需字节直读 | [`pp_scaled.rs`](mistralrs-core/src/models/glm5_next/pp_scaled.rs) · [`direct_load.rs`](mistralrs-core/src/models/glm5_next/direct_load.rs) · [`ple_fp8.rs`](mistralrs-core/src/v100/ple_fp8.rs) |
+| **Schema 草稿、聚批守护与视觉** | `ToolChoice::Required`、`6 ms` `IDLE_WAVE_COALESCE`、`503`/exit 70 看门狗与 24 层视觉 | [`tool_json_draft.rs`](mistralrs-core/src/pipeline/glm5_next_hf/tool_json_draft.rs) · [`stall.rs`](mistralrs-core/src/engine/stall.rs) · [`qwen3_vl/`](mistralrs-core/src/vision_models/qwen3_vl/) |
+
+> **开源致谢与源码来源**：绝大多数 V100（SM70）CUDA 内核与 Rust 调度/通信/内存系统为本项目自研重写；少数内核与适配文件参考并改编自 `1Cat-vLLM` 及其上游社区工程（`flash-attention-v100`、`v100-skinny`、`sglang-V100`）与 `llama.cpp`，所有来源与许可证均严格保留于代码文件头与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## 🚧 已知边界
+
+以下为客观工程约束与实测口径边界，生产部署前请务必确认：
+
+**硬件与拓扑**：
+- 仅面向 **NVIDIA Tesla V100（SM70）** 构建，不兼容无 `mma.m8n8k4` 或非同代架构硬件；`Qwen3.8-Flash-Next` 专用内核固定按 **4 卡 TP4** 形状编写，`GLM-5.3-Flash` 服务路径支持 **8 卡双岛 `PP2×TP4`** 与 **单阶 8 卡 `TOPOLOGY=tp8`**。
+- 在开启严格模式 Intel VT-d IOMMU（未加 `iommu=pt`）的双桥主机上，跨根桥 PCIe BAR1 P2P 会触发 `DMAR` 硬件故障；`glm5-serve.sh` 在 `TOPOLOGY=tp8` 下默认设置 `NCCL_P2P_LEVEL=NVL`、`MISTRALRS_V100_PUSH_ALLREDUCE=0` 与 `MISTRALRS_V100_ISLAND_ALLREDUCE=0`（已配 `iommu=pt` 的主机可按需显式开启 `MISTRALRS_V100_ISLAND_ALLREDUCE=1`）。
+
+**GLM-5.3-Flash NVFP4（`v0.1.2`）**：
+- 支持**文本与图片**输入（`image_url`），暂不支持视频；多条长 prompt 并发解码时受归约与分块排序影响，不保证逐 token 与单流绝对一致。
+- 零改动原生加载共享 `Glm5NextForConditionalGeneration` 架构的 NVIDIA ModelOpt `NVFP4` / `W4A16_NVFP4` 权重（如 `GLM-5.3-Flash` 与标准 `W4A16_NVFP4` 导出的 `Sage-S2.1-Flash`）；使用 `csf_32x2_v1` 或 `MXFP8` 稠密壳的第三方容器需先离线解包为标准 `F8_E4M3` + `BF16`。
+- 当 GPU KV 池与配置的主机 `ram_cache` 换页预算同时耗尽时，超限到达请求将干净排队或返回 `HTTP 400` 拒绝服务，防止 8 卡崩组；`glm5-serve.sh` 本身不自动重启退出进程（需外部守护或 `start.sh` 接管）。
+
+**Qwen3.8-Flash-Next NVFP4 & 其他模型**：
+- 默认开启 `TP4 + MTP4`（支持 `GDN_FAST_RING`、`L1+L2 LRU` 与 `ToolChoice::Required`）；若启用统一前缀缓存请务必传递 **`--prefix-cache-n > 0`**（如 `--prefix-cache-n 16`）。开启视觉编码器（`VISION=1`）时每卡常驻约 `0.9 GB` 视觉权重（KV 池调至 `786,432` token），视频输入未验证。
+- 256K 超长开放式输出在温度 `0` 下仍可能因长程累积浮点序出现末段微小差异。
+- Qwen GGUF（27B、Flash-Next）、DeepSeek-V4.1 与全量 16/16 needle 套件未在 `0.1.0` 二进制上逐项重跑（DeepSeek-V4.1 的 `8.5 ms/tok` 目标仍未达成，沿用 `0.0.5` 边界结论）。
+
+**引擎守护说明**：
+- 卡死监视器可拦截“步数完全停滞”并触发 `/health 503` 与整组退出码 `70`，默认阈值 `120 s / 600 s` 建议按业务最大多图/冷预填步长调大。
+
+---
+
+## 📦 版本演进
+
+<p align="center"><img src="res/volta/versions.svg" alt="版本演进线：v0.0.1-v0.0.4 Qwen3.8 长文 16/16 与 9,092 预填 -> v0.0.5-v0.0.6 GLM-5.3 8 卡上线与 73s 直读 -> v0.0.7-v0.0.8 DFlash2、PinnedSlab 204.3 与 512K-1M -> v0.0.9 LeapQuant-R4I8 与静态全图 -> v0.1.0-v0.1.1 Waves 1A-2A &amp; 5-10 + 分组检查点热修 -> v0.1.2 当前：全链路稳定性加固、53/53 真卡 CUDA 单测与 8 卡 6 波混沌压测全绿" width="100%"></p>
+
+> 发布版本号按语义化版本 `v0.x.y` 维护；底层 Rust CLI crate 沿用上游 `0.9.4`。
+
+---
+
+## 📚 文档索引
+
+| 类别 | 推荐入口 | 内容简介 |
+| --- | --- | --- |
+| **GLM-5.3-Flash 运维手册** | [scripts/v100/glm5-serve/README.md](scripts/v100/glm5-serve/README.md) · [glm5-serve.env.example](scripts/v100/glm5-serve/glm5-serve.env.example) | 8 卡 `PP2×TP4` / `TP8` 启停命令、`BOUNDARY=25/23` 权衡、前缀恢复与运维故障排查 |
+| **Qwen3.8 / GGUF / DSv4.1 启动脚本** | [scripts/v100/README.md](scripts/v100/README.md) · [start.sh](scripts/v100/start.sh) · [start-dsv41.sh](scripts/v100/start-dsv41.sh) | 4 卡 `TP4` 启动脚本、环境检查、多模态准备与 `DeepSeek-V4.1` 启动配置 |
+| **V100 性能与配置指南** | [v100-long-context.md](docs/src/content/docs/guides/perf/v100-long-context.md) · [deepseek41-v100.md](docs/src/content/docs/guides/perf/deepseek41-v100.md) · [ple-overlays.md](docs/src/content/docs/guides/customize/ple-overlays.md) | SM70 长上下文参数开关、DeepSeek-V4.1 运行选项与 PLE 行覆写格式说明 |
+| **口径说明与开源声明** | [DATA-SOURCES.md](res/volta/DATA-SOURCES.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) · [LICENSE](LICENSE) | README 图表各项指标的硬件配置与实测口径、第三方代码版权声明与 MIT 许可证 |
+
+---
+
+## 📄 许可证
+
+与上游 `mistral.rs` 相同，采用 **MIT License**，详见 [LICENSE](LICENSE)（Copyright (c) 2024 Eric Buehler）及 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。模型权重与 NVIDIA CUDA / NCCL 运行时库各自适用其独立许可证。
+
+<div align="center">
+<sub>上游项目：<a href="https://github.com/EricLBuehler/mistral.rs">EricLBuehler/mistral.rs</a></sub>
+</div>

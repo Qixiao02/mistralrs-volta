@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-label="v0.1.0 六项核心跃升：GLM Waves 1A-2A B=8 公共 451-473 / 峰 600 / P99 降 42%；Qwen Waves 5-10 B=8 公共 859.5 / E2E 672.6 反超 1Cat 1.5.4；统一 L1+L2 LRU 实测恢复 627 块；256K 热恢复 0.58s；8 卡直读 51s；21/21 四环境零 OOM 零 DMAR" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#080D18"/><stop offset="1" stop-color="#0F1B30"/></linearGradient><linearGradient id="accv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><linearGradient id="limeGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#69A800"/><stop offset="1" stop-color="#C6F36B"/></linearGradient><linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0284C7"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><radialGradient id="halo" cx=".95" cy="0" r=".7"><stop offset="0" stop-color="#22D3EE" stop-opacity=".09"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient><radialGradient id="halo2" cx="0" cy="1" r=".6"><stop offset="0" stop-color="#76B900" stop-opacity=".07"/><stop offset="1" stop-color="#76B900" stop-opacity="0"/></radialGradient></defs>
+<rect x="1" y="1" width="1198" height="438" rx="20" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="1198" height="438" rx="20" fill="url(#halo)"/>
+<rect x="1" y="1" width="1198" height="438" rx="20" fill="url(#halo2)"/>
+<rect x="34" y="28" width="5" height="26" rx="2.5" fill="url(#accv)"/>
+<text x="50" y="48" font-size="22" fill="#E6EDF7" font-weight="700">v0.1.0 核心能力跃升总览</text>
+<text x="50" y="72" font-size="14" fill="#8EA0BC">Waves 1A–2A + Waves 5–10 + 统一 L1/L2 LRU + 21/21 四环境边界与混沌验收实测</text>
+<rect x="18" y="96" width="376" height="152" rx="16" fill="#0A1220" stroke="#22324F" stroke-width="1.4"/>
+<rect x="36" y="114" width="4" height="20" rx="2" fill="#a6e22e"/>
+<text x="48" y="129" font-size="15.5" fill="#E6EDF7" font-weight="700">GLM-5.3 Waves 1A–2A (B=8)</text>
+<text x="38" y="176" font-size="30" fill="#a6e22e" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">451~600 tok/s</text>
+<text x="38" y="206" font-size="13" fill="#CBD5E1" font-weight="600">E2E +51.0% · P99 ITL -42% (62.6 ms)</text>
+<text x="38" y="228" font-size="12" fill="#8EA0BC">奇偶全图 + SPARSE_TOPK=128 + BOUNDARY=25</text>
+<rect x="412" y="96" width="376" height="152" rx="16" fill="#0A1220" stroke="#22324F" stroke-width="1.4"/>
+<rect x="430" y="114" width="4" height="20" rx="2" fill="#22d3ee"/>
+<text x="442" y="129" font-size="15.5" fill="#E6EDF7" font-weight="700">Qwen3.8 Waves 5–10 (MTP4)</text>
+<text x="432" y="176" font-size="30" fill="#22d3ee" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">859.5 / 672.6</text>
+<text x="432" y="206" font-size="13" fill="#CBD5E1" font-weight="600">B=8 公共 859.5 · E2E 672.6 (反超 1Cat 1.5.4)</text>
+<text x="432" y="228" font-size="12" fill="#8EA0BC">B=1 247.8 (峰 274.6) · 0 次运行时图重捕</text>
+<rect x="806" y="96" width="376" height="152" rx="16" fill="#0A1220" stroke="#22324F" stroke-width="1.4"/>
+<rect x="824" y="114" width="4" height="20" rx="2" fill="#a6e22e"/>
+<text x="836" y="129" font-size="15.5" fill="#E6EDF7" font-weight="700">统一 L1+L2 LRU 锁页前缀池</text>
+<text x="826" y="176" font-size="30" fill="#a6e22e" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">627 块 / 0.24 s</text>
+<text x="826" y="206" font-size="13" fill="#CBD5E1" font-weight="600">Qwen 恢复 627 块 (20K tok) · GLM 70K 0.24s</text>
+<text x="826" y="228" font-size="12" fill="#8EA0BC">PinnedSlabArena 跨 Paged KV + QSA + 36 GDN</text>
+<rect x="18" y="266" width="376" height="152" rx="16" fill="#0A1220" stroke="#22324F" stroke-width="1.4"/>
+<rect x="36" y="284" width="4" height="20" rx="2" fill="#22d3ee"/>
+<text x="48" y="299" font-size="15.5" fill="#E6EDF7" font-weight="700">256K 缓存恢复 · 8 卡直读就绪</text>
+<text x="38" y="346" font-size="30" fill="#22d3ee" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">0.58 s / 51 s</text>
+<text x="38" y="376" font-size="13" fill="#CBD5E1" font-weight="600">256K 热恢复 0.58s (冷 39.25s, 快 67.7×)</text>
+<text x="38" y="398" font-size="12" fill="#8EA0BC">8 卡 NVFP4 按需直读 51–73 s (RSS 减 97%)</text>
+<rect x="412" y="266" width="376" height="152" rx="16" fill="#0A1220" stroke="#22324F" stroke-width="1.4"/>
+<rect x="430" y="284" width="4" height="20" rx="2" fill="#a6e22e"/>
+<text x="442" y="299" font-size="15.5" fill="#E6EDF7" font-weight="700">LeapQuant-R4I8 循环压缩</text>
+<text x="432" y="346" font-size="30" fill="#a6e22e" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">2.56× / 562M</text>
+<text x="432" y="376" font-size="13" fill="#CBD5E1" font-weight="600">34 KDA / 36 GDN 状态压缩 2.56×</text>
+<text x="432" y="398" font-size="12" fill="#8EA0BC">TP4 W8 DFlash2 Mega-Graph 仅 562 MiB/卡</text>
+<rect x="806" y="266" width="376" height="152" rx="16" fill="#0A1220" stroke="#22324F" stroke-width="1.4"/>
+<rect x="824" y="284" width="4" height="20" rx="2" fill="#22d3ee"/>
+<text x="836" y="299" font-size="15.5" fill="#E6EDF7" font-weight="700">四环境混沌压测与双岛守门</text>
+<text x="826" y="346" font-size="30" fill="#22d3ee" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">21/21 全绿</text>
+<text x="826" y="376" font-size="13" fill="#CBD5E1" font-weight="600">0 OOM · 0 panic · 0 DMAR 故障</text>
+<text x="826" y="398" font-size="12" fill="#8EA0BC">334K 4 路零 OOM · 30x/16x RST 断连全稳态</text>
+</svg>

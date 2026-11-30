@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 580" width="1000" height="580" role="img" aria-label="Qwen3.8-Flash-Next NVFP4 v0.1.0 Waves 8-10B 同机对标 1Cat-vllm-1.5.4-Dev：冷预填 7,982.2 vs 4,814.5 (+65.8%)，B=1 TTFT 163.0 vs 923 ms (-82.3%)，B=8 公共窗口 859.5 vs 807.6，B=8 全程 E2E 672.6 vs 654.5 tok/s，P99 Chunk 34.7 vs 44.2 ms" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#080D18"/><stop offset="1" stop-color="#0F1B30"/></linearGradient><linearGradient id="accv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><linearGradient id="limeGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#69A800"/><stop offset="1" stop-color="#C6F36B"/></linearGradient><linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0284C7"/><stop offset="1" stop-color="#22D3EE"/></linearGradient><radialGradient id="halo" cx=".95" cy="0" r=".7"><stop offset="0" stop-color="#22D3EE" stop-opacity=".09"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient><radialGradient id="halo2" cx="0" cy="1" r=".6"><stop offset="0" stop-color="#76B900" stop-opacity=".07"/><stop offset="1" stop-color="#76B900" stop-opacity="0"/></radialGradient></defs>
+<rect x="1" y="1" width="998" height="578" rx="20" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="998" height="578" rx="20" fill="url(#halo)"/>
+<rect x="1" y="1" width="998" height="578" rx="20" fill="url(#halo2)"/>
+<rect x="34" y="28" width="5" height="26" rx="2.5" fill="url(#accv)"/>
+<text x="50" y="49" font-size="22" fill="#E6EDF7" font-weight="700">Qwen3.8-Flash-Next NVFP4 · v0.1.0 同机对标 1Cat-vllm-1.5.4-Dev</text>
+<text x="50" y="74" font-size="14" fill="#8EA0BC">4 × V100-SXM2-32GB (TP4 + MTP4 + L2=16384 MiB) · 同机对照 · 16K · T=0.6 · 零运行时图重捕</text>
+<rect x="50" y="94" width="12" height="12" rx="3" fill="#66768F"/>
+<text x="68" y="105" font-size="13.5" fill="#B4C0D4">1Cat 1.5.4-dev</text>
+<rect x="196" y="94" width="12" height="12" rx="3" fill="#3987e5"/>
+<text x="214" y="105" font-size="13.5" fill="#B4C0D4">Wave 8 基线</text>
+<rect x="332" y="94" width="12" height="12" rx="3" fill="#22d3ee"/>
+<text x="350" y="105" font-size="13.5" fill="#B4C0D4">Wave 10A (纯 Rust)</text>
+<rect x="502" y="94" width="12" height="12" rx="3" fill="#a6e22e"/>
+<text x="520" y="105" font-size="13.5" fill="#B4C0D4">Wave 10B (+Dense-TC)</text>
+<rect x="34" y="120" width="440" height="394" rx="14" fill="#0A1220" stroke="#1E304F"/>
+<text x="52" y="146" font-size="16" fill="#E6EDF7" font-weight="700">冷预填与响应延迟对标</text>
+<text x="52" y="166" font-size="12.5" fill="#94A8C7" font-weight="600">Stage 1 冷预填吞吐 (tok/s · 越高越好)</text>
+<text x="114" y="189" font-size="11.5" fill="#B4C0D4" text-anchor="end">1Cat</text>
+<path d="M122.0,178.0 H247.0 Q250.0,178.0 250.0,181.0 V189.0 Q250.0,192.0 247.0,192.0 H122.0 Z" fill="#66768F"/>
+<text x="256.0" y="189" font-size="11.5" fill="#E6EDF7" font-weight="700">4,814.5</text>
+<text x="114" y="210" font-size="11.5" fill="#B4C0D4" text-anchor="end">Wave 8</text>
+<path d="M122.0,199.0 H328.3 Q331.3,199.0 331.3,202.0 V210.0 Q331.3,213.0 328.3,213.0 H122.0 Z" fill="#3987e5"/>
+<text x="337.3" y="210" font-size="11.5" fill="#E6EDF7" font-weight="700">7,870.4</text>
+<text x="114" y="231" font-size="11.5" fill="#B4C0D4" text-anchor="end">Wave 10A</text>
+<path d="M122.0,220.0 H330.9 Q333.9,220.0 333.9,223.0 V231.0 Q333.9,234.0 330.9,234.0 H122.0 Z" fill="#22d3ee"/>
+<text x="339.9" y="231" font-size="11.5" fill="#E6EDF7" font-weight="700">7,967.4</text>
+<text x="114" y="252" font-size="11.5" fill="#B4C0D4" text-anchor="end">Wave 10B</text>
+<path d="M122.0,241.0 H331.3 Q334.3,241.0 334.3,244.0 V252.0 Q334.3,255.0 331.3,255.0 H122.0 Z" fill="#a6e22e"/>
+<text x="340.3" y="252" font-size="11.5" fill="#D9FF7A" font-weight="700">7,982.2 (+65.8%)</text>
+<text x="52" y="286" font-size="12.5" fill="#94A8C7" font-weight="600">Stage 2 B=1 首字 TTFT (ms · 越低越好)</text>
+<text x="114" y="309" font-size="11.5" fill="#B4C0D4" text-anchor="end">1Cat</text>
+<path d="M122.0,298.0 H335.0 Q338.0,298.0 338.0,301.0 V309.0 Q338.0,312.0 335.0,312.0 H122.0 Z" fill="#66768F"/>
+<text x="344.0" y="309" font-size="11.5" fill="#E6EDF7" font-weight="700">923 ms</text>
+<text x="114" y="330" font-size="11.5" fill="#B4C0D4" text-anchor="end">Wave 8</text>
+<path d="M122.0,319.0 H174.0 Q177.0,319.0 177.0,322.0 V330.0 Q177.0,333.0 174.0,333.0 H122.0 Z" fill="#3987e5"/>
+<text x="183.0" y="330" font-size="11.5" fill="#E6EDF7" font-weight="700">235.1 ms</text>
+<text x="114" y="351" font-size="11.5" fill="#B4C0D4" text-anchor="end">Wave 10A</text>
+<path d="M122.0,340.0 H163.0 Q166.0,340.0 166.0,343.0 V351.0 Q166.0,354.0 163.0,354.0 H122.0 Z" fill="#22d3ee"/>
+<text x="172.0" y="351" font-size="11.5" fill="#E6EDF7" font-weight="700">188.2 ms</text>
+<text x="114" y="372" font-size="11.5" fill="#B4C0D4" text-anchor="end">Wave 10B</text>
+<path d="M122.0,361.0 H157.1 Q160.1,361.0 160.1,364.0 V372.0 Q160.1,375.0 157.1,375.0 H122.0 Z" fill="#a6e22e"/>
+<text x="166.1" y="372" font-size="11.5" fill="#D9FF7A" font-weight="700">163.0 (-82.3%)</text>
+<text x="52" y="406" font-size="12.5" fill="#94A8C7" font-weight="600">Stage 3 B=8 步长 P99 (ms · 越低越好)</text>
+<text x="114" y="429" font-size="11.5" fill="#B4C0D4" text-anchor="end">1Cat</text>
+<path d="M122.0,418.0 H325.9 Q328.9,418.0 328.9,421.0 V429.0 Q328.9,432.0 325.9,432.0 H122.0 Z" fill="#66768F"/>
+<text x="334.9" y="429" font-size="11.5" fill="#E6EDF7" font-weight="700">44.2 ms</text>
+<text x="114" y="450" font-size="11.5" fill="#B4C0D4" text-anchor="end">Wave 8</text>
+<path d="M122.0,439.0 H291.2 Q294.2,439.0 294.2,442.0 V450.0 Q294.2,453.0 291.2,453.0 H122.0 Z" fill="#3987e5"/>
+<text x="300.2" y="450" font-size="11.5" fill="#E6EDF7" font-weight="700">36.8 ms</text>
+<text x="114" y="471" font-size="11.5" fill="#B4C0D4" text-anchor="end">Wave 10A</text>
+<path d="M122.0,460.0 H281.4 Q284.4,460.0 284.4,463.0 V471.0 Q284.4,474.0 281.4,474.0 H122.0 Z" fill="#22d3ee"/>
+<text x="290.4" y="471" font-size="11.5" fill="#E6EDF7" font-weight="700">34.7 (-21.5%)</text>
+<text x="114" y="492" font-size="11.5" fill="#B4C0D4" text-anchor="end">Wave 10B</text>
+<path d="M122.0,481.0 H281.9 Q284.9,481.0 284.9,484.0 V492.0 Q284.9,495.0 281.9,495.0 H122.0 Z" fill="#a6e22e"/>
+<text x="290.9" y="492" font-size="11.5" fill="#D9FF7A" font-weight="700">34.8 ms</text>
+<rect x="486" y="120" width="480" height="394" rx="14" fill="#0A1220" stroke="#1E304F"/>
+<text x="504" y="146" font-size="16" fill="#E6EDF7" font-weight="700">MTP4 解码吞吐对标（tok/s · 越高越好）</text>
+<text x="582" y="210" font-size="12" fill="#B4C0D4" text-anchor="end" font-weight="700">B=1 Avg</text>
+<path d="M594.0,170.0 H788.0 Q791.0,170.0 791.0,173.0 V179.5 Q791.0,182.5 788.0,182.5 H594.0 Z" fill="#66768F"/>
+<text x="797.0" y="180.5" font-size="11" fill="#E6EDF7" font-weight="700">258.4 (P 283.5)</text>
+<path d="M594.0,186.0 H760.9 Q763.9,186.0 763.9,189.0 V195.5 Q763.9,198.5 760.9,198.5 H594.0 Z" fill="#3987e5"/>
+<text x="769.9" y="196.5" font-size="11" fill="#E6EDF7" font-weight="700">222.8</text>
+<path d="M594.0,202.0 H779.9 Q782.9,202.0 782.9,205.0 V211.5 Q782.9,214.5 779.9,214.5 H594.0 Z" fill="#22d3ee"/>
+<text x="788.9" y="212.5" font-size="11" fill="#E6EDF7" font-weight="700">247.8 (P 274.6)</text>
+<path d="M594.0,218.0 H767.5 Q770.5,218.0 770.5,221.0 V227.5 Q770.5,230.5 767.5,230.5 H594.0 Z" fill="#a6e22e"/>
+<text x="776.5" y="228.5" font-size="11" fill="#E6EDF7" font-weight="700">231.5 (P 264.6)</text>
+<text x="582" y="294" font-size="12" fill="#B4C0D4" text-anchor="end" font-weight="700">B=8 公共窗口</text>
+<path d="M594.0,254.0 H798.4 Q801.4,254.0 801.4,257.0 V263.5 Q801.4,266.5 798.4,266.5 H594.0 Z" fill="#66768F"/>
+<text x="807.4" y="264.5" font-size="11" fill="#E6EDF7" font-weight="700">807.6</text>
+<path d="M594.0,270.0 H795.8 Q798.8,270.0 798.8,273.0 V279.5 Q798.8,282.5 795.8,282.5 H594.0 Z" fill="#3987e5"/>
+<text x="804.8" y="280.5" font-size="11" fill="#E6EDF7" font-weight="700">797.3</text>
+<path d="M594.0,286.0 H811.8 Q814.8,286.0 814.8,289.0 V295.5 Q814.8,298.5 811.8,298.5 H594.0 Z" fill="#22d3ee"/>
+<text x="820.8" y="296.5" font-size="11" fill="#D9FF7A" font-weight="700">859.5 (+6.4%)</text>
+<path d="M594.0,302.0 H808.9 Q811.9,302.0 811.9,305.0 V311.5 Q811.9,314.5 808.9,314.5 H594.0 Z" fill="#a6e22e"/>
+<text x="817.9" y="312.5" font-size="11" fill="#E6EDF7" font-weight="700">848.3</text>
+<text x="582" y="378" font-size="12" fill="#B4C0D4" text-anchor="end" font-weight="700">B=8 全程 E2E</text>
+<path d="M594.0,338.0 H803.9 Q806.9,338.0 806.9,341.0 V347.5 Q806.9,350.5 803.9,350.5 H594.0 Z" fill="#66768F"/>
+<text x="812.9" y="348.5" font-size="11" fill="#E6EDF7" font-weight="700">654.5 (25.03s)</text>
+<path d="M594.0,354.0 H783.3 Q786.3,354.0 786.3,357.0 V363.5 Q786.3,366.5 783.3,366.5 H594.0 Z" fill="#3987e5"/>
+<text x="792.3" y="364.5" font-size="11" fill="#E6EDF7" font-weight="700">591.2 (27.71s)</text>
+<path d="M594.0,370.0 H803.8 Q806.8,370.0 806.8,373.0 V379.5 Q806.8,382.5 803.8,382.5 H594.0 Z" fill="#22d3ee"/>
+<text x="812.8" y="380.5" font-size="11" fill="#E6EDF7" font-weight="700">654.1 (25.05s)</text>
+<path d="M594.0,386.0 H809.8 Q812.8,386.0 812.8,389.0 V395.5 Q812.8,398.5 809.8,398.5 H594.0 Z" fill="#a6e22e"/>
+<text x="818.8" y="396.5" font-size="11" fill="#D9FF7A" font-weight="700">672.6 (24.36s)</text>
+<text x="582" y="462" font-size="12" fill="#B4C0D4" text-anchor="end" font-weight="700">B=8 单流均值</text>
+<path d="M594.0,422.0 H785.6 Q788.6,422.0 788.6,425.0 V431.5 Q788.6,434.5 785.6,434.5 H594.0 Z" fill="#66768F"/>
+<text x="794.6" y="432.5" font-size="11" fill="#E6EDF7" font-weight="700">103.7</text>
+<path d="M594.0,438.0 H779.6 Q782.6,438.0 782.6,441.0 V447.5 Q782.6,450.5 779.6,450.5 H594.0 Z" fill="#3987e5"/>
+<text x="788.6" y="448.5" font-size="11" fill="#E6EDF7" font-weight="700">100.5</text>
+<path d="M594.0,454.0 H794.6 Q797.6,454.0 797.6,457.0 V463.5 Q797.6,466.5 794.6,466.5 H594.0 Z" fill="#22d3ee"/>
+<text x="803.6" y="464.5" font-size="11" fill="#E6EDF7" font-weight="700">108.5</text>
+<path d="M594.0,470.0 H799.2 Q802.2,470.0 802.2,473.0 V479.5 Q802.2,482.5 799.2,482.5 H594.0 Z" fill="#a6e22e"/>
+<text x="808.2" y="480.5" font-size="11" fill="#D9FF7A" font-weight="700">110.9 (+6.9%)</text>
+<text x="34" y="542" font-size="13" fill="#8EA0BC">Prometheus 实测：Wave 10A/10B capture=16, replay=1446/1482（0 运行时重捕），sparse_gpu_verify == speculative_drafts (100% 命中)。</text>
+<text x="34" y="562" font-size="12.5" fill="#7084A4">说明：4 × V100-SXM2-32GB Wave 8–10A/10B 同机端到端对比实测（完整口径见 res/volta/DATA-SOURCES.md）</text>
+</svg>

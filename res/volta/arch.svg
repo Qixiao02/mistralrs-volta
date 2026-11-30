@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 664" width="1200" height="664" role="img" aria-label="v0.1.0 系统实现概览：客户端经 OpenAI/Anthropic 接口到 mistralrs serve 调度（奇偶 MultiVerifyGraph、MtpChainGraph、PinnedSlabArena + L1/L2 LRU、IDLE_WAVE_COALESCE 与 VoteRing），下发至 4 卡单岛（Qwen3.8-Flash-Next TP4+MTP4）或 8 卡双拓扑（GLM-5.3-Flash PP2xTP4 BOUNDARY=25/23 与双岛 TP8），以及 12 个核心模块代码位置" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#070C17"/><stop offset="1" stop-color="#0F1B30"/></linearGradient>
+  <radialGradient id="halo" cx=".95" cy="0" r=".7"><stop offset="0" stop-color="#22D3EE" stop-opacity=".09"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient>
+  <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#5E7AA8"/></marker>
+</defs>
+<rect x="1" y="1" width="1198" height="662" rx="20" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="1198" height="662" rx="20" fill="url(#halo)"/>
+
+<rect x="32" y="38" width="196" height="104" rx="12" fill="#0B1424" stroke="#2A3B5C" stroke-width="1.5"/>
+<text x="130" y="68" font-size="16" fill="#E6EDF7" text-anchor="middle" font-weight="700">客户端接入 (v0.1.0)</text>
+<text x="130" y="92" font-size="13.5" fill="#8EA0BC" text-anchor="middle">Chat / Responses / Claude</text>
+<text x="130" y="112" font-size="13.5" fill="#8EA0BC" text-anchor="middle">cached_tokens · Schema · /ui</text>
+<line x1="228" y1="90" x2="262" y2="90" stroke="#5E7AA8" stroke-width="1.5" marker-end="url(#ah)"/>
+
+<rect x="264" y="38" width="256" height="104" rx="12" fill="#0B1424" stroke="#3C6B1C" stroke-width="1.5"/>
+<text x="392" y="68" font-size="16" fill="#E6EDF7" text-anchor="middle" font-weight="700">mistralrs serve</text>
+<text x="392" y="92" font-size="13" fill="#8EA0BC" text-anchor="middle">6ms 波次聚批 · L1/L2 LRU DMA</text>
+<text x="392" y="112" font-size="13" fill="#8EA0BC" text-anchor="middle">全图自推进 · VoteRing 守护</text>
+<line x1="520" y1="70" x2="566" y2="52" stroke="#5E7AA8" stroke-width="1.5" marker-end="url(#ah)"/>
+<line x1="520" y1="110" x2="566" y2="128" stroke="#5E7AA8" stroke-width="1.5" marker-end="url(#ah)"/>
+
+<rect x="568" y="22" width="600" height="58" rx="12" fill="#0B1424" stroke="#2A3B5C" stroke-width="1.5"/>
+<text x="868" y="48" font-size="15.5" fill="#E6EDF7" text-anchor="middle" font-weight="700">4 卡单岛（TP4 + MTP4）：Qwen3.8-Flash-Next NVFP4</text>
+<text x="868" y="68" font-size="12.5" fill="#8EA0BC" text-anchor="middle">Waves 5–10 内核 + MtpChainGraph 零重捕 + 统一 KV/QSA/GDN L1+L2 LRU</text>
+
+<rect x="568" y="90" width="600" height="78" rx="12" fill="#0B1424" stroke="#2A3B5C" stroke-width="1.5"/>
+<text x="868" y="112" font-size="15.5" fill="#E6EDF7" text-anchor="middle" font-weight="700">8 卡双拓扑（PP2×TP4 BOUNDARY=25/23 &amp; TP8）：GLM-5.3-Flash</text>
+<rect x="584" y="122" width="218" height="34" rx="8" fill="#0F2A12" stroke="#2F5A1A"/>
+<text x="693" y="144" font-size="13" fill="#D5DEEB" text-anchor="middle">阶段 0 · GPU 0-3 · 层 0..24/22</text>
+<rect x="934" y="122" width="218" height="34" rx="8" fill="#0B2233" stroke="#1D5E8C"/>
+<text x="1043" y="144" font-size="13" fill="#D5DEEB" text-anchor="middle">阶段 1 · GPU 4-7 · 25/23..44 + DF2</text>
+<line x1="806" y1="139" x2="930" y2="139" stroke="#22D3EE" stroke-width="1.5" marker-end="url(#ah)" marker-start="url(#ah)"/>
+<text x="868" y="133" font-size="11.5" fill="#8FD9E8" text-anchor="middle">异步信箱 + WarmNext</text>
+
+<!-- Row 1 -->
+<rect x="32" y="192" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(46 204)"><circle cx="14" cy="14" r="17" fill="#0F2A12"/><path d="M7 7 H21 V21 H7 Z M11 11 H17 V17 H11 Z" fill="none" stroke="#A6E22E" stroke-width="1.8"/></g>
+<text x="90" y="224" font-size="17" fill="#E6EDF7" font-weight="700">NVFP4 MoE + W8 TC 核</text>
+<text x="48" y="254" font-size="13.5" fill="#C2CDDD">8 行分组 MoE (routes≤640) 与 K128 / 2x Dense TC</text>
+<text x="48" y="278" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-quant/src/v100/nvfp4.rs</text>
+
+<rect x="416" y="192" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(430 204)"><circle cx="14" cy="14" r="17" fill="#0F2A12"/><path d="M4 6 L12 14 L4 22 M14 6 L22 14 L14 22" fill="none" stroke="#A6E22E" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="474" y="224" font-size="17" fill="#E6EDF7" font-weight="700">MtpChainGraph 自推进驱动</text>
+<text x="432" y="254" font-size="13.5" fill="#C2CDDD">4 步全 GPU 草稿链、分片零 AG 头与单次合并 D2H</text>
+<text x="432" y="278" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-core/src/speculative/builtin_mtp.rs</text>
+
+<rect x="800" y="192" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(814 204)"><circle cx="14" cy="14" r="17" fill="#0F2A12"/><path d="M4 7 C4 3 24 3 24 7 V21 C24 25 4 25 4 21 Z M4 7 C4 11 24 11 24 7 M4 14 C4 18 24 18 24 14" fill="none" stroke="#A6E22E" stroke-width="1.8"/></g>
+<text x="858" y="224" font-size="17" fill="#E6EDF7" font-weight="700">PinnedSlab 与 L1+L2 LRU</text>
+<text x="816" y="254" font-size="13.5" fill="#C2CDDD">2 MiB 锁页 DMA + 跨 KV/QSA/GDN 统一升降级池</text>
+<text x="816" y="278" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-core/src/paged_attention/l2_prefix_cache.rs</text>
+
+<!-- Row 2 -->
+<rect x="32" y="310" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(46 322)"><circle cx="14" cy="14" r="17" fill="#0F2A12"/><path d="M2 14 C7 5 21 5 26 14 C21 23 7 23 2 14 Z M14 10 A4 4 0 1 0 14 18 A4 4 0 0 0 14 10" fill="none" stroke="#A6E22E" stroke-width="1.8"/></g>
+<text x="90" y="342" font-size="17" fill="#E6EDF7" font-weight="700">512K–1M 与 5-Query QSA</text>
+<text x="48" y="372" font-size="13.5" fill="#C2CDDD">ColdLatentTier 零拷贝 + QSA 5 查询共享 KV 核</text>
+<text x="48" y="396" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-core/src/cuda/v100/qsa_grouped.cu</text>
+
+<rect x="416" y="310" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(430 322)"><circle cx="14" cy="14" r="17" fill="#0F2A12"/><path d="M14 3 L25 9 L14 15 L3 9 Z M3 14 L14 20 L25 14" fill="none" stroke="#A6E22E" stroke-width="1.8"/></g>
+<text x="474" y="342" font-size="17" fill="#E6EDF7" font-weight="700">LeapQuant 与线性状态层</text>
+<text x="432" y="372" font-size="13.5" fill="#C2CDDD">R4I8 2.56× 压缩 / GDN 6 槽环 / 单趟中段检查点</text>
+<text x="432" y="396" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-core/src/models/glm5_next/kda.rs</text>
+
+<rect x="800" y="310" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(814 322)"><circle cx="14" cy="14" r="17" fill="#0A2233"/><path d="M11 17 L17 11 M9 13 L6 16 A4.2 4.2 0 0 0 12 22 L15 19 M19 15 L22 12 A4.2 4.2 0 0 0 16 6 L13 9" fill="none" stroke="#22D3EE" stroke-width="1.8" stroke-linecap="round"/></g>
+<text x="858" y="342" font-size="17" fill="#E6EDF7" font-weight="700">4 MiB Push + HC 融合 AR</text>
+<text x="816" y="372" font-size="13.5" fill="#C2CDDD">M≤64 融合 AR+HC+Norm (-480 自旋) 与双岛协同</text>
+<text x="816" y="396" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-core/src/cuda/v100/hc_mix.cu</text>
+
+<!-- Row 3 -->
+<rect x="32" y="428" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(46 440)"><circle cx="14" cy="14" r="17" fill="#0A2233"/><path d="M3 8 H12 V20 H3 Z M16 8 H25 V20 H16 Z M12 14 H16" fill="none" stroke="#22D3EE" stroke-width="1.8"/></g>
+<text x="90" y="460" font-size="17" fill="#E6EDF7" font-weight="700">PP2 交接与 WarmNext</text>
+<text x="48" y="490" font-size="13.5" fill="#C2CDDD">BOUNDARY=25/23、pp_scaled 与跨请求流水超前预取</text>
+<text x="48" y="514" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-core/src/models/glm5_next/pp_scaled.rs</text>
+
+<rect x="416" y="428" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(430 440)"><circle cx="14" cy="14" r="17" fill="#0F2A12"/><path d="M14 3 V17 M8 12 L14 18 L20 12 M4 22 V25 H24 V22" fill="none" stroke="#A6E22E" stroke-width="1.8" stroke-linecap="round"/></g>
+<text x="474" y="460" font-size="17" fill="#E6EDF7" font-weight="700">直读加载与分片 PLE</text>
+<text x="432" y="490" font-size="13.5" fill="#C2CDDD">51 s 暖就绪 (73 s 冷盘) 与 TP4 分片锁页 FP8 PLE</text>
+<text x="432" y="514" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-core/src/models/glm5_next/direct_load.rs</text>
+
+<rect x="800" y="428" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(814 440)"><circle cx="14" cy="14" r="17" fill="#0F2A12"/><path d="M5 23 A2.5 2.5 0 1 0 5 18 A2.5 2.5 0 0 0 5 23 M14 10 A2.5 2.5 0 1 0 14 5 A2.5 2.5 0 0 0 14 10 M23 23 A2.5 2.5 0 1 0 23 18 A2.5 2.5 0 0 0 23 23" fill="none" stroke="#A6E22E" stroke-width="1.8"/></g>
+<text x="858" y="460" font-size="17" fill="#E6EDF7" font-weight="700">SPARSE_TOPK GPU 混采</text>
+<text x="816" y="490" font-size="13.5" fill="#C2CDDD">0-spill 128 选词、GPU 格点游走与合并 D2H 回传</text>
+<text x="816" y="514" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-core/src/cuda/v100/glm5_drafter_select.cu</text>
+
+<!-- Row 4 -->
+<rect x="32" y="546" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(46 558)"><circle cx="14" cy="14" r="17" fill="#0A2233"/><path d="M14 3 A11 11 0 1 0 14 25 A11 11 0 0 0 14 3 M14 8 V14 L18 17" fill="none" stroke="#22D3EE" stroke-width="1.8"/></g>
+<text x="90" y="578" font-size="17" fill="#E6EDF7" font-weight="700">奇偶全图与 MultiVerify</text>
+<text x="48" y="608" font-size="13.5" fill="#C2CDDD">B=1..8 奇偶 LRU + Two-Gear 阶梯验证与树回退</text>
+<text x="48" y="632" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-core/src/models/glm5_next/spec_multi.rs</text>
+
+<rect x="416" y="546" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(430 558)"><circle cx="14" cy="14" r="17" fill="#0F2A12"/><path d="M14 2 L24 6 V13 C24 19 20 24 14 26 C8 24 4 19 4 13 V6 Z M10 14 L13 17 L19 10" fill="none" stroke="#A6E22E" stroke-width="1.8"/></g>
+<text x="474" y="578" font-size="17" fill="#E6EDF7" font-weight="700">Schema 草稿与聚批守护</text>
+<text x="432" y="608" font-size="13.5" fill="#C2CDDD">ToolChoice::Required、6ms 聚批、503 与 fail-stop 70</text>
+<text x="432" y="632" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-core/src/pipeline/glm5_next_hf/tool_json_draft.rs</text>
+
+<rect x="800" y="546" width="368" height="104" rx="12" fill="#0A1220" stroke="#22324F"/>
+<g transform="translate(814 558)"><circle cx="14" cy="14" r="17" fill="#0F2A12"/><path d="M4 6 H24 V22 H4 Z M4 17 L10 11 L15 16 L19 12 L24 17" fill="none" stroke="#A6E22E" stroke-width="1.8"/></g>
+<text x="858" y="578" font-size="17" fill="#E6EDF7" font-weight="700">图文视觉与高阶索引</text>
+<text x="816" y="608" font-size="13.5" fill="#C2CDDD">24 层 TP4 视觉编码与高分辨率图像前缀缓存</text>
+<text x="816" y="632" font-size="12" fill="#7FB2E5" font-family="Consolas,'Cascadia Mono',monospace">mistralrs-core/src/vision_models/qwen3_vl/</text>
+</svg>

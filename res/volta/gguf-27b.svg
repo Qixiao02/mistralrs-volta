@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 500" width="1000" height="500" role="img" aria-label="Qwen3.8-27B GGUF Alpha3 实测：单流预填 8K/16K/32K/128K/256K 为 3,432/2,964/2,454/1,141/674 tok/s；单流解码 8K/16K/32K/128K 为 50.7/52.6/50.7/31.8 tok/s，256K 未测；4 路聚合解码 8K/16K/32K 为 186.4/159.8/125.1 tok/s" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#080D18"/><stop offset="1" stop-color="#0F1B30"/></linearGradient>
+<linearGradient id="acc" x1="0" x2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset=".5" stop-color="#76B900"/><stop offset="1" stop-color="#22D3EE"/></linearGradient>
+<linearGradient id="accv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#22D3EE"/></linearGradient>
+<radialGradient id="halo" cx=".95" cy="0" r=".7"><stop offset="0" stop-color="#22D3EE" stop-opacity=".09"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient>
+<radialGradient id="halo2" cx="0" cy="1" r=".6"><stop offset="0" stop-color="#76B900" stop-opacity=".07"/><stop offset="1" stop-color="#76B900" stop-opacity="0"/></radialGradient></defs>
+<rect x="1" y="1" width="998" height="498" rx="20" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="998" height="498" rx="20" fill="url(#halo)"/>
+<rect x="1" y="1" width="998" height="498" rx="20" fill="url(#halo2)"/>
+<rect x="36" y="31" width="5" height="26" rx="2.5" fill="url(#accv)"/>
+<text x="54.0" y="52.0" font-size="23" fill="#E6EDF7" font-weight="700">Qwen3.8-27B GSQ-RCO IQ3_S GGUF + 视觉塔 · 4 x V100 TP4 · tok/s</text>
+<text x="54.0" y="80.0" font-size="15" fill="#8EA0BC">0.0.5 Alpha3 发布候选二进制实测 · 纯文本请求 · I8G64 KV · eager 解码 · 预填分块 4096 · 关闭前缀缓存 · 每路输出 128 token</text>
+<text x="36.0" y="478.0" font-size="14" fill="#8EA0BC">256K 单流只生成 1 token，没有解码数字；4 路 128K 的解码与预填交错，没有稳态数字 · 0.0.6 未重测 · 来源：0.0.5 Alpha3 发布说明</text>
+<text x="70.0" y="130.0" font-size="18" fill="#E6EDF7" font-weight="700">单流预填</text>
+<text x="70.0" y="152.0" font-size="14" fill="#8EA0BC">输入 / 客户端 TTFT</text>
+<line x1="114.0" y1="416.0" x2="340.0" y2="416.0" stroke="#2E4064" stroke-width="1"/>
+<text x="104.0" y="421.0" font-size="14" fill="#8EA0BC" text-anchor="end">0</text>
+<line x1="114.0" y1="306.0" x2="340.0" y2="306.0" stroke="#18243C" stroke-width="1"/>
+<text x="104.0" y="311.0" font-size="14" fill="#8EA0BC" text-anchor="end">2,000</text>
+<line x1="114.0" y1="196.0" x2="340.0" y2="196.0" stroke="#18243C" stroke-width="1"/>
+<text x="104.0" y="201.0" font-size="14" fill="#8EA0BC" text-anchor="end">4,000</text>
+<path d="M124.6,416.0 V231.2 Q124.6,227.2 128.6,227.2 H144.6 Q148.6,227.2 148.6,231.2 V416.0 Z" fill="#69a800"/>
+<text x="136.6" y="219.2" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">3,432</text>
+<text x="136.6" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">8K</text>
+<path d="M169.8,416.0 V257.0 Q169.8,253.0 173.8,253.0 H189.8 Q193.8,253.0 193.8,257.0 V416.0 Z" fill="#69a800"/>
+<text x="181.8" y="245.0" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">2,964</text>
+<text x="181.8" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">16K</text>
+<path d="M215.0,416.0 V285.0 Q215.0,281.0 219.0,281.0 H235.0 Q239.0,281.0 239.0,285.0 V416.0 Z" fill="#69a800"/>
+<text x="227.0" y="273.0" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">2,454</text>
+<text x="227.0" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">32K</text>
+<path d="M260.2,416.0 V357.2 Q260.2,353.2 264.2,353.2 H280.2 Q284.2,353.2 284.2,357.2 V416.0 Z" fill="#69a800"/>
+<text x="272.2" y="345.2" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">1,141</text>
+<text x="272.2" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">128K</text>
+<path d="M305.4,416.0 V382.9 Q305.4,378.9 309.4,378.9 H325.4 Q329.4,378.9 329.4,382.9 V416.0 Z" fill="#69a800"/>
+<text x="317.4" y="370.9" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">674</text>
+<text x="317.4" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">256K</text>
+<text x="410.0" y="130.0" font-size="18" fill="#E6EDF7" font-weight="700">单流解码</text>
+<text x="410.0" y="152.0" font-size="14" fill="#8EA0BC">步长中位</text>
+<line x1="454.0" y1="416.0" x2="680.0" y2="416.0" stroke="#2E4064" stroke-width="1"/>
+<text x="444.0" y="421.0" font-size="14" fill="#8EA0BC" text-anchor="end">0</text>
+<line x1="454.0" y1="342.7" x2="680.0" y2="342.7" stroke="#18243C" stroke-width="1"/>
+<text x="444.0" y="347.7" font-size="14" fill="#8EA0BC" text-anchor="end">20</text>
+<line x1="454.0" y1="269.3" x2="680.0" y2="269.3" stroke="#18243C" stroke-width="1"/>
+<text x="444.0" y="274.3" font-size="14" fill="#8EA0BC" text-anchor="end">40</text>
+<line x1="454.0" y1="196.0" x2="680.0" y2="196.0" stroke="#18243C" stroke-width="1"/>
+<text x="444.0" y="201.0" font-size="14" fill="#8EA0BC" text-anchor="end">60</text>
+<path d="M464.6,416.0 V234.1 Q464.6,230.1 468.6,230.1 H484.6 Q488.6,230.1 488.6,234.1 V416.0 Z" fill="#69a800"/>
+<text x="476.6" y="222.1" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">50.7</text>
+<text x="476.6" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">8K</text>
+<path d="M509.8,416.0 V227.1 Q509.8,223.1 513.8,223.1 H529.8 Q533.8,223.1 533.8,227.1 V416.0 Z" fill="#69a800"/>
+<text x="521.8" y="215.1" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">52.6</text>
+<text x="521.8" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">16K</text>
+<path d="M555.0,416.0 V234.1 Q555.0,230.1 559.0,230.1 H575.0 Q579.0,230.1 579.0,234.1 V416.0 Z" fill="#69a800"/>
+<text x="567.0" y="222.1" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">50.7</text>
+<text x="567.0" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">32K</text>
+<path d="M600.2,416.0 V303.4 Q600.2,299.4 604.2,299.4 H620.2 Q624.2,299.4 624.2,303.4 V416.0 Z" fill="#69a800"/>
+<text x="612.2" y="291.4" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">31.8</text>
+<text x="612.2" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">128K</text>
+<text x="657.4" y="404.0" font-size="13" fill="#8EA0BC" text-anchor="middle">未测</text>
+<text x="657.4" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">256K</text>
+<text x="740.0" y="130.0" font-size="18" fill="#E6EDF7" font-weight="700">4 路聚合解码</text>
+<text x="740.0" y="152.0" font-size="14" fill="#8EA0BC">每路输入</text>
+<line x1="784.0" y1="416.0" x2="950.0" y2="416.0" stroke="#2E4064" stroke-width="1"/>
+<text x="774.0" y="421.0" font-size="14" fill="#8EA0BC" text-anchor="end">0</text>
+<line x1="784.0" y1="306.0" x2="950.0" y2="306.0" stroke="#18243C" stroke-width="1"/>
+<text x="774.0" y="311.0" font-size="14" fill="#8EA0BC" text-anchor="end">100</text>
+<line x1="784.0" y1="196.0" x2="950.0" y2="196.0" stroke="#18243C" stroke-width="1"/>
+<text x="774.0" y="201.0" font-size="14" fill="#8EA0BC" text-anchor="end">200</text>
+<path d="M799.7,416.0 V215.0 Q799.7,211.0 803.7,211.0 H819.7 Q823.7,211.0 823.7,215.0 V416.0 Z" fill="#69a800"/>
+<text x="811.7" y="203.0" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">186.4</text>
+<text x="811.7" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">8K</text>
+<path d="M855.0,416.0 V244.2 Q855.0,240.2 859.0,240.2 H875.0 Q879.0,240.2 879.0,244.2 V416.0 Z" fill="#69a800"/>
+<text x="867.0" y="232.2" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">159.8</text>
+<text x="867.0" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">16K</text>
+<path d="M910.3,416.0 V282.4 Q910.3,278.4 914.3,278.4 H930.3 Q934.3,278.4 934.3,282.4 V416.0 Z" fill="#69a800"/>
+<text x="922.3" y="270.4" font-size="14.5" fill="#E6EDF7" text-anchor="middle" font-weight="600">125.1</text>
+<text x="922.3" y="440.0" font-size="15" fill="#B4C0D4" text-anchor="middle">32K</text>
+<line x1="376.0" y1="112.0" x2="376.0" y2="440.0" stroke="#22324F" stroke-width="1"/>
+<line x1="708.0" y1="112.0" x2="708.0" y2="440.0" stroke="#22324F" stroke-width="1"/>
+</svg>
