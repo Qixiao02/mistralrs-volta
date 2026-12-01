@@ -54,17 +54,46 @@
 
 ## 🚀 快速开始
 
-### 1. 环境要求与源码构建
+### 1. 预编译便携包安装（推荐）与源码构建
 
-- **硬件与系统**：Linux x86_64，4 × 或 8 × NVIDIA Tesla V100-SXM2-32GB（NVLink 拓扑，建议 `ulimit -l unlimited`）
-- **工具链**：CUDA 12.x（实测 12.8.93，含 `nvcc`）、NCCL 2.27.5、Rust stable
+- **硬件与系统**：Linux x86_64（`glibc >= 2.35`，Ubuntu 22.04 / 24.04，CPU 支持 AVX2 / `x86-64-v3`），4 × 或 8 × NVIDIA Tesla V100-SXM2-32GB（驱动 `>= 525`，建议 `ulimit -l unlimited`）
+- **方式 A：下载 GitHub Releases 预编译 `.tar.gz` 便携包（推荐，免编译）**
+
+在 [Releases `v0.1.3`](https://github.com/Qixiao02/mistralrs-volta/releases/tag/v0.1.3) 提供两个归档与校验文件：
+- `mistralrs-v100-0.1.3-linux-x86_64.tar.gz`（~71 MB）：便携版 `bin/mistralrs`（SM70 专属 + `x86-64-v3` + `glibc 2.35` 兼容）及全套 V100 启动/运维脚本（`start.sh`、`start-dsv41-mxfp4.sh`、`glm5-serve/` 等）；
+- `mistralrs-v100-0.1.3-cuda12-libs.tar.gz`（~935 MB，可选）：内置未修改的 NVIDIA CUDA 12.8 运行库（`cudart` / `cuBLAS` / `cuBLASLt` / `cuRAND`）与 NCCL 2.27.5；若宿主机已装 CUDA 12.x + NCCL 2.x 可跳过，若缺库或系统为 CUDA 11/13 则解压叠加到同一目录即可（不修改系统库）。
+
+```bash
+VER=0.1.3
+BASE="https://github.com/Qixiao02/mistralrs-volta/releases/download/v${VER}"
+
+# 1) 下载核心包与校验清单（宿主机缺 CUDA 12.x / NCCL 2.x 时一并下载 cuda12-libs）
+curl -fLO "${BASE}/mistralrs-v100-${VER}-linux-x86_64.tar.gz"
+curl -fLO "${BASE}/SHA256SUMS.txt"
+# 可选（若宿主机缺 CUDA 12.8 / NCCL 2.27.5 运行库）：
+curl -fLO "${BASE}/mistralrs-v100-${VER}-cuda12-libs.tar.gz"
+
+# 2) 校验 SHA-256 并解压（两个 tar 包均展开到同一目录 mistralrs-v100-0.1.3/）
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf "mistralrs-v100-${VER}-linux-x86_64.tar.gz"
+# 可选：叠加 CUDA 12.8 + NCCL 2.27.5 运行库到 mistralrs-v100-0.1.3/lib/
+tar -xzf "mistralrs-v100-${VER}-cuda12-libs.tar.gz"
+
+# 3) 自检环境并启动（脚本会自动优先加载包内 bin/mistralrs 与 lib/）
+cd "mistralrs-v100-${VER}"
+./check-env.sh
+```
+
+> 解压后目录内直接包含 `bin/mistralrs`、`start.sh`（Qwen3.8 TP4/TP8/HTP8）、`start-dsv41-mxfp4.sh`（DeepSeek-V4.1 MXFP4 HTP8）和 `glm5-serve/glm5-serve.sh`（GLM-5.3 HTP8/PP2），无需额外安装依赖。
+
+- **方式 B：从源码构建**（CUDA 12.x，实测 12.8.93 含 `nvcc` + NCCL 2.27.5 + Rust stable）
 
 ```bash
 # 编译只启用 V100 (sm_70) 内核的二进制；默认针对本机 CPU，可按需切换 portable 脚本
 cargo build --release -p mistralrs-cli --bin mistralrs --features "cuda v100 nccl"
 ```
 
-如需构建跨机便携二进制（x86-64-v3），可在编译命令前设置 `RUSTFLAGS="-C target-cpu=x86-64-v3"` 并随目标环境的 CUDA 12.x / NCCL 运行时库分发。
+如需构建跨机便携二进制（`x86-64-v3`），可在编译命令前设置 `RUSTFLAGS="-C target-cpu=x86-64-v3"` 并随目标环境的 CUDA 12.x / NCCL 运行时库分发。
 
 ---
 
