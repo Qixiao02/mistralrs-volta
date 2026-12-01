@@ -1,20 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" width="1000" height="440" role="img" aria-label="v0.1.0 推荐启动命令示意：8 卡 GLM-5.3-Flash PP2xTP4 BOUNDARY=25 与 4 卡 Qwen3.8-Flash-Next TP4+MTP4+L1/L2 LRU" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" width="1000" height="440" role="img" aria-label="v0.1.3 三旗舰最佳启动命令示意：8 卡 GLM-5.3-Flash HTP8+2M KV+DFlash2、Qwen3.8 TP4/HTP8+MTP5 与 8 卡 DeepSeek-V4.1-Flash MXFP4 HTP8 Wave 3C" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
 <defs><linearGradient id="bg" x2="1" y2="1"><stop stop-color="#070B14"/><stop offset="1" stop-color="#0F1D33"/></linearGradient></defs>
 <rect x="1" y="1" width="998" height="438" rx="20" fill="url(#bg)" stroke="#22324F"/>
 <rect x="1" y="1" width="998" height="42" rx="16" fill="#121B2E"/>
 <circle cx="26" cy="22" r="7" fill="#FF5F57"/><circle cx="50" cy="22" r="7" fill="#FEBC2E"/><circle cx="74" cy="22" r="7" fill="#28C840"/>
-<text x="500" y="27" font-size="13.5" fill="#8EA0BC" text-anchor="middle">mistralrs-v100-0.1.0 · 双旗舰最佳启动命令示意</text>
-<text x="28" y="76" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="14" fill="#A6E22E" font-weight="700"># 1. 8×V100 GLM-5.3-Flash (PP2×TP4, BOUNDARY=25, B=8 E2E +51%, P99 -42%)</text>
-<text x="28" y="102" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="13.5" fill="#E6EDF7">$ TOPOLOGY=pp2 BOUNDARY=25 SERVED_MODEL_NAME=GLM-5.3-Flash GLM5_SPEC_TREE=off \</text>
-<text x="44" y="124" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="11.5" fill="#CBD5E1">GLM5_NEXT="kv=i8g64,load=direct,decode=graph,gpu_cache=2048,kda_state=f32,pld=auto,drafter=...,spec_k=7" ./glm5-serve.sh start</text>
-<line x1="28" y1="148" x2="972" y2="148" stroke="#1E304F"/>
-<text x="28" y="178" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="14" fill="#22D3EE" font-weight="700"># 2. 4×V100 Qwen3.8-Flash-Next (TP4 + MTP4 + L1/L2 LRU, B=8 公共 859.5 / E2E 672.6)</text>
-<text x="28" y="204" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="12.5" fill="#E6EDF7">$ TOKIO_WORKER_THREADS=4 RAYON_NUM_THREADS=8 MISTRALRS_V100_GDN_LEAPQUANT=1 \</text>
-<text x="44" y="226" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="12" fill="#CBD5E1">MISTRALRS_PAGED_SWAP_MIB=16384 MISTRALRS_PAGED_L2_CACHE_MIB=16384 ./target/release/mistralrs serve -p 8196 \</text>
-<text x="44" y="248" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="12" fill="#CBD5E1">-m /models/Qwen3.8-Flash-Next-NVFP4 --pa-cache-type i8g64 --prefix-cache-n 16 --mtp --mtp-n-predict 4</text>
-<line x1="28" y1="274" x2="972" y2="274" stroke="#22324F"/>
-<text x="28" y="310" font-size="17" fill="#A6E22E" font-weight="700">v0.1.0 四环境边界与混沌实测：21/21 PASS · 0 OOM · 0 panic · 0 DMAR</text>
-<text x="28" y="342" font-size="14.5" fill="#C2CDDD">GLM 51s 就绪 · B=8 HTTP 峰 600 / Greedy 619.6 tok/s · Qwen B=1 247.8 (峰 274.6) / B=8 859.5 tok/s 反超 1Cat 1.5.4</text>
-<text x="28" y="374" font-size="13.5" fill="#8EA0BC">提示：Qwen 开启统一 L1+L2 LRU 必须传递 --prefix-cache-n &gt; 0；严格 VT-d 主机 TP8 保持默认 NVL-capped P2P。</text>
-<text x="28" y="406" font-size="13" fill="#7084A4">完整启动开关与部署说明见 README.md 与 scripts/v100/README.md。</text>
+<text x="500" y="27" font-size="13.5" fill="#8EA0BC" text-anchor="middle">mistralrs-volta v0.1.3 · 三旗舰最佳启动命令示意</text>
+<text x="28" y="74" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="13.5" fill="#A6E22E" font-weight="700"># 1. 8×V100 GLM-5.3-Flash (HTP8 + 2M ColdLatentTier + TP4 W8 DFlash2 + PLD)</text>
+<text x="28" y="98" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="12" fill="#E6EDF7">$ cd scripts/v100/glm5-serve &amp;&amp; cp glm5-serve.env.example glm5-serve.env</text>
+<text x="28" y="118" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="11.5" fill="#CBD5E1">$ TOPOLOGY=tp8 GLM5_HIERARCHICAL_TP8=1 GLM5_ACTIVE_HOT_KV_TOKENS=32768 ./glm5-serve.sh start</text>
+<line x1="28" y1="136" x2="972" y2="136" stroke="#1E304F"/>
+<text x="28" y="162" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="13.5" fill="#22D3EE" font-weight="700"># 2. Qwen3.8-Flash-Next (4 卡 TP4+MTP4 或 8 卡 HTP8+MTP5+EMA)</text>
+<text x="28" y="186" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="12" fill="#E6EDF7">$ TOPOLOGY=htp8 GPUS=0,1,2,3,4,5,6,7 LISTEN_PORT=8196 ./scripts/v100/start.sh --daemon</text>
+<text x="28" y="206" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="11.5" fill="#CBD5E1">$ TOPOLOGY=tp4  GPUS=0,1,2,3         LISTEN_PORT=8196 ./scripts/v100/start.sh --daemon</text>
+<line x1="28" y1="224" x2="972" y2="224" stroke="#1E304F"/>
+<text x="28" y="250" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="13.5" fill="#C084FC" font-weight="700"># 3. 8×V100 DeepSeek-V4.1-Flash MXFP4 (HTP8 Wave 3C · 64 GiB 共享 Engram · 256K×8)</text>
+<text x="28" y="274" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="12" fill="#E6EDF7">$ MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-MXFP4 BIN=./target/release/mistralrs \</text>
+<text x="44" y="294" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace" font-size="11.5" fill="#CBD5E1">DSV41_ENGRAM_SHARED_CACHE_GIB=64 ./scripts/v100/start-dsv41-mxfp4.sh</text>
+<line x1="28" y1="316" x2="972" y2="316" stroke="#22324F"/>
+<text x="28" y="348" font-size="16" fill="#A6E22E" font-weight="700">v0.1.3 三旗舰 8 卡 HTP8 实机验证：0 OOM · 0 panic · 0 DMAR · 0 Xid</text>
+<text x="28" y="378" font-size="13.5" fill="#C2CDDD">GLM HTP8 7K+ 预填 / 2M KV 池 · Qwen MTP5 + L1/L2 LRU · DSv4.1f 5,125 预填 / 256K×8 全过</text>
+<text x="28" y="408" font-size="13" fill="#7084A4">完整启动开关与部署说明见 README.md、scripts/v100/README.md 与 scripts/v100/glm5-serve/README.md。</text>
 </svg>

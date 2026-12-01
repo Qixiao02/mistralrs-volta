@@ -1,6 +1,8 @@
-# mistral.rs V100 0.1.2
+# mistral.rs V100 0.1.3
 
-在 V100 32GB 上运行大模型的 OpenAI 兼容推理服务(mistral.rs 的 V100 / SM70 移植)。**Swift-1.5-Qwen3.8-Flash-Next-NVFP4 做了专门优化,0.0.4 的新验收范围为 4 卡纯文本**;其他模型的历史通用验证范围见 1.2。
+在 V100 32GB 上运行大模型的 OpenAI / Anthropic 兼容推理服务（mistral.rs 的 V100 / SM70 移植）。`v0.1.3` 统一三大旗舰模型的 **8 卡 Hierarchical TP8（HTP8）**、**2M 分层 KV 池**、**MTP5** 与 **DeepSeek-V4.1-Flash MXFP4 Wave 3C** 全栈支持。
+
+0.1.3 为三旗舰统一 HTP8 大版本：(1) **GLM-5.3-Flash HTP8 + 2M 分层 `ColdLatentTier` KV 池**：单阶段 8 卡层级张量并行（岛内 NVLink Push AR + 跨岛压缩 `IslandAR` + 双频带通信计算重叠 + 无原子 `W2` + `dense_w8=all`）+ 共享锁页 Host-RAM 冷层扩展至 **2,097,152（2M）KV 位置**（支持 8×256K 满额并发）+ TP4 W8 DFlash2 跨岛 `/dev/shm` 同步与批大小自适应 `spec_k`（`7/5/3`），冷预填突破 `7,064 tok/s`，`B=1` 达 `189–282 tok/s`，`B=8` `411–421 tok/s`；(2) **DeepSeek-V4.1-Flash MXFP4 HTP8 Wave 3A/3B/3C**：原生 HF `MXFP4` + `FP8 Engram` 加载（支持 REAP 剪枝模型），落地 **64 GiB 跨进程共享 `/dev/shm` Engram `RowCache`**、`ScaleMmap mlock`、HTP8 `PairHandoff` 预填去重读、4-band 无原子 `W2`、`F16 P2P Attn AR`、`Split-TopK`、真实前缀感知 CED 与 `B=2..8` 批解码注意力（新增 `start-dsv41-mxfp4.sh` 一键脚本），真实代码语料 `16K–32K` 冷预填 **`4,517–5,125 tok/s`**、`256K × 8` 并发解码 **`8/8` 通过**；(3) **Qwen3.8-Flash-Next MTP5 & TP4/TP8/HTP8 一键拓扑**：`start.sh` 新增 `TOPOLOGY=auto|tp4|tp8|htp8` 自动选档，8 卡 `htp8` 默认启用 `MTP5 + EMA`（`--mtp-n-predict 5`）、`WARPS=6` QSA 与 `hybrid_ep2`；(4) **全集群 4 层显存崩溃守护 & 真实可观测性**：引入通用 8 卡拓扑发现、true-free VRAM guard、锁步池清洗与真实 `cached_tokens` / 前缀命中率 / 纳秒步进计时指标。
 
 0.1.2 为全面稳定性加固版本,围绕长时间高并发与异常客户端/边界输入场景系统修复了多处可导致引擎挂死或异常退出的隐患:(1) 修复 `MISTRALRS_V100=0` 下 KDA 状态恢复、tiny hidden size 下 `glm5_embed` head norm 越界、前缀缓存换页与分段恢复边界检查及 TP 组内锁步退出路径;(2) 加固引擎调度循环、PagedAttention L1+L2 锁页前缀缓存、QSA/GDN 状态管理、GLM-5.3/PP2 runner IPC 容错、HTTP `/v1/messages/count_tokens` 与 `/v1/responses` 后台取消与异常断连回收;(3) 通过 6 波端到端实机混沌压测与 `53/53` 真卡 CUDA 单测。
 
@@ -143,18 +145,16 @@ MODEL_DIR=/path/to/model GPUS=0,1,2,3 ./start.sh --daemon
 ## 3. 快速开始(Swift)
 
 ```bash
-sha256sum --ignore-missing -c SHA256SUMS.txt
-tar xzf mistralrs-v100-0.1.2-linux-x86_64.tar.gz
-# 机器上没有 CUDA 12 运行库 / NCCL 时可直接复用 v0.1.0 的 cuda12-libs 包(运行库无变化):
-tar --strip-components=1 -xzf mistralrs-v100-0.1.0-cuda12-libs.tar.gz -C mistralrs-v100-0.1.2
+# 源码编译（或使用已编译的 mistralrs 二进制）
+cargo build --release -p mistralrs-cli --bin mistralrs --features "cuda v100 nccl"
 
-cd mistralrs-v100-0.1.2
-sha256sum -c SHA256SUMS
-# If the optional CUDA libraries archive was extracted, verify its separate manifest too.
-if [ -f SHA256SUMS.cuda-libs ]; then sha256sum -c SHA256SUMS.cuda-libs; fi
-./prepare-model.sh /path/to/Swift-1.5-Qwen3.8-Flash-Next-NVFP4   # 生成 ./model-text
+cd scripts/v100
+./prepare-model.sh /path/to/Qwen3.8-Flash-Next-NVFP4              # 生成 ./model-text
 ./check-env.sh                                                    # 检查驱动、显卡、库、内存、锁页上限、模型目录
-MAX_SEQS=4 PREFIX_CACHE_N=0 CACHE_TYPE=i8g64 ./start.sh --daemon     # 本轮文本验收配置
+# 4 卡默认最佳启动 (TP4 + MTP4):
+TOPOLOGY=tp4 GPUS=0,1,2,3 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 ./start.sh --daemon
+# 8 卡双岛旗舰启动 (HTP8 + MTP5 + EMA):
+# TOPOLOGY=htp8 GPUS=0,1,2,3,4,5,6,7 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 ./start.sh --daemon
 tail -f logs/serve.log                                            # 出现 "Server listening" 即就绪
 ./smoke-test.sh                                                   # 发一个请求验证
 ./stop.sh                                                         # 停止
@@ -403,7 +403,7 @@ docker run --rm --init --gpus '"device=0,1,2,3"' --network host --ipc host --uli
 - 没有 MTP 推测解码。
 - GGUF 路径(第 11 节)的已知限制单独列在 11.6:27B 的 196,608 和 261,120 token 提示词失败、解码和并发速度明显低于 Swift NVFP4、Flash-Next GGUF 没有视觉塔。
 - speed 档把 KV 缓存改为 f16,权重仍是 NVFP4。历史 KL 观测不是当前 S256 的误差门槛;温度零和固定种子也不保证开放式输出逐字一致。
-- `bin/mistralrs --version` 显示的是代码库版本 0.9.4,发布标签是 0.1.2。
+- `mistralrs --version` 显示的是上游代码库版本 0.9.4，发布标签为 `v0.1.3`。
 
 ## 10. 文件
 
@@ -701,33 +701,38 @@ the independent Alpha benchmark record linked in section 11.7.
 ```bash
 cd glm5-serve
 cp glm5-serve.env.example glm5-serve.env
-# 编辑 glm5-serve.env:BIN=<包目录>/bin/mistralrs,MODEL_DIR=<GLM-5.3-Flash NVFP4 目录>;
-# 解压过 cuda12-libs 包时 LIB_DIRS=<包目录>/lib;按本机情况设置 CPU_LIST、LISTEN_HOST、LISTEN_PORT
+# 编辑 glm5-serve.env：填入 BIN（mistralrs 路径）、MODEL_DIR（GLM-5.3-Flash NVFP4 目录）与 DFlash2 drafter 路径；
+# 按本机情况设置 LIB_DIRS、CPU_LIST、LISTEN_HOST、LISTEN_PORT
 
-# 最佳启动参数 · 档位 A(PP2xTP4 Host-First 高并发 / 256K 长上下文 / 文本+图片多模态):
-TOPOLOGY=pp2 BOUNDARY=23 \
-GLM5_NEXT="kv=i8g64,gpu_cache=0,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,kda_step=pinned,dense_w8=head,index_decode=sharded" \
-MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
+# v0.1.3 最佳启动参数 · 档位 A（首推 8 卡 HTP8 + 2M ColdLatentTier KV 池 + TP4 W8 DFlash2 + PLD）：
+# 直接使用 glm5-serve.env.example 默认参数即可启动：
 ./glm5-serve.sh start
 
-# 最佳启动参数 · 档位 B(0.1.0 推荐 PP2xTP4 生产 / BOUNDARY=25 + gpu_cache=2048 + kda_state=f32 + PLD + TP4 W8 DFlash2 Mega-Graph;高显存余量可设 gpu_cache=0,kda_state=leapquant,kda_ckpt=r4i8):
-TOPOLOGY=pp2 BOUNDARY=25 SERVED_MODEL_NAME=GLM-5.3-Flash \
+# 档位 B（PP2xTP4 生产档：BOUNDARY=25 + gpu_cache=2048 + kda_state=f32 + PLD + TP4 W8 DFlash2）：
+TOPOLOGY=pp2 BOUNDARY=25 GLM5_HIERARCHICAL_TP8=0 SERVED_MODEL_NAME=GLM-5.3-Flash \
 GLM5_PP_MULTI_SPEC_MAX_SLOTS=8 GLM5_SPEC_TREE=off GLM5_MIXED_PREFILL_ROWS=4096 \
-GLM5_NEXT="kv=i8g64,gpu_cache=2048,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,drafter=/models/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph,kda_state=f32" \
+GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_shared=4096,gpu_cache=2048,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,drafter=/path/to/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph,kda_state=f32" \
 MISTRALRS_ADAPTIVE_SPEC_K=1 MISTRALRS_MAX_THINK_TOKENS=2048 \
 MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
 ./glm5-serve.sh start
 
-# 最佳启动参数 · 档位 C(单阶段 8 卡 TP8 交互低延迟 / 代码与工具调用极速档,默认 NCCL_P2P_LEVEL=NVL):
-TOPOLOGY=tp8 GPUS_TP8=0,1,2,3,4,5,6,7 SERVED_MODEL_NAME=GLM-5.3-Flash \
-GLM5_NEXT="kv=i8g64,gpu_cache=0,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,drafter=/models/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph,kda_state=f32" \
-MISTRALRS_ADAPTIVE_SPEC_K=1 MISTRALRS_MAX_THINK_TOKENS=2048 \
-MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
-./glm5-serve.sh start
-
-./glm5-serve.sh status --deep    # 进程、/health、KV 池、显存,并发一个 4 token 的请求
+./glm5-serve.sh status --deep    # 进程、/health、KV 池、显存，并发一个 4 token 的请求
 ./glm5-serve.sh stop
 ```
+
+### 13.1 DeepSeek-V4.1-Flash MXFP4 8 卡 HTP8 启动（v0.1.3 Wave 3C）
+
+针对 HuggingFace `MXFP4` 格式的 `DeepSeek-V4.1-Flash`（含 REAP 剪枝模型），直接使用 `scripts/v100/start-dsv41-mxfp4.sh`：
+
+```bash
+MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-MXFP4 \
+BIN=/path/to/mistralrs \
+DSV41_ENGRAM_SHARED_CACHE_GIB=64 \
+LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
+./start-dsv41-mxfp4.sh
+```
+
+默认开启 8 卡 HTP8、`64 GiB` 跨进程 `/dev/shm` 共享 Engram `RowCache`、`PairHandoff` 双岛预填去重、`IO_WORKERS=16`、`ScaleMmap mlock`、交错预填与 `B=2..8` 批解码注意力，支持 `256K × 8` 并发推理。
 
 引擎选项通过 `GLM5_NEXT`(即 `--glm5-next`,逗号分隔的 `key=value`)传入,常用的几项:
 
