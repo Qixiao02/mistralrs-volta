@@ -12,7 +12,18 @@
 
 | 图 / 位置 | 指标摘要 | 测量条件与配置 |
 | --- | --- | --- |
-| `banner.svg` | `v0.1.0`、256K–1M、4 卡 TP4+MTP4、8 卡 PP2 与 TP8、前 25/23 层 | GLM-5.3-Flash 推荐 `BOUNDARY=25`（主干+并发投机平衡）或 `BOUNDARY=23`（极限省显存）；Qwen3.8-Flash-Next 使用 4 卡 `TP4+MTP4+L1/L2 LRU` |
+| `banner.svg` | `v0.1.3`、2M 分层 KV（8×256K）、4 卡 TP4+MTP4、8 卡 HTP8/PP2、三旗舰主力 | GLM-5.3-Flash 首推 8 卡 `HTP8 + 2M ColdLatentTier + DFlash2`（另支持 `PP2×TP4 BOUNDARY=25/23`）；Qwen3.8-Flash-Next 支持 4 卡 `TP4+MTP4` 与 8 卡 `HTP8+MTP5`；DeepSeek-V4.1-Flash MXFP4 支持 8 卡 `HTP8` Wave 3C |
+
+## 1A. `v0.1.3` 三旗舰统一 HTP8 实测口径（8 × V100-SXM2-32GB）
+
+| 模型与配置 | 关键实测指标 | 测量条件 |
+| --- | --- | --- |
+| **GLM-5.3-Flash HTP8 + 2M 分层 KV + DFlash2** | 冷预填 `8K 7,064 tok/s` / `16K 6,914` / `32K 6,410` / `46K 6,349 tok/s`；DFlash2 `B=1` `189–231`（代码冒烟达 `282.2 tok/s`）、`B=4` `268–303`、`B=8` `411–421 tok/s`；2M 分层 KV 池 `2,097,152` positions（8 卡每卡空余 ~5.4 GiB，支持 `8×256K`） | `TOPOLOGY=tp8`, `GLM5_HIERARCHICAL_TP8=1`, `MISTRALRS_V100_ISLAND_AR_COMPRESS=1`, `GLM5_DENSE_W8=all`, `GLM5_ACTIVE_HOT_KV_TOKENS=32768`, `GLM5_ACTIVE_COLD_RAM_MIB=16384`, `spec_k=7` (`MID=5, LARGE=3`), `DMAR_DELTA=0, XID_DELTA=0` |
+| **DeepSeek-V4.1-Flash MXFP4 HTP8 Wave 3C** | 真实多样代码语料（`cached=0`）冷预填：`16K×1/4/8 = 4,517 / 4,764 / 4,722 tok/s`，`32K×1/4 = 5,044 / 5,125 tok/s`，`64K×1/4/8 = 1,814–2,301 / 2,225 / 2,245`，`128K×1 = 3,006`，`256K×1 = 2,525 tok/s`；纯并发解码（`max_tokens=256`，1/4/8 并发）：`16K = 59.3 / 116.0 / 154.2`，`64K = 60.1 / 121.6 / 162.2`，`128K = 61.1 / 121.3 / 155.4`，`256K = 61.3 / 101.9 / 119.0 tok/s`（`8/8 PASS`，峰值显存 `29,705 MiB`） | `DeepSeek-V4.1-Flash-1017-REAP256-MXFP4`, 8×V100 HTP8, `DSV41_ENGRAM_SHARED_CACHE_GIB=64`, `DSV41_ENGRAM_PAIR_SPLIT=1`, `DSV41_ENGRAM_IO_WORKERS=16`, `DSV41_ENGRAM_SCALE_MMAP=1`, `MISTRALRS_V100_DSV41_BATCHED_DECODE=1`, `MISTRALRS_V100_DSV41_INTERLEAVED_PREFILL=1`, `DMAR_DELTA=0, XID_DELTA=0`, 0 错误 |
+| **Qwen3.8-Flash-Next `v0.1.3` TP4 / TP8 / HTP8** | `start.sh` 按 `TOPOLOGY=auto\|tp4\|tp8\|htp8` 自动选档：4 卡 `tp4`（MTP4, `163,840` KV 池, `chunk=20480`, ~6.8 GiB/卡余量）、8 卡 `htp8`（`MTP5 + EMA`, `262,144` KV 池, `hybrid_ep2`, ~14.2 GiB/卡余量） | `MISTRALRS_V100_PLE_MAP=0`, `MISTRALRS_V100_GDN_FAST_RING=1`, `MISTRALRS_V100_DENSE_W8=1`, `MISTRALRS_V100_MTP5_EMA=1`, 4 层显存洗牌守护 |
+
+| 图 / 位置（`v0.1.0–v0.1.2` 历史配图） | 指标摘要 | 测量条件与配置 |
+| --- | --- | --- |
 | `stats.svg` | GLM `B=8` 公共 `451~525`（峰 `600`）、E2E `+51.0%`、P99 `-42% (62.6 ms)`、`PLD+DFlash2 192.1~204.3` vs `84.8` | `451.1–473.2 tok/s`（`B=8` 公共窗口）、`518.8–524.6`（引擎峰）、`556–600 tok/s`（HTTP 峰）、E2E `379.9–393.9 tok/s`（vs `260.8`）、P99 ITL `62.6–63.1 ms`（vs `109.0 ms`）为 `v0.1.0` `PP2xTP4 BOUNDARY=25, T=0.6` HTTP 实测；`204.3` / `192.1` 为 `pld=auto` 代码编辑 HTTP 单流；`84.8` 为关闭推测的常规单流 |
 | `stats.svg` | Qwen3.8 `B=8` 公共 `859.5`（E2E `672.6`）、`B=1` `212~248`（峰 `274.6`）、`B=4 592.6`、预填 `7,978 / 9,092` | `Qwen3.8-Flash-Next TP4+MTP4+L1/L2 LRU`：`16K T=0.6 L2=16384` 同机对照 `B=8` 公共 `848.3–859.5`、E2E `672.6 tok/s`（vs `1Cat 1.5.4-dev` `807.6 / 654.5`）、`B=1` Avg `231.5–247.8` / Peak 2s `264.6–274.6`、`16K B=1 TTFT 163 ms`；`EnvC`（`L2=4096`）实测 `B=1` `212.3/226.3`、`B=4` `592.6`、`32K TTFT 3.90 s`；GLM `4x64K` `7,978`、Qwen 128K `9,092` |
 | `stats.svg` | 热恢复 0.24 s (70K) / 0.58 s (256K) vs 冷算 39.25 s (快 67.7x)；启动 51 s / 73 s vs 256 s (快 5.02x) | `0.242 s`（`302,569.6 tok/s`）：`PP2xTP4` `gpu_cache=0` ~70K 精确命中；`0.58 s` vs `39.25 s`：256K `replicated` 热恢复对冷算；`51 s`：暖页就绪；`73 s` vs `256 s`：冷盘直读对全量读取 |
