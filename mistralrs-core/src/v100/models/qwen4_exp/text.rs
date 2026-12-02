@@ -71,8 +71,13 @@ const LOGITS_VOCAB_DIM: usize = 2;
 const GDN_FAST_RING_ENV: &str = "MISTRALRS_V100_GDN_FAST_RING";
 #[cfg(feature = "v100")]
 const SHARDED_VERIFY_HEAD_ENV: &str = "MISTRALRS_V100_SHARDED_VERIFY_HEAD";
-#[cfg(feature = "v100")]
+#[cfg(any(feature = "v100", test))]
 const GDN_FAST_RING_MAX_CAPACITY: usize = 17;
+#[cfg(any(feature = "v100", test))]
+const HOST_KV_FAST_RING_MAX_SERVING_BATCH: usize = 8;
+// +1 accounts for HybridCache's pad/spare slot beside active serving sequences.
+#[cfg(any(feature = "v100", test))]
+const HOST_KV_FAST_RING_MAX_CAPACITY: usize = HOST_KV_FAST_RING_MAX_SERVING_BATCH + 1;
 #[cfg(feature = "v100")]
 const GDN_FAST_RING_MIN_LANES: usize = 6;
 #[cfg(feature = "v100")]
@@ -81,6 +86,26 @@ const GDN_FAST_RING_MAX_LANES: usize = 7;
 const GDN_FAST_RING_VRAM_HEADROOM_BYTES: usize = 4 << 30;
 #[cfg(feature = "v100")]
 const GDN_FAST_RING_GROW_HEADROOM_BYTES: usize = 512 << 20;
+
+#[cfg(any(feature = "v100", test))]
+fn gdn_fast_ring_capacity_cap(host_kv: bool) -> usize {
+    if host_kv {
+        HOST_KV_FAST_RING_MAX_CAPACITY
+    } else {
+        GDN_FAST_RING_MAX_CAPACITY
+    }
+}
+
+#[cfg(any(feature = "v100", test))]
+fn should_prefer_leapquant_for_host_kv(
+    host_kv: bool,
+    serving_capacity: Option<usize>,
+    recurrent_capacity: usize,
+) -> bool {
+    host_kv
+        && (serving_capacity.is_some_and(|cap| cap > HOST_KV_FAST_RING_MAX_SERVING_BATCH)
+            || recurrent_capacity > HOST_KV_FAST_RING_MAX_CAPACITY)
+}
 
 #[cfg(feature = "v100")]
 fn gdn_fast_ring_env_enabled() -> bool {
@@ -1983,7 +2008,9 @@ pub struct Qwen4ExpTextModel {
     pub(super) dtype: DType,
     pub(super) max_seq_len: usize,
     pub(super) aux_dim: usize,
+    pub(super) full_aux_dim: usize,
     pub(super) raw_tail_enabled: bool,
+    pub(super) mtp_raw_tail_enabled: bool,
     pub(super) dense_kv_cap: usize,
     pub(super) mtp: Option<Qwen4ExpMtpHead>,
     store_spec_hidden: AtomicBool,
@@ -1999,6 +2026,8 @@ pub struct Qwen4ExpTextModel {
     gdn_fast_ring_target_lanes: AtomicUsize,
     #[cfg(feature = "v100")]
     qsa_commit_state: Mutex<HashMap<candle_core::DeviceLocation, (Device, Tensor)>>,
+    #[cfg(feature = "v100")]
+    cold_qsa_tier: Option<Arc<crate::v100::qsa_cold_tier::ColdQsaTier>>,
 }
 
 fn text_model_vb(vb: &ShardedVarBuilder) -> ShardedVarBuilder {
@@ -2475,6 +2504,18 @@ impl Qwen4ExpTextModel {
                 )?;
             }
         }
+        let main_qsa_layers = layer_types
+            .iter()
+            .filter(|t| **t == LayerType::FullAttention)
+            .count();
+        #[cfg(feature = "v100")]
+        let mtp_qsa_ordinal = if crate::v100::qsa_cold_tier::host_kv_enabled() {
+            main_qsa_layers
+        } else {
+            super::qsa::QSA_ORDINAL_NONE
+        };
+        #[cfg(not(feature = "v100"))]
+        let mtp_qsa_ordinal = super::qsa::QSA_ORDINAL_NONE;
         let mtp = mtp
             .then(|| {
                 Qwen4ExpMtpHead::load(
@@ -2486,6 +2527,7 @@ impl Qwen4ExpTextModel {
                     &real_device,
                     &attention_mechanism,
                     rotary_emb.clone(),
+                    mtp_qsa_ordinal,
                 )
             })
             .transpose()?;
@@ -2640,6 +2682,38 @@ impl Qwen4ExpTextModel {
         };
         #[cfg(not(feature = "v100"))]
         let tp_size = 1;
+        // Allocate the host-KV HBM LRU tier before CacheEngine queries cuMemGetInfo.
+        #[cfg(feature = "v100")]
+        let cold_qsa_tier = {
+            let num_qsa_layers = main_qsa_layers + usize::from(mtp.is_some());
+            #[cfg(feature = "nccl")]
+            let qsa_comm = island_comm.as_ref().unwrap_or(&root_comm);
+            let tier = crate::v100::qsa_cold_tier::ColdQsaTier::maybe_new(
+                &crate::v100::qsa_cold_tier::ColdQsaInit {
+                    num_qsa_layers,
+                    total_kv_heads: cfg.num_key_value_heads,
+                    local_kv_heads: (cfg.num_key_value_heads / tp_size).max(1),
+                    head_dim: cfg.head_dim,
+                    block_size: crate::paged_attention::DEFAULT_PAGED_ATTENTION_BLOCK_SIZE,
+                    compress_ratio: qsa.compress_ratio,
+                    topk: qsa.block_topk(),
+                    device: &real_device,
+                    #[cfg(feature = "nccl")]
+                    comm: Some(qsa_comm),
+                },
+            )?;
+            if let Some(ref tier) = tier {
+                for layer in &layers {
+                    if let Mixer::Attention(attn) = &layer.mixer {
+                        attn.set_cold_tier(tier.clone());
+                    }
+                }
+                if let Some(ref mtp) = mtp {
+                    mtp.set_cold_tier(tier.clone());
+                }
+            }
+            tier
+        };
         let mut hybrid_cache = HybridCache::new_with_recurrent_overrides(
             HybridCacheConfig {
                 layer_types: hybrid_layer_types,
@@ -2699,7 +2773,9 @@ impl Qwen4ExpTextModel {
             rotary_emb,
             qsa,
             aux_dim: qsa.aux_cache_elements_per_token(cfg.rot_dim()),
+            full_aux_dim: qsa.aux_cache_elements_per_token(cfg.rot_dim()),
             raw_tail_enabled: false,
+            mtp_raw_tail_enabled: false,
             dense_kv_cap: qsa.max_selected_tokens(),
             hc: cfg.hc_count,
             lm_head,
@@ -2735,7 +2811,31 @@ impl Qwen4ExpTextModel {
             gdn_fast_ring_target_lanes: AtomicUsize::new(GDN_FAST_RING_MIN_LANES),
             #[cfg(feature = "v100")]
             qsa_commit_state: Mutex::new(HashMap::new()),
+            #[cfg(feature = "v100")]
+            cold_qsa_tier,
         })
+    }
+
+    pub(super) fn has_cold_qsa_tier(&self) -> bool {
+        #[cfg(feature = "v100")]
+        {
+            self.cold_qsa_tier.is_some()
+        }
+        #[cfg(not(feature = "v100"))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn has_mtp_cold_qsa_tier(&self) -> bool {
+        self.has_cold_qsa_tier() && self.mtp.is_some()
+    }
+
+    pub(super) fn purge_cold_qsa_scratch(&self) {
+        #[cfg(feature = "v100")]
+        if let Some(tier) = &self.cold_qsa_tier {
+            tier.purge_scratch();
+        }
     }
 
     #[cfg(feature = "v100")]
@@ -2823,6 +2923,31 @@ impl Qwen4ExpTextModel {
         &mut self,
         config: crate::paged_attention::PagedAttentionConfig,
     ) -> Result<()> {
+        #[cfg(feature = "v100")]
+        let host_kv = self.has_cold_qsa_tier() || crate::v100::qsa_cold_tier::host_kv_enabled();
+        #[cfg(feature = "v100")]
+        {
+            let mut cache = self.cache.hybrid();
+            if should_prefer_leapquant_for_host_kv(
+                host_kv,
+                config.serving_capacity,
+                cache.recurrent_capacity(),
+            ) {
+                let mut guard = self.gdn_fast_ring.lock().expect("gdn fast ring poisoned");
+                if matches!(*guard, GdnFastRingMode::Pending) {
+                    *guard = GdnFastRingMode::Disabled;
+                    drop(guard);
+                    if cache.recurrent_slots_used() == 0 {
+                        cache.enable_gdn_leapquant()?;
+                    }
+                    tracing::info!(
+                        serving_capacity = ?config.serving_capacity,
+                        recurrent_capacity = cache.recurrent_capacity(),
+                        "QSA host-KV with B>8: disabled GDN fast ring and enabled batched LeapQuant GDN"
+                    );
+                }
+            }
+        }
         if !super::config::raw_tail_requested() {
             return Ok(());
         }
@@ -2854,23 +2979,33 @@ impl Qwen4ExpTextModel {
         }
         self.raw_tail_enabled = true;
         #[cfg(feature = "v100")]
+        if host_kv {
+            if let Some(ref mut mtp) = self.mtp {
+                if mtp.supports_raw_tail() {
+                    mtp.configure_raw_tail(capacity)?;
+                    self.mtp_raw_tail_enabled = true;
+                }
+            }
+        }
+        #[cfg(feature = "v100")]
         if self.mtp.is_some() && crate::v100::enabled() {
             self.ensure_qsa_commit_state(capacity)?;
         }
         let compact_aux = self.qsa.head_dim.div_ceil(self.qsa.compress_ratio);
-        self.aux_dim = if self.mtp.is_some() {
+        self.aux_dim = if self.mtp.is_some() && !self.mtp_raw_tail_enabled {
             let n_attn = self
                 .layer_types
                 .iter()
                 .filter(|t| **t == LayerType::FullAttention)
                 .count();
-            (n_attn * compact_aux + self.aux_dim).div_ceil(n_attn + 1)
+            (n_attn * compact_aux + self.full_aux_dim).div_ceil(n_attn + 1)
         } else {
             compact_aux
         };
         tracing::info!(
             capacity,
             mtp = self.mtp.is_some(),
+            mtp_raw_tail = self.mtp_raw_tail_enabled,
             aux_elements_per_token = self.aux_dim,
             "QSA raw-tail enabled"
         );
@@ -3281,19 +3416,22 @@ impl Qwen4ExpTextModel {
     }
 
     #[cfg(feature = "v100")]
-    fn ensure_gdn_fast_ring(&self, cache: &mut HybridCache) -> Result<usize> {
+    fn ensure_gdn_fast_ring(&self, cache: &mut HybridCache, active_batch: usize) -> Result<usize> {
         let mut guard = self.gdn_fast_ring.lock().expect("gdn fast ring poisoned");
         let cap = cache.recurrent_capacity();
         if cap == 0 {
             return Ok(0);
         }
+        let host_kv = self.has_cold_qsa_tier() || crate::v100::qsa_cold_tier::host_kv_enabled();
+        let max_cap = gdn_fast_ring_capacity_cap(host_kv);
+        let batch_allowed = !host_kv || active_batch <= HOST_KV_FAST_RING_MAX_SERVING_BATCH;
         match &mut *guard {
             GdnFastRingMode::Disabled => Ok(0),
             GdnFastRingMode::Active(ring) => {
-                if cap <= ring.capacity {
+                if cap <= ring.capacity && batch_allowed {
                     return Ok(ring.lanes);
                 }
-                if cap <= GDN_FAST_RING_MAX_CAPACITY {
+                if cap <= max_cap && batch_allowed {
                     let delta = cap - ring.capacity;
                     let mut fits = true;
                     let mut per_dev_extra: HashMap<candle_core::DeviceLocation, (Device, usize)> =
@@ -3383,7 +3521,7 @@ impl Qwen4ExpTextModel {
                     .load(Ordering::Relaxed)
                     .max(cache.checkpoint_lanes().saturating_add(1))
                     .clamp(GDN_FAST_RING_MIN_LANES, GDN_FAST_RING_MAX_LANES);
-                let mut fits = cap <= GDN_FAST_RING_MAX_CAPACITY;
+                let mut fits = cap <= max_cap && batch_allowed;
                 let mut per_dev_bytes: HashMap<candle_core::DeviceLocation, (Device, usize)> =
                     HashMap::new();
                 if fits {
@@ -3870,7 +4008,7 @@ impl Qwen4ExpTextModel {
     pub(super) fn reserve_recurrent_transition_storage(&self) -> Result<bool> {
         let mut cache = self.cache.hybrid();
         #[cfg(feature = "v100")]
-        if self.ensure_gdn_fast_ring(&mut cache)? > 0 {
+        if self.ensure_gdn_fast_ring(&mut cache, 0)? > 0 {
             return Ok(true);
         }
         if self.uses_leapquant_gdn(&cache) {
@@ -3934,6 +4072,11 @@ impl Qwen4ExpTextModel {
         &self,
         seq_ids: &[usize],
     ) -> Result<()> {
+        #[cfg(feature = "v100")]
+        if let Some(tier) = &self.cold_qsa_tier {
+            let owners: Vec<u64> = seq_ids.iter().map(|&id| id as u64).collect();
+            tier.evict_sequences(&owners);
+        }
         let cache = self.cache.hybrid();
         let slots = cache.recurrent_slots_for_sequences(seq_ids);
         #[cfg(feature = "v100")]
@@ -4075,9 +4218,12 @@ impl Qwen4ExpTextModel {
         Ok(staged)
     }
 
-    /// The decode step is graph-capturable unless PLE rows must be gathered on the host.
+    /// The decode step is graph-capturable unless PLE runs on host or host-KV QSA runs dynamic DMA.
     #[cfg(feature = "cuda")]
     pub fn supports_decode_graphs(&self) -> bool {
+        if self.has_cold_qsa_tier() || crate::v100::qsa_cold_tier::host_kv_enabled() {
+            return false;
+        }
         self.layers
             .iter()
             .filter_map(|layer| layer.ple.as_ref())
@@ -4178,7 +4324,7 @@ impl Qwen4ExpTextModel {
                 .expect("spec capture poisoned") = None;
         }
         #[cfg(feature = "v100")]
-        let fast_ring_lanes = self.ensure_gdn_fast_ring(&mut hybrid_cache)?;
+        let fast_ring_lanes = self.ensure_gdn_fast_ring(&mut hybrid_cache, batch)?;
         #[cfg(not(feature = "v100"))]
         let fast_ring_lanes = 0usize;
         let fast_ring_active = fast_ring_lanes > 0;
@@ -4356,9 +4502,51 @@ impl Qwen4ExpTextModel {
         let mut rows: Option<V100Rows<'_>> = None;
         #[cfg(feature = "v100")]
         let mut prefetched_ple: Option<(usize, super::ple::PrefetchedPle)> = None;
+        #[cfg(feature = "v100")]
+        let cold_qsa_active_owners: Vec<u64> =
+            if self.cold_qsa_tier.is_some() && (is_decode || is_verify) {
+                match &raw_tail_owners {
+                    Some(owners) => owners.iter().map(|&(seq_id, _)| seq_id as u64).collect(),
+                    None => hybrid_cache
+                        .current_sequence_slots()
+                        .map(|owners| {
+                            owners
+                                .into_iter()
+                                .map(|(seq_id, _)| seq_id as u64)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                }
+            } else {
+                Vec::new()
+            };
+        #[cfg(feature = "v100")]
+        let mut next_qsa_ordinal = 0usize;
+        #[cfg(feature = "v100")]
+        let mut prefetched_qsa_ordinal: Option<usize> = None;
         let n_tokens = batch * seq_len;
         for (i, layer) in self.layers.iter().enumerate() {
             res = self.mapper.map(res, i)?;
+            // Start async cold-pool DMA at the head of each 3-layer GDN block to hide PCIe latency.
+            #[cfg(feature = "v100")]
+            if let Some(tier) = &self.cold_qsa_tier {
+                if !cold_qsa_active_owners.is_empty() {
+                    match &layer.mixer {
+                        Mixer::Linear(_) if prefetched_qsa_ordinal != Some(next_qsa_ordinal) => {
+                            tier.prefetch_next_qsa_layer(
+                                next_qsa_ordinal,
+                                &cold_qsa_active_owners,
+                                res.device(),
+                            )?;
+                            prefetched_qsa_ordinal = Some(next_qsa_ordinal);
+                        }
+                        Mixer::Attention(_) => {
+                            next_qsa_ordinal += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             #[cfg(feature = "cuda")]
             let layout = if res.device().is_cuda() {
                 let location = res.device().location();
@@ -4864,6 +5052,16 @@ impl Qwen4ExpTextModel {
             res = next_res;
             pending_norm = xn;
         }
+        #[cfg(feature = "v100")]
+        if self.mtp.is_some() && !cold_qsa_active_owners.is_empty() {
+            if let Some(tier) = &self.cold_qsa_tier {
+                tier.prefetch_next_qsa_layer(
+                    next_qsa_ordinal,
+                    &cold_qsa_active_owners,
+                    res.device(),
+                )?;
+            }
+        }
         // Only the final norm, and the residual for speculative capture, go back to every row.
         #[cfg(all(feature = "v100", feature = "nccl"))]
         if let Some(r) = rows {
@@ -5078,5 +5276,28 @@ mod tests {
         assert_eq!(b1.len(), rows * QWEN_OVERLAP_BAND_COLS);
         let stitched = stitch_2band_host_f16(&b0, &b1, rows);
         assert_eq!(stitched, src);
+    }
+
+    #[test]
+    fn host_kv_prefers_leapquant_above_batch_eight() {
+        assert_eq!(super::gdn_fast_ring_capacity_cap(false), 17);
+        assert_eq!(super::gdn_fast_ring_capacity_cap(true), 9);
+        assert!(!super::should_prefer_leapquant_for_host_kv(
+            false,
+            Some(16),
+            17
+        ));
+        assert!(!super::should_prefer_leapquant_for_host_kv(
+            true,
+            Some(8),
+            9
+        ));
+        assert!(super::should_prefer_leapquant_for_host_kv(true, Some(9), 2));
+        assert!(super::should_prefer_leapquant_for_host_kv(
+            true,
+            Some(16),
+            17
+        ));
+        assert!(super::should_prefer_leapquant_for_host_kv(true, None, 10));
     }
 }

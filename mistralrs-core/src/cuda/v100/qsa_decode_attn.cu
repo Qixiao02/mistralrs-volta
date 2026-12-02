@@ -732,6 +732,280 @@ extern "C" int32_t mistralrs_v100_qsa_decode_attn_int8(
   return cudaGetLastError();
 }
 
+struct MistralrsQsaStagedAttnParams {
+  const void *q;
+  const void *k_pools;
+  const void *v_pools;
+  const int32_t *pool_slots;
+  const int32_t *n_pools;
+  const int32_t *tail_live;
+  void *out;
+  float *part_acc;
+  float *part_ml;
+  int32_t n_tokens;
+  int32_t slot_stride;
+  int32_t n_q_heads;
+  int32_t n_kv_heads;
+  int32_t splits;
+  int32_t packed_int8;
+  float scale;
+  int32_t pad;
+};
+constexpr size_t STAGED_ATTN_PARAMS_BYTES = 104;
+static_assert(sizeof(MistralrsQsaStagedAttnParams) == STAGED_ATTN_PARAMS_BYTES, "staged QSA launch ABI");
+
+namespace staged_attn {
+
+template <bool PACKED_INT8>
+__device__ __forceinline__ void load_k_pool(const void *k_pools, size_t pool_head, int live, int lane, KRegs &k) {
+#pragma unroll
+  for (int j = 0; j < KEYS; ++j) {
+    if (j < live) {
+      if constexpr (PACKED_INT8) {
+        const uint8_t *row =
+            static_cast<const uint8_t *>(k_pools) + (pool_head * KEYS + j) * mistralrs_qsa_i8g64::ROW_BYTES;
+        k.w[j] = mistralrs_qsa_i8g64::load_vec(row, lane * LANE_DIMS);
+      } else {
+        const __half *row =
+            static_cast<const __half *>(k_pools) + (pool_head * KEYS + j) * HEAD_DIM + lane * LANE_DIMS;
+        k.w[j] = __ldg(reinterpret_cast<const uint4 *>(row));
+      }
+    } else {
+      k.w[j] = make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+}
+
+template <bool PACKED_INT8>
+__device__ __forceinline__ void load_v_pool(const void *v_pools, size_t pool_head, int live, int lane, VRegs<true> &v) {
+#pragma unroll
+  for (int j = 0; j < KEYS; ++j) {
+    if (j < live) {
+      if constexpr (PACKED_INT8) {
+        const uint8_t *row =
+            static_cast<const uint8_t *>(v_pools) + (pool_head * KEYS + j) * mistralrs_qsa_i8g64::ROW_BYTES;
+        v.w[j] = mistralrs_qsa_i8g64::load_vec(row, lane * LANE_DIMS);
+      } else {
+        const __half *row =
+            static_cast<const __half *>(v_pools) + (pool_head * KEYS + j) * HEAD_DIM + lane * LANE_DIMS;
+        v.w[j] = __ldg(reinterpret_cast<const uint4 *>(row));
+      }
+    } else {
+      v.w[j] = make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+}
+
+// Grid (n_tokens, n_kv_heads * slices, splits): attends over compact 4-key staged/LRU pools for B=1..=16 & MTP.
+template <int HPW, bool PACKED_INT8>
+__global__ void __launch_bounds__(THREADS)
+    qsa_attn_staged_kernel(const MistralrsQsaStagedAttnParams p, int group, int slices) {
+  __shared__ AttnSmem<HPW> sm;
+  __half *out = static_cast<__half *>(p.out);
+  const int t = blockIdx.x;
+  const int g = blockIdx.y / slices;
+  const int h0 = (blockIdx.y % slices) * HPW;
+  const int n_heads = min(HPW, group - h0);
+  const int split = blockIdx.z;
+  const int splits = gridDim.z;
+  const int warp = threadIdx.x / WARP;
+  const int lane = threadIdx.x % WARP;
+  const size_t row0 = static_cast<size_t>(t) * p.n_q_heads + g * group + h0;
+
+  const int n_full = max(0, p.n_pools[t]);
+  const int t_live = (p.tail_live != nullptr) ? min(max(p.tail_live[t], 0), KEYS - 1) : 0;
+  const int n_groups = min(n_full + (t_live > 0 ? 1 : 0), p.slot_stride);
+  const int g_begin = static_cast<int>(static_cast<long long>(n_groups) * split / splits);
+  const int g_end = static_cast<int>(static_cast<long long>(n_groups) * (split + 1) / splits);
+
+  if (g_begin >= g_end) {
+    for (int h = 0; h < n_heads; ++h) {
+      const size_t row = row0 + h;
+      if (splits == 1) {
+        for (int d = threadIdx.x; d < HEAD_DIM; d += THREADS) {
+          out[row * HEAD_DIM + d] = __float2half_rn(0.0f);
+        }
+      } else if (threadIdx.x == 0) {
+        p.part_ml[(row * splits + split) * 2] = -FLT_MAX;
+        p.part_ml[(row * splits + split) * 2 + 1] = 0.0f;
+      }
+    }
+    return;
+  }
+
+  float qv[HPW][LANE_DIMS];
+  const __half *q = static_cast<const __half *>(p.q);
+#pragma unroll
+  for (int h = 0; h < HPW; ++h) {
+    if (h < n_heads) {
+      const uint4 raw = *reinterpret_cast<const uint4 *>(q + (row0 + h) * HEAD_DIM + lane * LANE_DIMS);
+      to_float8<__half>(raw, qv[h]);
+    } else {
+#pragma unroll
+      for (int x = 0; x < LANE_DIMS; ++x) {
+        qv[h][x] = 0.0f;
+      }
+    }
+#pragma unroll
+    for (int x = 0; x < LANE_DIMS; ++x) {
+      qv[h][x] *= p.scale;
+    }
+  }
+
+  float acc[HPW][LANE_DIMS];
+  float m[HPW];
+  float s[HPW];
+#pragma unroll
+  for (int h = 0; h < HPW; ++h) {
+    m[h] = -FLT_MAX;
+    s[h] = 0.0f;
+#pragma unroll
+    for (int x = 0; x < LANE_DIMS; ++x) {
+      acc[h][x] = 0.0f;
+    }
+  }
+
+  for (int c_begin = g_begin; c_begin < g_end; c_begin += SLOT_CAP) {
+    const int n_chunk = min(SLOT_CAP, g_end - c_begin);
+#pragma unroll 4
+    for (int i = threadIdx.x; i < n_chunk; i += THREADS) {
+      const int gi = c_begin + i;
+      const bool full = gi < n_full;
+      const int live = full ? KEYS : t_live;
+      const int slot = (p.pool_slots != nullptr) ? __ldg(p.pool_slots + static_cast<size_t>(t) * p.slot_stride + gi)
+                                                 : (t * p.slot_stride + gi);
+      sm.slots.head[i] = (slot >= 0) ? (slot * p.n_kv_heads + g) : -1;
+      sm.slots.off_live[i] = (slot >= 0) ? live : 0;
+    }
+    __syncthreads();
+    if (warp < n_chunk) {
+      int head = sm.slots.head[warp];
+      int live = sm.slots.off_live[warp];
+      KRegs kc;
+      if (head >= 0 && live > 0) {
+        load_k_pool<PACKED_INT8>(p.k_pools, static_cast<size_t>(head), live, lane, kc);
+      }
+      for (int i = warp; i < n_chunk; i += WARPS) {
+        VRegs<true> vc;
+        if (head >= 0 && live > 0) {
+          load_v_pool<PACKED_INT8>(p.v_pools, static_cast<size_t>(head), live, lane, vc);
+        }
+        const int cur_head = head;
+        const int cur_live = live;
+        KRegs kn = kc;
+        if (i + WARPS < n_chunk) {
+          head = sm.slots.head[i + WARPS];
+          live = sm.slots.off_live[i + WARPS];
+          if (head >= 0 && live > 0) {
+            load_k_pool<PACKED_INT8>(p.k_pools, static_cast<size_t>(head), live, lane, kn);
+          }
+        }
+        if (cur_head >= 0 && cur_live > 0) {
+          attend<__half, HPW, true>(kc, vc, cur_live, qv, acc, m, s);
+        }
+        kc = kn;
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int h = 0; h < HPW; ++h) {
+#pragma unroll
+    for (int x = 0; x < LANE_DIMS; ++x) {
+      sm.merge.acc[warp][h][acc_dim<true>(x, lane)] = acc[h][x];
+    }
+    if (lane == 0) {
+      sm.merge.m[warp][h] = m[h];
+      sm.merge.s[warp][h] = s[h];
+    }
+  }
+  __syncthreads();
+  for (int h = 0; h < n_heads; ++h) {
+    float top = -FLT_MAX;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+      if (sm.merge.s[w][h] > 0.0f) {
+        top = fmaxf(top, sm.merge.m[w][h]);
+      }
+    }
+    float wt[WARPS];
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+      wt[w] = sm.merge.s[w][h] > 0.0f ? __expf(sm.merge.m[w][h] - top) : 0.0f;
+      total = fmaf(sm.merge.s[w][h], wt[w], total);
+    }
+    const size_t row = row0 + h;
+    for (int d = threadIdx.x; d < HEAD_DIM; d += THREADS) {
+      float a = 0.0f;
+#pragma unroll
+      for (int w = 0; w < WARPS; ++w) {
+        a = fmaf(sm.merge.acc[w][h][d], wt[w], a);
+      }
+      if (splits == 1) {
+        out[row * HEAD_DIM + d] = __float2half_rn(total > 0.0f ? a / total : 0.0f);
+      } else {
+        p.part_acc[(row * splits + split) * HEAD_DIM + d] = a;
+      }
+    }
+    if (splits > 1 && threadIdx.x == 0) {
+      p.part_ml[(row * splits + split) * 2] = top;
+      p.part_ml[(row * splits + split) * 2 + 1] = total;
+    }
+  }
+}
+
+template <bool PACKED_INT8>
+void launch_staged(const MistralrsQsaStagedAttnParams &p, int group, int slices, int hpw, dim3 grid, cudaStream_t s) {
+  switch (hpw) {
+  case 1:
+    qsa_attn_staged_kernel<1, PACKED_INT8><<<grid, THREADS, 0, s>>>(p, group, slices);
+    break;
+  case 2:
+    qsa_attn_staged_kernel<2, PACKED_INT8><<<grid, THREADS, 0, s>>>(p, group, slices);
+    break;
+  case 3:
+    qsa_attn_staged_kernel<3, PACKED_INT8><<<grid, THREADS, 0, s>>>(p, group, slices);
+    break;
+  case 4:
+    qsa_attn_staged_kernel<4, PACKED_INT8><<<grid, THREADS, 0, s>>>(p, group, slices);
+    break;
+  default:
+    qsa_attn_staged_kernel<MAX_HPW, PACKED_INT8><<<grid, THREADS, 0, s>>>(p, group, slices);
+    break;
+  }
+}
+
+}  // namespace staged_attn
+
+extern "C" int32_t mistralrs_v100_qsa_decode_attn_staged(const MistralrsQsaStagedAttnParams *ctx, int64_t stream) {
+  if (ctx == nullptr || ctx->n_tokens < 0 || ctx->slot_stride < 1 || ctx->n_kv_heads < 1 ||
+      ctx->n_q_heads < ctx->n_kv_heads || ctx->n_q_heads % ctx->n_kv_heads != 0 || ctx->splits < 1 ||
+      ctx->splits > MAX_SPLITS || (ctx->splits > 1 && (ctx->part_acc == nullptr || ctx->part_ml == nullptr))) {
+    return cudaErrorInvalidValue;
+  }
+  if (ctx->n_tokens == 0) {
+    return cudaSuccess;
+  }
+  const int group = ctx->n_q_heads / ctx->n_kv_heads;
+  const int slices = cta_slices(group);
+  const int hpw = heads_per_cta(group);
+  const dim3 grid(ctx->n_tokens, ctx->n_kv_heads * slices, ctx->splits);
+  const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  if (ctx->packed_int8 != 0) {
+    staged_attn::launch_staged<true>(*ctx, group, slices, hpw, grid, s);
+  } else {
+    staged_attn::launch_staged<false>(*ctx, group, slices, hpw, grid, s);
+  }
+  if (ctx->splits > 1) {
+    const dim3 reduce_grid(static_cast<unsigned int>(ctx->n_tokens * ctx->n_q_heads), HEAD_DIM / REDUCE_DIMS);
+    qsa_attn_reduce_kernel<__half><<<reduce_grid, REDUCE_THREADS, 0, s>>>(
+        ctx->part_acc, ctx->part_ml, ctx->splits, static_cast<__half *>(ctx->out));
+  }
+  return cudaGetLastError();
+}
+
 struct MistralrsQsaRawTailSpecParams {
   const void *raw_key;
   const void *cos;
@@ -764,6 +1038,11 @@ constexpr int TAIL_TOKENS = TAIL_RATIO - 1;
 constexpr int META_STRIDE = 3;
 constexpr int FINALIZE_THREADS = 256;
 constexpr int UPDATE_THREADS = 128;
+constexpr int BLOCK_KEY_I8_ROW_BYTES = 136;
+constexpr int BLOCK_KEY_I8_SCALE_OFFSET = INDEX_HEAD_DIM;
+constexpr float BLOCK_KEY_I8_QMAX = 127.0f;
+constexpr float BLOCK_KEY_I8_INV_QMAX = 1.0f / 127.0f;
+constexpr float BLOCK_KEY_I8_F16_MAX = 65504.0f;
 
 template <typename T>
 __device__ __forceinline__ float rt_to_f32(T v);
@@ -885,7 +1164,7 @@ __global__ void qsa_tail_apply_pending_kernel(MistralrsQsaRawTailSpecParams p) {
   }
 }
 
-template <typename T>
+template <typename T, bool WRITE_I8 = false>
 __global__ void qsa_tail_finalize_spec_kernel(MistralrsQsaRawTailSpecParams p) {
   const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
@@ -949,8 +1228,7 @@ __global__ void qsa_tail_finalize_spec_kernel(MistralrsQsaRawTailSpecParams p) {
                     ? cs + half_rot
                     : static_cast<const T *>(p.sin) +
                           static_cast<size_t>(first + start - base) * half_rot;
-  T *dst = static_cast<T *>(p.block_keys) +
-           rt_paged_slot(p.paged, seq, start) / TAIL_RATIO * INDEX_HEAD_DIM;
+  const long long blk_row = rt_paged_slot(p.paged, seq, start) / TAIL_RATIO;
   float out[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -968,9 +1246,42 @@ __global__ void qsa_tail_finalize_spec_kernel(MistralrsQsaRawTailSpecParams p) {
     }
   }
   __syncwarp();
+  if constexpr (WRITE_I8) {
+    float f[4];
+    float amax = 0.0f;
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    dst[lane * 4 + i] = rt_from_f32<T>(out[i]);
+    for (int i = 0; i < 4; ++i) {
+      f[i] = rt_to_f32(rt_from_f32<T>(out[i]));
+      amax = fmaxf(amax, fabsf(f[i]));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      amax = fmaxf(amax, __shfl_xor_sync(FULL_MASK, amax, off));
+    }
+    const float raw_scale = fminf(amax * BLOCK_KEY_I8_INV_QMAX, BLOCK_KEY_I8_F16_MAX);
+    const __half scale_h = __float2half_rn(raw_scale);
+    const float scale_f = __half2float(scale_h);
+    const float inv_scale = scale_f > 0.0f ? (1.0f / scale_f) : 0.0f;
+    uint32_t packed = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float qf = fminf(BLOCK_KEY_I8_QMAX, fmaxf(-BLOCK_KEY_I8_QMAX, rintf(f[i] * inv_scale)));
+      const int qi = static_cast<int>(qf);
+      packed |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (8 * i);
+    }
+    uint8_t *dst_u8 = static_cast<uint8_t *>(p.block_keys) + blk_row * BLOCK_KEY_I8_ROW_BYTES;
+    reinterpret_cast<uint32_t *>(dst_u8)[lane] = packed;
+    if (lane == 0) {
+      *reinterpret_cast<__half *>(dst_u8 + BLOCK_KEY_I8_SCALE_OFFSET) = scale_h;
+      *reinterpret_cast<uint16_t *>(dst_u8 + BLOCK_KEY_I8_SCALE_OFFSET + 2) = 0u;
+      *reinterpret_cast<uint32_t *>(dst_u8 + BLOCK_KEY_I8_SCALE_OFFSET + 4) = 0u;
+    }
+  } else {
+    T *dst = static_cast<T *>(p.block_keys) + blk_row * INDEX_HEAD_DIM;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      dst[lane * 4 + i] = rt_from_f32<T>(out[i]);
+    }
   }
 }
 
@@ -1055,7 +1366,7 @@ __global__ void qsa_tail_save_or_update_kernel(MistralrsQsaRawTailSpecParams p) 
   }
 }
 
-template <typename T>
+template <typename T, bool WRITE_I8 = false>
 void launch_raw_tail_spec(const MistralrsQsaRawTailSpecParams &p, cudaStream_t s) {
   if (p.layout.n_seqs > 0 && p.commit_state != nullptr && p.verify_meta != nullptr) {
     qsa_tail_apply_pending_kernel<T><<<p.layout.n_seqs, UPDATE_THREADS, 0, s>>>(p);
@@ -1063,7 +1374,7 @@ void launch_raw_tail_spec(const MistralrsQsaRawTailSpecParams &p, cudaStream_t s
   const int warps = FINALIZE_THREADS / 32;
   const int fin_blocks = (p.layout.n_tokens + warps - 1) / warps;
   if (fin_blocks > 0) {
-    qsa_tail_finalize_spec_kernel<T><<<fin_blocks, FINALIZE_THREADS, 0, s>>>(p);
+    qsa_tail_finalize_spec_kernel<T, WRITE_I8><<<fin_blocks, FINALIZE_THREADS, 0, s>>>(p);
   }
   if (p.layout.n_seqs > 0) {
     qsa_tail_save_or_update_kernel<T><<<p.layout.n_seqs, UPDATE_THREADS, 0, s>>>(p);
@@ -1085,9 +1396,31 @@ extern "C" int32_t mistralrs_v100_qsa_raw_tail_spec(
   }
   const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   if (params->dtype == 0) {
-    raw_tail_spec::launch_raw_tail_spec<__half>(*params, s);
+    raw_tail_spec::launch_raw_tail_spec<__half, false>(*params, s);
   } else if (params->dtype == 1) {
-    raw_tail_spec::launch_raw_tail_spec<__nv_bfloat16>(*params, s);
+    raw_tail_spec::launch_raw_tail_spec<__nv_bfloat16, false>(*params, s);
+  } else {
+    return cudaErrorInvalidValue;
+  }
+  return cudaGetLastError();
+}
+
+extern "C" int32_t mistralrs_v100_qsa_raw_tail_spec_i8(
+    const MistralrsQsaRawTailSpecParams *params, int64_t stream) {
+  if (params == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  if (params->layout.n_tokens <= 0) {
+    return cudaSuccess;
+  }
+  if (params->half_rot <= 0 || params->half_rot > 64 || (params->half_rot % 4) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  if (params->dtype == 0) {
+    raw_tail_spec::launch_raw_tail_spec<__half, true>(*params, s);
+  } else if (params->dtype == 1) {
+    raw_tail_spec::launch_raw_tail_spec<__nv_bfloat16, true>(*params, s);
   } else {
     return cudaErrorInvalidValue;
   }

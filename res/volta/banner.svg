@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 370" width="1200" height="370" role="img" aria-label="mistralrs-volta：NVIDIA Tesla V100 专属高速推理引擎，支持三旗舰统一 8 卡 HTP8、4 卡 TP4 与 PP2xTP4 协同，2M 弹性分层 KV 池与 4x500K (2.1M) 极限并发零崩溃，当前版本 v0.1.4" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 370" width="1200" height="370" role="img" aria-label="mistralrs-volta v0.1.5：NVIDIA Tesla V100 专属高速推理引擎，GLM-5.3 4x500K 冷层解码 7.66x (104.2 tok/s)、Qwen3.8 4 卡 8M (16x512K) Host-KV + INT8 索引与 482K 捞针 63 tok/s、PP2 跨段 vote_min 死锁根治" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
 <defs>
   <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
     <stop offset="0" stop-color="#050911"/>
@@ -74,16 +74,16 @@
   <g transform="translate(58, 212)">
     <rect x="0" y="0" width="142" height="38" rx="19" fill="#0B1E14" stroke="#76B900" stroke-width="1.5" filter="url(#bloom)"/>
     <circle cx="20" cy="19" r="4" fill="#A6E22E" filter="url(#bloom)"/>
-    <text x="33" y="25" font-size="16" fill="#B8F347" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">v0.1.4</text>
+    <text x="33" y="25" font-size="16" fill="#B8F347" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">v0.1.5</text>
     <text x="98" y="24" font-size="13.5" fill="#CBD5E1">新版</text>
 
     <rect x="154" y="0" width="144" height="38" rx="19" fill="#0B1628" stroke="#29436B"/>
-    <text x="170" y="25" font-size="15.5" fill="#A6E22E" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">2M KV</text>
-    <text x="228" y="24" font-size="13.5" fill="#94A8C7">4×500K</text>
+    <text x="168" y="25" font-size="15.5" fill="#A6E22E" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">8M KV</text>
+    <text x="224" y="24" font-size="13" fill="#94A8C7">16×512K</text>
 
     <rect x="310" y="0" width="124" height="38" rx="19" fill="#0B1628" stroke="#29436B"/>
-    <text x="325" y="25" font-size="15.5" fill="#7FE3F5" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">4 卡</text>
-    <text x="364" y="24" font-size="13" fill="#94A8C7">TP4+MTP4</text>
+    <text x="323" y="25" font-size="15.5" fill="#7FE3F5" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">4 卡</text>
+    <text x="360" y="24" font-size="12.5" fill="#94A8C7">Host-KV</text>
 
     <rect x="446" y="0" width="148" height="38" rx="19" fill="#0A1E2B" stroke="#1E6B85" stroke-width="1.2"/>
     <text x="463" y="25" font-size="15.5" fill="#22D3EE" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">8 卡</text>
@@ -92,7 +92,7 @@
 
   <line x1="58" y1="280" x2="620" y2="280" stroke="#1E2F4D" stroke-width="1"/>
   <text x="58" y="310" font-size="14" fill="#CBD5E1">三旗舰主力：GLM-5.3-Flash · Qwen3.8-Flash-Next · DeepSeek-V4.1-Flash MXFP4</text>
-  <text x="58" y="336" font-size="13" fill="#7FA0C4">Wave 4+5 SM70 重铸 · 128K 解码 4.6× · INT4G16 · 4×500K 零崩溃 · 0 DMAR</text>
+  <text x="58" y="336" font-size="13" fill="#7FA0C4">500K 冷层解码 7.66× · 4 卡 8M Host-KV 482K 捞针 · 16×64K 209 tok/s · 0 DMAR</text>
 
   <rect x="668" y="30" width="484" height="122" rx="14" fill="#091220" stroke="#223659" stroke-width="1.4"/>
   <text x="686" y="54" font-size="13.5" fill="#A6E22E" font-weight="700">第一组 0~3 号卡 (NVLink 高速互联)</text>

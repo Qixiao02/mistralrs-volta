@@ -1,14 +1,16 @@
 //! Sliding active I8G64 latent KV tiering across V100 HBM (sink + hot ring) and NUMA-local DEVICEMAP Host-RAM.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use candle_core::{Device, Result};
 
 use crate::models::glm5_next::config::Glm5NextKvFormat;
 #[cfg(any(feature = "v100", test))]
-use crate::v100::glm5_mla_tier::BLOCK_KV_BYTES;
+use crate::v100::glm5_mla_tier::{BLOCK_KV_BYTES, POOL_TOTAL_BYTES};
 #[cfg(feature = "v100")]
-use crate::v100::glm5_mla_tier::BLOCK_MASK_WORDS;
+use crate::v100::glm5_mla_tier::{
+    BLOCK_MASK_WORDS, MAX_BATCH_COLD_SLOTS, POOLS_PER_BLOCK, POOL_KV_BYTES, POOL_SCALE_BYTES,
+};
 use crate::v100::glm5_mla_tier::{
     BLOCK_TOKENS, BLOCK_TOTAL_BYTES, COMPACT_MIN_BASE_POOL, KPOOL, LATENT_I8_ROW_BYTES,
     MAX_TIER_POOLS, TOPK_POOLS, TOPK_TOKENS,
@@ -16,7 +18,6 @@ use crate::v100::glm5_mla_tier::{
 
 #[cfg(feature = "v100")]
 use std::{
-    collections::HashMap,
     ffi::c_void,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -32,10 +33,12 @@ use candle_core::{
 
 #[cfg(feature = "v100")]
 use crate::v100::{
-    glm5_mla::{self as kernels, AttnRows, FinishWeights, Finished, LatentCache, Step},
+    glm5_mla::{
+        self as kernels, AttnRows, FinishWeights, Finished, LatentCache, MultiVerifySlot, Step,
+    },
     glm5_mla_tier::{
-        self as tier_kernels, BoundedCompactStepLayout, DirEntry, TierBlockTable,
-        TierGatherScratch, SPARSE_GATHER_MIN_PAST,
+        self as tier_kernels, BatchColdSlotGather, BatchPoolGatherArgs, BoundedCompactStepLayout,
+        DirEntry, TierBlockTable, TierGatherScratch, SPARSE_GATHER_MIN_PAST,
     },
 };
 
@@ -45,17 +48,25 @@ pub const MAX_HOT_SEQS_ENV: &str = "GLM5_ACTIVE_MAX_HOT_SEQS";
 pub const PREFILL_SUBTILE_ENV: &str = "GLM5_COLD_PREFILL_SUBTILE";
 pub const COLD_STAGE_DMA_ENV: &str = "GLM5_COLD_STAGE_DMA";
 pub const COLD_STAGE_CACHE_MIB_ENV: &str = "GLM5_COLD_STAGE_CACHE_MIB";
+pub const COLD_POOL_CACHE_MIB_ENV: &str = "GLM5_COLD_POOL_CACHE_MIB";
 pub const COLD_PREWARM_SLABS_ENV: &str = "GLM5_COLD_PREWARM_SLABS";
+pub const COLD_SHM_DEDUP_ENV: &str = "GLM5_COLD_SHM_DEDUP";
+pub const KPOOL_SHARD_ISLAND_ENV: &str = "GLM5_KPOOL_SHARD_ISLAND";
 pub const DEFAULT_HOT_GPU_TOKENS: usize = 65_536;
 pub const MIN_HOT_GPU_TOKENS: usize = 8 * BLOCK_TOKENS;
 pub const AUTO_TIER_MIN_CAPACITY_TOKENS: usize = 270_336;
 pub const DEFAULT_TIERED_MAX_HOT_SEQS: usize = 8;
+pub const MAX_TIERED_HOT_SEQS: usize = 16;
+pub const ISLAND_TP_WORLD: usize = 4;
+pub const KPOOL_SHARD_ISLAND_AUTO_MIN_TOKENS: usize = 2 * 1024 * 1024;
 pub const DEFAULT_COLD_RAM_AUTO_DIVISOR: u64 = 4;
 pub const DEFAULT_COLD_RAM_FALLBACK_MIB: usize = 8_192;
 pub const DEFAULT_STANDALONE_TP_FALLBACK: usize = 8;
 pub const DEFAULT_COLD_STAGE_CACHE_MIB: usize = 48;
 pub const MIN_COLD_STAGE_CACHE_MIB: usize = 8;
 pub const MAX_COLD_STAGE_CACHE_MIB: usize = 128;
+pub const DEFAULT_COLD_POOL_CACHE_MIB: usize = 192;
+pub const MAX_COLD_POOL_CACHE_MIB: usize = 1_024;
 pub const DEFAULT_COLD_PREWARM_SLABS: usize = 2;
 pub const MAX_COLD_PREWARM_SLABS: usize = 16;
 pub const PREWARM_APPROACH_NUM: usize = 3;
@@ -63,6 +74,23 @@ pub const PREWARM_APPROACH_DEN: usize = 4;
 pub const HOT_POOL_SLAB_BLOCKS: usize = 32;
 #[cfg(feature = "v100")]
 const STAGE_READBACK_WORDS: usize = BLOCK_MASK_WORDS + 1;
+#[cfg(feature = "v100")]
+const POOL_STAGE_MAX_SINGLE_ROWS: usize = 8;
+#[cfg(feature = "v100")]
+const POOL_LRU_DEFAULT_INIT_STAGE_POOLS: usize = TOPK_POOLS;
+#[cfg(feature = "v100")]
+const SHM_SLOT_READY_OFFSET_IN_FRAME: usize = BLOCKS_PER_COLD_FRAME * BLOCK_TOTAL_BYTES;
+#[cfg(feature = "v100")]
+const SHM_SLOT_READY_STRIDE_BYTES: usize = 64;
+#[cfg(all(feature = "v100", unix))]
+const SHM_SLAB_MAGIC_OFFSET: usize =
+    SHM_SLOT_READY_OFFSET_IN_FRAME + 4 * SHM_SLOT_READY_STRIDE_BYTES;
+#[cfg(all(feature = "v100", unix))]
+const SHM_SLAB_READY_MAGIC: u64 = 0x474C_4D35_434F_4C44;
+#[cfg(feature = "v100")]
+const SHM_SESSION_MIX_CONST: u64 = 0x9e37_79b9_7f4a_7c15;
+#[cfg(feature = "v100")]
+const SHM_WAIT_TIMEOUT_SECS: u64 = 10;
 pub const KPOOL_BYTES_PER_TOKEN_PER_LAYER: usize = 64;
 pub const COLD_BYTES_PER_TOKEN_PER_LAYER: usize = LATENT_I8_ROW_BYTES;
 // Fixed buffers per LatentCache::new_kpool_only (latent[1,1,528] + ring[1,4,256]*2B + verify[16,256]*2B).
@@ -184,6 +212,19 @@ pub struct TieredPoolSpec {
     pub cold_bytes_per_token_per_layer: usize,
     pub fixed_seq_bytes_per_layer: usize,
     pub shared_compact_workspace_bytes: usize,
+    pub cold_pool_cache_bytes: usize,
+    pub kpool_shard_world: usize,
+}
+
+impl TieredPoolSpec {
+    pub fn with_kpool_shard_world(mut self, shard_world: usize) -> Self {
+        let world = shard_world.clamp(1, ISLAND_TP_WORLD);
+        if KPOOL_BYTES_PER_TOKEN_PER_LAYER.is_multiple_of(world) {
+            self.kpool_shard_world = world;
+            self.kpool_bytes_per_token_per_layer = KPOOL_BYTES_PER_TOKEN_PER_LAYER / world;
+        }
+        self
+    }
 }
 
 // Explicit hot-window overrides opt the startup pool into kpool-in-HBM + host-RAM slab sizing.
@@ -211,6 +252,8 @@ pub fn tiered_pool_config(
         cold_bytes_per_token_per_layer: COLD_BYTES_PER_TOKEN_PER_LAYER,
         fixed_seq_bytes_per_layer: TIERED_SEQ_FIXED_BYTES_PER_LAYER,
         shared_compact_workspace_bytes: SHARED_COMPACT_WORKSPACE_RESERVE_BYTES,
+        cold_pool_cache_bytes: resolve_cold_pool_cache_bytes(),
+        kpool_shard_world: 1,
     })
 }
 
@@ -265,6 +308,99 @@ pub fn resolve_cold_ram_budget_bytes(tp_size: usize, mem_available_bytes: Option
         std::env::var(COLD_RAM_MIB_ENV).ok().as_deref(),
         tp_size,
         mem_available_bytes,
+    )
+}
+
+pub fn resolve_cold_pool_cache_bytes_from(raw: Option<&str>) -> usize {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("0") => 0,
+        Some(s) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => 0,
+        Some(s) => s
+            .parse::<usize>()
+            .map(|v| v.min(MAX_COLD_POOL_CACHE_MIB).saturating_mul(MIB_BYTES))
+            .unwrap_or(DEFAULT_COLD_POOL_CACHE_MIB.saturating_mul(MIB_BYTES)),
+        None => DEFAULT_COLD_POOL_CACHE_MIB.saturating_mul(MIB_BYTES),
+    }
+}
+
+pub fn resolve_cold_pool_cache_bytes() -> usize {
+    resolve_cold_pool_cache_bytes_from(std::env::var(COLD_POOL_CACHE_MIB_ENV).ok().as_deref())
+}
+
+pub fn cold_shm_dedup_enabled_from(raw: Option<&str>, tp_size: usize) -> bool {
+    if tp_size < 2 {
+        return false;
+    }
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("0") => false,
+        Some(s) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => false,
+        Some("1") => cfg!(unix),
+        Some(s) if s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => cfg!(unix),
+        _ => cfg!(target_os = "linux"),
+    }
+}
+
+pub fn cold_shm_dedup_enabled(tp_size: usize) -> bool {
+    cold_shm_dedup_enabled_from(std::env::var(COLD_SHM_DEDUP_ENV).ok().as_deref(), tp_size)
+}
+
+pub fn cold_shm_arena_count_from(raw: Option<&str>, tp_size: usize, num_stages: usize) -> usize {
+    let stages = num_stages.max(1);
+    let tp = tp_size.max(1);
+    if cold_shm_dedup_enabled_from(raw, tp) {
+        tp.div_ceil(ISLAND_TP_WORLD).saturating_mul(stages)
+    } else {
+        tp.saturating_mul(stages)
+    }
+}
+
+pub fn cold_shm_arena_count(tp_size: usize, num_stages: usize) -> usize {
+    cold_shm_arena_count_from(
+        std::env::var(COLD_SHM_DEDUP_ENV).ok().as_deref(),
+        tp_size,
+        num_stages,
+    )
+}
+
+pub fn resolve_cold_ram_budget_bytes_for(
+    tp_size: usize,
+    num_stages: usize,
+    mem_available_bytes: Option<u64>,
+) -> usize {
+    let arenas = cold_shm_arena_count(tp_size, num_stages);
+    resolve_cold_ram_budget_bytes(arenas, mem_available_bytes)
+}
+
+pub fn kpool_shard_island_world_from(
+    raw: Option<&str>,
+    tp_size: usize,
+    kv_tokens_hint: Option<usize>,
+) -> usize {
+    if tp_size < ISLAND_TP_WORLD || !tp_size.is_multiple_of(ISLAND_TP_WORLD) {
+        return 1;
+    }
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("0") => 1,
+        Some(s) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => 1,
+        Some("1") => ISLAND_TP_WORLD,
+        Some(s) if s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => {
+            ISLAND_TP_WORLD
+        }
+        _ => {
+            if kv_tokens_hint.is_some_and(|tok| tok > KPOOL_SHARD_ISLAND_AUTO_MIN_TOKENS) {
+                ISLAND_TP_WORLD
+            } else {
+                1
+            }
+        }
+    }
+}
+
+pub fn kpool_shard_island_world(tp_size: usize, kv_tokens_hint: Option<usize>) -> usize {
+    kpool_shard_island_world_from(
+        std::env::var(KPOOL_SHARD_ISLAND_ENV).ok().as_deref(),
+        tp_size,
+        kv_tokens_hint,
     )
 }
 
@@ -436,6 +572,231 @@ impl ColdStageLru {
             });
         }
         Ok(plan)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColdPoolKey {
+    pub global_slot: u32,
+    pub gen: u64,
+    pub pool_in_block: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolSlotPlan {
+    pub slot_idx: usize,
+    pub needs_htod: bool,
+}
+
+const LRU_NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct PoolLruNode {
+    key: Option<ColdPoolKey>,
+    prev: u32,
+    next: u32,
+    pinned_epoch: u64,
+}
+
+/// O(1) intrusive doubly-linked LRU over 4-token (`2,112 B`) cold pools with epoch-based batch pinning.
+#[derive(Clone, Debug)]
+pub struct ColdPoolLru {
+    nodes: Vec<PoolLruNode>,
+    index: HashMap<ColdPoolKey, u32>,
+    free_slots: Vec<u32>,
+    head: u32,
+    tail: u32,
+    batch_epoch: u64,
+}
+
+impl ColdPoolLru {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let nodes = vec![
+            PoolLruNode {
+                key: None,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+                pinned_epoch: 0,
+            };
+            cap
+        ];
+        let free_slots = (0..cap as u32).rev().collect();
+        Self {
+            nodes,
+            index: HashMap::with_capacity(cap),
+            free_slots,
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            batch_epoch: 0,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub fn contains(&self, key: ColdPoolKey) -> Option<usize> {
+        self.index.get(&key).map(|&s| s as usize)
+    }
+
+    pub fn clear(&mut self) {
+        self.index.clear();
+        self.free_slots.clear();
+        let cap = self.nodes.len();
+        for (i, n) in self.nodes.iter_mut().enumerate() {
+            n.key = None;
+            n.prev = LRU_NONE;
+            n.next = LRU_NONE;
+            n.pinned_epoch = 0;
+            self.free_slots.push((cap - 1 - i) as u32);
+        }
+        self.head = LRU_NONE;
+        self.tail = LRU_NONE;
+        self.batch_epoch = 0;
+    }
+
+    fn detach(&mut self, slot: u32) {
+        let prev = self.nodes[slot as usize].prev;
+        let next = self.nodes[slot as usize].next;
+        if prev != LRU_NONE {
+            self.nodes[prev as usize].next = next;
+        } else if self.head == slot {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.nodes[next as usize].prev = prev;
+        } else if self.tail == slot {
+            self.tail = prev;
+        }
+        self.nodes[slot as usize].prev = LRU_NONE;
+        self.nodes[slot as usize].next = LRU_NONE;
+    }
+
+    fn push_front(&mut self, slot: u32) {
+        let old_head = self.head;
+        self.nodes[slot as usize].prev = LRU_NONE;
+        self.nodes[slot as usize].next = old_head;
+        if old_head != LRU_NONE {
+            self.nodes[old_head as usize].prev = slot;
+        } else {
+            self.tail = slot;
+        }
+        self.head = slot;
+    }
+
+    fn touch(&mut self, slot: u32) {
+        if self.head != slot {
+            self.detach(slot);
+            self.push_front(slot);
+        }
+    }
+
+    fn find_evictable_tail(&self, epoch: u64) -> Option<u32> {
+        let mut cur = self.tail;
+        while cur != LRU_NONE {
+            if self.nodes[cur as usize].pinned_epoch != epoch {
+                return Some(cur);
+            }
+            cur = self.nodes[cur as usize].prev;
+        }
+        None
+    }
+
+    pub fn stage_batch(&mut self, keys: &[ColdPoolKey]) -> Result<Vec<PoolSlotPlan>> {
+        self.batch_epoch = self.batch_epoch.wrapping_add(1).max(1);
+        let epoch = self.batch_epoch;
+        for &key in keys {
+            if let Some(&slot) = self.index.get(&key) {
+                self.nodes[slot as usize].pinned_epoch = epoch;
+                self.touch(slot);
+            }
+        }
+        let mut plan = Vec::with_capacity(keys.len());
+        for &key in keys {
+            if let Some(&slot) = self.index.get(&key) {
+                self.nodes[slot as usize].pinned_epoch = epoch;
+                self.touch(slot);
+                plan.push(PoolSlotPlan {
+                    slot_idx: slot as usize,
+                    needs_htod: false,
+                });
+                continue;
+            }
+            let victim = match self.free_slots.pop() {
+                Some(free) => free,
+                None => {
+                    let ev = self.find_evictable_tail(epoch).ok_or_else(|| {
+                        candle_core::Error::Msg(format!(
+                            "cold pool LRU of {} slots exhausted by batch of {}",
+                            self.nodes.len(),
+                            keys.len()
+                        ))
+                    })?;
+                    if let Some(old_key) = self.nodes[ev as usize].key.take() {
+                        self.index.remove(&old_key);
+                    }
+                    self.detach(ev);
+                    ev
+                }
+            };
+            self.nodes[victim as usize].key = Some(key);
+            self.nodes[victim as usize].pinned_epoch = epoch;
+            self.push_front(victim);
+            self.index.insert(key, victim);
+            plan.push(PoolSlotPlan {
+                slot_idx: victim as usize,
+                needs_htod: true,
+            });
+        }
+        Ok(plan)
+    }
+
+    pub fn prefetch_batch(&mut self, keys: &[ColdPoolKey]) -> Vec<(usize, ColdPoolKey)> {
+        self.batch_epoch = self.batch_epoch.wrapping_add(1).max(1);
+        let epoch = self.batch_epoch;
+        for &key in keys {
+            if let Some(&slot) = self.index.get(&key) {
+                self.nodes[slot as usize].pinned_epoch = epoch;
+                self.touch(slot);
+            }
+        }
+        let mut misses = Vec::new();
+        for &key in keys {
+            if let Some(&slot) = self.index.get(&key) {
+                self.nodes[slot as usize].pinned_epoch = epoch;
+                self.touch(slot);
+                continue;
+            }
+            let victim = match self.free_slots.pop() {
+                Some(free) => free,
+                None => {
+                    let Some(ev) = self.find_evictable_tail(epoch) else {
+                        break;
+                    };
+                    if let Some(old_key) = self.nodes[ev as usize].key.take() {
+                        self.index.remove(&old_key);
+                    }
+                    self.detach(ev);
+                    ev
+                }
+            };
+            self.nodes[victim as usize].key = Some(key);
+            self.nodes[victim as usize].pinned_epoch = epoch;
+            self.push_front(victim);
+            self.index.insert(key, victim);
+            misses.push((victim as usize, key));
+        }
+        misses
     }
 }
 
@@ -702,7 +1063,7 @@ impl TierConfig {
         format: Glm5NextKvFormat,
         policy: HotWindowPolicy,
     ) -> Option<Self> {
-        if batch != 1 || format != Glm5NextKvFormat::I8G64 {
+        if batch == 0 || batch > MAX_TIERED_HOT_SEQS || format != Glm5NextKvFormat::I8G64 {
             return None;
         }
         let hot_tokens = match policy {
@@ -1454,8 +1815,12 @@ impl Drop for NumaAffinityGuard {
 static LOADED_MLA_LAYERS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
 
 #[cfg(feature = "v100")]
+static NEXT_MLA_LAYER_ID: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+
+#[cfg(feature = "v100")]
 pub(crate) struct MlaLayerGuard {
     gpu_id: usize,
+    layer_id: usize,
 }
 
 #[cfg(feature = "v100")]
@@ -1468,7 +1833,20 @@ impl MlaLayerGuard {
         if let Ok(mut guard) = map.lock() {
             *guard.entry(gpu_id).or_insert(0) += 1;
         }
-        Some(Self { gpu_id })
+        let id_map = NEXT_MLA_LAYER_ID.get_or_init(|| Mutex::new(HashMap::new()));
+        let layer_id = if let Ok(mut guard) = id_map.lock() {
+            let slot = guard.entry(gpu_id).or_insert(0);
+            let id = *slot;
+            *slot += 1;
+            id
+        } else {
+            0
+        };
+        Some(Self { gpu_id, layer_id })
+    }
+
+    pub(crate) fn layer_id(&self) -> usize {
+        self.layer_id
     }
 }
 
@@ -1499,11 +1877,48 @@ fn loaded_mla_layers(gpu_id: usize) -> usize {
 }
 
 #[cfg(feature = "v100")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColdShmConfig {
+    island_id: usize,
+    island_rank: usize,
+    island_world: usize,
+    session_tag: u64,
+}
+
+#[cfg(feature = "v100")]
+impl ColdShmConfig {
+    fn is_leader(self) -> bool {
+        self.island_rank == 0
+    }
+
+    fn is_follower(self) -> bool {
+        self.island_world > 1 && self.island_rank > 0
+    }
+}
+
+#[cfg(all(feature = "v100", unix))]
+fn shm_has_capacity(min_bytes: usize) -> bool {
+    let Ok(path) = std::ffi::CString::new("/dev/shm") else {
+        return false;
+    };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    let avail = (st.f_bavail as u128).saturating_mul(st.f_frsize as u128);
+    avail >= min_bytes as u128
+}
+
+#[cfg(feature = "v100")]
 struct ColdSuperSlab {
     host_ptr: *mut u8,
     dev_ptr: u64,
     #[cfg(unix)]
     registered: bool,
+    #[cfg(unix)]
+    is_mmap: bool,
+    #[cfg(unix)]
+    shm_unlink_name: Option<std::ffi::CString>,
     context: Arc<CudaContext>,
 }
 
@@ -1513,8 +1928,209 @@ unsafe impl Send for ColdSuperSlab {}
 
 #[cfg(feature = "v100")]
 impl ColdSuperSlab {
-    fn allocate(context: &Arc<CudaContext>, use_dma_stage: bool) -> Result<Self> {
+    fn slot_ready_atomic(&self, in_slab: usize) -> &AtomicU64 {
+        let frame_idx = in_slab / BLOCKS_PER_COLD_FRAME;
+        let sub_idx = in_slab % BLOCKS_PER_COLD_FRAME;
+        let offset = frame_idx * COLD_FRAME_BYTES
+            + SHM_SLOT_READY_OFFSET_IN_FRAME
+            + sub_idx * SHM_SLOT_READY_STRIDE_BYTES;
+        // Safety: offset lies within the 475 KiB slack of each 2 MiB frame and is 64-byte aligned.
+        unsafe { &*self.host_ptr.add(offset).cast::<AtomicU64>() }
+    }
+
+    #[cfg(unix)]
+    fn allocate_shm(
+        context: &Arc<CudaContext>,
+        use_dma_stage: bool,
+        shm: ColdShmConfig,
+        slab_idx: usize,
+    ) -> Result<Self> {
+        let name = std::ffi::CString::new(format!(
+            "/mistralrs_glm5_cold_{:016x}_i{}_s{}",
+            shm.session_tag, shm.island_id, slab_idx
+        ))
+        .map_err(|e| candle_core::Error::Msg(format!("invalid cold shm name: {e}")))?;
+        #[cfg(target_os = "linux")]
+        let _numa_guard = NumaAffinityGuard::pin_for_device(context);
+
+        let (fd, unlink_name) = if shm.is_leader() {
+            unsafe {
+                let _ = libc::shm_unlink(name.as_ptr());
+            }
+            let fd = unsafe {
+                libc::shm_open(
+                    name.as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                candle_core::bail!(
+                    "glm5 cold shm_open create {:?} failed: {}",
+                    name,
+                    std::io::Error::last_os_error()
+                );
+            }
+            if unsafe { libc::ftruncate(fd, SUPER_SLAB_BYTES as libc::off_t) } != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    let _ = libc::close(fd);
+                    let _ = libc::shm_unlink(name.as_ptr());
+                }
+                candle_core::bail!("glm5 cold shm ftruncate failed: {err}");
+            }
+            (fd, Some(name.clone()))
+        } else {
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(SHM_WAIT_TIMEOUT_SECS);
+            let fd = loop {
+                let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR, 0o600) };
+                if fd >= 0 {
+                    break fd;
+                }
+                if std::time::Instant::now() >= deadline {
+                    candle_core::bail!(
+                        "glm5 cold shm follower timed out opening {:?}: {}",
+                        name,
+                        std::io::Error::last_os_error()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            };
+            // Wait for leader ftruncate to complete before mmap so magic polling cannot SIGBUS.
+            loop {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(fd, &mut st) } == 0
+                    && st.st_size >= SUPER_SLAB_BYTES as libc::off_t
+                {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    unsafe {
+                        let _ = libc::close(fd);
+                    }
+                    candle_core::bail!(
+                        "glm5 cold shm follower timed out waiting for ftruncate on {:?}",
+                        name
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+            (fd, None)
+        };
+
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SUPER_SLAB_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        unsafe {
+            let _ = libc::close(fd);
+        }
+        if raw == libc::MAP_FAILED || raw.is_null() {
+            let err = std::io::Error::last_os_error();
+            if let Some(un) = &unlink_name {
+                unsafe {
+                    let _ = libc::shm_unlink(un.as_ptr());
+                }
+            }
+            candle_core::bail!("glm5 cold shm mmap failed: {err}");
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::madvise(raw, SUPER_SLAB_BYTES, libc::MADV_NOHUGEPAGE);
+        }
+        let bytes_ptr = raw.cast::<u8>();
+        let magic_atomic = unsafe { &*bytes_ptr.add(SHM_SLAB_MAGIC_OFFSET).cast::<AtomicU64>() };
+        if shm.is_leader() {
+            for offset in (0..SUPER_SLAB_BYTES).step_by(PAGE_FAULT_STRIDE_BYTES) {
+                unsafe { std::ptr::write_volatile(bytes_ptr.add(offset), 0u8) };
+            }
+            magic_atomic.store(SHM_SLAB_READY_MAGIC, Ordering::Release);
+        } else {
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(SHM_WAIT_TIMEOUT_SECS);
+            while magic_atomic.load(Ordering::Acquire) != SHM_SLAB_READY_MAGIC {
+                if std::time::Instant::now() >= deadline {
+                    unsafe {
+                        let _ = libc::munmap(raw, SUPER_SLAB_BYTES);
+                    }
+                    candle_core::bail!("glm5 cold shm follower timed out waiting for slab magic");
+                }
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+        }
+        let flags = if use_dma_stage {
+            sys::CU_MEMHOSTREGISTER_PORTABLE
+        } else {
+            sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_DEVICEMAP
+        };
+        let registered =
+            match unsafe { sys::cuMemHostRegister_v2(raw, SUPER_SLAB_BYTES, flags) }.result() {
+                Ok(()) => true,
+                Err(_) if use_dma_stage => {
+                    // DMA staging packs into pinned host_stage_pools, so plain MAP_SHARED remains safe.
+                    false
+                }
+                Err(err) => {
+                    unsafe {
+                        let _ = libc::munmap(raw, SUPER_SLAB_BYTES);
+                        if let Some(un) = &unlink_name {
+                            let _ = libc::shm_unlink(un.as_ptr());
+                        }
+                    }
+                    return Err(candle_core::Error::wrap(err));
+                }
+            };
+        let dev_ptr = if use_dma_stage {
+            0u64
+        } else {
+            let mut dp: sys::CUdeviceptr = 0;
+            if let Err(err) = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dp, raw, 0) }.result()
+            {
+                unsafe {
+                    if registered {
+                        let _ = sys::cuMemHostUnregister(raw);
+                    }
+                    let _ = libc::munmap(raw, SUPER_SLAB_BYTES);
+                    if let Some(un) = &unlink_name {
+                        let _ = libc::shm_unlink(un.as_ptr());
+                    }
+                }
+                return Err(candle_core::Error::wrap(err));
+            }
+            dp as u64
+        };
+        Ok(Self {
+            host_ptr: bytes_ptr,
+            dev_ptr,
+            registered,
+            is_mmap: true,
+            shm_unlink_name: unlink_name,
+            context: context.clone(),
+        })
+    }
+
+    fn allocate(
+        context: &Arc<CudaContext>,
+        use_dma_stage: bool,
+        shm: Option<ColdShmConfig>,
+        slab_idx: usize,
+    ) -> Result<Self> {
         context.bind_to_thread().map_err(candle_core::Error::wrap)?;
+        #[cfg(unix)]
+        if let Some(cfg) = shm {
+            if cfg.island_world > 1 {
+                return Self::allocate_shm(context, use_dma_stage, cfg, slab_idx);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (shm, slab_idx);
         #[cfg(unix)]
         {
             #[cfg(target_os = "linux")]
@@ -1565,6 +2181,8 @@ impl ColdSuperSlab {
                 host_ptr: bytes_ptr,
                 dev_ptr,
                 registered: true,
+                is_mmap: false,
+                shm_unlink_name: None,
                 context: context.clone(),
             })
         }
@@ -1606,6 +2224,12 @@ impl ColdSuperSlab {
 impl Drop for ColdSuperSlab {
     fn drop(&mut self) {
         if self.context.bind_to_thread().is_err() {
+            #[cfg(unix)]
+            if let Some(name) = self.shm_unlink_name.take() {
+                unsafe {
+                    let _ = libc::shm_unlink(name.as_ptr());
+                }
+            }
             return;
         }
         #[cfg(unix)]
@@ -1613,7 +2237,14 @@ impl Drop for ColdSuperSlab {
             if self.registered {
                 let _ = sys::cuMemHostUnregister(self.host_ptr.cast());
             }
-            libc::free(self.host_ptr.cast());
+            if self.is_mmap {
+                let _ = libc::munmap(self.host_ptr.cast(), SUPER_SLAB_BYTES);
+            } else {
+                libc::free(self.host_ptr.cast());
+            }
+            if let Some(name) = self.shm_unlink_name.take() {
+                let _ = libc::shm_unlink(name.as_ptr());
+            }
         }
         #[cfg(not(unix))]
         unsafe {
@@ -1712,28 +2343,32 @@ impl ColdSlotAllocator {
 #[cfg(feature = "v100")]
 struct SharedDevicemapColdArena {
     slabs: Vec<ColdSuperSlab>,
-    ready_slabs: Vec<ColdSuperSlab>,
+    ready_slabs: HashMap<usize, ColdSuperSlab>,
+    next_prewarm_slab: usize,
     prewarm_in_flight: usize,
     prewarm_cv: Arc<Condvar>,
     alloc: ColdSlotAllocator,
     slot_gens: Vec<u64>,
     next_gen: u64,
     use_dma_stage: bool,
+    shm_cfg: Option<ColdShmConfig>,
     context: Arc<CudaContext>,
 }
 
 #[cfg(feature = "v100")]
 impl SharedDevicemapColdArena {
-    fn new(context: Arc<CudaContext>, budget_bytes: usize) -> Self {
+    fn new(context: Arc<CudaContext>, budget_bytes: usize, shm_cfg: Option<ColdShmConfig>) -> Self {
         Self {
             slabs: Vec::new(),
-            ready_slabs: Vec::new(),
+            ready_slabs: HashMap::new(),
+            next_prewarm_slab: 0,
             prewarm_in_flight: 0,
             prewarm_cv: Arc::new(Condvar::new()),
             alloc: ColdSlotAllocator::from_budget_bytes(budget_bytes),
             slot_gens: Vec::new(),
             next_gen: 0,
             use_dma_stage: cold_stage_dma_enabled(),
+            shm_cfg,
             context,
         }
     }
@@ -1742,15 +2377,56 @@ impl SharedDevicemapColdArena {
         self.alloc.set_budget_bytes(budget_bytes);
     }
 
+    fn set_shm_cfg(&mut self, shm_cfg: Option<ColdShmConfig>) {
+        // Only apply shm configuration before any super-slabs have been materialized.
+        if self.slabs.is_empty() && self.ready_slabs.is_empty() && self.prewarm_in_flight == 0 {
+            self.shm_cfg = shm_cfg;
+        }
+    }
+
     fn use_dma_stage(&self) -> bool {
         self.use_dma_stage
     }
 
+    fn is_shm_shared(&self) -> bool {
+        self.shm_cfg.is_some_and(|c| c.island_world > 1)
+    }
+
+    fn is_shm_leader(&self) -> bool {
+        self.shm_cfg
+            .is_some_and(|c| c.island_world > 1 && c.is_leader())
+    }
+
+    fn is_shm_follower(&self) -> bool {
+        self.shm_cfg.is_some_and(ColdShmConfig::is_follower)
+    }
+
+    fn publish_slot_gen(&self, global_slot: usize, gen: u64) {
+        let slab_idx = global_slot / BLOCKS_PER_SUPER_SLAB;
+        let in_slab = global_slot % BLOCKS_PER_SUPER_SLAB;
+        if let Some(slab) = self.slabs.get(slab_idx) {
+            slab.slot_ready_atomic(in_slab)
+                .store(gen, Ordering::Release);
+        }
+    }
+
+    fn slot_ready_ptr(&self, global_slot: usize) -> Option<*const AtomicU64> {
+        let slab_idx = global_slot / BLOCKS_PER_SUPER_SLAB;
+        let in_slab = global_slot % BLOCKS_PER_SUPER_SLAB;
+        self.slabs
+            .get(slab_idx)
+            .map(|slab| std::ptr::from_ref(slab.slot_ready_atomic(in_slab)))
+    }
+
     fn maybe_spawn_prewarm(arena_arc: &Arc<Mutex<Self>>, target_headroom_slabs: usize) {
-        let (count, context, use_dma_stage, cv) = {
+        let (slab_indices, context, use_dma_stage, shm_cfg, cv) = {
             let Ok(mut guard) = arena_arc.lock() else {
                 return;
             };
+            // Followers open shared /dev/shm slabs on demand after the island leader creates them.
+            if guard.is_shm_follower() {
+                return;
+            }
             let free_in_active = guard
                 .slabs
                 .len()
@@ -1767,11 +2443,18 @@ impl SharedDevicemapColdArena {
             if need == 0 {
                 return;
             }
+            let start = guard.next_prewarm_slab.max(guard.slabs.len());
+            let mut indices = Vec::with_capacity(need);
+            for offset in 0..need {
+                indices.push(start + offset);
+            }
+            guard.next_prewarm_slab = start + need;
             guard.prewarm_in_flight += need;
             (
-                need,
+                indices,
                 guard.context.clone(),
                 guard.use_dma_stage,
+                guard.shm_cfg,
                 guard.prewarm_cv.clone(),
             )
         };
@@ -1779,21 +2462,24 @@ impl SharedDevicemapColdArena {
         let _ = std::thread::Builder::new()
             .name("glm5-cold-prewarm".into())
             .spawn(move || {
-                for rem in (0..count).rev() {
+                let total = slab_indices.len();
+                for (done, slab_idx) in slab_indices.into_iter().enumerate() {
                     let Some(strong) = weak.upgrade() else {
                         break;
                     };
-                    let allocated = ColdSuperSlab::allocate(&context, use_dma_stage);
+                    let allocated =
+                        ColdSuperSlab::allocate(&context, use_dma_stage, shm_cfg, slab_idx);
                     if let Ok(mut guard) = strong.lock() {
                         match allocated {
                             Ok(slab) => {
-                                guard.ready_slabs.push(slab);
+                                guard.ready_slabs.insert(slab_idx, slab);
                                 guard.prewarm_in_flight = guard.prewarm_in_flight.saturating_sub(1);
                             }
                             Err(_) => {
                                 // Stop prewarming on allocation/pinning failure and release remaining reservations.
+                                let rem = total - done;
                                 guard.prewarm_in_flight =
-                                    guard.prewarm_in_flight.saturating_sub(rem + 1);
+                                    guard.prewarm_in_flight.saturating_sub(rem);
                                 cv.notify_all();
                                 break;
                             }
@@ -1817,7 +2503,8 @@ impl SharedDevicemapColdArena {
         let slot = guard.alloc.alloc_slot()?;
         let slab_idx = slot / BLOCKS_PER_SUPER_SLAB;
         while guard.slabs.len() <= slab_idx {
-            if let Some(ready) = guard.ready_slabs.pop() {
+            let next_idx = guard.slabs.len();
+            if let Some(ready) = guard.ready_slabs.remove(&next_idx) {
                 guard.slabs.push(ready);
                 continue;
             }
@@ -1828,20 +2515,24 @@ impl SharedDevicemapColdArena {
                 continue;
             }
             guard.prewarm_in_flight += 1;
+            if guard.next_prewarm_slab <= next_idx {
+                guard.next_prewarm_slab = next_idx + 1;
+            }
             let ctx = guard.context.clone();
             let use_dma = guard.use_dma_stage;
+            let shm_cfg = guard.shm_cfg;
             drop(guard);
-            let res = ColdSuperSlab::allocate(&ctx, use_dma);
+            let res = ColdSuperSlab::allocate(&ctx, use_dma, shm_cfg, next_idx);
             guard = arena_arc
                 .lock()
                 .map_err(|_| candle_core::Error::Msg("shared cold arena mutex poisoned".into()))?;
             guard.prewarm_in_flight = guard.prewarm_in_flight.saturating_sub(1);
             match res {
                 Ok(slab) => {
-                    if guard.slabs.len() <= slab_idx {
+                    if guard.slabs.len() == next_idx {
                         guard.slabs.push(slab);
                     } else {
-                        guard.ready_slabs.push(slab);
+                        guard.ready_slabs.insert(next_idx, slab);
                     }
                     cv.notify_all();
                 }
@@ -1893,6 +2584,136 @@ static SHARED_COLD_ARENAS: OnceLock<Mutex<HashMap<usize, Arc<Mutex<SharedDevicem
 static SHARED_COLD_BUDGET_MIB: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
 
 #[cfg(feature = "v100")]
+static SHARED_COLD_SHM_CONFIGS: OnceLock<Mutex<HashMap<usize, ColdShmConfig>>> = OnceLock::new();
+
+#[cfg(feature = "v100")]
+static SHARED_COLD_SHM_EPOCHS: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
+
+#[cfg(feature = "v100")]
+static KPOOL_SHARD_CONFIGS: OnceLock<Mutex<HashMap<usize, (usize, usize)>>> = OnceLock::new();
+
+#[cfg(feature = "v100")]
+pub fn configure_shared_cold_arena_shm(
+    device: &Device,
+    rank: usize,
+    world_size: usize,
+    session_tag: u64,
+) -> Result<()> {
+    let DeviceLocation::Cuda { gpu_id } = device.location() else {
+        return Ok(());
+    };
+    if session_tag == 0 || !cold_shm_dedup_enabled(world_size) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if !shm_has_capacity(SUPER_SLAB_BYTES.saturating_mul(2)) {
+        tracing::warn!(
+            "GLM-5.3 rank {rank}: /dev/shm has < {} MiB free; falling back to private cold slabs",
+            (SUPER_SLAB_BYTES * 2) / MIB_BYTES
+        );
+        return Ok(());
+    }
+    let island_world = world_size.min(ISLAND_TP_WORLD);
+    if island_world < 2 {
+        return Ok(());
+    }
+    let load_epoch = {
+        let mut epochs = SHARED_COLD_SHM_EPOCHS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("cold shm epoch registry poisoned".into()))?;
+        let slot = epochs.entry(gpu_id).or_insert(0);
+        *slot = slot.wrapping_add(1);
+        *slot
+    };
+    let mixed_tag = session_tag ^ load_epoch.wrapping_mul(SHM_SESSION_MIX_CONST);
+    let cfg = ColdShmConfig {
+        island_id: rank / island_world,
+        island_rank: rank % island_world,
+        island_world,
+        session_tag: mixed_tag,
+    };
+    SHARED_COLD_SHM_CONFIGS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map_err(|_| candle_core::Error::Msg("cold shm config registry poisoned".into()))?
+        .insert(gpu_id, cfg);
+    if let Some(map_mutex) = SHARED_COLD_ARENAS.get() {
+        if let Ok(map) = map_mutex.lock() {
+            if let Some(arena) = map.get(&gpu_id) {
+                if let Ok(mut guard) = arena.lock() {
+                    guard.set_shm_cfg(Some(cfg));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "v100"))]
+pub fn configure_shared_cold_arena_shm(
+    _device: &Device,
+    _rank: usize,
+    _world_size: usize,
+    _session_tag: u64,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "v100")]
+pub fn configure_kpool_island_sharding(
+    device: &Device,
+    island_rank: usize,
+    island_world: usize,
+) -> Result<()> {
+    let DeviceLocation::Cuda { gpu_id } = device.location() else {
+        return Ok(());
+    };
+    let world = island_world.max(1);
+    if world > ISLAND_TP_WORLD || island_rank >= world {
+        candle_core::bail!(
+            "invalid glm5 kpool island shard config rank={island_rank} world={world}"
+        );
+    }
+    KPOOL_SHARD_CONFIGS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map_err(|_| candle_core::Error::Msg("kpool shard config registry poisoned".into()))?
+        .insert(gpu_id, (world, island_rank));
+    Ok(())
+}
+
+#[cfg(not(feature = "v100"))]
+pub fn configure_kpool_island_sharding(
+    _device: &Device,
+    _island_rank: usize,
+    _island_world: usize,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "v100")]
+pub(crate) fn configured_kpool_shard(device: &Device) -> (usize, usize) {
+    let DeviceLocation::Cuda { gpu_id } = device.location() else {
+        return (1, 0);
+    };
+    KPOOL_SHARD_CONFIGS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.get(&gpu_id).copied())
+        .unwrap_or((1, 0))
+}
+
+#[cfg(feature = "v100")]
+pub(crate) fn configured_kpool_shard_world_for_gpu(gpu_id: usize) -> usize {
+    KPOOL_SHARD_CONFIGS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.get(&gpu_id).copied())
+        .map_or(1, |(world, _)| world)
+}
+
+#[cfg(feature = "v100")]
 pub fn configure_shared_cold_arena_budget_mib(device: &Device, mib: usize) -> Result<()> {
     let DeviceLocation::Cuda { gpu_id } = device.location() else {
         return Ok(());
@@ -1904,11 +2725,17 @@ pub fn configure_shared_cold_arena_budget_mib(device: &Device, mib: usize) -> Re
         .insert(gpu_id, mib);
     let context = device.as_cuda_device()?.cuda_stream().context().clone();
     let arena_arc = shared_cold_arena(device, &context)?;
-    arena_arc
-        .lock()
-        .map_err(|_| candle_core::Error::Msg("shared cold arena mutex poisoned".into()))?
-        .set_budget_bytes(mib.saturating_mul(MIB_BYTES));
-    SharedDevicemapColdArena::maybe_spawn_prewarm(&arena_arc, resolve_cold_prewarm_slabs());
+    let skip_prewarm = {
+        let mut guard = arena_arc
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("shared cold arena mutex poisoned".into()))?;
+        guard.set_budget_bytes(mib.saturating_mul(MIB_BYTES));
+        // Only the island leader prewarms shared /dev/shm slabs; followers open them on demand.
+        guard.is_shm_follower()
+    };
+    if !skip_prewarm {
+        SharedDevicemapColdArena::maybe_spawn_prewarm(&arena_arc, resolve_cold_prewarm_slabs());
+    }
     Ok(())
 }
 
@@ -1947,6 +2774,10 @@ fn shared_cold_arena(
         .get()
         .and_then(|m| m.lock().ok())
         .and_then(|g| g.get(&gpu_id).copied());
+    let shm_cfg = SHARED_COLD_SHM_CONFIGS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.get(&gpu_id).copied());
     let budget_bytes = match configured_mib {
         Some(mib) => mib.saturating_mul(MIB_BYTES),
         None => resolve_cold_ram_budget_bytes(
@@ -1964,6 +2795,7 @@ fn shared_cold_arena(
     let created = Arc::new(Mutex::new(SharedDevicemapColdArena::new(
         context.clone(),
         budget_bytes,
+        shm_cfg,
     )));
     map.insert(gpu_id, created.clone());
     Ok(created)
@@ -2088,6 +2920,505 @@ fn shared_cold_stage_cache(
     )?));
     map.insert(gpu_id, created.clone());
     Ok(created)
+}
+
+#[cfg(feature = "v100")]
+#[derive(Clone, Copy)]
+struct ColdPoolRef {
+    key: ColdPoolKey,
+    host_blk_ptr: *mut u8,
+}
+
+// Safety: ColdPoolRef points into pinned arena super-slabs valid while the tier holds its slot.
+#[cfg(feature = "v100")]
+unsafe impl Send for ColdPoolRef {}
+
+#[cfg(feature = "v100")]
+struct LayerColdPoolCache {
+    hbm_pool_cache: sys::CUdeviceptr,
+    pool_cap: usize,
+    lru: ColdPoolLru,
+    copy_stream: sys::CUstream,
+    stage_done: sys::CUevent,
+    sel_ready: sys::CUevent,
+    gather_done: sys::CUevent,
+    prefetch_pending: bool,
+    stage_in_flight: bool,
+    gather_in_flight: bool,
+    gather_host_pending: bool,
+    stage_cap: usize,
+    host_stage_pools: *mut u8,
+    dev_stage_pools: sys::CUdeviceptr,
+    host_dst_slots: *mut i32,
+    dev_dst_slots: sys::CUdeviceptr,
+    gather_cap: usize,
+    host_unique_pools: *mut i32,
+    dev_unique_pools: sys::CUdeviceptr,
+    host_pool_cache_slots: *mut i32,
+    dev_pool_cache_slots: sys::CUdeviceptr,
+    sel_cap_elems: usize,
+    host_sel_readback: *mut i32,
+    host_remapped_sel: *mut i32,
+    context: Arc<CudaContext>,
+}
+
+// Safety: LayerColdPoolCache owns device and pinned host buffers accessed strictly behind a mutex.
+#[cfg(feature = "v100")]
+unsafe impl Send for LayerColdPoolCache {}
+
+#[cfg(feature = "v100")]
+impl LayerColdPoolCache {
+    fn new(context: Arc<CudaContext>, pool_cap: usize) -> Result<Self> {
+        context.bind_to_thread().map_err(candle_core::Error::wrap)?;
+        let cap = pool_cap.max(1);
+        let mut hbm_pool_cache: sys::CUdeviceptr = 0;
+        unsafe {
+            sys::cuMemAlloc_v2(&mut hbm_pool_cache, cap * POOL_TOTAL_BYTES)
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+        }
+        let copy_stream =
+            result::stream::create(result::stream::StreamKind::NonBlocking).map_err(|e| {
+                unsafe {
+                    let _ = sys::cuMemFree_v2(hbm_pool_cache);
+                }
+                candle_core::Error::wrap(e)
+            })?;
+        let stage_done = result::event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)
+            .map_err(|e| {
+                unsafe {
+                    let _ = result::stream::destroy(copy_stream);
+                    let _ = sys::cuMemFree_v2(hbm_pool_cache);
+                }
+                candle_core::Error::wrap(e)
+            })?;
+        let sel_ready = result::event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)
+            .map_err(|e| {
+                unsafe {
+                    let _ = result::event::destroy(stage_done);
+                    let _ = result::stream::destroy(copy_stream);
+                    let _ = sys::cuMemFree_v2(hbm_pool_cache);
+                }
+                candle_core::Error::wrap(e)
+            })?;
+        let gather_done = result::event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)
+            .map_err(|e| {
+                unsafe {
+                    let _ = result::event::destroy(sel_ready);
+                    let _ = result::event::destroy(stage_done);
+                    let _ = result::stream::destroy(copy_stream);
+                    let _ = sys::cuMemFree_v2(hbm_pool_cache);
+                }
+                candle_core::Error::wrap(e)
+            })?;
+        let mut me = Self {
+            hbm_pool_cache,
+            pool_cap: cap,
+            lru: ColdPoolLru::new(cap),
+            copy_stream,
+            stage_done,
+            sel_ready,
+            gather_done,
+            prefetch_pending: false,
+            stage_in_flight: false,
+            gather_in_flight: false,
+            gather_host_pending: false,
+            stage_cap: 0,
+            host_stage_pools: std::ptr::null_mut(),
+            dev_stage_pools: 0,
+            host_dst_slots: std::ptr::null_mut(),
+            dev_dst_slots: 0,
+            gather_cap: 0,
+            host_unique_pools: std::ptr::null_mut(),
+            dev_unique_pools: 0,
+            host_pool_cache_slots: std::ptr::null_mut(),
+            dev_pool_cache_slots: 0,
+            sel_cap_elems: 0,
+            host_sel_readback: std::ptr::null_mut(),
+            host_remapped_sel: std::ptr::null_mut(),
+            context,
+        };
+        let init_stage = POOL_LRU_DEFAULT_INIT_STAGE_POOLS.min(cap);
+        me.ensure_stage_cap(init_stage)?;
+        Ok(me)
+    }
+
+    fn capacity(&self) -> usize {
+        self.pool_cap
+    }
+
+    fn ensure_stage_cap(&mut self, needed: usize) -> Result<()> {
+        if needed <= self.stage_cap {
+            return Ok(());
+        }
+        self.context
+            .bind_to_thread()
+            .map_err(candle_core::Error::wrap)?;
+        let cap = needed.max(POOL_LRU_DEFAULT_INIT_STAGE_POOLS.min(self.pool_cap));
+        unsafe {
+            let _ = sys::cuStreamSynchronize(self.copy_stream);
+            let mut h_pools: *mut c_void = std::ptr::null_mut();
+            let mut d_pools: sys::CUdeviceptr = 0;
+            let mut h_slots: *mut c_void = std::ptr::null_mut();
+            let mut d_slots: sys::CUdeviceptr = 0;
+            sys::cuMemHostAlloc(
+                &mut h_pools,
+                cap * POOL_TOTAL_BYTES,
+                sys::CU_MEMHOSTALLOC_PORTABLE,
+            )
+            .result()
+            .map_err(candle_core::Error::wrap)?;
+            if let Err(err) = sys::cuMemAlloc_v2(&mut d_pools, cap * POOL_TOTAL_BYTES).result() {
+                let _ = sys::cuMemFreeHost(h_pools);
+                return Err(candle_core::Error::wrap(err));
+            }
+            if let Err(err) = sys::cuMemHostAlloc(
+                &mut h_slots,
+                cap * std::mem::size_of::<i32>(),
+                sys::CU_MEMHOSTALLOC_PORTABLE,
+            )
+            .result()
+            {
+                let _ = sys::cuMemFree_v2(d_pools);
+                let _ = sys::cuMemFreeHost(h_pools);
+                return Err(candle_core::Error::wrap(err));
+            }
+            if let Err(err) =
+                sys::cuMemAlloc_v2(&mut d_slots, cap * std::mem::size_of::<i32>()).result()
+            {
+                let _ = sys::cuMemFreeHost(h_slots);
+                let _ = sys::cuMemFree_v2(d_pools);
+                let _ = sys::cuMemFreeHost(h_pools);
+                return Err(candle_core::Error::wrap(err));
+            }
+            if !self.host_stage_pools.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_stage_pools.cast());
+            }
+            if self.dev_stage_pools != 0 {
+                let _ = sys::cuMemFree_v2(self.dev_stage_pools);
+            }
+            if !self.host_dst_slots.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_dst_slots.cast());
+            }
+            if self.dev_dst_slots != 0 {
+                let _ = sys::cuMemFree_v2(self.dev_dst_slots);
+            }
+            self.host_stage_pools = h_pools.cast::<u8>();
+            self.dev_stage_pools = d_pools;
+            self.host_dst_slots = h_slots.cast::<i32>();
+            self.dev_dst_slots = d_slots;
+            self.stage_cap = cap;
+        }
+        Ok(())
+    }
+
+    fn ensure_gather_cap(&mut self, needed: usize) -> Result<()> {
+        if needed <= self.gather_cap {
+            return Ok(());
+        }
+        self.context
+            .bind_to_thread()
+            .map_err(candle_core::Error::wrap)?;
+        if self.gather_cap > 0 && self.gather_host_pending {
+            unsafe {
+                let _ = sys::cuEventSynchronize(self.gather_done);
+            }
+            self.gather_host_pending = false;
+            self.gather_in_flight = false;
+        }
+        let cap = needed.max(TOPK_POOLS * 2);
+        let bytes = cap * std::mem::size_of::<i32>();
+        unsafe {
+            let mut h_u: *mut c_void = std::ptr::null_mut();
+            let mut d_u: sys::CUdeviceptr = 0;
+            let mut h_s: *mut c_void = std::ptr::null_mut();
+            let mut d_s: sys::CUdeviceptr = 0;
+            sys::cuMemHostAlloc(&mut h_u, bytes, sys::CU_MEMHOSTALLOC_PORTABLE)
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+            if let Err(err) = sys::cuMemAlloc_v2(&mut d_u, bytes).result() {
+                let _ = sys::cuMemFreeHost(h_u);
+                return Err(candle_core::Error::wrap(err));
+            }
+            if let Err(err) =
+                sys::cuMemHostAlloc(&mut h_s, bytes, sys::CU_MEMHOSTALLOC_PORTABLE).result()
+            {
+                let _ = sys::cuMemFree_v2(d_u);
+                let _ = sys::cuMemFreeHost(h_u);
+                return Err(candle_core::Error::wrap(err));
+            }
+            if let Err(err) = sys::cuMemAlloc_v2(&mut d_s, bytes).result() {
+                let _ = sys::cuMemFreeHost(h_s);
+                let _ = sys::cuMemFree_v2(d_u);
+                let _ = sys::cuMemFreeHost(h_u);
+                return Err(candle_core::Error::wrap(err));
+            }
+            if !self.host_unique_pools.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_unique_pools.cast());
+            }
+            if self.dev_unique_pools != 0 {
+                let _ = sys::cuMemFree_v2(self.dev_unique_pools);
+            }
+            if !self.host_pool_cache_slots.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_pool_cache_slots.cast());
+            }
+            if self.dev_pool_cache_slots != 0 {
+                let _ = sys::cuMemFree_v2(self.dev_pool_cache_slots);
+            }
+            self.host_unique_pools = h_u.cast::<i32>();
+            self.dev_unique_pools = d_u;
+            self.host_pool_cache_slots = h_s.cast::<i32>();
+            self.dev_pool_cache_slots = d_s;
+            self.gather_cap = cap;
+        }
+        Ok(())
+    }
+
+    fn ensure_sel_cap(&mut self, elems: usize) -> Result<()> {
+        if elems <= self.sel_cap_elems {
+            return Ok(());
+        }
+        self.context
+            .bind_to_thread()
+            .map_err(candle_core::Error::wrap)?;
+        if self.sel_cap_elems > 0 && self.gather_host_pending {
+            // Host-side sync before freeing host_remapped_sel; copy_stream waits do not synchronize host.
+            unsafe {
+                let _ = sys::cuEventSynchronize(self.gather_done);
+            }
+            self.gather_host_pending = false;
+            self.gather_in_flight = false;
+        }
+        let cap = elems.max(TOPK_POOLS * 16);
+        let bytes = cap * std::mem::size_of::<i32>();
+        unsafe {
+            let mut h_rb: *mut c_void = std::ptr::null_mut();
+            let mut h_rem: *mut c_void = std::ptr::null_mut();
+            sys::cuMemHostAlloc(&mut h_rb, bytes, sys::CU_MEMHOSTALLOC_PORTABLE)
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+            if let Err(err) =
+                sys::cuMemHostAlloc(&mut h_rem, bytes, sys::CU_MEMHOSTALLOC_PORTABLE).result()
+            {
+                let _ = sys::cuMemFreeHost(h_rb);
+                return Err(candle_core::Error::wrap(err));
+            }
+            if !self.host_sel_readback.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_sel_readback.cast());
+            }
+            if !self.host_remapped_sel.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_remapped_sel.cast());
+            }
+            self.host_sel_readback = h_rb.cast::<i32>();
+            self.host_remapped_sel = h_rem.cast::<i32>();
+            self.sel_cap_elems = cap;
+        }
+        Ok(())
+    }
+
+    // Packs missed 2,112 B pools on CPU into persistent pinned RAM and launches one async HtoD + scatter on copy_stream.
+    fn launch_misses_async(&mut self, misses: &[(usize, ColdPoolRef)]) -> Result<()> {
+        if misses.is_empty() {
+            return Ok(());
+        }
+        self.ensure_stage_cap(misses.len())?;
+        self.context
+            .bind_to_thread()
+            .map_err(candle_core::Error::wrap)?;
+        if self.stage_in_flight {
+            unsafe {
+                sys::cuEventSynchronize(self.stage_done)
+                    .result()
+                    .map_err(candle_core::Error::wrap)?;
+            }
+            self.stage_in_flight = false;
+        }
+        for (i, &(dst_slot, pool_ref)) in misses.iter().enumerate() {
+            let p_in_blk = usize::from(pool_ref.key.pool_in_block);
+            let kv_off = p_in_blk * POOL_KV_BYTES;
+            let sc_off = BLOCK_KV_BYTES + p_in_blk * POOL_SCALE_BYTES;
+            unsafe {
+                let dst = self.host_stage_pools.add(i * POOL_TOTAL_BYTES);
+                std::ptr::copy_nonoverlapping(
+                    pool_ref.host_blk_ptr.add(kv_off),
+                    dst,
+                    POOL_KV_BYTES,
+                );
+                std::ptr::copy_nonoverlapping(
+                    pool_ref.host_blk_ptr.add(sc_off),
+                    dst.add(POOL_KV_BYTES),
+                    POOL_SCALE_BYTES,
+                );
+                *self.host_dst_slots.add(i) = dst_slot as i32;
+            }
+        }
+        let n = misses.len();
+        unsafe {
+            sys::cuMemcpyHtoDAsync_v2(
+                self.dev_stage_pools,
+                self.host_stage_pools.cast(),
+                n * POOL_TOTAL_BYTES,
+                self.copy_stream,
+            )
+            .result()
+            .map_err(candle_core::Error::wrap)?;
+            sys::cuMemcpyHtoDAsync_v2(
+                self.dev_dst_slots,
+                self.host_dst_slots.cast(),
+                n * std::mem::size_of::<i32>(),
+                self.copy_stream,
+            )
+            .result()
+            .map_err(candle_core::Error::wrap)?;
+        }
+        if self.gather_in_flight {
+            // Forward-DAG wait prevents copy_stream scatter from overwriting pool slots still read by compute_stream.
+            unsafe {
+                sys::cuStreamWaitEvent(self.copy_stream, self.gather_done, 0)
+                    .result()
+                    .map_err(candle_core::Error::wrap)?;
+            }
+            self.gather_in_flight = false;
+        }
+        tier_kernels::scatter_staged_pools(
+            self.dev_stage_pools as u64,
+            self.hbm_pool_cache as u64,
+            self.dev_dst_slots as u64,
+            n,
+            self.pool_cap,
+            self.copy_stream as i64,
+        )?;
+        unsafe {
+            sys::cuEventRecord(self.stage_done, self.copy_stream)
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+        }
+        self.prefetch_pending = true;
+        self.stage_in_flight = true;
+        Ok(())
+    }
+
+    fn prefetch_pools(&mut self, refs: &[ColdPoolRef]) -> Result<()> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<ColdPoolKey> = refs.iter().map(|r| r.key).collect();
+        let miss_keys = self.lru.prefetch_batch(&keys);
+        if miss_keys.is_empty() {
+            return Ok(());
+        }
+        let mut by_key: HashMap<ColdPoolKey, *mut u8> = HashMap::with_capacity(refs.len());
+        for r in refs {
+            by_key.entry(r.key).or_insert(r.host_blk_ptr);
+        }
+        let mut misses = Vec::with_capacity(miss_keys.len());
+        for (slot_idx, key) in miss_keys {
+            if let Some(&host_blk_ptr) = by_key.get(&key) {
+                misses.push((slot_idx, ColdPoolRef { key, host_blk_ptr }));
+            }
+        }
+        self.launch_misses_async(&misses)
+    }
+
+    fn order_compute_after_stage(&mut self, cu_compute: sys::CUstream) -> Result<()> {
+        if self.prefetch_pending {
+            unsafe {
+                sys::cuStreamWaitEvent(cu_compute, self.stage_done, 0)
+                    .result()
+                    .map_err(candle_core::Error::wrap)?;
+            }
+            self.prefetch_pending = false;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "v100")]
+impl Drop for LayerColdPoolCache {
+    fn drop(&mut self) {
+        if self.context.bind_to_thread().is_err() {
+            return;
+        }
+        unsafe {
+            let _ = sys::cuStreamSynchronize(self.copy_stream);
+            if self.gather_host_pending {
+                let _ = sys::cuEventSynchronize(self.gather_done);
+            }
+            let _ = result::event::destroy(self.gather_done);
+            let _ = result::event::destroy(self.stage_done);
+            let _ = result::event::destroy(self.sel_ready);
+            let _ = result::stream::destroy(self.copy_stream);
+            if self.hbm_pool_cache != 0 {
+                let _ = sys::cuMemFree_v2(self.hbm_pool_cache);
+            }
+            if self.dev_stage_pools != 0 {
+                let _ = sys::cuMemFree_v2(self.dev_stage_pools);
+            }
+            if !self.host_stage_pools.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_stage_pools.cast());
+            }
+            if self.dev_dst_slots != 0 {
+                let _ = sys::cuMemFree_v2(self.dev_dst_slots);
+            }
+            if !self.host_dst_slots.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_dst_slots.cast());
+            }
+            if self.dev_unique_pools != 0 {
+                let _ = sys::cuMemFree_v2(self.dev_unique_pools);
+            }
+            if !self.host_unique_pools.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_unique_pools.cast());
+            }
+            if self.dev_pool_cache_slots != 0 {
+                let _ = sys::cuMemFree_v2(self.dev_pool_cache_slots);
+            }
+            if !self.host_pool_cache_slots.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_pool_cache_slots.cast());
+            }
+            if !self.host_sel_readback.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_sel_readback.cast());
+            }
+            if !self.host_remapped_sel.is_null() {
+                let _ = sys::cuMemFreeHost(self.host_remapped_sel.cast());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "v100")]
+static LAYER_COLD_POOL_CACHES: OnceLock<
+    Mutex<HashMap<(usize, usize), Arc<Mutex<LayerColdPoolCache>>>>,
+> = OnceLock::new();
+
+#[cfg(feature = "v100")]
+fn shared_layer_pool_cache(
+    device: &Device,
+    context: &Arc<CudaContext>,
+    layer_id: usize,
+) -> Result<Option<Arc<Mutex<LayerColdPoolCache>>>> {
+    let total_bytes = resolve_cold_pool_cache_bytes();
+    if total_bytes == 0 {
+        return Ok(None);
+    }
+    let DeviceLocation::Cuda { gpu_id } = device.location() else {
+        candle_core::bail!("glm5 cold pool cache requires a CUDA device");
+    };
+    let map_mutex = LAYER_COLD_POOL_CACHES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex
+        .lock()
+        .map_err(|_| candle_core::Error::Msg("cold pool cache registry poisoned".into()))?;
+    if let Some(cache) = map.get(&(gpu_id, layer_id)) {
+        return Ok(Some(cache.clone()));
+    }
+    let layers = loaded_mla_layers(gpu_id);
+    let per_layer_bytes = (total_bytes / layers).max(TOPK_POOLS * POOL_TOTAL_BYTES);
+    let pool_cap = (per_layer_bytes / POOL_TOTAL_BYTES).max(TOPK_POOLS);
+    let created = Arc::new(Mutex::new(LayerColdPoolCache::new(
+        context.clone(),
+        pool_cap,
+    )?));
+    map.insert((gpu_id, layer_id), created.clone());
+    Ok(Some(created))
 }
 
 #[cfg(feature = "v100")]
@@ -2508,6 +3839,11 @@ pub(crate) fn purge_compact_workspace(device: &Device) {
             }
         }
     }
+    if let Some(map_mutex) = LAYER_COLD_POOL_CACHES.get() {
+        if let Ok(mut map) = map_mutex.lock() {
+            map.retain(|&(gid, _), cache| gid != gpu_id || Arc::strong_count(cache) > 1);
+        }
+    }
 }
 
 #[cfg(feature = "v100")]
@@ -2543,6 +3879,8 @@ struct ColdLatentTierInner {
     local_to_global_cold: Vec<Option<(usize, u64)>>,
     evicted_cold_blocks: Arc<AtomicUsize>,
     last_sealed_tok: usize,
+    last_cold_pools: Vec<ColdPoolRef>,
+    last_layer_id: Option<usize>,
     workspace: Arc<Mutex<CompactWorkspace>>,
     context: Arc<CudaContext>,
 }
@@ -2604,6 +3942,8 @@ impl ColdLatentTierInner {
             local_to_global_cold: Vec::new(),
             evicted_cold_blocks,
             last_sealed_tok: 0,
+            last_cold_pools: Vec::new(),
+            last_layer_id: None,
             workspace,
             context,
         })
@@ -2723,7 +4063,9 @@ impl ColdLatentTierInner {
         }
         self.sync_cold_count();
 
-        let mut resolved_cold: Vec<(usize, (*mut u8, u64, u64))> = Vec::new();
+        let mut resolved_cold: Vec<(usize, usize, u64, (*mut u8, u64, u64))> = Vec::new();
+        let mut is_shm_leader = false;
+        let mut is_shm_follower = false;
         let needs_arena = actions.iter().any(|a| {
             matches!(
                 a,
@@ -2748,6 +4090,8 @@ impl ColdLatentTierInner {
                 .cold_arena
                 .lock()
                 .map_err(|_| candle_core::Error::Msg("shared cold arena mutex poisoned".into()))?;
+            is_shm_leader = arena.is_shm_leader();
+            is_shm_follower = arena.is_shm_follower();
             for action in &actions {
                 let local_slot = match *action {
                     PlanAction::StartEvict { cold_slot, .. }
@@ -2758,26 +4102,26 @@ impl ColdLatentTierInner {
                     | PlanAction::ReleaseHotSlot { .. }
                     | PlanAction::MapHot { .. } => continue,
                 };
-                if resolved_cold.iter().any(|&(k, _)| k == local_slot) {
+                if resolved_cold.iter().any(|&(k, _, _, _)| k == local_slot) {
                     continue;
                 }
-                let (global_slot, _) = self
+                let (global_slot, gen) = self
                     .local_to_global_cold
                     .get(local_slot)
                     .and_then(|s| *s)
                     .ok_or_else(|| {
-                    candle_core::Error::Msg(format!(
-                        "missing global cold slot mapping for local slot {local_slot}"
-                    ))
-                })?;
-                resolved_cold.push((local_slot, arena.slot_ptrs(global_slot)));
+                        candle_core::Error::Msg(format!(
+                            "missing global cold slot mapping for local slot {local_slot}"
+                        ))
+                    })?;
+                resolved_cold.push((local_slot, global_slot, gen, arena.slot_ptrs(global_slot)));
             }
         }
-        let lookup_cold = |local_slot: usize| -> (*mut u8, u64, u64) {
+        let lookup_cold = |local_slot: usize| -> (usize, u64, (*mut u8, u64, u64)) {
             resolved_cold
                 .iter()
-                .find(|&&(k, _)| k == local_slot)
-                .map(|&(_, v)| v)
+                .find(|&&(k, _, _, _)| k == local_slot)
+                .map(|&(_, g, gen, v)| (g, gen, v))
                 .expect("cold slot resolved above")
         };
 
@@ -2852,7 +4196,14 @@ impl ColdLatentTierInner {
                     block_idx,
                     cold_slot,
                 } => {
-                    let (_, kv_ptr, scale_ptr) = lookup_cold(cold_slot);
+                    let (global_slot, gen, (_, kv_ptr, scale_ptr)) = lookup_cold(cold_slot);
+                    if is_shm_leader {
+                        if let Ok(arena) = self.cold_arena.lock() {
+                            arena.publish_slot_gen(global_slot, gen);
+                        }
+                    } else if is_shm_follower {
+                        self.wait_shm_slot_gen(global_slot, gen)?;
+                    }
                     dir_updates.push(DirEntry {
                         block_idx,
                         kv_ptr,
@@ -2865,35 +4216,38 @@ impl ColdLatentTierInner {
                     cold_slot,
                 } => {
                     self.ensure_slot_capacity(ring_slot)?;
-                    let (host_dst, _, _) = lookup_cold(cold_slot);
-                    let (hbm_src, _) = self.ring_phys[ring_slot]
-                        .ok_or_else(|| {
-                            candle_core::Error::Msg(format!(
-                                "missing hot block for evicting ring slot {ring_slot}"
-                            ))
-                        })?
-                        .ptrs();
-                    unsafe {
-                        if !recorded_compute_ready {
-                            sys::cuEventRecord(self.compute_ready, cu_compute)
-                                .result()
-                                .map_err(candle_core::Error::wrap)?;
-                            sys::cuStreamWaitEvent(self.offload_stream, self.compute_ready, 0)
-                                .result()
-                                .map_err(candle_core::Error::wrap)?;
-                            recorded_compute_ready = true;
-                        }
-                        sys::cuMemcpyDtoHAsync_v2(
-                            host_dst.cast(),
-                            hbm_src as sys::CUdeviceptr,
-                            BLOCK_TOTAL_BYTES,
-                            self.offload_stream,
-                        )
-                        .result()
-                        .map_err(candle_core::Error::wrap)?;
-                        sys::cuEventRecord(self.evict_done[ring_slot], self.offload_stream)
+                    // Under /dev/shm dedup only the island leader performs DtoH writes into the shared slab.
+                    if !is_shm_follower {
+                        let (_, _, (host_dst, _, _)) = lookup_cold(cold_slot);
+                        let (hbm_src, _) = self.ring_phys[ring_slot]
+                            .ok_or_else(|| {
+                                candle_core::Error::Msg(format!(
+                                    "missing hot block for evicting ring slot {ring_slot}"
+                                ))
+                            })?
+                            .ptrs();
+                        unsafe {
+                            if !recorded_compute_ready {
+                                sys::cuEventRecord(self.compute_ready, cu_compute)
+                                    .result()
+                                    .map_err(candle_core::Error::wrap)?;
+                                sys::cuStreamWaitEvent(self.offload_stream, self.compute_ready, 0)
+                                    .result()
+                                    .map_err(candle_core::Error::wrap)?;
+                                recorded_compute_ready = true;
+                            }
+                            sys::cuMemcpyDtoHAsync_v2(
+                                host_dst.cast(),
+                                hbm_src as sys::CUdeviceptr,
+                                BLOCK_TOTAL_BYTES,
+                                self.offload_stream,
+                            )
                             .result()
                             .map_err(candle_core::Error::wrap)?;
+                            sys::cuEventRecord(self.evict_done[ring_slot], self.offload_stream)
+                                .result()
+                                .map_err(candle_core::Error::wrap)?;
+                        }
                     }
                 }
                 PlanAction::WaitAndFinishEvict {
@@ -2907,12 +4261,25 @@ impl ColdLatentTierInner {
                         self.d_scale_dir as u64,
                         cu_compute,
                     )?;
-                    unsafe {
-                        sys::cuStreamWaitEvent(cu_compute, self.evict_done[ring_slot], 0)
-                            .result()
-                            .map_err(candle_core::Error::wrap)?;
+                    let (global_slot, gen, (_, kv_ptr, scale_ptr)) = lookup_cold(cold_slot);
+                    if is_shm_follower {
+                        self.wait_shm_slot_gen(global_slot, gen)?;
+                    } else if is_shm_leader {
+                        unsafe {
+                            sys::cuEventSynchronize(self.evict_done[ring_slot])
+                                .result()
+                                .map_err(candle_core::Error::wrap)?;
+                        }
+                        if let Ok(arena) = self.cold_arena.lock() {
+                            arena.publish_slot_gen(global_slot, gen);
+                        }
+                    } else {
+                        unsafe {
+                            sys::cuStreamWaitEvent(cu_compute, self.evict_done[ring_slot], 0)
+                                .result()
+                                .map_err(candle_core::Error::wrap)?;
+                        }
                     }
-                    let (_, kv_ptr, scale_ptr) = lookup_cold(cold_slot);
                     dir_updates.push(DirEntry {
                         block_idx,
                         kv_ptr,
@@ -2924,7 +4291,7 @@ impl ColdLatentTierInner {
                     ring_slot,
                     wait_prev_evict,
                 } => {
-                    if wait_prev_evict {
+                    if wait_prev_evict && !is_shm_follower {
                         flush_updates(
                             &mut dir_updates,
                             self.d_kv_dir as u64,
@@ -3061,6 +4428,11 @@ impl ColdLatentTierInner {
 
         let prev_planner = may_mutate_fail.then(|| self.planner.clone());
         let cu_compute = cuda_stream.cu_stream();
+        let is_shm_shared = self
+            .cold_arena
+            .lock()
+            .map(|a| a.is_shm_shared())
+            .unwrap_or(false);
         let evict_events = &self.evict_done;
         let actions = match self.planner.prepare_window_elastic(
             write_start_tok,
@@ -3069,6 +4441,10 @@ impl ColdLatentTierInner {
             target_hot,
             target_ring,
             |ring_slot| {
+                // Keep Evicting->Cold transitions lockstep across ranks under shared /dev/shm dedup.
+                if is_shm_shared {
+                    return false;
+                }
                 evict_events.get(ring_slot).is_none_or(|&ev| unsafe {
                     sys::cuEventQuery(ev) == sys::CUresult::CUDA_SUCCESS
                 })
@@ -3160,6 +4536,64 @@ impl ColdLatentTierInner {
         }
         Ok(out)
     }
+
+    fn wait_shm_slot_gen(&self, global_slot: usize, expected_gen: u64) -> Result<()> {
+        let ready_ptr = {
+            let arena = self
+                .cold_arena
+                .lock()
+                .map_err(|_| candle_core::Error::Msg("shared cold arena mutex poisoned".into()))?;
+            arena.slot_ready_ptr(global_slot)
+        };
+        let Some(ptr) = ready_ptr else {
+            return Ok(());
+        };
+        // Fast path: lookahead eviction normally completed many steps ago.
+        if unsafe { (*ptr).load(Ordering::Acquire) } >= expected_gen {
+            return Ok(());
+        }
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(SHM_WAIT_TIMEOUT_SECS);
+        let mut spins = 0u32;
+        while unsafe { (*ptr).load(Ordering::Acquire) } < expected_gen {
+            if std::time::Instant::now() >= deadline {
+                candle_core::bail!(
+                    "glm5 cold shm follower timed out waiting for slot {global_slot} gen {expected_gen}"
+                );
+            }
+            spins += 1;
+            if spins < 256 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_cold_pool_ref(
+        &self,
+        pool: usize,
+        arena: &SharedDevicemapColdArena,
+    ) -> Option<ColdPoolRef> {
+        let blk = pool / POOLS_PER_BLOCK;
+        if blk >= self.planner.config().max_blocks {
+            return None;
+        }
+        let BlockResidency::Cold { cold_slot } = self.planner.residency(blk) else {
+            return None;
+        };
+        let (global_slot, gen) = self.local_to_global_cold.get(cold_slot).and_then(|s| *s)?;
+        let (host_blk_ptr, _, _) = arena.slot_ptrs(global_slot);
+        Some(ColdPoolRef {
+            key: ColdPoolKey {
+                global_slot: global_slot as u32,
+                gen,
+                pool_in_block: (pool % POOLS_PER_BLOCK) as u16,
+            },
+            host_blk_ptr,
+        })
+    }
 }
 
 #[cfg(feature = "v100")]
@@ -3231,6 +4665,9 @@ impl ColdLatentTier {
         else {
             return Ok(None);
         };
+        if batch != 1 {
+            return Ok(None);
+        }
         let context = device.as_cuda_device()?.cuda_stream().context().clone();
         let tier_id = NEXT_TIER_ID.fetch_add(1, Ordering::Relaxed);
         let hot_pool = shared_hot_pool(device, &context, cfg)?;
@@ -3319,6 +4756,7 @@ impl ColdLatentTier {
             let _ = guard.planner.reset_elastic();
             guard.release_all_hot_blocks();
             guard.last_sealed_tok = 0;
+            guard.last_cold_pools.clear();
             guard.sync_cold_count();
         }
     }
@@ -3462,6 +4900,67 @@ impl ColdLatentTier {
         tier_kernels::finish_verify_tiered(xp, w, store, table, step)
     }
 
+    pub fn prefetch_cold_layer_hint(&self, device: &Device) -> Result<()> {
+        if !self.use_dma_stage_now() {
+            return Ok(());
+        }
+        let layer_id = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|g| g.last_layer_id)
+            .unwrap_or(0);
+        Self::prefetch_cold_layer_hint_batch(layer_id, &[self], device)
+    }
+
+    pub(crate) fn prefetch_cold_layer_hint_batch(
+        layer_id: usize,
+        tiers: &[&ColdLatentTier],
+        device: &Device,
+    ) -> Result<()> {
+        if tiers.is_empty() || resolve_cold_pool_cache_bytes() == 0 {
+            return Ok(());
+        }
+        let cuda_stream = device.as_cuda_device()?.cuda_stream();
+        if cuda_stream
+            .capture_status()
+            .map_err(candle_core::Error::wrap)?
+            != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+        {
+            return Ok(());
+        }
+        let mut refs = Vec::new();
+        let mut context: Option<Arc<CudaContext>> = None;
+        for tier in tiers {
+            if !tier.use_dma_stage_now() {
+                continue;
+            }
+            let Ok(guard) = tier.inner.lock() else {
+                continue;
+            };
+            if guard.last_cold_pools.is_empty() {
+                continue;
+            }
+            if context.is_none() {
+                context = Some(guard.context.clone());
+            }
+            refs.extend_from_slice(&guard.last_cold_pools);
+        }
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let Some(ctx) = context else {
+            return Ok(());
+        };
+        let Some(pool_cache_arc) = shared_layer_pool_cache(device, &ctx, layer_id)? else {
+            return Ok(());
+        };
+        let mut pool_cache = pool_cache_arc
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("cold pool cache mutex poisoned".into()))?;
+        pool_cache.prefetch_pools(&refs)
+    }
+
     pub(super) fn attention(
         &self,
         q_abs: &Tensor,
@@ -3471,7 +4970,468 @@ impl ColdLatentTier {
         scale: f32,
         planned: AttnRows,
     ) -> Result<Tensor> {
+        self.attention_for_layer(0, q_abs, store, sel, step, scale, planned)
+    }
+
+    pub(super) fn attention_for_layer(
+        &self,
+        layer_id: usize,
+        q_abs: &Tensor,
+        store: &LatentCache,
+        sel: Option<&Tensor>,
+        step: Step,
+        scale: f32,
+        planned: AttnRows,
+    ) -> Result<Tensor> {
+        let d_past_ptr = store.past_device_ptr(step)?;
+        if let Some(sel_t) = sel {
+            if d_past_ptr == 0
+                && step.batch == 1
+                && step.tokens <= POOL_STAGE_MAX_SINGLE_ROWS
+                && step.past >= SPARSE_GATHER_MIN_PAST
+                && self.use_dma_stage_now()
+                && resolve_cold_pool_cache_bytes() > 0
+            {
+                let slot = ColdBatchSlot {
+                    cache: store,
+                    tier: Some(self),
+                    step,
+                    row_offset: 0,
+                };
+                return Self::attend_batch_cold(
+                    layer_id,
+                    q_abs,
+                    &[slot],
+                    Some(sel_t),
+                    scale,
+                    planned,
+                );
+            }
+        }
         self.attention_with_mode(q_abs, store, sel, false, step, scale, planned)
+    }
+
+    pub(crate) fn attend_batch_cold(
+        layer_id: usize,
+        q_abs: &Tensor,
+        slots: &[ColdBatchSlot<'_>],
+        sel: Option<&Tensor>,
+        scale: f32,
+        planned: AttnRows,
+    ) -> Result<Tensor> {
+        if slots.is_empty() {
+            candle_core::bail!("glm5 cold batch attention requires at least 1 slot");
+        }
+        if slots.len() > MAX_BATCH_COLD_SLOTS {
+            let mut parts = Vec::with_capacity(slots.len().div_ceil(MAX_BATCH_COLD_SLOTS));
+            for chunk in slots.chunks(MAX_BATCH_COLD_SLOTS) {
+                let row0 = chunk[0].row_offset;
+                let chunk_rows: usize = chunk.iter().map(|s| s.step.tokens).sum();
+                let rebased: Vec<ColdBatchSlot<'_>> = chunk
+                    .iter()
+                    .map(|s| ColdBatchSlot {
+                        cache: s.cache,
+                        tier: s.tier,
+                        step: s.step,
+                        row_offset: s.row_offset - row0,
+                    })
+                    .collect();
+                let q_c = q_abs.narrow(0, row0, chunk_rows)?.contiguous()?;
+                let sel_c = sel
+                    .map(|s| s.narrow(0, row0, chunk_rows)?.contiguous())
+                    .transpose()?;
+                parts.push(Self::attend_batch_cold(
+                    layer_id,
+                    &q_c,
+                    &rebased,
+                    sel_c.as_ref(),
+                    scale,
+                    planned,
+                )?);
+            }
+            return Tensor::cat(&parts, 0);
+        }
+        let any_cold = slots
+            .iter()
+            .any(|s| s.tier.is_some_and(ColdLatentTier::has_evicted_cold_blocks));
+        if !any_cold {
+            let mv_stores: Vec<LatentCache> =
+                slots.iter().map(|s| s.cache.clone().verifying()).collect();
+            let mv_slots: Vec<MultiVerifySlot<'_>> = slots
+                .iter()
+                .zip(mv_stores.iter())
+                .map(|(s, c)| MultiVerifySlot {
+                    cache: c,
+                    step: s.step,
+                    row_offset: s.row_offset,
+                })
+                .collect();
+            return kernels::attention_multi_verify(q_abs, &mv_slots, sel, scale, planned);
+        }
+
+        let Some(sel_t) = sel else {
+            let mut parts = Vec::with_capacity(slots.len());
+            for s in slots {
+                let q_b = q_abs.narrow(0, s.row_offset, s.step.tokens)?.contiguous()?;
+                let out_b = match s.tier {
+                    Some(t) if t.has_evicted_cold_blocks() => {
+                        t.attention_with_mode(&q_b, s.cache, None, false, s.step, scale, planned)?
+                    }
+                    _ => kernels::attention(&q_b, s.cache, None, s.step, scale, planned)?,
+                };
+                parts.push(out_b);
+            }
+            return Tensor::cat(&parts, 0);
+        };
+
+        let device = q_abs.device();
+        let total_rows = q_abs.dim(0)?;
+        let first_cold = slots
+            .iter()
+            .find_map(|s| s.tier.filter(|t| t.has_evicted_cold_blocks()))
+            .expect("checked any_cold above");
+        let (ws_arc, context) = {
+            let guard = first_cold
+                .inner
+                .lock()
+                .map_err(|_| candle_core::Error::Msg("cold latent tier mutex poisoned".into()))?;
+            (guard.workspace.clone(), guard.context.clone())
+        };
+        let use_pool_cache = first_cold.use_dma_stage_now() && resolve_cold_pool_cache_bytes() > 0;
+        let pool_cache_opt = if use_pool_cache {
+            shared_layer_pool_cache(device, &context, layer_id)?
+        } else {
+            None
+        };
+        let Some(pool_cache_arc) = pool_cache_opt else {
+            let mut parts = Vec::with_capacity(slots.len());
+            for s in slots {
+                let q_b = q_abs.narrow(0, s.row_offset, s.step.tokens)?.contiguous()?;
+                let sel_b = sel_t.narrow(0, s.row_offset, s.step.tokens)?.contiguous()?;
+                let out_b = match s.tier {
+                    Some(t) if t.has_evicted_cold_blocks() => t.attention_with_mode(
+                        &q_b,
+                        s.cache,
+                        Some(&sel_b),
+                        false,
+                        s.step,
+                        scale,
+                        planned,
+                    )?,
+                    _ => kernels::attention(&q_b, s.cache, Some(&sel_b), s.step, scale, planned)?,
+                };
+                parts.push(out_b);
+            }
+            return Tensor::cat(&parts, 0);
+        };
+
+        let cu_compute = device.as_cuda_device()?.cuda_stream().cu_stream();
+        let ws = ws_arc
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("compact workspace mutex poisoned".into()))?;
+        let mut pool_cache = pool_cache_arc
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("cold pool cache mutex poisoned".into()))?;
+
+        let sel_elems = total_rows * TOPK_POOLS;
+        pool_cache.ensure_sel_cap(sel_elems)?;
+        context.bind_to_thread().map_err(candle_core::Error::wrap)?;
+        let sel_ptr = kernels::ptr(sel_t)?;
+        unsafe {
+            sys::cuMemcpyDtoHAsync_v2(
+                pool_cache.host_sel_readback.cast(),
+                sel_ptr as sys::CUdeviceptr,
+                sel_elems * std::mem::size_of::<i32>(),
+                cu_compute,
+            )
+            .result()
+            .map_err(candle_core::Error::wrap)?;
+            sys::cuEventRecord(pool_cache.sel_ready, cu_compute)
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+            sys::cuEventSynchronize(pool_cache.sel_ready)
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+        }
+        let host_sel =
+            unsafe { std::slice::from_raw_parts(pool_cache.host_sel_readback, sel_elems) };
+
+        let mut flat_unique_pools: Vec<i32> = Vec::with_capacity(sel_elems.min(4096));
+        let mut flat_cold_refs: Vec<Option<ColdPoolRef>> = Vec::with_capacity(sel_elems.min(4096));
+        let mut cold_keys: Vec<ColdPoolKey> = Vec::new();
+        let mut cold_ref_by_key: HashMap<ColdPoolKey, ColdPoolRef> = HashMap::new();
+        let mut cold_slot_gathers: Vec<BatchColdSlotGather> = Vec::with_capacity(slots.len());
+        let mut slot_compact_specs: Vec<Option<(usize, usize, usize)>> = vec![None; slots.len()];
+        let mut remapped_sel_host: Vec<i32> = vec![-1i32; sel_elems];
+        let mut compact_tok_cursor = 0usize;
+        let mut tail_work_cursor = 0usize;
+        let mut dedup_map: HashMap<i32, i32> = HashMap::new();
+
+        for (si, s) in slots.iter().enumerate() {
+            let row0 = s.row_offset;
+            let n_rows = s.step.tokens;
+            let is_cold = s.tier.is_some_and(ColdLatentTier::has_evicted_cold_blocks);
+            if !is_cold {
+                let start = row0 * TOPK_POOLS;
+                let end = (row0 + n_rows) * TOPK_POOLS;
+                remapped_sel_host[start..end].copy_from_slice(&host_sel[start..end]);
+                continue;
+            }
+            let tier = s.tier.expect("checked is_cold");
+            let mut inner = tier
+                .inner
+                .lock()
+                .map_err(|_| candle_core::Error::Msg("cold latent tier mutex poisoned".into()))?;
+            let arena = tier
+                .cold_arena
+                .lock()
+                .map_err(|_| candle_core::Error::Msg("shared cold arena mutex poisoned".into()))?;
+            let table = inner.block_table();
+            let unique_offset = flat_unique_pools.len();
+            let mut slot_unique = 0usize;
+            let mut recorded_cold: Vec<ColdPoolRef> = Vec::new();
+            dedup_map.clear();
+
+            for r in 0..n_rows {
+                let row_base = (row0 + r) * TOPK_POOLS;
+                for c in 0..TOPK_POOLS {
+                    let p = host_sel[row_base + c];
+                    if p < 0 {
+                        continue;
+                    }
+                    let remapped = if let Some(&idx) = dedup_map.get(&p) {
+                        idx
+                    } else {
+                        let idx = slot_unique as i32;
+                        dedup_map.insert(p, idx);
+                        slot_unique += 1;
+                        flat_unique_pools.push(p);
+                        let cold_ref = inner.resolve_cold_pool_ref(p as usize, &arena);
+                        if let Some(cr) = cold_ref {
+                            if recorded_cold.len() < TOPK_POOLS {
+                                recorded_cold.push(cr);
+                            }
+                            if cold_ref_by_key.insert(cr.key, cr).is_none() {
+                                cold_keys.push(cr.key);
+                            }
+                        }
+                        flat_cold_refs.push(cold_ref);
+                        idx
+                    };
+                    remapped_sel_host[row_base + c] = remapped;
+                }
+            }
+            inner.last_cold_pools = recorded_cold;
+            inner.last_layer_id = Some(layer_id);
+            drop(arena);
+            drop(inner);
+
+            let base_pool = slot_unique.max(COMPACT_MIN_BASE_POOL);
+            let rem = s.step.past & (KPOOL - 1);
+            let tail_src_base = (s.step.past / KPOOL) * KPOOL;
+            let tail_tokens = rem + n_rows;
+            let slot_compact_cap = base_pool * KPOOL + tail_tokens;
+            let compact_tok_base = compact_tok_cursor;
+            let tail_dst_base = compact_tok_base + base_pool * KPOOL;
+            compact_tok_cursor += slot_compact_cap.next_multiple_of(KPOOL);
+
+            cold_slot_gathers.push(BatchColdSlotGather {
+                table,
+                unique_offset,
+                unique_count: slot_unique,
+                compact_tok_base,
+                tail_src_base,
+                tail_dst_base,
+                tail_tokens,
+                tail_work_offset: tail_work_cursor,
+            });
+            tail_work_cursor += tail_tokens;
+            slot_compact_specs[si] =
+                Some((compact_tok_base, slot_compact_cap, base_pool * KPOOL + rem));
+        }
+
+        // If the combined batch overflows either the layer pool LRU or compact workspace, split in half or fall back.
+        if cold_keys.len() > pool_cache.capacity() || compact_tok_cursor > ws.compact_cap {
+            drop(pool_cache);
+            drop(ws);
+            if slots.len() > 1 {
+                let mid = slots.len() / 2;
+                let (left, right) = slots.split_at(mid);
+                let left_rows: usize = left.iter().map(|s| s.step.tokens).sum();
+                let right_rows: usize = right.iter().map(|s| s.step.tokens).sum();
+                let q_l = q_abs.narrow(0, 0, left_rows)?.contiguous()?;
+                let q_r = q_abs.narrow(0, left_rows, right_rows)?.contiguous()?;
+                let sel_l = sel_t.narrow(0, 0, left_rows)?.contiguous()?;
+                let sel_r = sel_t.narrow(0, left_rows, right_rows)?.contiguous()?;
+                let right_rebased: Vec<ColdBatchSlot<'_>> = right
+                    .iter()
+                    .map(|s| ColdBatchSlot {
+                        cache: s.cache,
+                        tier: s.tier,
+                        step: s.step,
+                        row_offset: s.row_offset - left_rows,
+                    })
+                    .collect();
+                let out_l =
+                    Self::attend_batch_cold(layer_id, &q_l, left, Some(&sel_l), scale, planned)?;
+                let out_r = Self::attend_batch_cold(
+                    layer_id,
+                    &q_r,
+                    &right_rebased,
+                    Some(&sel_r),
+                    scale,
+                    planned,
+                )?;
+                return Tensor::cat(&[&out_l, &out_r], 0);
+            }
+            let s = &slots[0];
+            return first_cold.attention_with_mode(
+                q_abs,
+                s.cache,
+                Some(sel_t),
+                false,
+                s.step,
+                scale,
+                planned,
+            );
+        }
+
+        let stage_plans = pool_cache.lru.stage_batch(&cold_keys)?;
+        let mut slot_by_key: HashMap<ColdPoolKey, i32> = HashMap::with_capacity(cold_keys.len());
+        let mut misses: Vec<(usize, ColdPoolRef)> = Vec::new();
+        for (&key, plan) in cold_keys.iter().zip(stage_plans.iter()) {
+            slot_by_key.insert(key, plan.slot_idx as i32);
+            if plan.needs_htod {
+                if let Some(&cr) = cold_ref_by_key.get(&key) {
+                    misses.push((plan.slot_idx, cr));
+                }
+            }
+        }
+        pool_cache.launch_misses_async(&misses)?;
+
+        let total_unique = flat_unique_pools.len();
+        pool_cache.ensure_gather_cap(total_unique.max(1))?;
+        for (i, (&orig_pool, cold_ref)) in flat_unique_pools
+            .iter()
+            .zip(flat_cold_refs.iter())
+            .enumerate()
+        {
+            let cache_slot = cold_ref
+                .and_then(|cr| slot_by_key.get(&cr.key).copied())
+                .unwrap_or(-1);
+            unsafe {
+                *pool_cache.host_unique_pools.add(i) = orig_pool;
+                *pool_cache.host_pool_cache_slots.add(i) = cache_slot;
+            }
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                remapped_sel_host.as_ptr(),
+                pool_cache.host_remapped_sel,
+                sel_elems,
+            );
+        }
+
+        let remapped_sel_dev = if total_rows <= ws.subtile_rows {
+            ws.remapped_pools.narrow(0, 0, total_rows)?
+        } else {
+            unsafe { Tensor::empty((total_rows, TOPK_POOLS), DType::I32, device)? }
+        };
+        let remapped_sel_ptr = kernels::ptr(&remapped_sel_dev)?;
+        unsafe {
+            if total_unique > 0 {
+                let u_bytes = total_unique * std::mem::size_of::<i32>();
+                sys::cuMemcpyHtoDAsync_v2(
+                    pool_cache.dev_unique_pools,
+                    pool_cache.host_unique_pools.cast(),
+                    u_bytes,
+                    cu_compute,
+                )
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+                sys::cuMemcpyHtoDAsync_v2(
+                    pool_cache.dev_pool_cache_slots,
+                    pool_cache.host_pool_cache_slots.cast(),
+                    u_bytes,
+                    cu_compute,
+                )
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+            }
+            sys::cuMemcpyHtoDAsync_v2(
+                remapped_sel_ptr as sys::CUdeviceptr,
+                pool_cache.host_remapped_sel.cast(),
+                sel_elems * std::mem::size_of::<i32>(),
+                cu_compute,
+            )
+            .result()
+            .map_err(candle_core::Error::wrap)?;
+        }
+
+        pool_cache.order_compute_after_stage(cu_compute)?;
+
+        let gather_args = BatchPoolGatherArgs {
+            pool_cache_ptr: pool_cache.hbm_pool_cache as u64,
+            pool_cap: pool_cache.capacity(),
+            unique_pools_ptr: pool_cache.dev_unique_pools as u64,
+            pool_cache_slots_ptr: pool_cache.dev_pool_cache_slots as u64,
+            total_unique,
+            compact_latent_i8: &ws.compact_latent_i8,
+            compact_cap: ws.compact_cap,
+            slots: &cold_slot_gathers,
+            total_tail_tokens: tail_work_cursor,
+        };
+        tier_kernels::gather_compact_from_pool_cache(&gather_args, device)?;
+        unsafe {
+            sys::cuEventRecord(pool_cache.gather_done, cu_compute)
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+        }
+        pool_cache.gather_in_flight = true;
+        pool_cache.gather_host_pending = true;
+
+        let mut mv_stores: Vec<LatentCache> = Vec::with_capacity(slots.len());
+        let mut mv_steps: Vec<Step> = Vec::with_capacity(slots.len());
+        for (si, s) in slots.iter().enumerate() {
+            if let Some((tok_base, slot_cap, compact_past)) = slot_compact_specs[si] {
+                let slice_i8 = ws.compact_latent_i8.narrow(1, tok_base, slot_cap)?;
+                mv_stores.push(LatentCache::from_compact_parts(
+                    slice_i8,
+                    slot_cap,
+                    s.cache.kpool().clone(),
+                    s.cache.ring().clone(),
+                    s.cache.verify_scratch().clone(),
+                    None,
+                    true,
+                ));
+                mv_steps.push(Step {
+                    batch: 1,
+                    tokens: s.step.tokens,
+                    past: compact_past,
+                });
+            } else {
+                mv_stores.push(s.cache.clone().verifying());
+                mv_steps.push(s.step);
+            }
+        }
+        let mv_slots: Vec<MultiVerifySlot<'_>> = slots
+            .iter()
+            .zip(mv_stores.iter())
+            .zip(mv_steps.iter())
+            .map(|((s, c), &step)| MultiVerifySlot {
+                cache: c,
+                step,
+                row_offset: s.row_offset,
+            })
+            .collect();
+        let out = kernels::attention_multi_verify(
+            q_abs,
+            &mv_slots,
+            Some(&remapped_sel_dev),
+            scale,
+            planned,
+        )?;
+        Ok(out)
     }
 
     fn use_dma_stage_now(&self) -> bool {
@@ -4048,6 +6008,14 @@ fn run_sparse_range(
 const MAX_VERIFY_ROW_LOOKAHEAD_LIMIT: usize = 16;
 
 #[cfg(feature = "v100")]
+pub(crate) struct ColdBatchSlot<'a> {
+    pub cache: &'a LatentCache,
+    pub tier: Option<&'a ColdLatentTier>,
+    pub step: Step,
+    pub row_offset: usize,
+}
+
+#[cfg(feature = "v100")]
 pub(super) fn alloc_store_and_tier(
     device: &Device,
     batch: usize,
@@ -4063,7 +6031,8 @@ pub(super) fn alloc_store_and_tier(
         ));
     }
     if let Some(tier) = ColdLatentTier::maybe_new(device, batch, tokens, format)? {
-        let store = LatentCache::new_kpool_only(device, tokens)?
+        let (shard_world, shard_rank) = configured_kpool_shard(device);
+        let store = LatentCache::new_kpool_only_sharded(device, tokens, shard_world, shard_rank)?
             .with_tier_block_table(Some(tier.block_table()?), Some(tier.evicted_cold_counter()));
         Ok((store, Some(tier)))
     } else {
@@ -4083,7 +6052,7 @@ pub(super) fn grow_tiered_store(
     }
     let device = store.kpool().device().clone();
     let copy_kpool = |src: &LatentCache, dst: &LatentCache| -> Result<()> {
-        let pools = seqlen / KPOOL;
+        let pools = src.kpool_local_pools(seqlen / KPOOL);
         if pools > 0 {
             dst.kpool()
                 .i(0)?
@@ -4093,8 +6062,13 @@ pub(super) fn grow_tiered_store(
     };
     if let Some(tier) = tier_slot.as_ref() {
         tier.grow(tokens, &device)?;
-        let grown = LatentCache::new_kpool_only(&device, tokens)?
-            .with_tier_block_table(Some(tier.block_table()?), Some(tier.evicted_cold_counter()));
+        let grown = LatentCache::new_kpool_only_sharded(
+            &device,
+            tokens,
+            store.kpool_shard_world(),
+            store.kpool_shard_rank(),
+        )?
+        .with_tier_block_table(Some(tier.block_table()?), Some(tier.evicted_cold_counter()));
         copy_kpool(store, &grown)?;
         device.synchronize()?;
         *store = grown;
@@ -4104,7 +6078,12 @@ pub(super) fn grow_tiered_store(
     else {
         return Ok(false);
     };
-    let grown = LatentCache::new_kpool_only(&device, tokens)?
+    let (shard_world, shard_rank) = if seqlen == 0 {
+        configured_kpool_shard(&device)
+    } else {
+        (store.kpool_shard_world(), store.kpool_shard_rank())
+    };
+    let grown = LatentCache::new_kpool_only_sharded(&device, tokens, shard_world, shard_rank)?
         .with_tier_block_table(Some(tier.block_table()?), Some(tier.evicted_cold_counter()));
     if seqlen > 0 {
         let written = store.latent().narrow(1, 0, seqlen)?.contiguous()?;
@@ -4159,15 +6138,33 @@ mod tests {
         assert_eq!(cfg_1m.max_blocks, 1024);
         assert_eq!(cfg_1m.hot_gpu_tokens(), (1 + 64) * 1024);
 
-        // F16 or batch > 1 does not tier.
+        // F16 or out-of-range batch does not tier; batch 1..=MAX_TIERED_HOT_SEQS resolves cleanly.
         assert!(
             TierConfig::resolve(1, 1_048_576, Glm5NextKvFormat::F16, HotWindowPolicy::Auto)
                 .is_none()
         );
         assert!(
-            TierConfig::resolve(2, 1_048_576, Glm5NextKvFormat::I8G64, HotWindowPolicy::Auto)
+            TierConfig::resolve(0, 1_048_576, Glm5NextKvFormat::I8G64, HotWindowPolicy::Auto)
                 .is_none()
         );
+        assert!(
+            TierConfig::resolve(2, 1_048_576, Glm5NextKvFormat::I8G64, HotWindowPolicy::Auto)
+                .is_some()
+        );
+        assert!(TierConfig::resolve(
+            MAX_TIERED_HOT_SEQS,
+            1_048_576,
+            Glm5NextKvFormat::I8G64,
+            HotWindowPolicy::Auto
+        )
+        .is_some());
+        assert!(TierConfig::resolve(
+            MAX_TIERED_HOT_SEQS + 1,
+            1_048_576,
+            Glm5NextKvFormat::I8G64,
+            HotWindowPolicy::Auto
+        )
+        .is_none());
     }
 
     #[test]
@@ -5197,5 +7194,222 @@ mod tests {
         };
         assert_eq!(effective_elastic_limits(tight, 40, 2, 0), (40, 42));
         assert_eq!(effective_elastic_limits(tight, 40, 0, 500), (277, 279));
+    }
+
+    #[test]
+    fn cold_pool_lru_hit_miss_evict_dedup_and_prefetch() {
+        let key = |slot: u32, gen: u64, p: u16| ColdPoolKey {
+            global_slot: slot,
+            gen,
+            pool_in_block: p,
+        };
+        let mut lru = ColdPoolLru::new(4);
+        assert_eq!(lru.capacity(), 4);
+        assert_eq!(lru.len(), 0);
+
+        // First batch with duplicate key allocates once and hits on the duplicate.
+        let b1 = [key(1, 1, 0), key(1, 1, 1), key(1, 1, 0), key(2, 1, 5)];
+        let p1 = lru.stage_batch(&b1).expect("stage b1");
+        assert!(p1[0].needs_htod);
+        assert!(p1[1].needs_htod);
+        assert!(!p1[2].needs_htod);
+        assert_eq!(p1[2].slot_idx, p1[0].slot_idx);
+        assert!(p1[3].needs_htod);
+        assert_eq!(lru.len(), 3);
+
+        // Prefetch 2 overlapping + 1 new pool: only the 1 new pool misses.
+        let pf = lru.prefetch_batch(&[key(1, 1, 0), key(2, 1, 5), key(3, 2, 7)]);
+        assert_eq!(pf.len(), 1);
+        assert_eq!(pf[0].1, key(3, 2, 7));
+        assert_eq!(lru.len(), 4);
+
+        // Next decode step touches key(1,1,0), key(3,2,7) (hits) + key(4,3,9) (evicts LRU key(1,1,1)).
+        let p2 = lru
+            .stage_batch(&[key(1, 1, 0), key(3, 2, 7), key(4, 3, 9)])
+            .expect("stage b2");
+        assert!(!p2[0].needs_htod);
+        assert!(!p2[1].needs_htod);
+        assert!(p2[2].needs_htod);
+        assert!(lru.contains(key(1, 1, 1)).is_none());
+        assert!(lru.contains(key(4, 3, 9)).is_some());
+
+        // Batch exceeding capacity fails cleanly rather than evicting a pinned slot.
+        let too_big = [
+            key(10, 1, 0),
+            key(10, 1, 1),
+            key(10, 1, 2),
+            key(10, 1, 3),
+            key(10, 1, 4),
+        ];
+        assert!(lru.stage_batch(&too_big).is_err());
+
+        lru.clear();
+        assert_eq!(lru.len(), 0);
+    }
+
+    #[test]
+    fn pool_granular_pack_and_batched_gather_match_flat_i8g64_across_16_slots() {
+        use crate::v100::glm5_mla_tier::{gather_from_pool_cache_cpu, pack_pool_from_block_cpu};
+
+        let num_blocks = 4usize;
+        let max_pools = num_blocks * POOLS_PER_BLOCK;
+        let mut kv_blocks = vec![vec![0u8; BLOCK_KV_BYTES]; num_blocks];
+        let mut sc_blocks = vec![vec![0u8; BLOCK_SCALE_BYTES]; num_blocks];
+        let mut packed_blocks = vec![vec![0u8; BLOCK_TOTAL_BYTES]; num_blocks];
+
+        for blk in 0..num_blocks {
+            for off in 0..BLOCK_TOKENS {
+                let tok = blk * BLOCK_TOKENS + off;
+                for d in 0..KV_DIM {
+                    let v = ((tok * 73 + d * 19 + blk * 7 + 11) & 0xff) as u8;
+                    kv_blocks[blk][off * KV_DIM + d] = v;
+                    packed_blocks[blk][off * KV_DIM + d] = v;
+                }
+                for g in 0..LATENT_SCALE_BYTES {
+                    let s = ((tok * 31 + g * 13 + blk * 3 + 5) & 0xff) as u8;
+                    sc_blocks[blk][off * LATENT_SCALE_BYTES + g] = s;
+                    packed_blocks[blk][BLOCK_KV_BYTES + off * LATENT_SCALE_BYTES + g] = s;
+                }
+            }
+        }
+
+        // Blocks 1 and 2 are cold (in host RAM); blocks 0 (sink) and 3 (hot frontier) stay on HBM.
+        let hot_kv: Vec<Option<&[u8]>> = vec![
+            Some(kv_blocks[0].as_slice()),
+            None,
+            None,
+            Some(kv_blocks[3].as_slice()),
+        ];
+        let hot_sc: Vec<Option<&[u8]>> = vec![
+            Some(sc_blocks[0].as_slice()),
+            None,
+            None,
+            Some(sc_blocks[3].as_slice()),
+        ];
+        let full_kv: Vec<&[u8]> = kv_blocks.iter().map(Vec::as_slice).collect();
+        let full_sc: Vec<&[u8]> = sc_blocks.iter().map(Vec::as_slice).collect();
+
+        let lru_cap = 2048usize;
+        let mut lru = ColdPoolLru::new(lru_cap);
+        let mut pool_cache = vec![0u8; lru_cap * POOL_TOTAL_BYTES];
+
+        // Simulate 16 concurrent slots with different cold+hot Top-K pools and tail alignments.
+        let mut rng = 0x51a7_cafe_1234_9876u64;
+        for slot in 0..MAX_TIERED_HOT_SEQS {
+            let true_past = 3 * BLOCK_TOKENS + 64 + (slot * 17) % 512;
+            let vis_pools = (true_past + 1) / KPOOL;
+            let mut unique_pools = Vec::with_capacity(64);
+            for p in 0..8usize {
+                unique_pools.push(p as i32);
+            }
+            while unique_pools.len() < 64 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let p = ((rng >> 20) as usize % vis_pools.min(max_pools)) as i32;
+                if !unique_pools.contains(&p) {
+                    unique_pools.push(p);
+                }
+            }
+            unique_pools.sort_unstable();
+
+            let mut cold_keys = Vec::new();
+            let mut cold_indices = Vec::new();
+            for (u, &p) in unique_pools.iter().enumerate() {
+                let blk = (p as usize) / POOLS_PER_BLOCK;
+                if blk == 1 || blk == 2 {
+                    cold_keys.push(ColdPoolKey {
+                        global_slot: blk as u32,
+                        gen: 1,
+                        pool_in_block: ((p as usize) % POOLS_PER_BLOCK) as u16,
+                    });
+                    cold_indices.push((u, blk, (p as usize) % POOLS_PER_BLOCK));
+                }
+            }
+            let plans = lru.stage_batch(&cold_keys).expect("stage cold pools");
+            let mut cache_slots = vec![-1i32; unique_pools.len()];
+            for (&(u, blk, p_in_blk), plan) in cold_indices.iter().zip(plans.iter()) {
+                if plan.needs_htod {
+                    let dst = &mut pool_cache
+                        [plan.slot_idx * POOL_TOTAL_BYTES..(plan.slot_idx + 1) * POOL_TOTAL_BYTES];
+                    pack_pool_from_block_cpu(&packed_blocks[blk], p_in_blk, dst);
+                }
+                cache_slots[u] = plan.slot_idx as i32;
+            }
+
+            let (want, layout) =
+                gather_compact_cpu(&full_kv, &full_sc, &unique_pools, 1, true_past, 1);
+            let got = gather_from_pool_cache_cpu(
+                &pool_cache,
+                &hot_kv,
+                &hot_sc,
+                &unique_pools,
+                &cache_slots,
+                layout.tail_src_base,
+                layout.tail_dst_base,
+                layout.tail_tokens,
+                layout.required_cap,
+            );
+            assert_eq!(
+                got, want,
+                "slot {slot} pool-cache gather diverged from flat reference"
+            );
+        }
+    }
+
+    #[test]
+    fn shm_dedup_pool_cache_and_kpool_island_sharding_resolvers() {
+        assert_eq!(
+            resolve_cold_pool_cache_bytes_from(None),
+            DEFAULT_COLD_POOL_CACHE_MIB * MIB_BYTES
+        );
+        assert_eq!(resolve_cold_pool_cache_bytes_from(Some("0")), 0);
+        assert_eq!(resolve_cold_pool_cache_bytes_from(Some("off")), 0);
+        assert_eq!(
+            resolve_cold_pool_cache_bytes_from(Some("256")),
+            256 * MIB_BYTES
+        );
+        assert_eq!(
+            resolve_cold_pool_cache_bytes_from(Some("99999")),
+            MAX_COLD_POOL_CACHE_MIB * MIB_BYTES
+        );
+
+        assert!(!cold_shm_dedup_enabled_from(None, 1));
+        assert!(!cold_shm_dedup_enabled_from(Some("0"), 8));
+        assert!(!cold_shm_dedup_enabled_from(Some("false"), 8));
+        assert_eq!(cold_shm_dedup_enabled_from(Some("1"), 8), cfg!(unix));
+        assert_eq!(cold_shm_arena_count_from(Some("0"), 8, 1), 8);
+        assert_eq!(
+            cold_shm_arena_count_from(Some("1"), 8, 1),
+            if cfg!(unix) { 2 } else { 8 }
+        );
+
+        // Island-sharded kpool activates at >2M auto or explicit =1 on TP4/TP8.
+        assert_eq!(kpool_shard_island_world_from(None, 8, Some(2_097_152)), 1);
+        assert_eq!(
+            kpool_shard_island_world_from(None, 8, Some(8_388_608)),
+            ISLAND_TP_WORLD
+        );
+        assert_eq!(
+            kpool_shard_island_world_from(Some("1"), 4, Some(524_288)),
+            ISLAND_TP_WORLD
+        );
+        assert_eq!(
+            kpool_shard_island_world_from(Some("0"), 8, Some(8_388_608)),
+            1
+        );
+        assert_eq!(
+            kpool_shard_island_world_from(Some("1"), 2, Some(8_388_608)),
+            1
+        );
+
+        let base = tiered_pool_config(Glm5NextKvFormat::I8G64, 1, HotWindowPolicy::Tokens(32_768))
+            .expect("32K hot window");
+        assert_eq!(base.kpool_shard_world, 1);
+        assert_eq!(base.kpool_bytes_per_token_per_layer, 64);
+        let sharded = base.with_kpool_shard_world(ISLAND_TP_WORLD);
+        assert_eq!(sharded.kpool_shard_world, 4);
+        assert_eq!(sharded.kpool_bytes_per_token_per_layer, 16);
+        // 8M positions x 16 B/tok/layer x 11 layers = 1.41 GiB/GPU (down from 5.63 GiB/GPU).
+        let hbm_8m = (8usize << 20) * sharded.kpool_bytes_per_token_per_layer * 11;
+        assert!(hbm_8m < 1_600 * MIB_BYTES);
     }
 }

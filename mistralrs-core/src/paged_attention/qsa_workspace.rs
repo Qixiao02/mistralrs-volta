@@ -13,7 +13,7 @@ const INDEX_HEAD_DIM: usize = 128;
 const COMPRESSION_RATIO: usize = 4;
 const TC_QUERY_TILE: usize = 32;
 const TC_KEY_TILE: usize = 64;
-const TC_MAX_BLOCKS: usize = 1 << 16;
+const TC_MAX_BLOCKS: usize = 1 << 17;
 const TC_WORKSPACE_BYTES: usize = 128 << 20;
 const GEMM_SCORE_BYTES: usize = 64 << 20;
 const GEMM_LOGITS_BYTES: usize = 128 << 20;
@@ -371,11 +371,47 @@ mod tests {
     }
 
     #[test]
+    fn qsa_workspace_supports_512k_prefill_and_rejects_past_block_limit() -> Result<()> {
+        let prompt_512k = prompt(&[4096], &[524_288]);
+        assert_eq!(
+            indexer_scratch(
+                features(QsaPagedIndexer::TensorCore),
+                4096,
+                TC_MAX_BLOCKS,
+                prompt_512k,
+            )?,
+            TC_WORKSPACE_BYTES
+        );
+        let ctx_direct = QsaWorkspaceInput {
+            features: QsaPagedPrefillFeatures {
+                chunk_read: QsaPagedChunkRead::Direct,
+                ..features(QsaPagedIndexer::TensorCore)
+            },
+            prompt: prompt_512k,
+            q_heads: 6,
+            kv_heads: 1,
+            head_dim: INT8_KV_HEAD_DIM,
+        };
+        let ws_512k = workspace_bytes(ctx_direct)?;
+        assert!(ws_512k >= TC_WORKSPACE_BYTES);
+        let over_limit = prompt(&[4096], &[524_292]);
+        let ctx_over = QsaWorkspaceInput {
+            prompt: over_limit,
+            ..ctx_direct
+        };
+        assert!(workspace_bytes(ctx_over).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn qsa_workspace_kernel_geometry_matches_allocation_contract() {
         let tc = include_str!("../v100/qsa_indexer.rs");
         assert!(tc.contains("const WORKSPACE_BYTES: usize = 128 << 20;"));
         assert!(tc.contains("const QUERY_TILE: usize = 32;"));
         assert!(tc.contains("const KEY_TILE: usize = 64;"));
+        assert!(tc.contains("pub(crate) const MAX_INDEX_BLOCKS: usize = 1 << 17;"));
+        let tc_cu = include_str!("../cuda/v100/qsa_indexer.cu");
+        assert!(tc_cu.contains("constexpr int MAX_BLOCKS = 1 << 17;"));
         let gemm = include_str!("../v100/qsa_indexer_gemm.rs");
         assert!(gemm.contains("score_tile_bytes: 64 * MIB,"));
         assert!(gemm.contains("logits_workspace_bytes: 128 * MIB,"));

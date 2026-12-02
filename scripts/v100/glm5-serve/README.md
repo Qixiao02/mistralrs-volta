@@ -18,8 +18,9 @@ cp glm5-serve.env.example glm5-serve.env   # 填入 BIN、MODEL_DIR 与 DFlash2 
 # 直接使用新版 glm5-serve.env.example 中的默认配置即可一键启动（跑单路 500K-1M 时将 MAX_MODEL_LEN 设为 550000 或 1048576）：
 ./glm5-serve.sh start
 
-# 档位 B（PP2×TP4 纯 HBM 极速预填档：BOUNDARY=23 + 自适应短块 + 批量 leapquant）：
+# 档位 B（PP2×TP4 纯 HBM 极速预填档：BOUNDARY=23 + 自适应短块 + 批量 leapquant；可改 BOUNDARY=24/25 均衡两阶段显存，切勿降到 21/22）：
 TOPOLOGY=pp2 BOUNDARY=23 GLM5_HIERARCHICAL_TP8=0 SERVED_MODEL_NAME=GLM-5.3-Flash-PP2TP4-DFlash2 \
+GLM5_ACTIVE_HOT_KV_TOKENS=0 GLM5_ACTIVE_COLD_RAM_MIB=0 \
 GLM5_PP_MULTI_SPEC_MAX_SLOTS=8 GLM5_SPEC_TREE=off GLM5_MIXED_PREFILL_ROWS=4096 GLM5_PP_ADAPTIVE_CHUNK=1 \
 GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_shared=4096,gpu_cache=2048,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,moe_prefill=fused,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,kda_state=leapquant,kda_ckpt=r4i8,probe=off,drafter=/path/to/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph" \
 MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
@@ -49,15 +50,19 @@ MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
 
 ## 2. 安装与配置
 
-把 `glm5-serve.sh`、`glm_chat_template.py`、`glm_no_thp.py` 放到同一目录，`cp glm5-serve.env.example glm5-serve.env` 后改成真实值。配置文件是纯 `KEY=VALUE` 行（不加引号），环境变量优先于文件。
+把 `glm5-serve.sh`、`glm_chat_template.py`、`glm_no_thp.py` 放到同一目录，`cp glm5-serve.env.example glm5-serve.env` 后改成真实值。配置文件是纯 `KEY=VALUE` 行（不加引号）：命令行/Shell 中已导出的环境变量优先于文件，文件内靠后的同名行会覆盖靠前的行（可直接取消注释文件底部的档位 B/C）。
+
+> 中国大陆网络下载 GitHub Release 预编译二进制时，可在发布链接前加加速前缀 `https://gh-proxy.com/<release-url>`（例如 `curl -L -o mistralrs https://gh-proxy.com/https://github.com/...`）。
 
 | 旋钮 | 默认 | 含义 |
 | --- | --- | --- |
 | `BIN`、`MODEL_DIR` | 必填 | `mistralrs` 二进制；模型目录（只读，不会被改） |
 | `LISTEN_HOST`、`LISTEN_PORT` | 127.0.0.1、8196 | 监听地址；对外开放是运维者的决定 |
 | `GPUS_STAGE0`、`GPUS_STAGE1` | 0,1,2,3、4,5,6,7 | 每个阶段必须在同一个 NVLink 岛上 |
+| `BOUNDARY` | 23 | PP2 两阶段切分层号；设 `24` 或 `25` 可均衡 Stage 0/1 显存（**切勿降到 `21`/`22`**，Stage 1 含更多 MLA 层与 lm_head/DFlash2，会直接打满 Stage 1 显存） |
 | `GLM5_NEXT` | 空（引擎默认） | `--glm5-next` 的值，见下表 |
 | `MAX_MODEL_LEN`、`MAX_SEQS` | 262400、8 | 单序列最大长度（提示 + 输出）；同时在跑的序列数。只测过这两个值 |
+| `MISTRALRS_VOTE_MIN_TIMEOUT_S` | 30 | PP2 跨阶段 `vote_min` 等待超时秒数（最小 `5`）；高负载或慢速主机可适当调大（如 `60`–`120`） |
 | `LOG_DIR`、`LOG_KEEP` | 脚本目录下 `logs`、5 | 日志目录；保留最近几次运行的旧日志 |
 | `STARTUP_TIMEOUT` | 1800 | 多少秒没就绪就整组停并返回 4；0 = 不限 |
 | `STOP_GRACE`、`DRAIN_S` | 20、0 | TERM 后多少秒补 KILL；`stop` 前最多等在途请求多少秒 |

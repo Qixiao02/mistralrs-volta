@@ -26,9 +26,11 @@ use crate::{
         layer::Glm5NextRoutedExperts,
         load_stats::{digests_enable, take_digest_lines, LoadMark},
         mla::cold_tier::{
-            configure_shared_cold_arena_budget_mib, resolve_cold_ram_budget_bytes,
-            resolve_max_hot_seqs, tiered_pool_config, HotWindowPolicy, TieredPoolSpec,
-            BLOCKS_PER_SUPER_SLAB, SUPER_SLAB_BYTES,
+            configure_kpool_island_sharding, configure_shared_cold_arena_budget_mib,
+            configure_shared_cold_arena_shm, kpool_shard_island_world,
+            resolve_cold_ram_budget_bytes_for, resolve_max_hot_seqs, tiered_pool_config,
+            HotWindowPolicy, TieredPoolSpec, BLOCKS_PER_SUPER_SLAB, MAX_TIERED_HOT_SEQS,
+            SUPER_SLAB_BYTES,
         },
         prefix_cache::{host_mem_available_bytes, should_advise_legacy_ram_cache, AutoHostRamCtx},
         stage::{Glm5NextStageSpec, STREAM_DTYPE},
@@ -58,6 +60,7 @@ pub struct LoadArgs {
 
 /// Positions of a KV pool the exchange of minimums carries exactly: they travel as f32.
 pub(super) const MAX_POOL_POSITIONS: usize = (1 << 24) - 1;
+pub(super) const MAX_TIERED_KV_TOKENS: usize = 8_388_608;
 const MIB_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +79,7 @@ pub(super) struct TieredKvPoolPlan {
     pub tier_spec: TieredPoolSpec,
     pub per_position_hbm: usize,
     pub hot_ring_reserve_bytes: u64,
+    pub cold_pool_cache_reserve_bytes: u64,
     pub hbm_kpool_positions: usize,
     pub host_ram_positions: usize,
     pub local_positions: usize,
@@ -89,30 +93,36 @@ pub(super) struct TieredKvPoolPlan {
 pub(super) fn resolve_tiered_kv_pool_plan(input: TieredPoolPlanInput) -> TieredKvPoolPlan {
     let local_mla_layers = input.mla_layers.max(1);
     let stage_mla_layers = input.max_stage_mla_layers.max(1);
+    let max_hot_seqs = input.max_hot_seqs.clamp(1, MAX_TIERED_HOT_SEQS);
     let per_position_hbm = input.tier_spec.kpool_bytes_per_token_per_layer * local_mla_layers;
     let hot_ring_per_seq_bytes =
         (input.tier_spec.hot_ring_bytes_per_layer as u64) * (local_mla_layers as u64);
-    let hot_ring_reserve_bytes = (input.max_hot_seqs as u64)
+    let hot_ring_reserve_bytes = (max_hot_seqs as u64)
         .saturating_mul(hot_ring_per_seq_bytes)
         .saturating_add(input.tier_spec.shared_compact_workspace_bytes as u64);
+    let cold_pool_cache_reserve_bytes = input.tier_spec.cold_pool_cache_bytes as u64;
     let hbm_kpool_positions = match input.free_bytes {
         Some(free) => kv_positions(
             free,
             input
                 .non_kv_reserve_bytes
-                .saturating_add(hot_ring_reserve_bytes),
+                .saturating_add(hot_ring_reserve_bytes)
+                .saturating_add(cold_pool_cache_reserve_bytes),
             per_position_hbm,
         ),
-        None => MAX_POOL_POSITIONS,
+        None => MAX_TIERED_KV_TOKENS,
     };
     let max_cold_slabs = input.cold_ram_bytes / SUPER_SLAB_BYTES;
     let max_cold_slots = max_cold_slabs.saturating_mul(BLOCKS_PER_SUPER_SLAB);
     let host_ram_positions = (max_cold_slots / local_mla_layers).saturating_mul(BLOCK_TOKENS);
-    let local_positions = hbm_kpool_positions.min(host_ram_positions);
+    let local_positions = hbm_kpool_positions
+        .min(host_ram_positions)
+        .min(MAX_TIERED_KV_TOKENS);
     TieredKvPoolPlan {
         tier_spec: input.tier_spec,
         per_position_hbm,
         hot_ring_reserve_bytes,
+        cold_pool_cache_reserve_bytes,
         hbm_kpool_positions,
         host_ram_positions,
         local_positions,
@@ -122,7 +132,7 @@ pub(super) fn resolve_tiered_kv_pool_plan(input: TieredPoolPlanInput) -> TieredK
         cold_bytes_per_admission_position: input.tier_spec.cold_bytes_per_token_per_layer
             * stage_mla_layers,
         cold_ram_bytes: input.cold_ram_bytes,
-        max_hot_seqs: input.max_hot_seqs,
+        max_hot_seqs,
     }
 }
 
@@ -396,6 +406,26 @@ pub fn assemble(args: LoadArgs, device: Device, comm: Arc<Comm>) -> Result<Glm5N
 
     let tp_size = comm.world_size();
     let gather = (tp_size > 1).then(|| AllGather::new(&comm, 0));
+    let master_pid = if let Some(g) = gather.as_ref() {
+        let pid = std::process::id();
+        let hi_in = if comm.rank() == 0 {
+            (pid >> 16) as usize
+        } else {
+            MAX_POOL_POSITIONS
+        };
+        let lo_in = if comm.rank() == 0 {
+            (pid & 0xffff) as usize
+        } else {
+            MAX_POOL_POSITIONS
+        };
+        let hi = gather_min(g, &device, hi_in)? as u32;
+        let lo = gather_min(g, &device, lo_in)? as u32;
+        (hi << 16) | lo
+    } else {
+        std::process::id()
+    };
+    let stage_tag = pipeline_stage().map_or(0u64, |s| (s.index() as u64) + 1);
+    let shm_session_tag = (stage_tag << 32) | u64::from(master_pid.max(1));
     let pp_p2p_ok = staged
         && agree_kv_positions(
             usize::from(crate::models::glm5_next::pp_scaled::probe_local_stage_p2p(
@@ -468,14 +498,22 @@ pub fn assemble(args: LoadArgs, device: Device, comm: Arc<Comm>) -> Result<Glm5N
     let mem_available_bytes = host_mem_available_bytes();
     let num_stages = if staged { STAGES } else { 1 };
     let free_bytes = free_device_bytes(&device)?;
-    let tiered_plan =
-        tiered_pool_config(options.kv, dcp_size, HotWindowPolicy::from_env()).map(|tier_spec| {
-            let cold_ram_bytes = resolve_cold_ram_budget_bytes(
-                tp_size.saturating_mul(num_stages),
-                mem_available_bytes,
-            );
-            let max_hot_seqs = resolve_max_hot_seqs();
-            resolve_tiered_kv_pool_plan(TieredPoolPlanInput {
+    let tiered_plan = match tiered_pool_config(options.kv, dcp_size, HotWindowPolicy::from_env()) {
+        Some(base_spec) => {
+            let local_cold_ram =
+                resolve_cold_ram_budget_bytes_for(tp_size, num_stages, mem_available_bytes);
+            let agreed_cold_mib =
+                agree_kv_positions(local_cold_ram / MIB_BYTES, &comm, &device, gather.as_ref())?;
+            let cold_ram_bytes = agreed_cold_mib.saturating_mul(MIB_BYTES);
+            let host_cap_hint = ((cold_ram_bytes / SUPER_SLAB_BYTES)
+                .saturating_mul(BLOCKS_PER_SUPER_SLAB)
+                / mla_layers.max(1))
+            .saturating_mul(BLOCK_TOKENS);
+            let kv_hint = options.kv_tokens.map_or(host_cap_hint, |v| v.get());
+            let shard_world = kpool_shard_island_world(tp_size, Some(kv_hint));
+            let tier_spec = base_spec.with_kpool_shard_world(shard_world);
+            let max_hot_seqs = resolve_max_hot_seqs().clamp(1, MAX_TIERED_HOT_SEQS);
+            Some(resolve_tiered_kv_pool_plan(TieredPoolPlanInput {
                 tier_spec,
                 mla_layers,
                 max_stage_mla_layers,
@@ -483,10 +521,15 @@ pub fn assemble(args: LoadArgs, device: Device, comm: Arc<Comm>) -> Result<Glm5N
                 non_kv_reserve_bytes: non_kv_reserve_mib << 20,
                 cold_ram_bytes,
                 max_hot_seqs,
-            })
-        });
+            }))
+        }
+        None => None,
+    };
     if let Some(plan) = &tiered_plan {
+        configure_shared_cold_arena_shm(&device, comm.rank(), tp_size, shm_session_tag)?;
         configure_shared_cold_arena_budget_mib(&device, plan.cold_ram_bytes / MIB_BYTES)?;
+        let shard_world = plan.tier_spec.kpool_shard_world.max(1);
+        configure_kpool_island_sharding(&device, comm.rank() % shard_world, shard_world)?;
     }
     let (admission_bytes_per_position, tiered_admission, local_positions) = match &tiered_plan {
         Some(plan) => (
@@ -530,14 +573,19 @@ pub fn assemble(args: LoadArgs, device: Device, comm: Arc<Comm>) -> Result<Glm5N
     };
     if let Some(plan) = &tiered_plan {
         let hot_ring_mib = plan.hot_ring_reserve_bytes.div_ceil(MIB_BYTES as u64);
+        let pool_cache_mib = plan
+            .cold_pool_cache_reserve_bytes
+            .div_ceil(MIB_BYTES as u64);
         let cold_ram_mib = plan.cold_ram_bytes / MIB_BYTES;
         info!(
-            "GLM-5.3 rank {}: tiered KV pool {kv_tokens} positions (kpool={} B/pos, hot_window={} tok, max_hot_seqs={}, hot_ring_reserve={} MiB, cold_ram={} MiB, hbm_cap={}, host_cap={}), max_seq_len={max_seq_len}",
+            "GLM-5.3 rank {}: tiered KV pool {kv_tokens} positions (kpool={} B/pos, kpool_shard={}, hot_window={} tok, max_hot_seqs={}, hot_ring_reserve={} MiB, pool_cache={} MiB, cold_ram={} MiB, hbm_cap={}, host_cap={}), max_seq_len={max_seq_len}",
             comm.rank(),
             plan.per_position_hbm,
+            plan.tier_spec.kpool_shard_world,
             plan.tier_spec.hot_gpu_tokens,
             plan.max_hot_seqs,
             hot_ring_mib,
+            pool_cache_mib,
             cold_ram_mib,
             plan.hbm_kpool_positions,
             plan.host_ram_positions,
@@ -553,7 +601,8 @@ pub fn assemble(args: LoadArgs, device: Device, comm: Arc<Comm>) -> Result<Glm5N
     let kv_hbm_bytes = match &tiered_plan {
         Some(plan) => (kv_tokens as u64)
             .saturating_mul(plan.per_position_hbm as u64)
-            .saturating_add(plan.hot_ring_reserve_bytes),
+            .saturating_add(plan.hot_ring_reserve_bytes)
+            .saturating_add(plan.cold_pool_cache_reserve_bytes),
         None => (kv_tokens as u64).saturating_mul(per_position as u64),
     };
     let local_pass_mib = free_bytes.map_or(MAX_POOL_POSITIONS, |free| {
@@ -603,21 +652,6 @@ pub fn assemble(args: LoadArgs, device: Device, comm: Arc<Comm>) -> Result<Glm5N
         );
     }
     let tp_vote_ring = if tp_size > 1 && tp_size <= MAX_VOTE_RANKS {
-        let g = gather.as_ref().expect("tp_size > 1 builds AllGather");
-        let pid = std::process::id();
-        let hi_in = if comm.rank() == 0 {
-            (pid >> 16) as usize
-        } else {
-            MAX_POOL_POSITIONS
-        };
-        let lo_in = if comm.rank() == 0 {
-            (pid & 0xffff) as usize
-        } else {
-            MAX_POOL_POSITIONS
-        };
-        let hi = gather_min(g, &device, hi_in)? as u32;
-        let lo = gather_min(g, &device, lo_in)? as u32;
-        let master_pid = (hi << 16) | lo;
         let session = format!("glm5_tp_{master_pid}");
         Some(StageVoteRing::open(&session, tp_size, comm.rank())?)
     } else {
@@ -845,5 +879,58 @@ mod tests {
         });
         assert_eq!(hbm_bound.hbm_kpool_positions, 0);
         assert_eq!(hbm_bound.local_positions, 0);
+    }
+
+    #[test]
+    fn tiered_kv_pool_plan_unlocks_8m_tokens_for_16x512k_with_island_kpool_and_shm_dedup() {
+        use super::MAX_TIERED_KV_TOKENS;
+        use crate::models::glm5_next::mla::cold_tier::{
+            cold_shm_arena_count_from, kpool_shard_island_world_from, MAX_TIERED_HOT_SEQS,
+        };
+        use crate::v100::glm5_mla_tier::MAX_TIER_TOKENS;
+
+        let base_spec =
+            tiered_pool_config(Glm5NextKvFormat::I8G64, 1, HotWindowPolicy::Tokens(8_192))
+                .expect("explicit 8K window activates tiered KV");
+        let shard_world = kpool_shard_island_world_from(None, 8, Some(MAX_TIERED_KV_TOKENS));
+        assert_eq!(shard_world, 4);
+        let tier_spec = base_spec.with_kpool_shard_world(shard_world);
+        assert_eq!(tier_spec.kpool_bytes_per_token_per_layer, 16);
+
+        let mla_layers = 11usize;
+        // 8x V100 HTP8 after weights: ~5.4 GiB free HBM, ~1.89 GiB runtime+pass headroom.
+        let free_bytes = 5_400u64 * (MIB_BYTES as u64);
+        let non_kv_reserve = 1_892u64 * (MIB_BYTES as u64);
+        // 16x512K = 8M tokens needs ~64 GiB cold arena per island (2 islands on HTP8 with shm dedup).
+        let cold_ram_bytes = resolve_cold_ram_budget_bytes_from(Some("65536"), 2, None);
+
+        let plan = resolve_tiered_kv_pool_plan(TieredPoolPlanInput {
+            tier_spec,
+            mla_layers,
+            max_stage_mla_layers: mla_layers,
+            free_bytes: Some(free_bytes),
+            non_kv_reserve_bytes: non_kv_reserve,
+            cold_ram_bytes,
+            max_hot_seqs: 32,
+        });
+        assert_eq!(plan.max_hot_seqs, MAX_TIERED_HOT_SEQS);
+        assert_eq!(plan.per_position_hbm, 16 * mla_layers);
+        assert_eq!(
+            plan.cold_pool_cache_reserve_bytes,
+            tier_spec.cold_pool_cache_bytes as u64
+        );
+        assert!(plan.hbm_kpool_positions >= MAX_TIERED_KV_TOKENS);
+        assert!(plan.host_ram_positions >= MAX_TIERED_KV_TOKENS);
+        assert_eq!(plan.local_positions, MAX_TIERED_KV_TOKENS);
+        // Per-sequence max_seq_len remains safely clamped to MAX_TIER_TOKENS (1M).
+        let max_seq_len = 2_097_152usize
+            .min(plan.local_positions)
+            .min(MAX_TIER_TOKENS);
+        assert_eq!(max_seq_len, MAX_TIER_TOKENS);
+        assert_eq!(
+            cold_shm_arena_count_from(Some("0"), 8, 1),
+            8,
+            "disabled shm dedup keeps 8 private arenas"
+        );
     }
 }

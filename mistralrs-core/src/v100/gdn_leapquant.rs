@@ -13,7 +13,7 @@ pub(crate) const LEAPQUANT_RANK: usize = 4;
 pub(crate) const LEAPQUANT_ITERS: usize = 2;
 pub(crate) const LEAPQUANT_FLUSH_WIN: usize = 16;
 pub(crate) const LEAPQUANT_RING_CAP: usize = 32;
-pub(crate) const LEAPQUANT_MAX_VERIFY_ROWS: usize = 8;
+pub(crate) const LEAPQUANT_MAX_VERIFY_ROWS: usize = 16;
 pub(crate) const LEAPQUANT_MAX_CONV_WIDTH: usize = 4;
 pub(crate) const LEAPQUANT_K_DIM: usize = 128;
 pub(crate) const LEAPQUANT_V_DIM: usize = 128;
@@ -573,6 +573,13 @@ fn prepare_row_strided(
 }
 
 #[cfg(feature = "v100")]
+fn is_stream_capturing(dev: &candle_core::cuda_backend::CudaDevice) -> bool {
+    dev.cuda_stream().capture_status().is_ok_and(|st| {
+        st != candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+    })
+}
+
+#[cfg(feature = "v100")]
 fn alloc_uninit_activation(
     dev: &candle_core::cuda_backend::CudaDevice,
     shape: (usize, usize, usize),
@@ -634,6 +641,27 @@ pub(crate) fn verify_cuda(
 
     let convolved_out = alloc_uninit_activation(dev, (batch_size, rows, conv_dim), dtype)?;
     let out = alloc_uninit_activation(dev, (batch_size, rows, value_dim), dtype)?;
+
+    mistralrs_quant::v100_retain_capture_tensors([
+        &qkv,
+        &b_t,
+        &a_t,
+        &z_t,
+        &conv_w,
+        &norm_w,
+        &a_log,
+        &dt_bias,
+        &slots,
+        &convolved_out,
+        &out,
+        inputs.conv_state,
+        inputs.recurrent_state,
+        &leapquant.conv_x_log,
+        &leapquant.k_buf,
+        &leapquant.u_buf,
+        &leapquant.g_buf,
+        &leapquant.hcnt,
+    ])?;
 
     let qkv_ptr = raw_device_ptr(&qkv, "mixed_qkv")? as *const std::ffi::c_void;
     let cw_ptr = raw_device_ptr(&conv_w, "conv_weight")? as *const std::ffi::c_void;
@@ -747,6 +775,26 @@ pub(crate) fn decode_cuda(
     let convolved_out = alloc_uninit_activation(dev, (batch_size, 1, conv_dim), dtype)?;
     let out = alloc_uninit_activation(dev, (batch_size, 1, value_dim), dtype)?;
 
+    mistralrs_quant::v100_retain_capture_tensors([
+        &qkv,
+        &b_t,
+        &a_t,
+        &z_t,
+        &conv_w,
+        &norm_w,
+        &a_log,
+        &dt_bias,
+        &slots,
+        &convolved_out,
+        &out,
+        inputs.conv_state,
+        inputs.recurrent_state,
+        &leapquant.k_buf,
+        &leapquant.u_buf,
+        &leapquant.g_buf,
+        &leapquant.hcnt,
+    ])?;
+
     let qkv_ptr = raw_device_ptr(&qkv, "mixed_qkv")? as *const std::ffi::c_void;
     let cw_ptr = raw_device_ptr(&conv_w, "conv_weight")? as *const std::ffi::c_void;
     let cs_ptr = raw_device_ptr(inputs.conv_state, "conv_state")? as *mut std::ffi::c_void;
@@ -801,7 +849,12 @@ pub(crate) fn decode_cuda(
         );
     }
     leapquant.set_tiled_v_heads(inputs.tiled_v_heads);
-    leapquant.record_decode_step(inputs.host_slots);
+    let tracked_slots = if is_stream_capturing(dev) {
+        None
+    } else {
+        inputs.host_slots
+    };
+    leapquant.record_decode_step(tracked_slots);
     Ok((convolved_out, out))
 }
 
@@ -828,6 +881,13 @@ pub(crate) fn commit_cuda(ctx: LeapQuantCommitCtx<'_>) -> Result<()> {
     let stream = dev.cuda_stream().cu_stream() as i64;
     let slots = ctx.slots.contiguous()?;
     let keep_rows = ctx.keep_rows.contiguous()?;
+    mistralrs_quant::v100_retain_capture_tensors([
+        ctx.conv_state,
+        &ctx.leapquant.conv_x_log,
+        &ctx.leapquant.hcnt,
+        &slots,
+        &keep_rows,
+    ])?;
 
     let cs_ptr = raw_device_ptr(ctx.conv_state, "conv_state")? as *mut std::ffi::c_void;
     let xlog_ptr =
@@ -868,6 +928,14 @@ pub(crate) fn flush_cuda(ctx: LeapQuantFlushCtx<'_>) -> Result<()> {
     let dev = ctx.recurrent_state.device().as_cuda_device()?;
     let stream = dev.cuda_stream().cu_stream() as i64;
     let slots = ctx.slots.contiguous()?;
+    mistralrs_quant::v100_retain_capture_tensors([
+        ctx.recurrent_state,
+        &ctx.leapquant.k_buf,
+        &ctx.leapquant.u_buf,
+        &ctx.leapquant.g_buf,
+        &ctx.leapquant.hcnt,
+        &slots,
+    ])?;
 
     let rs_ptr = raw_device_ptr(ctx.recurrent_state, "recurrent_state")? as *mut f32;
     let kbuf_ptr = raw_device_ptr(&ctx.leapquant.k_buf, "k_buf")? as *const std::ffi::c_void;
@@ -916,6 +984,14 @@ pub(crate) fn dequantize_to_f32_cuda(
     let dev = recurrent_state.device().as_cuda_device()?;
     let stream = dev.cuda_stream().cu_stream() as i64;
     let slots_contig = slots.contiguous()?;
+    mistralrs_quant::v100_retain_capture_tensors([
+        recurrent_state,
+        &leapquant.k_buf,
+        &leapquant.u_buf,
+        &leapquant.g_buf,
+        &leapquant.hcnt,
+        &slots_contig,
+    ])?;
 
     let rs_ptr = raw_device_ptr(recurrent_state, "recurrent_state")? as *mut f32;
     let kbuf_ptr = raw_device_ptr(&leapquant.k_buf, "k_buf")? as *const std::ffi::c_void;
@@ -971,6 +1047,11 @@ pub(crate) fn quantize_from_f32_cuda(
     let dev = recurrent_state.device().as_cuda_device()?;
     let stream = dev.cuda_stream().cu_stream() as i64;
     let slots_contig = slots.contiguous()?;
+    mistralrs_quant::v100_retain_capture_tensors([
+        recurrent_state,
+        &leapquant.hcnt,
+        &slots_contig,
+    ])?;
 
     let rs_ptr = raw_device_ptr(recurrent_state, "recurrent_state")? as *mut f32;
     let hcnt_ptr = raw_device_ptr(&leapquant.hcnt, "hcnt")? as *mut i32;
@@ -2019,6 +2100,54 @@ mod tests {
             state_err < 0.015,
             "final GDN state rel_l2={state_err} exceeded 1.5% after multi-window MTP4 rollback"
         );
+    }
+
+    #[test]
+    fn batched_b16_verify_rows_and_tracker_window_match_fp64() -> Result<()> {
+        assert_eq!(LEAPQUANT_MAX_VERIFY_ROWS, 16);
+        let mut rng = DetRng::new(0xB160_2026);
+        let weights = GdnTestWeights::sample(&mut rng);
+        let mut ref_gdn = Fp64GdnReference::new();
+        let mut sim = CpuLeapQuantSpecSim::new();
+
+        for (rows, keep) in [(16usize, 11usize), (12, 9), (16, 16)] {
+            let step = GdnTokenInputs::sample(rows, &mut rng);
+            let lq_out = sim.verify(&weights, &step, rows);
+            sim.commit_and_maybe_flush(keep);
+            let ref_out = ref_gdn.step_accepted(&weights, &step, keep);
+            let lq_prefix: Vec<f64> = lq_out[..keep * TEST_VALUE_DIM]
+                .iter()
+                .map(|x| x.to_f32() as f64)
+                .collect();
+            let err = rel_l2_f64(&lq_prefix, &ref_out);
+            assert!(
+                err < 0.015,
+                "rows={rows} keep={keep} output rel_l2={err} exceeded 1.5%"
+            );
+        }
+
+        let spec = LeapQuantPoolSpec {
+            capacity: 17,
+            num_k_heads: TEST_HK,
+            num_v_heads: TEST_HV,
+            conv_dim: TEST_CONV_DIM,
+            conv_width: TEST_CONV_WIDTH,
+            conv_dtype: DType::F16,
+        };
+        let pool = LeapQuantGdnPool::new(spec, &Device::Cpu)?;
+        assert_eq!(pool.conv_x_log.dims(), [17, 16, TEST_CONV_DIM]);
+        let slots: Vec<u32> = (0..16u32).collect();
+        let keeps: Vec<u32> = (0..16u32).map(|i| (i % 5) + 1).collect();
+        for _ in 0..4 {
+            let to_flush = pool.record_commit_and_collect_flush_slots(&slots, &keeps, &[]);
+            pool.mark_slots_flushed(&to_flush, LEAPQUANT_FLUSH_WIN as u32);
+        }
+        // Graph-captured decode marks the device ring dirty so subsequent flushes are never skipped.
+        pool.record_decode_step(None);
+        for slot in 0..16 {
+            assert!(pool.slot_needs_flush(slot, 1));
+        }
+        Ok(())
     }
 
     #[test]

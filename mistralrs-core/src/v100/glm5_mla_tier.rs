@@ -36,6 +36,10 @@ pub const BLOCK_KV_BYTES: usize = BLOCK_TOKENS * KV_DIM;
 #[allow(dead_code)]
 pub const BLOCK_SCALE_BYTES: usize = BLOCK_TOKENS * LATENT_SCALE_BYTES;
 pub const BLOCK_TOTAL_BYTES: usize = BLOCK_KV_BYTES + BLOCK_SCALE_BYTES;
+pub const POOL_KV_BYTES: usize = KPOOL * KV_DIM;
+pub const POOL_SCALE_BYTES: usize = KPOOL * LATENT_SCALE_BYTES;
+pub const POOL_TOTAL_BYTES: usize = POOL_KV_BYTES + POOL_SCALE_BYTES;
+pub const MAX_BATCH_COLD_SLOTS: usize = 16;
 
 pub const MAX_TIER_TOKENS: usize = 1 << 20;
 pub const MAX_TIER_BLOCKS: usize = MAX_TIER_TOKENS / BLOCK_TOKENS;
@@ -64,6 +68,7 @@ const _: () = assert!(BITSET_BYTES == 32_768);
 const _: () = assert!(DEDUP_THREADS * WORDS_PER_THREAD == BITSET_WORDS);
 const _: () = assert!(DEDUP_THREADS == MAX_TIER_BLOCKS);
 const _: () = assert!(WORDS_PER_THREAD * WORD_BITS == POOLS_PER_BLOCK);
+const _: () = assert!(POOL_TOTAL_BYTES == 2112 && POOL_TOTAL_BYTES.is_multiple_of(16));
 
 pub const fn can_pack_row_shares_u16_for_tokens(active_tokens: usize, capacity: usize) -> bool {
     let eff = if active_tokens < capacity {
@@ -384,6 +389,87 @@ pub fn gather_compact_cpu(
     (compact, layout)
 }
 
+/// Packs one 4-token pool from a cold 1024-token block (`[524288 B KV | 16384 B scales]`) into `[2048 B KV | 64 B scales]`.
+#[allow(dead_code)]
+pub fn pack_pool_from_block_cpu(block_bytes: &[u8], pool_in_block: usize, dst: &mut [u8]) {
+    assert_eq!(block_bytes.len(), BLOCK_TOTAL_BYTES);
+    assert!(pool_in_block < POOLS_PER_BLOCK);
+    assert_eq!(dst.len(), POOL_TOTAL_BYTES);
+    let kv_off = pool_in_block * POOL_KV_BYTES;
+    let sc_off = BLOCK_KV_BYTES + pool_in_block * POOL_SCALE_BYTES;
+    dst[..POOL_KV_BYTES].copy_from_slice(&block_bytes[kv_off..kv_off + POOL_KV_BYTES]);
+    dst[POOL_KV_BYTES..].copy_from_slice(&block_bytes[sc_off..sc_off + POOL_SCALE_BYTES]);
+}
+
+/// CPU reference gather from HBM pool cache (cold pools) + HBM block table (hot pools & tail) into compact `[cap, 528]`.
+#[allow(dead_code)]
+pub fn gather_from_pool_cache_cpu(
+    pool_cache: &[u8],
+    hot_kv_blocks: &[Option<&[u8]>],
+    hot_scale_blocks: &[Option<&[u8]>],
+    unique_pools: &[i32],
+    pool_cache_slots: &[i32],
+    tail_src_base: usize,
+    tail_dst_base: usize,
+    tail_tokens: usize,
+    compact_cap: usize,
+) -> Vec<u8> {
+    assert_eq!(unique_pools.len(), pool_cache_slots.len());
+    assert_eq!(hot_kv_blocks.len(), hot_scale_blocks.len());
+    let mut compact = vec![0u8; compact_cap * LATENT_I8_ROW_BYTES];
+    for (u, (&orig_pool, &cache_slot)) in
+        unique_pools.iter().zip(pool_cache_slots.iter()).enumerate()
+    {
+        if cache_slot >= 0 {
+            let pbase = (cache_slot as usize) * POOL_TOTAL_BYTES;
+            for j in 0..KPOOL {
+                let dst_tok = u * KPOOL + j;
+                let dst = &mut compact
+                    [dst_tok * LATENT_I8_ROW_BYTES..(dst_tok + 1) * LATENT_I8_ROW_BYTES];
+                dst[..KV_DIM]
+                    .copy_from_slice(&pool_cache[pbase + j * KV_DIM..pbase + (j + 1) * KV_DIM]);
+                let s0 = pbase + POOL_KV_BYTES + j * LATENT_SCALE_BYTES;
+                dst[KV_DIM..].copy_from_slice(&pool_cache[s0..s0 + LATENT_SCALE_BYTES]);
+            }
+        } else if orig_pool >= 0 {
+            for j in 0..KPOOL {
+                let src_tok = (orig_pool as usize) * KPOOL + j;
+                let blk = src_tok >> BLOCK_SHIFT;
+                let off = src_tok & BLOCK_MASK;
+                if let (Some(kv), Some(sc)) = (
+                    hot_kv_blocks.get(blk).and_then(|v| *v),
+                    hot_scale_blocks.get(blk).and_then(|v| *v),
+                ) {
+                    let dst_tok = u * KPOOL + j;
+                    let dst = &mut compact
+                        [dst_tok * LATENT_I8_ROW_BYTES..(dst_tok + 1) * LATENT_I8_ROW_BYTES];
+                    dst[..KV_DIM].copy_from_slice(&kv[off * KV_DIM..(off + 1) * KV_DIM]);
+                    dst[KV_DIM..].copy_from_slice(
+                        &sc[off * LATENT_SCALE_BYTES..(off + 1) * LATENT_SCALE_BYTES],
+                    );
+                }
+            }
+        }
+    }
+    for j in 0..tail_tokens {
+        let src_tok = tail_src_base + j;
+        let blk = src_tok >> BLOCK_SHIFT;
+        let off = src_tok & BLOCK_MASK;
+        if let (Some(kv), Some(sc)) = (
+            hot_kv_blocks.get(blk).and_then(|v| *v),
+            hot_scale_blocks.get(blk).and_then(|v| *v),
+        ) {
+            let dst_tok = tail_dst_base + j;
+            let dst =
+                &mut compact[dst_tok * LATENT_I8_ROW_BYTES..(dst_tok + 1) * LATENT_I8_ROW_BYTES];
+            dst[..KV_DIM].copy_from_slice(&kv[off * KV_DIM..(off + 1) * KV_DIM]);
+            dst[KV_DIM..]
+                .copy_from_slice(&sc[off * LATENT_SCALE_BYTES..(off + 1) * LATENT_SCALE_BYTES]);
+        }
+    }
+    compact
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DirEntry {
     pub block_idx: usize,
@@ -393,7 +479,7 @@ pub struct DirEntry {
 
 #[cfg(feature = "v100")]
 mod ffi {
-    use super::MAX_DIR_UPDATES;
+    use super::{MAX_BATCH_COLD_SLOTS, MAX_DIR_UPDATES};
 
     #[repr(C)]
     pub(super) struct DirUpdateBatch {
@@ -431,6 +517,8 @@ mod ffi {
         pub rms_eps: f32,
         pub ln_eps: f32,
         pub w_scale: f32,
+        pub kpool_shard_world: i32,
+        pub kpool_shard_rank: i32,
     }
 
     #[repr(C)]
@@ -470,6 +558,60 @@ mod ffi {
         pub flat_cap: i32,
     }
 
+    #[repr(C)]
+    pub(super) struct PoolScatterParams {
+        pub staged_pools: u64,
+        pub pool_cache: u64,
+        pub dst_slots: u64,
+        pub count: i32,
+        pub pool_cap: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct BatchColdSlotDesc {
+        pub kv_block_ptrs: u64,
+        pub scale_block_ptrs: u64,
+        pub max_blocks: i32,
+        pub unique_offset: i32,
+        pub unique_count: i32,
+        pub compact_tok_base: i32,
+        pub tail_src_base: i32,
+        pub tail_dst_base: i32,
+        pub tail_tokens: i32,
+        pub tail_work_offset: i32,
+    }
+
+    impl BatchColdSlotDesc {
+        pub(super) const EMPTY: Self = Self {
+            kv_block_ptrs: 0,
+            scale_block_ptrs: 0,
+            max_blocks: 0,
+            unique_offset: 0,
+            unique_count: 0,
+            compact_tok_base: 0,
+            tail_src_base: 0,
+            tail_dst_base: 0,
+            tail_tokens: 0,
+            tail_work_offset: 0,
+        };
+    }
+
+    #[repr(C)]
+    pub(super) struct BatchPoolGatherParams {
+        pub pool_cache: u64,
+        pub unique_pools: u64,
+        pub pool_cache_slots: u64,
+        pub compact_latent_i8: u64,
+        pub slots: [BatchColdSlotDesc; MAX_BATCH_COLD_SLOTS],
+        pub n_slots: i32,
+        pub total_unique: i32,
+        pub pool_cap: i32,
+        pub compact_cap: i32,
+        pub total_tail_tokens: i32,
+        pub pad0: i32,
+    }
+
     extern "C" {
         pub(super) fn mistralrs_v100_glm5_mla_tier_update_dir(
             batch: *const DirUpdateBatch,
@@ -505,6 +647,14 @@ mod ffi {
         ) -> i32;
         pub(super) fn mistralrs_v100_glm5_mla_tier_unpack_span(
             params: *const TierSpanParams,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_glm5_mla_tier_scatter_pools(
+            params: *const PoolScatterParams,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_glm5_mla_tier_gather_from_pool_cache(
+            params: *const BatchPoolGatherParams,
             stream: i64,
         ) -> i32;
     }
@@ -608,6 +758,8 @@ fn tier_finish_launch(
         rms_eps: w.rms_eps,
         ln_eps: w.ln_eps,
         w_scale: w.w_scale,
+        kpool_shard_world: int(cache.kpool_shard_world())?,
+        kpool_shard_rank: int(cache.kpool_shard_rank())?,
     };
     Ok((Finished { q_lora, w_idx }, params))
 }
@@ -891,6 +1043,100 @@ pub(crate) fn unpack_span(
     };
     status("tier unpack span", unsafe {
         ffi::mistralrs_v100_glm5_mla_tier_unpack_span(&params, stream(device)?)
+    })
+}
+
+#[cfg(feature = "v100")]
+pub(crate) fn scatter_staged_pools(
+    staged_pools_ptr: u64,
+    pool_cache_ptr: u64,
+    dst_slots_ptr: u64,
+    count: usize,
+    pool_cap: usize,
+    cu_stream: i64,
+) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let params = ffi::PoolScatterParams {
+        staged_pools: staged_pools_ptr,
+        pool_cache: pool_cache_ptr,
+        dst_slots: dst_slots_ptr,
+        count: int(count)?,
+        pool_cap: int(pool_cap)?,
+    };
+    status("tier scatter pools", unsafe {
+        ffi::mistralrs_v100_glm5_mla_tier_scatter_pools(&params, cu_stream)
+    })
+}
+
+#[cfg(feature = "v100")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BatchColdSlotGather {
+    pub table: TierBlockTable,
+    pub unique_offset: usize,
+    pub unique_count: usize,
+    pub compact_tok_base: usize,
+    pub tail_src_base: usize,
+    pub tail_dst_base: usize,
+    pub tail_tokens: usize,
+    pub tail_work_offset: usize,
+}
+
+#[cfg(feature = "v100")]
+pub(crate) struct BatchPoolGatherArgs<'a> {
+    pub pool_cache_ptr: u64,
+    pub pool_cap: usize,
+    pub unique_pools_ptr: u64,
+    pub pool_cache_slots_ptr: u64,
+    pub total_unique: usize,
+    pub compact_latent_i8: &'a Tensor,
+    pub compact_cap: usize,
+    pub slots: &'a [BatchColdSlotGather],
+    pub total_tail_tokens: usize,
+}
+
+#[cfg(feature = "v100")]
+pub(crate) fn gather_compact_from_pool_cache(
+    args: &BatchPoolGatherArgs<'_>,
+    device: &Device,
+) -> Result<()> {
+    if args.slots.is_empty() || args.slots.len() > MAX_BATCH_COLD_SLOTS {
+        candle_core::bail!(
+            "glm5 mla tier batch pool gather takes 1..={MAX_BATCH_COLD_SLOTS} slots, got {}",
+            args.slots.len()
+        );
+    }
+    let mut slots = [ffi::BatchColdSlotDesc::EMPTY; MAX_BATCH_COLD_SLOTS];
+    for (i, sl) in args.slots.iter().enumerate() {
+        slots[i] = ffi::BatchColdSlotDesc {
+            kv_block_ptrs: sl.table.kv_block_ptrs,
+            scale_block_ptrs: sl.table.scale_block_ptrs,
+            max_blocks: int(sl.table.max_blocks)?,
+            unique_offset: int(sl.unique_offset)?,
+            unique_count: int(sl.unique_count)?,
+            compact_tok_base: int(sl.compact_tok_base)?,
+            tail_src_base: int(sl.tail_src_base)?,
+            tail_dst_base: int(sl.tail_dst_base)?,
+            tail_tokens: int(sl.tail_tokens)?,
+            tail_work_offset: int(sl.tail_work_offset)?,
+        };
+    }
+    let params = ffi::BatchPoolGatherParams {
+        pool_cache: args.pool_cache_ptr,
+        unique_pools: args.unique_pools_ptr,
+        pool_cache_slots: args.pool_cache_slots_ptr,
+        compact_latent_i8: aligned_u8_ptr("compact_latent_i8", args.compact_latent_i8)?,
+        slots,
+        n_slots: int(args.slots.len())?,
+        total_unique: int(args.total_unique)?,
+        pool_cap: int(args.pool_cap)?,
+        compact_cap: int(args.compact_cap)?,
+        total_tail_tokens: int(args.total_tail_tokens)?,
+        pad0: 0,
+    };
+    status("tier batch pool gather", unsafe {
+        ffi::mistralrs_v100_glm5_mla_tier_gather_from_pool_cache(&params, stream(device)?)
     })
 }
 
@@ -1204,5 +1450,29 @@ mod tests {
         for &w in &mask[2..] {
             assert_eq!(w, 0);
         }
+    }
+
+    #[test]
+    fn pool_granular_constants_and_pack_roundtrip() {
+        assert_eq!(POOL_KV_BYTES, 2048);
+        assert_eq!(POOL_SCALE_BYTES, 64);
+        assert_eq!(POOL_TOTAL_BYTES, 2112);
+        assert_eq!(MAX_BATCH_COLD_SLOTS, 16);
+        assert_eq!(POOL_TOTAL_BYTES * POOLS_PER_BLOCK, BLOCK_TOTAL_BYTES);
+
+        let mut block = vec![0u8; BLOCK_TOTAL_BYTES];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) + 13) & 0xff) as u8;
+        }
+        let mut pool_buf = vec![0u8; POOL_TOTAL_BYTES];
+        pack_pool_from_block_cpu(&block, 19, &mut pool_buf);
+        assert_eq!(
+            &pool_buf[..POOL_KV_BYTES],
+            &block[19 * POOL_KV_BYTES..20 * POOL_KV_BYTES]
+        );
+        assert_eq!(
+            &pool_buf[POOL_KV_BYTES..],
+            &block[BLOCK_KV_BYTES + 19 * POOL_SCALE_BYTES..BLOCK_KV_BYTES + 20 * POOL_SCALE_BYTES]
+        );
     }
 }

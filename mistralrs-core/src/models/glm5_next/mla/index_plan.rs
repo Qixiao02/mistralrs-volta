@@ -53,6 +53,32 @@ pub(crate) fn index_decode_island_tp4_enabled(world: usize) -> bool {
     )
 }
 
+pub(crate) fn sharded_kpool_local_pools(
+    global_pools: usize,
+    shard_world: usize,
+    shard_rank: usize,
+) -> usize {
+    if shard_world <= 1 {
+        global_pools
+    } else if global_pools > shard_rank {
+        (global_pools - 1 - shard_rank) / shard_world + 1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn sharded_kpool_global_pool(
+    local_pool: usize,
+    shard_world: usize,
+    shard_rank: usize,
+) -> usize {
+    if shard_world <= 1 {
+        local_pool
+    } else {
+        local_pool * shard_world + shard_rank
+    }
+}
+
 /// The indexer's place in its tensor-parallel group and the switches that may split its work over the group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IndexSharding {
@@ -62,6 +88,7 @@ pub(crate) struct IndexSharding {
     pub decode_world: usize,
     pub rows: IndexShard,
     pub decode: IndexDecode,
+    pub gpu_id: Option<usize>,
 }
 
 /// What sizes the steps of a prefill pass: its sequences, the pools its last row sees, the score scratch a rank may take
@@ -115,6 +142,7 @@ impl IndexSharding {
             decode_world: world,
             rows,
             decode,
+            gpu_id: None,
         }
     }
 
@@ -123,6 +151,20 @@ impl IndexSharding {
         self.decode_rank = decode_rank;
         self.decode_world = decode_world;
         self
+    }
+
+    #[cfg(feature = "v100")]
+    pub(crate) fn with_gpu_id(mut self, gpu_id: Option<usize>) -> Self {
+        self.gpu_id = gpu_id;
+        self
+    }
+
+    fn configured_kpool_shard_world(self) -> usize {
+        #[cfg(feature = "v100")]
+        if let Some(gpu_id) = self.gpu_id {
+            return super::cold_tier::configured_kpool_shard_world_for_gpu(gpu_id);
+        }
+        1
     }
 
     fn shares_rows(self, pools: usize) -> bool {
@@ -156,7 +198,13 @@ impl IndexSharding {
         if step.verify {
             return IndexRoute::Replicated;
         }
+        let kpool_world = self.configured_kpool_shard_world();
         let shards = match step.rows() {
+            1 if kpool_world > 1 => Some(IndexRoute::PoolShards(PoolShards {
+                world: kpool_world,
+                capacity: pools.div_ceil(kpool_world).max(1),
+                chunks: 1,
+            })),
             1 => self
                 .pool_shards(pools.next_power_of_two())
                 .map(IndexRoute::PoolShards),
@@ -1037,5 +1085,23 @@ mod tests {
         assert!(should_use_ks_single_verify_score(1, 8));
         assert!(should_use_ks_single_verify_score(1, 16));
         assert!(!should_use_ks_single_verify_score(2, 8));
+    }
+
+    #[test]
+    fn sharded_kpool_bijection_covers_all_global_pools_without_overlap() {
+        for &world in &[1usize, 4usize] {
+            for global_pools in [0usize, 1, 2, 3, 4, 5, 6, 7, 512, 513, 2051, 2052] {
+                let mut seen = Vec::new();
+                for rank in 0..world {
+                    let local = sharded_kpool_local_pools(global_pools, world, rank);
+                    for lp in 0..local {
+                        seen.push(sharded_kpool_global_pool(lp, world, rank));
+                    }
+                }
+                seen.sort_unstable();
+                let expected: Vec<usize> = (0..global_pools).collect();
+                assert_eq!(seen, expected, "world={world} global_pools={global_pools}");
+            }
+        }
     }
 }

@@ -17,6 +17,10 @@
 #   https://github.com/EricLBuehler/mistral.rs/pull/361
 
 Dockerfile* eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.env text eol=lf
+*.env.example text eol=lf
 mistralrs-quant/third_party/deepgemm_sm90/include/official/** -whitespace
 LICENSES/CUDA-12.8.txt -text -whitespace
 LICENSES/NCCL-2.27.5.txt -text -whitespace

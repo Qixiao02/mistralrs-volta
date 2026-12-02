@@ -2,7 +2,7 @@
 
 #[cfg(all(feature = "cuda", feature = "v100"))]
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, Mutex};
 #[cfg(feature = "cuda")]
 use std::{
     collections::{HashMap, VecDeque},
@@ -15,7 +15,10 @@ use candle_core::cuda_backend::cudarc::driver::CudaStream;
 use candle_core::Var;
 use candle_core::{DType, Device, IndexOp, Result, Tensor};
 
-use super::{mtp::Qwen4ExpMtpHead, Qwen4ExpModel};
+use super::{
+    mtp::{MtpRawTailCall, MtpRawTailMode, Qwen4ExpMtpHead},
+    Qwen4ExpModel,
+};
 #[cfg(all(feature = "cuda", feature = "v100"))]
 use crate::speculative::builtin_mtp::CHAIN_ROW_PARAM_STRIDE;
 #[cfg(feature = "cuda")]
@@ -62,15 +65,15 @@ const MTP5_EMA_TP4_DOWN: f64 = 0.80;
 #[cfg(feature = "cuda")]
 const GROUPED_VERIFY_GRAPH_DEPTHS: [usize; 2] = [3, 4];
 #[cfg(feature = "cuda")]
-const GROUPED_VERIFY_GRAPH_MAX_BATCH: usize = 8;
+const GROUPED_VERIFY_GRAPH_MAX_BATCH: usize = 16;
 #[cfg(feature = "cuda")]
-const MAX_MTP_GRAPH_ROWS: usize = 64;
+const MAX_MTP_GRAPH_ROWS: usize = 80;
 #[cfg(feature = "cuda")]
 const MAX_MTP_STEP_GRAPH_ENTRIES: usize = 2;
 #[cfg(all(feature = "cuda", feature = "v100"))]
-const MAX_MTP_CHAIN_GRAPH_ENTRIES: usize = 8;
+const MAX_MTP_CHAIN_GRAPH_ENTRIES: usize = 12;
 #[cfg(all(feature = "cuda", feature = "v100"))]
-const MTP_CHAIN_BATCH_BUCKETS: [usize; 3] = [1, 4, 8];
+const MTP_CHAIN_BATCH_BUCKETS: [usize; 4] = [1, 4, 8, 16];
 #[cfg(all(feature = "cuda", feature = "v100"))]
 const MTP_GREEDY_ROW_PARAMS: [f32; CHAIN_ROW_PARAM_STRIDE] = [1.0, 1.0, 1.0, 0.0];
 #[cfg(feature = "cuda")]
@@ -1692,6 +1695,33 @@ fn max_verify_graph_batch(depth: usize) -> usize {
     }
 }
 
+pub(super) enum MtpRawTailScope {
+    Prefill {
+        owners: Vec<(usize, u32)>,
+        capacity: usize,
+        is_final_prompt_chunk: bool,
+        chunk_ranges: Vec<(usize, usize)>,
+    },
+    Propose {
+        owners: Vec<(usize, u32)>,
+        base_lens: Vec<usize>,
+        capacity: usize,
+        call_idx: usize,
+    },
+}
+
+struct MtpRawTailScopeGuard<'a> {
+    slot: &'a Mutex<Option<MtpRawTailScope>>,
+}
+
+impl Drop for MtpRawTailScopeGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
 impl Qwen4ExpModel {
     fn mtp_n_predict(&self) -> usize {
         self.mtp_n_predict.load(Ordering::Relaxed)
@@ -1702,6 +1732,60 @@ impl Qwen4ExpModel {
             .mtp
             .as_ref()
             .ok_or_else(|| candle_core::Error::msg("Qwen4-Exp MTP head is not loaded"))
+    }
+
+    fn mtp_graphs_disabled_for_host_kv(&self) -> bool {
+        self.text.has_cold_qsa_tier() || crate::v100::qsa_cold_tier::host_kv_enabled()
+    }
+
+    fn enter_mtp_raw_tail_scope(&self, scope: MtpRawTailScope) -> MtpRawTailScopeGuard<'_> {
+        *self
+            .mtp_raw_tail_scope
+            .lock()
+            .expect("mtp raw-tail scope poisoned") = Some(scope);
+        MtpRawTailScopeGuard {
+            slot: &self.mtp_raw_tail_scope,
+        }
+    }
+
+    fn resolve_mtp_owners(
+        &self,
+        seq_ids: &[usize],
+        sequences: Option<&[&crate::sequence::Sequence]>,
+    ) -> Result<(Vec<(usize, u32)>, usize)> {
+        let hybrid = self.text.cache.hybrid();
+        let capacity = hybrid.recurrent_capacity();
+        let mut fallback_slots: Option<Vec<(usize, u32)>> = None;
+        let mut owners = Vec::with_capacity(seq_ids.len());
+        for (idx, &seq_id) in seq_ids.iter().enumerate() {
+            let slot_from_seq = sequences
+                .and_then(|seqs| seqs.get(idx))
+                .and_then(|seq| seq.recurrent_state_idx())
+                .map(|slot| u32::try_from(slot).map_err(candle_core::Error::wrap))
+                .transpose()?;
+            let slot = match slot_from_seq {
+                Some(slot) => slot,
+                None => {
+                    let current = match &fallback_slots {
+                        Some(current) => current,
+                        None => {
+                            fallback_slots = Some(hybrid.current_sequence_slots()?);
+                            fallback_slots.as_ref().expect("populated above")
+                        }
+                    };
+                    current
+                        .iter()
+                        .find_map(|&(owner, slot)| (owner == seq_id).then_some(slot))
+                        .ok_or_else(|| {
+                            candle_core::Error::msg(format!(
+                                "MTP raw-tail missing recurrent slot for sequence {seq_id}"
+                            ))
+                        })?
+                }
+            };
+            owners.push((seq_id, slot));
+        }
+        Ok((owners, capacity))
     }
 }
 
@@ -1729,8 +1813,52 @@ impl BuiltinMtpHost for Qwen4ExpModel {
         positions: &Tensor,
         attention: MtpAttentionInputs<'_>,
     ) -> Result<MtpDraftOutput> {
-        self.mtp_head()?
-            .forward(input_embeds, target_hidden, positions, attention)
+        let mtp = self.mtp_head()?;
+        let scope_snapshot = if self.text.mtp_raw_tail_enabled {
+            let mut guard = self
+                .mtp_raw_tail_scope
+                .lock()
+                .expect("mtp raw-tail scope poisoned");
+            match guard.as_mut() {
+                Some(MtpRawTailScope::Propose {
+                    owners,
+                    base_lens,
+                    capacity,
+                    call_idx,
+                }) => {
+                    let idx = *call_idx;
+                    *call_idx += 1;
+                    Some((
+                        owners.clone(),
+                        *capacity,
+                        (idx == 0).then(|| base_lens.clone()),
+                    ))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let raw_tail = scope_snapshot
+            .as_ref()
+            .map(|(owners, capacity, base_lens)| {
+                let mode = match base_lens {
+                    Some(base_lens) => MtpRawTailMode::Refresh { base_lens },
+                    None => MtpRawTailMode::Chain,
+                };
+                MtpRawTailCall {
+                    owners,
+                    capacity: *capacity,
+                    mode,
+                }
+            });
+        mtp.forward_with_raw_tail(
+            input_embeds,
+            target_hidden,
+            positions,
+            attention,
+            raw_tail.as_ref(),
+        )
     }
 
     fn mtp_prefill_kv_only(
@@ -1740,8 +1868,48 @@ impl BuiltinMtpHost for Qwen4ExpModel {
         positions: &Tensor,
         attention: MtpAttentionInputs<'_>,
     ) -> Result<()> {
-        self.mtp_head()?
-            .prefill_kv_only(input_embeds, target_hidden, positions, attention)
+        let mtp = self.mtp_head()?;
+        let scope_snapshot = if self.text.mtp_raw_tail_enabled {
+            let guard = self
+                .mtp_raw_tail_scope
+                .lock()
+                .expect("mtp raw-tail scope poisoned");
+            match guard.as_ref() {
+                Some(MtpRawTailScope::Prefill {
+                    owners,
+                    capacity,
+                    is_final_prompt_chunk,
+                    chunk_ranges,
+                }) => Some((
+                    owners.clone(),
+                    *capacity,
+                    *is_final_prompt_chunk,
+                    chunk_ranges.clone(),
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let raw_tail = scope_snapshot
+            .as_ref()
+            .map(
+                |(owners, capacity, is_final, chunk_ranges)| MtpRawTailCall {
+                    owners,
+                    capacity: *capacity,
+                    mode: MtpRawTailMode::Prefill {
+                        is_final_prompt_chunk: *is_final,
+                        chunk_ranges,
+                    },
+                },
+            );
+        mtp.prefill_kv_only_with_raw_tail(
+            input_embeds,
+            target_hidden,
+            positions,
+            attention,
+            raw_tail.as_ref(),
+        )
     }
 
     fn mtp_prefill_needs_causal_mask(&self) -> bool {
@@ -1758,6 +1926,9 @@ impl BuiltinMtpHost for Qwen4ExpModel {
 
     #[cfg(feature = "cuda")]
     fn mtp_try_step_graph(&self, args: MtpStepGraphArgs<'_>) -> Result<Option<(Tensor, Tensor)>> {
+        if self.mtp_graphs_disabled_for_host_kv() {
+            return Ok(None);
+        }
         let head = self
             .draft_lm_head
             .lock()
@@ -1781,6 +1952,9 @@ impl BuiltinMtpHost for Qwen4ExpModel {
     ) -> bool {
         #[cfg(feature = "v100")]
         {
+            if self.mtp_graphs_disabled_for_host_kv() {
+                return false;
+            }
             let Some(padded_batch) = mtp_chain_batch_bucket(batch) else {
                 return false;
             };
@@ -1804,6 +1978,9 @@ impl BuiltinMtpHost for Qwen4ExpModel {
     ) -> Result<Option<MtpChainProposeOut>> {
         #[cfg(feature = "v100")]
         {
+            if self.mtp_graphs_disabled_for_host_kv() {
+                return Ok(None);
+            }
             let head = self
                 .draft_lm_head
                 .lock()
@@ -1977,6 +2154,9 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
     }
 
     fn evict_speculative_cuda_graphs(&self, max_entries: usize) -> usize {
+        if max_entries == usize::MAX {
+            self.text.purge_cold_qsa_scratch();
+        }
         #[cfg(feature = "cuda")]
         {
             self.mtp_graphs
@@ -2024,6 +2204,17 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
         &mut self,
         ctx: SpeculativeProposeBatchCtx<'_>,
     ) -> Result<Option<SpeculativeProposalBatch>> {
+        let _raw_tail_guard = if self.text.mtp_raw_tail_enabled {
+            let (owners, capacity) = self.resolve_mtp_owners(ctx.seq_ids, Some(ctx.sequences))?;
+            Some(self.enter_mtp_raw_tail_scope(MtpRawTailScope::Propose {
+                owners,
+                base_lens: ctx.base_lens.to_vec(),
+                capacity,
+                call_idx: 0,
+            }))
+        } else {
+            None
+        };
         self.mtp_proposer.propose(self, ctx, self.mtp_n_predict())
     }
 
@@ -2049,6 +2240,17 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
         if self.mtp_n_predict() == 0 {
             return Ok(());
         }
+        let _raw_tail_guard = if self.text.mtp_raw_tail_enabled {
+            let (owners, capacity) = self.resolve_mtp_owners(ctx.seq_ids, None)?;
+            Some(self.enter_mtp_raw_tail_scope(MtpRawTailScope::Prefill {
+                owners,
+                capacity,
+                is_final_prompt_chunk: ctx.is_final_prompt_chunk,
+                chunk_ranges: ctx.chunk_ranges.to_vec(),
+            }))
+        } else {
+            None
+        };
         self.mtp_proposer.prefill(self, ctx)
     }
 
@@ -2077,19 +2279,20 @@ mod tests {
     use super::{max_verify_graph_batch, slot_for_context_len};
 
     #[test]
-    fn grouped_verify_graphs_cover_depths_three_and_four_through_batch_eight() {
+    fn grouped_verify_graphs_cover_depths_three_and_four_through_batch_sixteen() {
         use crate::speculative::SpeculativeGraphPlan;
 
         for depth in [3, 4] {
-            assert_eq!(max_verify_graph_batch(depth), 8);
+            assert_eq!(max_verify_graph_batch(depth), 16);
+            assert!(16 * (depth + 1) <= super::MAX_MTP_GRAPH_ROWS);
             let plans = [SpeculativeGraphPlan::new(
                 depth,
                 Some(max_verify_graph_batch(depth)),
             )];
-            for batch in [7, 8] {
+            for batch in [7, 8, 15, 16] {
                 assert!(SpeculativeGraphPlan::allows(&plans, depth + 1, batch));
             }
-            assert!(!SpeculativeGraphPlan::allows(&plans, depth + 1, 9));
+            assert!(!SpeculativeGraphPlan::allows(&plans, depth + 1, 17));
         }
         for (depth, max_batch) in [(1, 15), (2, 10), (6, 4), (7, 3), (15, 1), (31, 0)] {
             assert_eq!(max_verify_graph_batch(depth), max_batch);
@@ -2169,7 +2372,10 @@ mod tests {
             for batch in 5..=8 {
                 assert_eq!(super::mtp_chain_batch_bucket(batch), Some(8));
             }
-            assert_eq!(super::mtp_chain_batch_bucket(9), None);
+            for batch in 9..=16 {
+                assert_eq!(super::mtp_chain_batch_bucket(batch), Some(16));
+            }
+            assert_eq!(super::mtp_chain_batch_bucket(17), None);
         }
     }
 }
@@ -2197,10 +2403,12 @@ mod mtp5_policy_tests {
     fn b_aware_clamps_mtp5_for_multi_batch_only() {
         assert_eq!(b_aware_depth(4, 1, 4), 4);
         assert_eq!(b_aware_depth(4, 8, 4), 4);
+        assert_eq!(b_aware_depth(4, 16, 4), 4);
         assert_eq!(b_aware_depth(5, 1, 5), 5);
         assert_eq!(b_aware_depth(5, 1, 4), 4);
         assert_eq!(b_aware_depth(5, 2, 5), 4);
         assert_eq!(b_aware_depth(5, 8, 5), 4);
+        assert_eq!(b_aware_depth(5, 16, 5), 4);
     }
 
     #[test]
@@ -2211,14 +2419,14 @@ mod mtp5_policy_tests {
         assert_eq!(plans[1].proposal_len, 4);
         #[cfg(feature = "cuda")]
         {
-            assert_eq!(plans[0].max_batch, Some(1));
-            assert_eq!(plans[1].max_batch, Some(8));
+            assert_eq!(plans[0].max_batch_size, Some(1));
+            assert_eq!(plans[1].max_batch_size, Some(16));
         }
         let mtp4 = build_speculative_graph_plans(4, &[]);
         assert_eq!(mtp4.len(), 1);
         assert_eq!(mtp4[0].proposal_len, 4);
         #[cfg(feature = "cuda")]
-        assert_eq!(mtp4[0].max_batch, Some(8));
+        assert_eq!(mtp4[0].max_batch_size, Some(16));
     }
 
     #[test]

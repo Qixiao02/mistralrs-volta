@@ -952,13 +952,23 @@ fn forward_mla_multi_verify(
             steps.push(step);
         }
         // Re-check after all slots call latent_store because elastic reclaim can evict an earlier slot.
-        let any_cold_tier = caches.iter().any(|c| {
+        let use_cold_batch = caches.iter().any(|c| {
             matches!(
                 &c.layers[layer_idx],
-                Glm5NextLayerCache::Mla(m) if m.has_evicted_cold_blocks()
+                Glm5NextLayerCache::Mla(m) if m.has_evicted_cold_blocks() || m.has_sharded_kpool()
             )
         });
-        if !any_cold_tier {
+        if use_cold_batch {
+            let mut mla_caches: Vec<&mut Glm5NextMlaCache> = Vec::with_capacity(caches.len());
+            for slot_cache in caches.iter_mut() {
+                let Glm5NextLayerCache::Mla(c) = &mut slot_cache.layers[layer_idx] else {
+                    candle_core::bail!("expected MLA cache at layer {layer_idx}");
+                };
+                mla_caches.push(c);
+            }
+            return mla.forward_multi_verify_cold(x, slices, &mut mla_caches, allow_partial);
+        }
+        {
             for (slice, slot_cache) in slices.iter().zip(caches.iter_mut()) {
                 let Glm5NextLayerCache::Mla(c) = &mut slot_cache.layers[layer_idx] else {
                     candle_core::bail!("expected MLA cache at layer {layer_idx}");
@@ -1099,18 +1109,6 @@ fn forward_mla_multi_verify(
             ));
         }
     }
-    #[cfg(feature = "v100")]
-    if mla.latent_kernels {
-        let mut outs = Vec::with_capacity(slices.len());
-        for (slice, slot_cache) in slices.iter().zip(caches.iter_mut()) {
-            let Glm5NextLayerCache::Mla(c) = &mut slot_cache.layers[layer_idx] else {
-                candle_core::bail!("expected MLA cache at layer {layer_idx}");
-            };
-            let x_b = x.narrow(1, slice.offset, slice.rows)?.contiguous()?;
-            outs.push(mla.forward_verify(&x_b, c)?);
-        }
-        return Ok((Tensor::cat(&outs, 1)?, false));
-    }
 
     let _ = (total_rows, hid, allow_partial);
     let mut outs = Vec::with_capacity(slices.len());
@@ -1185,13 +1183,13 @@ fn forward_mla_tree_verify(
 ) -> Result<(Tensor, bool)> {
     let (_b, rows, hid) = x.dims3()?;
     #[cfg(feature = "v100")]
-    if mla.latent_kernels && cache.can_stay_hot_for_tree() {
+    if mla.latent_kernels && !cache.has_sharded_kpool() && cache.can_stay_hot_for_tree() {
         use crate::v100::glm5_mla as kernels;
         cache.wait_pending_restore_event(x.device())?;
         let mask_dev = tree_mask_u8
             .ok_or_else(|| candle_core::Error::Msg("tree_mask_u8 required on CUDA".into()))?;
         let store = cache.latent_store(1, rows, x.device())?.verifying();
-        if !cache.has_evicted_cold_blocks() {
+        if !cache.has_evicted_cold_blocks() && !cache.has_sharded_kpool() {
             let step = kernels::Step {
                 batch: 1,
                 tokens: rows,
@@ -1239,16 +1237,16 @@ fn forward_mla_tree_verify(
     Ok((mla.forward_reference_tree(x, cache, tree_mask)?, false))
 }
 
-struct LayerAfterAttnCtx<'a> {
-    layer: &'a Glm5NextDecoderLayer,
-    streams: &'a Tensor,
-    attn_out: &'a Tensor,
-    is_partial: bool,
-    act_dtype: DType,
-    next: Option<&'a Glm5NextDecoderLayer>,
+pub(super) struct LayerAfterAttnCtx<'a> {
+    pub(super) layer: &'a Glm5NextDecoderLayer,
+    pub(super) streams: &'a Tensor,
+    pub(super) attn_out: &'a Tensor,
+    pub(super) is_partial: bool,
+    pub(super) act_dtype: DType,
+    pub(super) next: Option<&'a Glm5NextDecoderLayer>,
 }
 
-fn finish_layer_after_attn(
+pub(super) fn finish_layer_after_attn(
     ctx: LayerAfterAttnCtx<'_>,
     entry: Glm5NextLayerEntry,
 ) -> Result<(Tensor, Option<Glm5NextLayerEntry>)> {
@@ -1789,6 +1787,7 @@ impl Glm5NextModel {
             );
         }
         let mut taps = vec![None; taps_of.len()];
+        self.prefetch_next_mla_layer_mut(None, caches)?;
         let mut entry = self.layers[0].enter(&streams, self.act_dtype)?;
         for (i, layer) in self.layers.iter().enumerate() {
             #[cfg(feature = "v100")]
@@ -1800,7 +1799,11 @@ impl Glm5NextModel {
                     forward_kda_multi_verify(kda, &entry.x, slices, caches, i, allow_partial)?
                 }
                 Glm5NextAttnBlock::Mla(mla) => {
-                    forward_mla_multi_verify(mla, &entry.x, slices, caches, i, allow_partial)?
+                    let res =
+                        forward_mla_multi_verify(mla, &entry.x, slices, caches, i, allow_partial)?;
+                    // Overlap the next MLA layer's cold pool DMA with this layer's MoE and 3 KDA+MoE layers.
+                    self.prefetch_next_mla_layer_mut(Some(i), caches)?;
+                    res
                 }
             };
             let next = self.layers.get(i + 1);
@@ -2042,8 +2045,8 @@ impl Glm5NextModel {
                 }
             }
         }
-        // Check cold blocks after all slots prepare because elastic reclaim can evict an earlier slot.
-        if caches.iter().any(|c| c.has_evicted_cold_blocks()) {
+        // Check cold blocks/sharded kpool after all slots prepare because elastic reclaim can evict an earlier slot.
+        if caches.iter().any(|c| c.uses_batched_cold_mla()) {
             for (cache, vg) in caches.iter_mut().zip(verify_graphs.iter_mut()) {
                 self.sync_verify_past(&**cache, &**vg)?;
                 cache.wait_pending_restore_events(self.device())?;
@@ -2310,7 +2313,7 @@ impl Glm5NextModel {
                 let _ = mla.latent_store(1, rows, self.device())?;
             }
         }
-        if cache.has_evicted_cold_blocks() {
+        if cache.uses_batched_cold_mla() {
             self.sync_verify_past(cache, verify_graphs)?;
             cache.wait_pending_restore_events(self.device())?;
             cache.sync_past()?;
@@ -2494,7 +2497,7 @@ impl Glm5NextModel {
                 || !crate::v100::enabled()
                 || self.act_dtype != DType::F16
                 || !super::mla::latent_kernels_fit(&self.cfg, self.tp.local_attention_heads)
-                || cache.has_evicted_cold_blocks()
+                || cache.uses_batched_cold_mla()
                 || cache.layers.len() != self.layers.len()
             {
                 return false;
@@ -4100,7 +4103,7 @@ fn load_batched_drafter_entry(
         })
         .collect();
     kernels::pack_multi_taps_rows_strided(tap_tensors, &tap_ranges, BLOCK_ROWS, &entry.taps)?;
-    let mut pinned = entry
+    let pinned = entry
         .pinned
         .lock()
         .map_err(|_| candle_core::Error::Msg("drafter pinned stage poisoned".into()))?;

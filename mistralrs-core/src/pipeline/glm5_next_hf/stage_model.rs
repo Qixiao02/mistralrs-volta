@@ -549,6 +549,17 @@ impl Glm5NextStageModel {
         &self.model
     }
 
+    fn is_staged(&self) -> bool {
+        #[cfg(feature = "v100")]
+        {
+            self.staged || !(self.model.stage_spec().embed && self.model.stage_spec().head)
+        }
+        #[cfg(not(feature = "v100"))]
+        {
+            !(self.model.stage_spec().embed && self.model.stage_spec().head)
+        }
+    }
+
     #[cfg(feature = "v100")]
     pub fn front_taps(&self) -> usize {
         self.front_taps
@@ -957,6 +968,10 @@ impl PassModel for Glm5NextStageModel {
 
     fn seqlen(cache: &Glm5NextCache) -> usize {
         cache.seqlen
+    }
+
+    fn available_pass_bytes(&self) -> Option<usize> {
+        <Glm5NextModel as PassModel>::available_pass_bytes(&self.model)
     }
 
     fn chunk_rows(cache: &Glm5NextCache) -> usize {
@@ -1407,11 +1422,21 @@ impl PassModel for Glm5NextStageModel {
     }
 
     fn supports_tree_spec_slot(&self, cache: &Glm5NextCache) -> bool {
-        self.supports_tree_spec_impl() && cache.can_stay_hot_for_tree()
+        self.supports_tree_spec_impl()
+            && staged_supports_tree_spec(
+                self.is_staged(),
+                cache.has_cold_tier(),
+                cache.has_sharded_kpool(),
+                cache.can_stay_hot_for_tree(),
+            )
     }
 
     fn supports_discardable_verify(&self, cache: &Glm5NextCache) -> bool {
-        self.model.cache_supports_discardable_verify(cache)
+        staged_supports_discardable_verify(
+            self.is_staged(),
+            cache.has_cold_tier(),
+            self.model.cache_supports_discardable_verify(cache),
+        )
     }
 
     fn discard_uncommitted_verify(&self, cache: &mut Glm5NextCache) {
@@ -1645,6 +1670,32 @@ impl PassModel for Glm5NextStageModel {
             Ok((self.propose_hybrid_drafts(spec, req)?, None))
         }
     }
+}
+
+pub(crate) fn staged_supports_tree_spec(
+    staged: bool,
+    has_cold_tier: bool,
+    has_sharded_kpool: bool,
+    can_stay_hot_for_tree: bool,
+) -> bool {
+    // PP2 stages have unequal MLA counts and can evict cold blocks on different steps.
+    if staged {
+        !has_cold_tier && !has_sharded_kpool
+    } else {
+        can_stay_hot_for_tree
+    }
+}
+
+pub(crate) fn staged_supports_discardable_verify(
+    staged: bool,
+    has_cold_tier: bool,
+    cache_discardable: bool,
+) -> bool {
+    // PP2 cross-stage prefetch cannot depend on per-stage dynamic cold eviction state.
+    if staged && has_cold_tier {
+        return false;
+    }
+    cache_discardable
 }
 
 #[cfg(all(test, feature = "v100"))]
@@ -2314,5 +2365,35 @@ mod tests {
             "Exact prefix-cache + c=1<->c=4 transition output diverged from plain greedy decode"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::{staged_supports_discardable_verify, staged_supports_tree_spec};
+
+    #[test]
+    fn pp2_cold_tier_gates_agree_across_stages_under_asymmetric_eviction() {
+        // Stage 0 evicted cold blocks while Stage 1 stays hot: both must agree to disable.
+        let s0_tree = staged_supports_tree_spec(true, true, false, false);
+        let s1_tree = staged_supports_tree_spec(true, true, false, true);
+        assert_eq!(s0_tree, s1_tree);
+        assert!(!s0_tree);
+
+        let s0_disc = staged_supports_discardable_verify(true, true, false);
+        let s1_disc = staged_supports_discardable_verify(true, true, true);
+        assert_eq!(s0_disc, s1_disc);
+        assert!(!s0_disc);
+
+        // Non-cold-tier PP2 (Profile B) keeps both tree spec and discardable prefetch enabled.
+        assert!(staged_supports_tree_spec(true, false, false, true));
+        assert!(!staged_supports_tree_spec(true, false, true, true));
+        assert!(staged_supports_discardable_verify(true, false, true));
+
+        // Single-stage HTP8 still honors dynamic hot checks when 0 blocks are cold.
+        assert!(staged_supports_tree_spec(false, true, false, true));
+        assert!(!staged_supports_tree_spec(false, true, false, false));
+        assert!(staged_supports_discardable_verify(false, true, true));
+        assert!(!staged_supports_discardable_verify(false, true, false));
     }
 }

@@ -20,18 +20,22 @@ use crate::v100::{
     glm5_embed::{self, HostTokenCell},
 };
 
-#[cfg(feature = "v100")]
-use super::layer::RaggedAttnCtx;
 use super::{
     config::{Glm5NextConfig, Glm5NextKvFormat, Glm5NextLayerType, Glm5NextTpPlan},
     hc::{hc_mean_norm, Glm5NextHc},
     kda::{even_shard, load_linear_with_shard, KdaSnapshot},
-    layer::{Glm5NextDecoderLayer, Glm5NextLayerCache, Glm5NextRoutedExperts},
+    layer::{Glm5NextAttnBlock, Glm5NextDecoderLayer, Glm5NextLayerCache, Glm5NextRoutedExperts},
     stage::{
         Glm5NextHeadMode, Glm5NextStageIn, Glm5NextStageOut, Glm5NextStageSpec, Glm5NextTokens,
         STREAM_DTYPE,
     },
     tuning::KdaCkptCodec,
+};
+#[cfg(feature = "v100")]
+use super::{
+    layer::RaggedAttnCtx,
+    mla::Glm5NextMlaCache,
+    spec_multi::{finish_layer_after_attn, LayerAfterAttnCtx},
 };
 
 mod pass_plan;
@@ -40,6 +44,8 @@ mod recycle;
 pub(super) mod verify;
 
 const PAGE_RELEASE_LAG: usize = 4;
+#[cfg(feature = "v100")]
+const MAX_RAGGED_COLD_BATCH: usize = super::mla::cold_tier::MAX_TIERED_HOT_SEQS;
 // Most rows (sequences x tokens) one pass through the layers takes; 8192 is supported in HTP8 with sharded mHC.
 pub(super) const PREFILL_CHUNK_ROWS: usize = 8192;
 // Legacy curve anchor and PP2xTP4 stage ceiling keep existing PP2xTP4/TP4 chunking unchanged.
@@ -870,10 +876,23 @@ impl Glm5NextCache {
             .any(|l| matches!(l, Glm5NextLayerCache::Mla(m) if m.has_evicted_cold_blocks()))
     }
 
-    pub fn can_stay_hot_for_tree(&self) -> bool {
+    pub fn has_sharded_kpool(&self) -> bool {
         self.layers
             .iter()
-            .all(|l| !matches!(l, Glm5NextLayerCache::Mla(m) if !m.can_stay_hot_for_tree()))
+            .any(|l| matches!(l, Glm5NextLayerCache::Mla(m) if m.has_sharded_kpool()))
+    }
+
+    pub fn uses_batched_cold_mla(&self) -> bool {
+        self.has_evicted_cold_blocks() || self.has_sharded_kpool()
+    }
+
+    pub fn can_stay_hot_for_tree(&self) -> bool {
+        self.layers.iter().all(|l| {
+            !matches!(
+                l,
+                Glm5NextLayerCache::Mla(m) if m.has_sharded_kpool() || !m.can_stay_hot_for_tree()
+            )
+        })
     }
 
     pub(crate) fn prepare_mid_chunk_kda_checkpoint(&mut self, offset: usize, codec: KdaCkptCodec) {
@@ -1807,23 +1826,33 @@ impl Glm5NextModel {
         let mut streams = self.stage_streams(input)?;
         pass_plan::mark(probe, super::prefill_probe::Phase::Embed);
         let s = streams.dim(1)?;
+        if s == 1 {
+            self.prefetch_next_mla_layer_single(None, cache)?;
+        }
         let mut entry = self.layers[0].enter(&streams, self.act_dtype)?;
         pass_plan::mark(probe, super::prefill_probe::Phase::Mix);
-        for (i, (layer, layer_cache)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate()
-        {
+        for i in 0..self.layers.len() {
+            let layer = &self.layers[i];
             let next = self.layers.get(i + 1);
             let (out, next_entry) = match probe {
                 Some(probe) => layer.probed(probe).forward_entered(
                     &streams,
                     entry,
-                    layer_cache,
+                    &mut cache.layers[i],
                     self.act_dtype,
                     next,
                 )?,
-                None => {
-                    layer.forward_entered(&streams, entry, layer_cache, self.act_dtype, next)?
-                }
+                None => layer.forward_entered(
+                    &streams,
+                    entry,
+                    &mut cache.layers[i],
+                    self.act_dtype,
+                    next,
+                )?,
             };
+            if s == 1 && matches!(layer.attn, Glm5NextAttnBlock::Mla(_)) {
+                self.prefetch_next_mla_layer_single(Some(i), cache)?;
+            }
             streams = out;
             match next_entry {
                 Some(e) => entry = e,
@@ -2057,24 +2086,26 @@ impl Glm5NextModel {
                     }
                 }
             }
-            if !caches.iter().any(|c| c.has_evicted_cold_blocks()) {
-                let tables = self.build_ragged_tables(caches)?;
-                if !caches.iter().any(|c| c.has_evicted_cold_blocks()) {
-                    return self.forward_ragged_with_tables(
-                        RaggedForward {
-                            input,
-                            mla_table: &tables.mla_table,
-                            kda_table: &tables.kda_table,
-                            max_past: tables.max_past,
-                            format: tables.format,
-                            graph: false,
-                            kda_leapquant: tables.kda_leapquant,
-                            head,
-                        },
-                        caches,
-                    );
-                }
+            if caches.iter().any(|c| c.uses_batched_cold_mla()) {
+                return self.forward_stage_ragged_cold(input, caches, head);
             }
+            let tables = self.build_ragged_tables(caches)?;
+            if caches.iter().any(|c| c.uses_batched_cold_mla()) {
+                return self.forward_stage_ragged_cold(input, caches, head);
+            }
+            return self.forward_ragged_with_tables(
+                RaggedForward {
+                    input,
+                    mla_table: &tables.mla_table,
+                    kda_table: &tables.kda_table,
+                    max_past: tables.max_past,
+                    format: tables.format,
+                    graph: false,
+                    kda_leapquant: tables.kda_leapquant,
+                    head,
+                },
+                caches,
+            );
         }
         self.forward_stage_ragged_fallback(input, caches, head)
     }
@@ -2158,16 +2189,267 @@ impl Glm5NextModel {
         Ok(Glm5NextStageOut::Tokens(tok))
     }
 
-    #[cfg(feature = "v100")]
-    pub(super) fn build_ragged_tables(
+    pub(super) fn next_mla_layer_index(&self, after: Option<usize>) -> Option<usize> {
+        let start = after.map_or(0, |i| i + 1);
+        (start..self.layers.len())
+            .find(|&idx| matches!(self.layers[idx].attn, Glm5NextAttnBlock::Mla(_)))
+    }
+
+    pub(super) fn prefetch_next_mla_layer_single(
         &self,
+        after: Option<usize>,
+        cache: &Glm5NextCache,
+    ) -> Result<()> {
+        let Some(next_idx) = self.next_mla_layer_index(after) else {
+            return Ok(());
+        };
+        let Glm5NextAttnBlock::Mla(mla) = &self.layers[next_idx].attn else {
+            return Ok(());
+        };
+        if let Some(Glm5NextLayerCache::Mla(m)) = cache.layers.get(next_idx) {
+            if m.has_evicted_cold_blocks() {
+                mla.prefetch_cold_layer_hint(&[m], &self.device)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn prefetch_next_mla_layer_mut(
+        &self,
+        after: Option<usize>,
+        caches: &[&mut Glm5NextCache],
+    ) -> Result<()> {
+        let Some(next_idx) = self.next_mla_layer_index(after) else {
+            return Ok(());
+        };
+        let Glm5NextAttnBlock::Mla(mla) = &self.layers[next_idx].attn else {
+            return Ok(());
+        };
+        let any_cold = caches.iter().any(|c| {
+            matches!(
+                c.layers.get(next_idx),
+                Some(Glm5NextLayerCache::Mla(m)) if m.has_evicted_cold_blocks()
+            )
+        });
+        if !any_cold {
+            return Ok(());
+        }
+        let mut mla_caches = Vec::with_capacity(caches.len());
+        for cache in caches {
+            if let Some(Glm5NextLayerCache::Mla(m)) = cache.layers.get(next_idx) {
+                if m.has_evicted_cold_blocks() {
+                    mla_caches.push(m);
+                }
+            }
+        }
+        mla.prefetch_cold_layer_hint(&mla_caches, &self.device)
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn forward_stage_ragged_cold(
+        &self,
+        input: Glm5NextStageIn<'_>,
         caches: &mut [&mut Glm5NextCache],
-    ) -> Result<RaggedTables> {
-        const _: () = assert!(std::mem::size_of::<crate::v100::glm5_mla::RaggedMlaRow>() == 48);
-        const _: () = assert!(std::mem::size_of::<crate::v100::glm5_kda::RaggedKdaRow>() == 32);
-        const _: () = assert!(
-            std::mem::size_of::<crate::v100::glm5_kda_leapquant::RaggedLeapQuantKdaRow>() == 64
-        );
+        head: Glm5NextHeadMode,
+    ) -> Result<Glm5NextStageOut> {
+        if caches.is_empty() {
+            candle_core::bail!("a ragged GLM5-Next pass needs at least 1 sequence");
+        }
+        if caches.len() <= MAX_RAGGED_COLD_BATCH {
+            return self.forward_stage_ragged_cold_chunk(input, caches, head);
+        }
+        let batch = caches.len();
+        let row_head = if head == Glm5NextHeadMode::GreedyHost {
+            Glm5NextHeadMode::Greedy
+        } else {
+            head
+        };
+        let mut streams_out = Vec::new();
+        let mut logits_out = Vec::new();
+        let mut tokens_out = Vec::new();
+        let mut offset = 0usize;
+        for chunk in caches.chunks_mut(MAX_RAGGED_COLD_BATCH) {
+            let n = chunk.len();
+            let out = match input {
+                Glm5NextStageIn::Ids(ids) => {
+                    let ids = token_rows(ids)?;
+                    if ids.dim(0)? != batch || ids.dim(1)? != 1 {
+                        candle_core::bail!(
+                            "GLM5-Next ragged ids {:?} do not match {batch} x 1",
+                            ids.dims()
+                        );
+                    }
+                    let slice = ids.narrow(0, offset, n)?.contiguous()?;
+                    self.forward_stage_ragged_cold_chunk(
+                        Glm5NextStageIn::Ids(&slice),
+                        chunk,
+                        row_head,
+                    )?
+                }
+                Glm5NextStageIn::Streams(s) => {
+                    if s.dim(0)? != batch || s.dim(1)? != 1 {
+                        candle_core::bail!(
+                            "GLM5-Next ragged streams {:?} do not match {batch} x 1",
+                            s.dims()
+                        );
+                    }
+                    let slice = s.narrow(0, offset, n)?.contiguous()?;
+                    self.forward_stage_ragged_cold_chunk(
+                        Glm5NextStageIn::Streams(&slice),
+                        chunk,
+                        row_head,
+                    )?
+                }
+                Glm5NextStageIn::Embeds(e) => {
+                    if e.dim(0)? != batch || e.dim(1)? != 1 {
+                        candle_core::bail!(
+                            "GLM5-Next ragged embeds {:?} do not match {batch} x 1",
+                            e.dims()
+                        );
+                    }
+                    let slice = e.narrow(0, offset, n)?.contiguous()?;
+                    self.forward_stage_ragged_cold_chunk(
+                        Glm5NextStageIn::Embeds(&slice),
+                        chunk,
+                        row_head,
+                    )?
+                }
+            };
+            offset += n;
+            match out {
+                Glm5NextStageOut::Streams(t) => streams_out.push(t),
+                Glm5NextStageOut::Logits(t) => logits_out.push(t),
+                Glm5NextStageOut::Tokens(t) => tokens_out.extend(t.read()?),
+            }
+        }
+        if !streams_out.is_empty() {
+            return Ok(Glm5NextStageOut::Streams(Tensor::cat(&streams_out, 0)?));
+        }
+        if !logits_out.is_empty() {
+            return Ok(Glm5NextStageOut::Logits(Tensor::cat(&logits_out, 0)?));
+        }
+        let ids = Tensor::from_vec(tokens_out, batch, &self.device)?;
+        Ok(Glm5NextStageOut::Tokens(Glm5NextTokens::new(ids, None)))
+    }
+
+    #[cfg(feature = "v100")]
+    fn forward_stage_ragged_cold_chunk(
+        &self,
+        input: Glm5NextStageIn<'_>,
+        caches: &mut [&mut Glm5NextCache],
+        head: Glm5NextHeadMode,
+    ) -> Result<Glm5NextStageOut> {
+        for cache in caches.iter_mut() {
+            cache.wait_pending_restore_events(self.device())?;
+        }
+        let (kda_table, kda_leapquant, max_past, format) = self.build_kda_ragged_table(caches)?;
+        let mut streams = self.stage_streams(input)?;
+        let (batch, tokens) = (streams.dim(0)?, streams.dim(1)?);
+        if batch != caches.len() || tokens != 1 {
+            candle_core::bail!(
+                "GLM5-Next ragged cold forward got {:?} for {} caches",
+                streams.dims(),
+                caches.len()
+            );
+        }
+        let dummy_mla_table = Tensor::zeros(8usize, DType::U8, &self.device)?;
+        let kda_row_bytes = if kda_leapquant {
+            std::mem::size_of::<crate::v100::glm5_kda_leapquant::RaggedLeapQuantKdaRow>()
+        } else {
+            std::mem::size_of::<crate::v100::glm5_kda::RaggedKdaRow>()
+        };
+        let kda_stride = batch * kda_row_bytes;
+        let mut kda_off = 0usize;
+        self.prefetch_next_mla_layer_mut(None, caches)?;
+        let mut entry = self.layers[0].enter(&streams, self.act_dtype)?;
+        for i in 0..self.layers.len() {
+            let layer = &self.layers[i];
+            let next = self.layers.get(i + 1);
+            let (out, next_entry) = match &layer.attn {
+                Glm5NextAttnBlock::Kda(_) => {
+                    let byte_offset = kda_off;
+                    kda_off += kda_stride;
+                    let ctx = RaggedAttnCtx {
+                        mla_table: &dummy_mla_table,
+                        kda_table: &kda_table,
+                        byte_offset,
+                        batch,
+                        max_past,
+                        format,
+                        graph: false,
+                        kda_leapquant,
+                    };
+                    layer.forward_entered_ragged(&streams, entry, ctx, self.act_dtype, next)?
+                }
+                Glm5NextAttnBlock::Mla(mla) => {
+                    let allow_partial = layer.can_fuse_mhc_ar(&streams, self.act_dtype);
+                    let mut mla_caches: Vec<&mut Glm5NextMlaCache> =
+                        Vec::with_capacity(caches.len());
+                    for cache in caches.iter_mut() {
+                        let Glm5NextLayerCache::Mla(m) = &mut cache.layers[i] else {
+                            candle_core::bail!("expected MLA cache at layer {i}");
+                        };
+                        mla_caches.push(m);
+                    }
+                    let (attn_out, is_partial) =
+                        mla.forward_ragged_cold(&entry.x, &mut mla_caches, allow_partial)?;
+                    drop(mla_caches);
+                    // Overlap the next MLA layer's cold pool DMA with this layer's MoE and 3 KDA+MoE layers.
+                    self.prefetch_next_mla_layer_mut(Some(i), caches)?;
+                    finish_layer_after_attn(
+                        LayerAfterAttnCtx {
+                            layer,
+                            streams: &streams,
+                            attn_out: &attn_out,
+                            is_partial,
+                            act_dtype: self.act_dtype,
+                            next,
+                        },
+                        entry,
+                    )?
+                }
+            };
+            streams = out;
+            match next_entry {
+                Some(e) => entry = e,
+                None => break,
+            }
+        }
+        for cache in caches.iter_mut() {
+            cache.advance(1)?;
+        }
+        if kda_leapquant {
+            let capturing = matches!(
+                self.device
+                    .as_cuda_device()?
+                    .cuda_stream()
+                    .capture_status(),
+                Ok(status)
+                    if status
+                        != candle_core::cuda::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+            );
+            if !capturing {
+                for cache in caches.iter_mut() {
+                    cache.finish_decode_graph_step()?;
+                }
+            }
+        }
+        if self.head.is_none() {
+            return Ok(Glm5NextStageOut::Streams(streams));
+        }
+        Ok(match head {
+            Glm5NextHeadMode::Logits => Glm5NextStageOut::Logits(self.last_logits(&streams)?),
+            Glm5NextHeadMode::Greedy | Glm5NextHeadMode::GreedyHost => Glm5NextStageOut::Tokens(
+                self.greedy_tokens(&streams, head == Glm5NextHeadMode::GreedyHost)?,
+            ),
+        })
+    }
+
+    #[cfg(feature = "v100")]
+    fn validate_ragged_caches(
+        &self,
+        caches: &[&mut Glm5NextCache],
+    ) -> Result<(usize, Glm5NextKvFormat)> {
         let format = caches[0].format;
         let mut max_past = 0usize;
         for cache in caches.iter() {
@@ -2183,6 +2465,19 @@ impl Glm5NextModel {
             }
             max_past = max_past.max(cache.seqlen);
         }
+        Ok((max_past, format))
+    }
+
+    #[cfg(feature = "v100")]
+    fn build_kda_ragged_table(
+        &self,
+        caches: &mut [&mut Glm5NextCache],
+    ) -> Result<(Tensor, bool, usize, Glm5NextKvFormat)> {
+        const _: () = assert!(std::mem::size_of::<crate::v100::glm5_kda::RaggedKdaRow>() == 32);
+        const _: () = assert!(
+            std::mem::size_of::<crate::v100::glm5_kda_leapquant::RaggedLeapQuantKdaRow>() == 64
+        );
+        let (max_past, format) = self.validate_ragged_caches(caches)?;
         let batch = caches.len();
         let kda_leapquant = self.layers.iter().any(|l| l.uses_leapquant_ragged(batch))
             && self
@@ -2190,29 +2485,18 @@ impl Glm5NextModel {
                 .iter()
                 .filter(|l| !l.is_mla())
                 .all(|l| l.uses_leapquant_ragged(batch));
-        let mla_row_bytes = std::mem::size_of::<crate::v100::glm5_mla::RaggedMlaRow>();
         let kda_row_bytes = if kda_leapquant {
             std::mem::size_of::<crate::v100::glm5_kda_leapquant::RaggedLeapQuantKdaRow>()
         } else {
             std::mem::size_of::<crate::v100::glm5_kda::RaggedKdaRow>()
         };
-        let mla_count = self.layers.iter().filter(|l| l.is_mla()).count();
-        let kda_count = self.layers.len() - mla_count;
-        let mut mla_bytes = Vec::with_capacity((mla_count * batch * mla_row_bytes).max(8));
+        let kda_count = self.layers.iter().filter(|l| !l.is_mla()).count();
         let mut kda_bytes = Vec::with_capacity((kda_count * batch * kda_row_bytes).max(8));
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             if layer.is_mla() {
-                for cache in caches.iter_mut() {
-                    let row = layer.ragged_mla_row(&mut cache.layers[layer_idx], &self.device)?;
-                    let raw = unsafe {
-                        std::slice::from_raw_parts(
-                            (&row as *const crate::v100::glm5_mla::RaggedMlaRow).cast::<u8>(),
-                            mla_row_bytes,
-                        )
-                    };
-                    mla_bytes.extend_from_slice(raw);
-                }
-            } else if kda_leapquant {
+                continue;
+            }
+            if kda_leapquant {
                 for cache in caches.iter_mut() {
                     let row = layer
                         .ragged_kda_leapquant_row(&mut cache.layers[layer_idx], &self.device)?;
@@ -2238,15 +2522,49 @@ impl Glm5NextModel {
                 }
             }
         }
-        if mla_bytes.is_empty() {
-            mla_bytes.resize(8, 0);
-        }
         if kda_bytes.is_empty() {
             kda_bytes.resize(8, 0);
         }
+        Ok((
+            Tensor::from_slice(&kda_bytes, kda_bytes.len(), &self.device)?,
+            kda_leapquant,
+            max_past,
+            format,
+        ))
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn build_ragged_tables(
+        &self,
+        caches: &mut [&mut Glm5NextCache],
+    ) -> Result<RaggedTables> {
+        const _: () = assert!(std::mem::size_of::<crate::v100::glm5_mla::RaggedMlaRow>() == 48);
+        let (kda_table, kda_leapquant, max_past, format) = self.build_kda_ragged_table(caches)?;
+        let batch = caches.len();
+        let mla_row_bytes = std::mem::size_of::<crate::v100::glm5_mla::RaggedMlaRow>();
+        let mla_count = self.layers.iter().filter(|l| l.is_mla()).count();
+        let mut mla_bytes = Vec::with_capacity((mla_count * batch * mla_row_bytes).max(8));
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if !layer.is_mla() {
+                continue;
+            }
+            for cache in caches.iter_mut() {
+                let row = layer.ragged_mla_row(&mut cache.layers[layer_idx], &self.device)?;
+                let raw = unsafe {
+                    std::slice::from_raw_parts(
+                        (&row as *const crate::v100::glm5_mla::RaggedMlaRow).cast::<u8>(),
+                        mla_row_bytes,
+                    )
+                };
+                mla_bytes.extend_from_slice(raw);
+            }
+        }
+        if mla_bytes.is_empty() {
+            mla_bytes.resize(8, 0);
+        }
         Ok(RaggedTables {
             mla_table: Tensor::from_slice(&mla_bytes, mla_bytes.len(), &self.device)?,
-            kda_table: Tensor::from_slice(&kda_bytes, kda_bytes.len(), &self.device)?,
+            kda_table,
             max_past,
             format,
             kda_leapquant,
@@ -2774,7 +3092,67 @@ pub(crate) mod tests {
         assert_eq!(decode_logits.dims(), &[1, 1, cfg.vocab_size]);
         assert_eq!(cache.seqlen, 6);
         assert!(!cache.has_evicted_cold_blocks());
+        assert!(!cache.has_sharded_kpool());
+        assert!(!cache.uses_batched_cold_mla());
         assert!(cache.can_stay_hot_for_tree());
+        Ok(())
+    }
+
+    #[test]
+    fn layer_ahead_mla_prefetch_schedule_spans_three_kda_layers_and_batched_ragged_matches_serial(
+    ) -> Result<()> {
+        let dev = Device::Cpu;
+        let cfg = tiny_config(vec![
+            Glm5NextLayerType::LinearAttention,
+            Glm5NextLayerType::LinearAttention,
+            Glm5NextLayerType::LinearAttention,
+            Glm5NextLayerType::MlaAttention,
+            Glm5NextLayerType::LinearAttention,
+            Glm5NextLayerType::LinearAttention,
+            Glm5NextLayerType::LinearAttention,
+            Glm5NextLayerType::MlaAttention,
+        ]);
+        let tensors = tiny_tensors(&cfg, &dev, TinyWeights::Uniform)?;
+        let vb = mistralrs_quant::ShardedSafeTensors::wrap(tensors, DType::F32, dev.clone());
+        let comm = tiny_comm(&dev)?;
+        let model = Glm5NextModel::new(&cfg, vb, &comm, DType::F32)?;
+
+        assert_eq!(model.next_mla_layer_index(None), Some(3));
+        assert_eq!(model.next_mla_layer_index(Some(3)), Some(7));
+        assert_eq!(model.next_mla_layer_index(Some(7)), None);
+
+        let mut c0 = model.new_cache()?;
+        let mut c1 = model.new_cache()?;
+        let mut r0 = model.new_cache()?;
+        let mut r1 = model.new_cache()?;
+        let p0 = Tensor::from_vec(vec![1u32, 2, 3, 4], (1, 4), &dev)?;
+        let p1 = Tensor::from_vec(vec![5u32, 6, 7], (1, 3), &dev)?;
+        let _ = model.forward(&p0, &mut c0)?;
+        let _ = model.forward(&p1, &mut c1)?;
+        let _ = model.forward(&p0, &mut r0)?;
+        let _ = model.forward(&p1, &mut r1)?;
+
+        model.prefetch_next_mla_layer_single(None, &c0)?;
+        let mut refs = [&mut c0, &mut c1];
+        model.prefetch_next_mla_layer_mut(None, &refs)?;
+        model.prefetch_next_mla_layer_mut(Some(3), &refs)?;
+
+        let step_ids = Tensor::from_vec(vec![8u32, 9u32], (2, 1), &dev)?;
+        let Glm5NextStageOut::Logits(batched) = model.forward_stage_ragged_head(
+            Glm5NextStageIn::Ids(&step_ids),
+            &mut refs,
+            Glm5NextHeadMode::Logits,
+        )?
+        else {
+            candle_core::bail!("expected logits from ragged decode");
+        };
+        let s0 = model.forward(&Tensor::from_vec(vec![8u32], (1, 1), &dev)?, &mut r0)?;
+        let s1 = model.forward(&Tensor::from_vec(vec![9u32], (1, 1), &dev)?, &mut r1)?;
+        let expected = Tensor::cat(&[s0, s1], 0)?;
+        let diff = (batched - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff < 1e-5, "batched ragged diverged from serial: {diff}");
+        assert_eq!(refs[0].seqlen, 5);
+        assert_eq!(refs[1].seqlen, 4);
         Ok(())
     }
 

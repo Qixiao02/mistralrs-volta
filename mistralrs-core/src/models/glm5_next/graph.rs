@@ -465,12 +465,12 @@ impl Glm5NextModel {
                 }
             }
         }
-        if caches.iter().any(|c| c.has_evicted_cold_blocks()) {
-            return self.forward_stage_ragged_fallback(self.stage_in(&input), caches, head);
+        if caches.iter().any(|c| c.uses_batched_cold_mla()) {
+            return self.forward_stage_ragged_cold(self.stage_in(&input), caches, head);
         }
         let tables = self.build_ragged_tables(caches)?;
-        if caches.iter().any(|c| c.has_evicted_cold_blocks()) {
-            return self.forward_stage_ragged_fallback(self.stage_in(&input), caches, head);
+        if caches.iter().any(|c| c.uses_batched_cold_mla()) {
+            return self.forward_stage_ragged_cold(self.stage_in(&input), caches, head);
         }
         let key = RaggedGraphKey {
             batch,
@@ -492,8 +492,8 @@ impl Glm5NextModel {
             for cache in caches.iter() {
                 cache.check_advance(1)?;
             }
-            if caches.iter().any(|c| c.has_evicted_cold_blocks()) {
-                return self.forward_stage_ragged_fallback(self.stage_in(&input), caches, head);
+            if caches.iter().any(|c| c.uses_batched_cold_mla()) {
+                return self.forward_stage_ragged_cold(self.stage_in(&input), caches, head);
             }
             if head == Glm5NextHeadMode::GreedyHost {
                 self.arm_token_cell();

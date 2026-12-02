@@ -6,7 +6,7 @@
 #   status [--deep]       0 healthy, 1 not running, 2 still starting, 3 running but not answering (--deep sends a request)
 #   cmd [serve flags]     print the environment and stage command(s), start nothing
 # Knobs are env vars; KEY=VALUE lines of GLM5_SERVE_ENV (default glm5-serve.env next to this file, none = no file) fill
-# the unset ones:
+# unset ones (pre-existing shell/CLI env vars win; later lines in the file overwrite earlier lines):
 #   BIN MODEL_DIR (required)   LISTEN_HOST=127.0.0.1 LISTEN_PORT=8196   TOPOLOGY=pp2|tp8   SERVED_MODEL_NAME=
 #   GPUS_STAGE0=0,1,2,3 GPUS_STAGE1=4,5,6,7 BOUNDARY=23   GPUS_TP8=0,1,2,3,4,5,6,7
 #   GLM5_NEXT=<--glm5-next spec>   MAX_MODEL_LEN=262400 MAX_SEQS=8 PREFIX_CACHE_N=0   CHAT_TEMPLATE=auto|none|FILE
@@ -50,12 +50,17 @@ die() {
 load_env_file() {
     local file=${GLM5_SERVE_ENV:-$HERE/$NAME.env} line key
     [ "$file" != none ] && [ -f "$file" ] || return 0
+    local -A pre_set=()
+    while IFS= read -r key; do
+        pre_set[$key]=1
+    done < <(compgen -e)
     while IFS= read -r line || [ -n "$line" ]; do
         line=${line%$'\r'}
         case "$line" in '' | \#*) continue ;; esac
         key=${line%%=*}
         [[ "$line" == *=* && "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "$EXIT_SETUP" "$file: not a KEY=VALUE line: $line"
-        [ -n "${!key+x}" ] || export "$key=${line#*=}"
+        # Pre-existing CLI/shell env vars win; later lines in the file overwrite earlier ones.
+        [ -n "${pre_set[$key]+x}" ] || export "$key=${line#*=}"
     done < "$file"
 }
 
@@ -171,6 +176,13 @@ validate() {
     pp2 | tp8) apply_topology ;;
     *) die "$EXIT_SETUP" "TOPOLOGY must be pp2 or tp8, got '$TOPOLOGY'" ;;
     esac
+    if [ "$TOPOLOGY" = pp2 ]; then
+        case "${GLM5_HIERARCHICAL_TP8:-}" in
+        1 | [Oo][Nn] | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss] | [Aa][Uu][Tt][Oo])
+            echo "$NAME: WARNING: TOPOLOGY=pp2 conflicts with GLM5_HIERARCHICAL_TP8=${GLM5_HIERARCHICAL_TP8}; set GLM5_HIERARCHICAL_TP8=0 for PP2" >&2
+            ;;
+        esac
+    fi
     number LISTEN_PORT "$LISTEN_PORT"
     [ "$TOPOLOGY" = tp8 ] || number BOUNDARY "$BOUNDARY"
     number MAX_MODEL_LEN "$MAX_MODEL_LEN"

@@ -46,11 +46,23 @@ mod text;
 pub(crate) use config::Config;
 pub(crate) use ple::table_in_host_memory;
 
+const F16_BYTES: usize = 2;
+const QSA_INDEX_I8_BLOCK_KEY_ROW_BYTES: usize = crate::v100::qsa_indexer::BLOCK_KEY_I8_ROW_BYTES;
+const QSA_INDEX_I8_RATIO: usize = crate::cuda::qwen4_exp::QSA_RAW_TAIL_RATIO;
+const QSA_INDEX_I8_BYTES_PER_TOKEN: usize = QSA_INDEX_I8_BLOCK_KEY_ROW_BYTES / QSA_INDEX_I8_RATIO;
+
+const _: () = assert!(QSA_INDEX_I8_BLOCK_KEY_ROW_BYTES.is_multiple_of(QSA_INDEX_I8_RATIO));
+const _: () = assert!(QSA_INDEX_I8_BYTES_PER_TOKEN == 34);
+
 /// Hybrid paged config that also budgets for the per-token QSA aux cache beside the KV cache.
 pub(crate) struct Qwen4ExpPagedConfig {
     inner: HybridPagedKvCacheConfig,
-    aux_dim: usize,
+    main_aux_bytes_per_token: usize,
+    mtp_aux_bytes_per_token: usize,
     dense_kv_cap: usize,
+    main_layers: usize,
+    host_kv: bool,
+    mtp_host_kv: bool,
     qsa_prefill: Option<QsaPagedPrefillFeatures>,
 }
 
@@ -61,6 +73,7 @@ impl Qwen4ExpPagedConfig {
         aux_dim: usize,
         dense_kv_cap: usize,
     ) -> Self {
+        let aux_bytes = aux_dim * F16_BYTES;
         Self {
             inner: HybridPagedKvCacheConfig::new(
                 base,
@@ -70,9 +83,55 @@ impl Qwen4ExpPagedConfig {
                     .collect(),
             )
             .with_uniform_prefix_prefill_attention_features(Default::default()),
-            aux_dim,
+            main_aux_bytes_per_token: aux_bytes,
+            mtp_aux_bytes_per_token: aux_bytes,
             dense_kv_cap,
+            main_layers: layer_types.len(),
+            host_kv: false,
+            mtp_host_kv: false,
             qsa_prefill: None,
+        }
+    }
+
+    pub(crate) fn with_main_layers(mut self, main_layers: usize) -> Self {
+        self.main_layers = main_layers;
+        self
+    }
+
+    pub(crate) fn with_host_kv(mut self) -> Self {
+        self.host_kv = true;
+        self
+    }
+
+    pub(crate) fn with_mtp_host_kv(mut self) -> Self {
+        self.mtp_host_kv = true;
+        self
+    }
+
+    pub(crate) fn with_aux_bytes_per_token(mut self, main_bytes: usize, mtp_bytes: usize) -> Self {
+        self.main_aux_bytes_per_token = main_bytes;
+        self.mtp_aux_bytes_per_token = mtp_bytes;
+        self
+    }
+
+    fn is_host_kv_layer(&self, layer_idx: usize) -> bool {
+        if !self.inner.layer_has_paged_kv_cache(layer_idx) {
+            return false;
+        }
+        if layer_idx < self.main_layers {
+            self.host_kv
+        } else {
+            self.host_kv && self.mtp_host_kv
+        }
+    }
+
+    fn aux_bytes_for_layer(&self, layer_idx: usize) -> usize {
+        if !self.inner.layer_has_paged_kv_cache(layer_idx) {
+            0
+        } else if layer_idx < self.main_layers {
+            self.main_aux_bytes_per_token
+        } else {
+            self.mtp_aux_bytes_per_token
         }
     }
 
@@ -122,11 +181,7 @@ impl ModelConfigLike for Qwen4ExpPagedConfig {
     }
 
     fn paged_kv_auxiliary_bytes_per_token(&self, layer_idx: usize) -> usize {
-        if self.inner.layer_has_paged_kv_cache(layer_idx) {
-            self.aux_dim * candle_core::DType::F16.size_in_bytes()
-        } else {
-            0
-        }
+        self.aux_bytes_for_layer(layer_idx)
     }
 
     fn max_seq_len(&self) -> usize {
@@ -140,6 +195,13 @@ impl ModelConfigLike for Qwen4ExpPagedConfig {
     }
     fn num_kv_heads(&self) -> usize {
         self.inner.num_kv_heads()
+    }
+    fn num_kv_heads_for_layer(&self, layer_idx: usize) -> usize {
+        if self.is_host_kv_layer(layer_idx) {
+            0
+        } else {
+            self.inner.num_kv_heads_for_layer(layer_idx)
+        }
     }
     fn num_attn_heads(&self) -> usize {
         self.inner.num_attn_heads()
@@ -188,9 +250,14 @@ impl ModelConfigLike for Qwen4ExpPagedConfig {
         self.inner.layer_has_paged_kv_cache(layer_idx)
     }
     fn layer_kv_cache_elements_per_token(&self, layer_idx: usize) -> Option<usize> {
-        self.inner
-            .layer_kv_cache_elements_per_token(layer_idx)
-            .map(|elements| elements + self.aux_dim)
+        let aux_elems = self.aux_bytes_for_layer(layer_idx).div_ceil(F16_BYTES);
+        if self.is_host_kv_layer(layer_idx) {
+            Some(aux_elems)
+        } else {
+            self.inner
+                .layer_kv_cache_elements_per_token(layer_idx)
+                .map(|elements| elements + aux_elems)
+        }
     }
     fn prefix_prefill_attention_features(
         &self,
@@ -227,6 +294,7 @@ pub struct Qwen4ExpModel {
     mtp_auto_depth: std::sync::atomic::AtomicBool,
     mtp5_ema: Mutex<speculative::Mtp5EmaDepthController>,
     mtp_proposer: crate::speculative::builtin_mtp::BuiltinMtpProposer,
+    mtp_raw_tail_scope: Mutex<Option<speculative::MtpRawTailScope>>,
     draft_lm_head: Mutex<Option<Arc<dyn mistralrs_quant::QuantMethod>>>,
     #[cfg(feature = "cuda")]
     mtp_graphs: Mutex<speculative::MtpGraphCache>,
@@ -291,6 +359,7 @@ impl Qwen4ExpModel {
                 }
             })),
             mtp_proposer: Default::default(),
+            mtp_raw_tail_scope: Mutex::new(None),
             draft_lm_head: Mutex::new(None),
             #[cfg(feature = "cuda")]
             mtp_graphs: Mutex::new(Default::default()),
@@ -601,6 +670,7 @@ impl MultimodalModel for Qwen4ExpModel {
         Ok(())
     }
     fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
+        let main_layers = self.text.layer_types.len();
         let mut layer_types = self.text.layer_types.clone();
         layer_types.extend(
             self.text
@@ -608,12 +678,50 @@ impl MultimodalModel for Qwen4ExpModel {
                 .as_ref()
                 .map(|_| config::LayerType::FullAttention),
         );
-        let config = Qwen4ExpPagedConfig::new(
+        let compact_aux_bytes = self
+            .text
+            .qsa
+            .head_dim
+            .div_ceil(self.text.qsa.compress_ratio)
+            * F16_BYTES;
+        let full_aux_bytes = self.text.full_aux_dim * F16_BYTES;
+        let use_index_i8 = crate::v100::enabled()
+            && crate::v100::qsa_indexer::index_i8_enabled()
+            && self.text.dtype == candle_core::DType::F16
+            && self.text.qsa.head_dim == crate::cuda::qwen4_exp::QSA_HEAD_DIM
+            && self.text.qsa.compress_ratio == QSA_INDEX_I8_RATIO
+            && self.text.device.is_cuda();
+        let raw_tail_bytes = if use_index_i8 {
+            QSA_INDEX_I8_BYTES_PER_TOKEN
+        } else {
+            compact_aux_bytes
+        };
+        let main_aux_bytes = if self.text.raw_tail_enabled {
+            raw_tail_bytes
+        } else {
+            full_aux_bytes
+        };
+        let mtp_aux_bytes = if self.text.mtp_raw_tail_enabled {
+            raw_tail_bytes
+        } else {
+            full_aux_bytes
+        };
+        let mut config = Qwen4ExpPagedConfig::new(
             self.text.cfg.clone(),
             &layer_types,
             self.text.aux_dim,
             self.text.dense_kv_cap,
-        );
+        )
+        .with_main_layers(main_layers)
+        .with_aux_bytes_per_token(main_aux_bytes, mtp_aux_bytes);
+        if self.text.has_cold_qsa_tier() || crate::v100::qsa_cold_tier::host_kv_enabled() {
+            config = config.with_host_kv();
+            if self.text.has_mtp_cold_qsa_tier()
+                || (self.text.mtp.is_some() && crate::v100::qsa_cold_tier::host_kv_enabled())
+            {
+                config = config.with_mtp_host_kv();
+            }
+        }
         Arc::new(if self.text.raw_tail_enabled {
             config
                 .with_v100_int8_paged_kv_default()
@@ -730,5 +838,130 @@ mod tests {
         assert_eq!(features.topk, 512);
         assert_eq!(features.index_heads, 4);
         assert_eq!(features.index_head_dim, 128);
+    }
+
+    #[test]
+    fn host_kv_metadata_budgets_block_keys_only_on_main_qsa_and_keeps_mtp_kv() {
+        let mut layer_types: Vec<_> = (0..48)
+            .map(|layer| {
+                if layer % 4 == 3 {
+                    config::LayerType::FullAttention
+                } else {
+                    config::LayerType::LinearAttention
+                }
+            })
+            .collect();
+        let base_no_mtp = ModelConfigMetadata {
+            max_seq_len: 262144,
+            num_layers: layer_types.len(),
+            hidden_size: 2560,
+            num_attn_heads: 6,
+            num_kv_heads: 1,
+            sliding_window: None,
+            k_head_dim: 256,
+            v_head_dim: 256,
+            kv_cache_layout: KvCacheLayout::Standard,
+        };
+        let host_cfg = Qwen4ExpPagedConfig::new(base_no_mtp.clone(), &layer_types, 32, 2048)
+            .with_v100_int8_paged_kv_default()
+            .with_host_kv();
+        assert_eq!(host_cfg.num_kv_heads_for_layer(3), 0);
+        assert_eq!(host_cfg.layer_kv_cache_elements_per_token(3), Some(32));
+        assert_eq!(
+            PagedCacheType::I8G64.bytes_per_token(candle_core::DType::F16, &host_cfg),
+            768
+        );
+        assert_eq!(
+            PagedCacheType::Auto.bytes_per_token(candle_core::DType::F16, &host_cfg),
+            768
+        );
+
+        // Appending the MTP head preserves HBM KV heads on layer 48 while main QSA stays host-only.
+        layer_types.push(config::LayerType::FullAttention);
+        let mut base_with_mtp = base_no_mtp;
+        base_with_mtp.num_layers = layer_types.len();
+        let host_mtp = Qwen4ExpPagedConfig::new(base_with_mtp, &layer_types, 32, 2048)
+            .with_main_layers(48)
+            .with_v100_int8_paged_kv_default()
+            .with_host_kv();
+        assert_eq!(host_mtp.num_kv_heads_for_layer(3), 0);
+        assert_eq!(host_mtp.num_kv_heads_for_layer(48), 1);
+        assert_eq!(
+            PagedCacheType::I8G64.bytes_per_token(candle_core::DType::F16, &host_mtp),
+            768 + 592
+        );
+    }
+
+    #[test]
+    fn host_kv_index_i8_8m_budget_fits_under_5500_mib() {
+        const CONTEXT_8M: usize = 8 * 1024 * 1024;
+        const BLOCK_SIZE: usize = 32;
+        const MIB_BYTES: usize = 1024 * 1024;
+        const MAX_BUDGET_MIB: usize = 5500;
+
+        let mut layer_types: Vec<_> = (0..48)
+            .map(|layer| {
+                if layer % 4 == 3 {
+                    config::LayerType::FullAttention
+                } else {
+                    config::LayerType::LinearAttention
+                }
+            })
+            .collect();
+        let base_no_mtp = ModelConfigMetadata {
+            max_seq_len: 524_288,
+            num_layers: layer_types.len(),
+            hidden_size: 2560,
+            num_attn_heads: 6,
+            num_kv_heads: 1,
+            sliding_window: None,
+            k_head_dim: 256,
+            v_head_dim: 256,
+            kv_cache_layout: KvCacheLayout::Standard,
+        };
+        let blocks = CONTEXT_8M.div_ceil(BLOCK_SIZE) + 1;
+
+        let no_mtp = Qwen4ExpPagedConfig::new(base_no_mtp.clone(), &layer_types, 32, 2048)
+            .with_main_layers(48)
+            .with_aux_bytes_per_token(QSA_INDEX_I8_BYTES_PER_TOKEN, QSA_INDEX_I8_BYTES_PER_TOKEN)
+            .with_v100_int8_paged_kv_default()
+            .with_host_kv();
+        assert_eq!(no_mtp.num_kv_heads_for_layer(3), 0);
+        assert_eq!(no_mtp.paged_kv_auxiliary_bytes_per_token(0), 0);
+        assert_eq!(no_mtp.paged_kv_auxiliary_bytes_per_token(3), 34);
+        let no_mtp_bpt = PagedCacheType::I8G64.bytes_per_token(candle_core::DType::F16, &no_mtp);
+        assert_eq!(no_mtp_bpt, 12 * 34);
+        assert_eq!(
+            PagedCacheType::Auto.bytes_per_token(candle_core::DType::F16, &no_mtp),
+            no_mtp_bpt
+        );
+        let no_mtp_mib = (blocks * BLOCK_SIZE * no_mtp_bpt).div_ceil(MIB_BYTES);
+        assert_eq!(no_mtp_mib, 3265);
+        assert!(no_mtp_mib <= MAX_BUDGET_MIB);
+
+        layer_types.push(config::LayerType::FullAttention);
+        let mut base_with_mtp = base_no_mtp;
+        base_with_mtp.num_layers = layer_types.len();
+        let with_mtp = Qwen4ExpPagedConfig::new(base_with_mtp, &layer_types, 32, 2048)
+            .with_main_layers(48)
+            .with_aux_bytes_per_token(QSA_INDEX_I8_BYTES_PER_TOKEN, QSA_INDEX_I8_BYTES_PER_TOKEN)
+            .with_v100_int8_paged_kv_default()
+            .with_host_kv()
+            .with_mtp_host_kv();
+        assert_eq!(with_mtp.num_kv_heads_for_layer(3), 0);
+        assert_eq!(with_mtp.num_kv_heads_for_layer(48), 0);
+        assert_eq!(with_mtp.paged_kv_auxiliary_bytes_per_token(0), 0);
+        assert_eq!(with_mtp.paged_kv_auxiliary_bytes_per_token(3), 34);
+        assert_eq!(with_mtp.paged_kv_auxiliary_bytes_per_token(48), 34);
+        let with_mtp_bpt =
+            PagedCacheType::I8G64.bytes_per_token(candle_core::DType::F16, &with_mtp);
+        assert_eq!(with_mtp_bpt, 13 * 34);
+        assert_eq!(
+            PagedCacheType::Auto.bytes_per_token(candle_core::DType::F16, &with_mtp),
+            with_mtp_bpt
+        );
+        let with_mtp_mib = (blocks * BLOCK_SIZE * with_mtp_bpt).div_ceil(MIB_BYTES);
+        assert_eq!(with_mtp_mib, 3537);
+        assert!(with_mtp_mib <= MAX_BUDGET_MIB);
     }
 }

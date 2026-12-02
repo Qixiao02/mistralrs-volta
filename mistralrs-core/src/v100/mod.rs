@@ -1,6 +1,7 @@
 //! V100 (Volta / SM70) port and optimization layer.
 //!
-//! Everything added for the V100 port lives under this module or under directories named `v100`.
+//! Everything added for the V100 port lives under this module or under directories
+//! named `v100`.
 
 pub mod capability;
 #[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
@@ -70,6 +71,8 @@ pub mod policy;
 pub(crate) mod pp_mailbox;
 #[cfg(feature = "v100")]
 pub(crate) mod qsa_backend;
+#[cfg_attr(not(feature = "v100"), allow(dead_code))]
+pub(crate) mod qsa_cold_tier;
 #[cfg(feature = "v100")]
 pub(crate) mod qsa_decode_attn;
 #[cfg(feature = "v100")]

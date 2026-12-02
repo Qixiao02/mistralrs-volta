@@ -697,7 +697,7 @@ pub(crate) fn prompt_prefill_workspace(
                         features,
                         prompt: full_input,
                         q_heads: model.num_attn_heads_for_layer(layer_idx),
-                        kv_heads: model.num_kv_heads_for_layer(layer_idx),
+                        kv_heads: effective_kv_heads_for_layer(model, layer_idx),
                         head_dim: model.k_head_dim_for_layer(layer_idx),
                     },
                 )?;
@@ -734,7 +734,7 @@ pub(crate) fn prompt_prefill_workspace(
                 input.query_lens.len(),
                 query_len,
                 model.num_attn_heads_for_layer(layer_idx),
-                model.num_kv_heads_for_layer(layer_idx),
+                effective_kv_heads_for_layer(model, layer_idx),
                 model.k_head_dim_for_layer(layer_idx),
                 input.max_pages_per_sequence,
                 fa3_num_sm.ok_or_else(|| {
@@ -766,11 +766,12 @@ pub(crate) fn prompt_prefill_workspace(
             max_layer_transient = max_layer_transient.max(output_peak);
             continue;
         }
+        let kv_heads = effective_kv_heads_for_layer(model, layer_idx);
         let workspace_request = GatherPrefillWorkspaceRequest {
             query_lens: input.query_lens,
             kv_lens: input.full_context_lens,
             q_heads: model.num_attn_heads_for_layer(layer_idx),
-            kv_heads: model.num_kv_heads_for_layer(layer_idx),
+            kv_heads,
             k_head_dim: model.k_head_dim_for_layer(layer_idx),
             v_head_dim: model.v_head_dim_for_layer(layer_idx),
             dtype: input.activation_dtype,
@@ -788,7 +789,7 @@ pub(crate) fn prompt_prefill_workspace(
                 query_layout_is_dense,
                 query_len,
                 q_heads: model.num_attn_heads_for_layer(layer_idx),
-                kv_heads: model.num_kv_heads_for_layer(layer_idx),
+                kv_heads,
                 writes_cache: model.uses_own_kv_cache_for_layer(layer_idx),
                 is_causal: input.is_causal,
                 has_noncausal_mm_context: input.has_noncausal_mm_context,
@@ -833,6 +834,18 @@ pub(crate) fn prompt_prefill_workspace(
     })
 }
 
+// Host-KV layers report 0 to CacheEngine to skip HBM KV allocation while attention still uses model.num_kv_heads().
+#[allow(dead_code)]
+fn effective_kv_heads_for_layer(
+    model: &(dyn ModelConfigLike + Send + Sync),
+    layer_idx: usize,
+) -> usize {
+    match model.num_kv_heads_for_layer(layer_idx) {
+        0 => model.num_kv_heads(),
+        kv_heads => kv_heads,
+    }
+}
+
 #[allow(dead_code)]
 fn prompt_plan_input(
     model: &(dyn ModelConfigLike + Send + Sync),
@@ -857,7 +870,7 @@ fn prompt_plan_input(
         query_layout_is_dense,
         query_len,
         q_heads: model.num_attn_heads_for_layer(layer_idx),
-        kv_heads: model.num_kv_heads_for_layer(layer_idx),
+        kv_heads: effective_kv_heads_for_layer(model, layer_idx),
         writes_cache: model.uses_own_kv_cache_for_layer(layer_idx),
         is_causal: input.is_causal,
         has_noncausal_mm_context: input.has_noncausal_mm_context,
@@ -1046,6 +1059,91 @@ mod tests {
             },
         )
         .is_err());
+        Ok(())
+    }
+
+    struct HostKvQsaWorkspaceModel;
+
+    impl ModelConfigLike for HostKvQsaWorkspaceModel {
+        fn max_seq_len(&self) -> usize {
+            QsaWorkspaceModel.max_seq_len()
+        }
+        fn num_layers(&self) -> usize {
+            QsaWorkspaceModel.num_layers()
+        }
+        fn hidden_size(&self) -> usize {
+            QsaWorkspaceModel.hidden_size()
+        }
+        fn num_kv_heads(&self) -> usize {
+            QsaWorkspaceModel.num_kv_heads()
+        }
+        fn num_kv_heads_for_layer(&self, _layer_idx: usize) -> usize {
+            0
+        }
+        fn num_attn_heads(&self) -> usize {
+            QsaWorkspaceModel.num_attn_heads()
+        }
+        fn k_head_dim(&self) -> usize {
+            QsaWorkspaceModel.k_head_dim()
+        }
+        fn v_head_dim(&self) -> usize {
+            QsaWorkspaceModel.v_head_dim()
+        }
+        fn supports_v100_int8_paged_kv(&self) -> bool {
+            QsaWorkspaceModel.supports_v100_int8_paged_kv()
+        }
+        fn attention_backend_kind_for_layer(&self, layer_idx: usize) -> AttentionBackendKind {
+            QsaWorkspaceModel.attention_backend_kind_for_layer(layer_idx)
+        }
+        fn prefix_prefill_kv_len_cap(&self) -> Option<usize> {
+            QsaWorkspaceModel.prefix_prefill_kv_len_cap()
+        }
+        fn qsa_paged_prefill_features(
+            &self,
+            layer_idx: usize,
+        ) -> Option<super::super::QsaPagedPrefillFeatures> {
+            QsaWorkspaceModel.qsa_paged_prefill_features(layer_idx)
+        }
+    }
+
+    #[test]
+    fn i8g64_qsa_host_kv_layer_reporting_zero_heads_uses_model_kv_heads() -> Result<()> {
+        let queries = [4096];
+        let first_kv = [4096];
+        let long_kv = [262_144];
+        let input = PromptPrefillWorkspaceInput {
+            activation_dtype: DType::F16,
+            cache_dtype: DType::U8,
+            device_is_cuda: true,
+            v100_prefill_available: true,
+            is_later_prompt_chunk: false,
+            block_size: 32,
+            query_lens: &queries,
+            full_context_lens: &first_kv,
+            max_pages_per_sequence: 128,
+            requires_prefix_attention: false,
+            is_causal: true,
+            causality_known: true,
+            has_custom_mask: false,
+            has_noncausal_mm_context: false,
+            has_sliding_window: false,
+            fa3_num_sm_by_layer: &[],
+        };
+        let first = prompt_prefill_workspace(Some(&HostKvQsaWorkspaceModel), input)?;
+        assert_eq!(first.bytes, 84_222_476);
+        assert_eq!(first.gather_workspace_bytes, 0);
+        let long = prompt_prefill_workspace(
+            Some(&HostKvQsaWorkspaceModel),
+            PromptPrefillWorkspaceInput {
+                full_context_lens: &long_kv,
+                max_pages_per_sequence: 8192,
+                requires_prefix_attention: true,
+                is_later_prompt_chunk: true,
+                ..input
+            },
+        )?;
+        assert_eq!(long.bytes, 348_495_884);
+        assert_eq!(long.gather_workspace_bytes, 0);
         Ok(())
     }
 

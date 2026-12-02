@@ -27,6 +27,8 @@ use crate::{
 
 #[cfg(feature = "cuda")]
 const QSA_GROUPED_LOCAL_MIN_ROWS: usize = 16;
+#[cfg(feature = "v100")]
+const QSA_DECODE_TC_MIN_BLOCKS: usize = 32_768;
 
 /// Per-token aux cache row: `[indexer key | cos | sin]`.
 pub(super) fn aux_dim(qsa: &QsaConfig, half_rot: usize) -> usize {
@@ -127,6 +129,10 @@ mod raw_tail_spec_ffi {
 
     extern "C" {
         pub(super) fn mistralrs_v100_qsa_raw_tail_spec(
+            params: *const RawTailSpecParams,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_qsa_raw_tail_spec_i8(
             params: *const RawTailSpecParams,
             stream: i64,
         ) -> i32;
@@ -256,6 +262,8 @@ pub(super) struct QsaAttention {
     index_share: Option<crate::v100::qsa_indexer::RowShare>,
     #[cfg(feature = "v100")]
     dcp_comm: Option<Arc<QsaDcpPairComm>>,
+    #[cfg(feature = "v100")]
+    cold_tier: OnceLock<Arc<crate::v100::qsa_cold_tier::ColdQsaTier>>,
 }
 
 #[cfg(feature = "v100")]
@@ -1802,7 +1810,25 @@ impl QsaAttention {
             index_share: crate::v100::qsa_indexer::RowShare::for_comm(comm),
             #[cfg(feature = "v100")]
             dcp_comm: None,
+            #[cfg(feature = "v100")]
+            cold_tier: OnceLock::new(),
         })
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn set_cold_tier(&self, tier: Arc<crate::v100::qsa_cold_tier::ColdQsaTier>) {
+        let _ = self.cold_tier.set(tier);
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn has_cold_tier(&self) -> bool {
+        self.cold_tier.get().is_some()
+    }
+
+    #[cfg(feature = "v100")]
+    fn host_only_kv(&self, key_cache: &Tensor) -> bool {
+        self.cold_tier.get().is_some()
+            && (key_cache.dims().first().copied().unwrap_or(0) == 0 || key_cache.elem_count() == 0)
     }
 
     /// Loads QSA on the 4-GPU intra-island communicator (`H_q_local=6, H_kv=1`, full 48-row tiles,
@@ -2060,27 +2086,37 @@ impl QsaAttention {
                     self.q_norm.eps(),
                     self.k_norm.eps(),
                 )?;
-                let slot_mapping = self
-                    .write_paged_aux(PagedAuxWrite {
-                        k: &k,
-                        raw_key: &raw_key,
-                        cos_sin: &cos_sin,
-                        attention_mask,
-                        key_cache: &key_cache,
-                        value_cache: &value_cache,
-                        metadata: input_metadata,
-                        flash_params,
-                        step,
-                        is_verify: false,
-                    })?
-                    .slot_mapping;
-                paged_attn.write_cache(
-                    &k.transpose(1, 2)?.contiguous()?,
-                    &v.contiguous()?,
-                    &mut key_cache,
-                    &mut value_cache,
-                    slot_mapping,
-                )?;
+                let prepared = self.write_paged_aux(PagedAuxWrite {
+                    k: &k,
+                    raw_key: &raw_key,
+                    cos_sin: &cos_sin,
+                    attention_mask,
+                    key_cache: &key_cache,
+                    value_cache: &value_cache,
+                    metadata: input_metadata,
+                    flash_params,
+                    step,
+                    is_verify: false,
+                })?;
+                if !prepared.host_only_kv {
+                    paged_attn.write_cache(
+                        &k.transpose(1, 2)?.contiguous()?,
+                        &v.contiguous()?,
+                        &mut key_cache,
+                        &mut value_cache,
+                        prepared.slot_mapping,
+                    )?;
+                }
+                #[cfg(feature = "v100")]
+                if let Some(cold) = self.cold_tier.get() {
+                    cold.ingest_kv(
+                        self.qsa_ordinal,
+                        &k.transpose(1, 2)?,
+                        &v,
+                        prepared.slot_mapping,
+                        prepared.block_size,
+                    )?;
+                }
                 return Ok(());
             }
         }
@@ -2211,6 +2247,17 @@ impl QsaAttention {
         }
     }
 
+    #[cfg(feature = "v100")]
+    fn use_i8_block_keys(&self, raw_tail: bool, dtype: DType) -> bool {
+        raw_tail
+            && crate::v100::enabled()
+            && crate::v100::qsa_indexer::index_i8_enabled()
+            && dtype == DType::F16
+            && self.qsa.head_dim == crate::cuda::qwen4_exp::QSA_HEAD_DIM
+            && self.qsa.compress_ratio == crate::cuda::qwen4_exp::QSA_RAW_TAIL_RATIO
+            && self.index_k_norm_f32.device().is_cuda()
+    }
+
     #[cfg(feature = "cuda")]
     fn aux_cache(
         &self,
@@ -2231,10 +2278,27 @@ impl QsaAttention {
             .lock()
             .expect("QSA raw-tail poisoned")
             .is_some();
+        #[cfg(feature = "v100")]
+        let (bk_cols, bk_dtype) = if self.use_i8_block_keys(raw_tail, dtype) {
+            (crate::v100::qsa_indexer::BLOCK_KEY_I8_ROW_BYTES, DType::U8)
+        } else {
+            (self.qsa.head_dim, dtype)
+        };
+        #[cfg(not(feature = "v100"))]
+        let (bk_cols, bk_dtype) = (self.qsa.head_dim, dtype);
         let mut aux = self.aux_cache.lock().expect("QSA aux cache poisoned");
+        #[cfg(feature = "v100")]
+        let num_blocks = if key_cache.dim(0)? == 0 {
+            self.cold_tier.get().map_or(0, |cold| cold.capacity_pages())
+        } else {
+            key_cache.dim(0)?
+        };
+        #[cfg(not(feature = "v100"))]
         let num_blocks = key_cache.dim(0)?;
         if let Some(existing) = aux.as_ref() {
             if existing.block_keys.dim(0)? == num_blocks * block_size / self.qsa.compress_ratio
+                && existing.block_keys.dim(1)? == bk_cols
+                && existing.block_keys.dtype() == bk_dtype
                 && existing.block_keys.device().same_device(key_cache.device())
                 && match &existing.raw {
                     Some(raw) => !raw_tail && raw.dim(1)? == aux_width,
@@ -2255,11 +2319,8 @@ impl QsaAttention {
                 })
                 .transpose()?,
             block_keys: Tensor::zeros(
-                (
-                    num_blocks * block_size / self.qsa.compress_ratio,
-                    self.qsa.head_dim,
-                ),
-                dtype,
+                (num_blocks * block_size / self.qsa.compress_ratio, bk_cols),
+                bk_dtype,
                 key_cache.device(),
             )?,
         };
@@ -2486,15 +2547,29 @@ impl QsaAttention {
     #[cfg(feature = "cuda")]
     fn write_paged_aux<'m>(&self, args: PagedAuxWrite<'_, 'm>) -> Result<PreparedPagedQsa<'m>> {
         use crate::cuda::qwen4_exp as kernels;
+        #[cfg(feature = "v100")]
+        let host_only_kv = self.host_only_kv(args.key_cache);
+        #[cfg(not(feature = "v100"))]
+        let host_only_kv = false;
         #[cfg(all(feature = "v100", target_family = "unix"))]
-        let int8 = if args.key_cache.dtype() == DType::U8 || args.value_cache.dtype() == DType::U8 {
+        let int8 = if host_only_kv {
+            if args.k.dtype() != DType::F16
+                || self.head_dim != crate::v100::qsa_cold_tier::COLD_HEAD_DIM
+                || self.qsa.compress_ratio != crate::v100::qsa_cold_tier::COLD_POOL_TOKENS
+            {
+                candle_core::bail!(
+                    "ColdQsaTier host-only KV requires f16 D256 queries and ratio 4"
+                );
+            }
+            true
+        } else if args.key_cache.dtype() == DType::U8 || args.value_cache.dtype() == DType::U8 {
             self.validate_int8_cache(&args)?;
             true
         } else {
             false
         };
         #[cfg(not(all(feature = "v100", target_family = "unix")))]
-        let int8 = false;
+        let int8 = host_only_kv;
 
         let (b_sz, _, seq_len, _) = args.k.dims4()?;
         let block_size = args
@@ -2621,8 +2696,10 @@ impl QsaAttention {
             let cos_flat = args.cos_sin.0.reshape((n_tokens, shape.half_rot))?;
             let sin_flat = args.cos_sin.1.reshape((n_tokens, shape.half_rot))?;
             #[cfg(feature = "v100")]
+            let block_keys_i8 = aux.block_keys.dtype() == DType::U8;
+            #[cfg(feature = "v100")]
             let spec_launched = if crate::v100::enabled()
-                && (args.is_verify || tail.commit_state.is_some())
+                && (block_keys_i8 || args.is_verify || tail.commit_state.is_some())
             {
                 if let (Some(v_raw), Some(v_rope), Some(v_meta)) =
                     (&tail.verify_raw, &tail.verify_rope, &tail.verify_meta)
@@ -2667,11 +2744,16 @@ impl QsaAttention {
                     };
                     let stream = raw_c.device().as_cuda_device()?.cuda_stream().cu_stream() as i64;
                     let status = unsafe {
-                        raw_tail_spec_ffi::mistralrs_v100_qsa_raw_tail_spec(&params, stream)
+                        if block_keys_i8 {
+                            raw_tail_spec_ffi::mistralrs_v100_qsa_raw_tail_spec_i8(&params, stream)
+                        } else {
+                            raw_tail_spec_ffi::mistralrs_v100_qsa_raw_tail_spec(&params, stream)
+                        }
                     };
                     if status != 0 {
                         candle_core::bail!(
-                            "mistralrs_v100_qsa_raw_tail_spec failed with CUDA status {status}"
+                            "mistralrs_v100_qsa_raw_tail_spec{} failed with CUDA status {status}",
+                            if block_keys_i8 { "_i8" } else { "" }
                         );
                     }
                     mistralrs_quant::v100_retain_capture_tensors([
@@ -2735,6 +2817,7 @@ impl QsaAttention {
         }
         Ok(PreparedPagedQsa {
             int8,
+            host_only_kv,
             block_size,
             block_tables,
             kv_lens,
@@ -2769,6 +2852,7 @@ impl QsaAttention {
             use crate::cuda::qwen4_exp as kernels;
             let PreparedPagedQsa {
                 int8,
+                host_only_kv,
                 block_size,
                 block_tables,
                 kv_lens,
@@ -2795,9 +2879,13 @@ impl QsaAttention {
                 block_size,
             };
             let n_tokens = b_sz * seq_len;
+            #[cfg(feature = "v100")]
+            let cold = self.cold_tier.get();
+            #[cfg(not(feature = "v100"))]
+            let cold: Option<()> = None;
             let max_blocks = match step.mode {
                 QsaMode::Sparse { max_blocks } => max_blocks,
-                QsaMode::Dense if int8 => shape.topk,
+                QsaMode::Dense if int8 || cold.is_some() => shape.topk,
                 QsaMode::Dense => {
                     let y = paged_attn.forward(
                         q,
@@ -2815,33 +2903,149 @@ impl QsaAttention {
             };
             let mut key_cache = key_cache.clone();
             let mut value_cache = value_cache.clone();
-            paged_attn.write_cache(
-                &k.transpose(1, 2)?.contiguous()?,
-                &v.contiguous()?,
-                &mut key_cache,
-                &mut value_cache,
-                slot_mapping,
-            )?;
+            if !host_only_kv {
+                paged_attn.write_cache(
+                    &k.transpose(1, 2)?.contiguous()?,
+                    &v.contiguous()?,
+                    &mut key_cache,
+                    &mut value_cache,
+                    slot_mapping,
+                )?;
+            }
+            #[cfg(feature = "v100")]
+            if let Some(cold) = cold {
+                cold.ingest_kv(
+                    self.qsa_ordinal,
+                    &k.transpose(1, 2)?,
+                    v,
+                    slot_mapping,
+                    block_size,
+                )?;
+                let causal_first_chunk = b_sz == 1
+                    && seq_len > 1
+                    && layout.n_seqs == 1
+                    && !metadata.has_noncausal_mm_context
+                    && step.single_kv_len == Some(seq_len)
+                    && match attention_mask {
+                        AttentionMask::CausalFlash => true,
+                        AttentionMask::Custom(mask) => {
+                            #[cfg(target_family = "unix")]
+                            {
+                                crate::v100::flash_prefill::is_registered_full_causal_mask(mask)
+                            }
+                            #[cfg(not(target_family = "unix"))]
+                            {
+                                let _ = mask;
+                                false
+                            }
+                        }
+                        AttentionMask::None => false,
+                    };
+                if causal_first_chunk && matches!(step.mode, QsaMode::Dense) {
+                    let y = Sdpa.run_attention(
+                        q,
+                        k,
+                        &v.transpose(1, 2)?.contiguous()?,
+                        attention_mask,
+                        Some(flash_params),
+                        &self.sdpa_params,
+                    )?;
+                    return y.transpose(1, 2)?.reshape((b_sz, seq_len, ()));
+                }
+            }
             let index_q = index_q.reshape((n_tokens, self.qsa.n_heads, self.qsa.head_dim))?;
             #[cfg(feature = "v100")]
+            let shared_prefix_blocks = if cold.is_some()
+                && layout.n_seqs > 1
+                && metadata.is_decode_step()
+                && max_blocks >= self.qsa.block_topk()
+            {
+                let host_tables = match block_tables.dtype() {
+                    DType::U32 => block_tables.to_vec2::<u32>().ok(),
+                    DType::I32 => block_tables.to_vec2::<i32>().ok().map(|rows| {
+                        rows.into_iter()
+                            .map(|r| r.into_iter().map(|v| v as u32).collect::<Vec<_>>())
+                            .collect::<Vec<_>>()
+                    }),
+                    _ => None,
+                };
+                let host_lens = layout.raw_tail.as_ref().map(|h| h.kv_lens.clone());
+                match (host_tables, host_lens) {
+                    (Some(tbls), Some(lens)) => {
+                        crate::v100::qsa_indexer::detect_shared_prefix_blocks(
+                            &tbls,
+                            &lens,
+                            block_size,
+                            shape.ratio,
+                        )
+                    }
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            #[cfg(feature = "v100")]
             let tc_selection = match (metadata.query_lens.is_some(), IndexerBackend::from_env()) {
-                (true, IndexerBackend::TensorCore) => crate::v100::qsa_indexer::qsa_select(
+                (true, IndexerBackend::TensorCore) => {
+                    crate::v100::qsa_indexer::qsa_select_with_prefix(
+                        &index_q,
+                        &aux.block_keys,
+                        layout,
+                        &paged,
+                        &shape,
+                        max_blocks,
+                        shared_prefix_blocks,
+                        self.index_share.as_ref(),
+                    )?
+                }
+                (true, IndexerBackend::Gemm) if aux.block_keys.dtype() == DType::F16 => {
+                    crate::v100::qsa_indexer_gemm::qsa_select(
+                        &index_q,
+                        &aux.block_keys,
+                        layout,
+                        &paged,
+                        &shape,
+                        max_blocks,
+                    )?
+                }
+                (true, IndexerBackend::Gemm) => crate::v100::qsa_indexer::qsa_select_with_prefix(
                     &index_q,
                     &aux.block_keys,
                     layout,
                     &paged,
                     &shape,
                     max_blocks,
+                    shared_prefix_blocks,
                     self.index_share.as_ref(),
                 )?,
-                (true, IndexerBackend::Gemm) => crate::v100::qsa_indexer_gemm::qsa_select(
-                    &index_q,
-                    &aux.block_keys,
-                    layout,
-                    &paged,
-                    &shape,
-                    max_blocks,
-                )?,
+                (false, _)
+                    if max_blocks > QSA_DECODE_TC_MIN_BLOCKS
+                        || aux.block_keys.dtype() == DType::U8
+                        || shared_prefix_blocks > 0 =>
+                {
+                    crate::v100::qsa_indexer::qsa_select_with_prefix(
+                        &index_q,
+                        &aux.block_keys,
+                        layout,
+                        &paged,
+                        &shape,
+                        max_blocks,
+                        shared_prefix_blocks,
+                        None,
+                    )?
+                }
+                (true, IndexerBackend::PerQuery) if aux.block_keys.dtype() == DType::U8 => {
+                    crate::v100::qsa_indexer::qsa_select_with_prefix(
+                        &index_q,
+                        &aux.block_keys,
+                        layout,
+                        &paged,
+                        &shape,
+                        max_blocks,
+                        shared_prefix_blocks,
+                        self.index_share.as_ref(),
+                    )?
+                }
                 (false, _) | (true, IndexerBackend::PerQuery) => None,
             };
             #[cfg(not(feature = "v100"))]
@@ -2876,6 +3080,69 @@ impl QsaAttention {
                 b_sz,
                 layout.n_seqs,
             );
+            #[cfg(feature = "v100")]
+            if let Some(cold) = cold {
+                let sparse_first_chunk = b_sz == 1
+                    && seq_len > 1
+                    && layout.n_seqs == 1
+                    && !metadata.has_noncausal_mm_context
+                    && step.single_kv_len == Some(seq_len)
+                    && seq_len > self.qsa.budget
+                    && match attention_mask {
+                        AttentionMask::CausalFlash => true,
+                        AttentionMask::Custom(mask) => {
+                            #[cfg(target_family = "unix")]
+                            {
+                                crate::v100::flash_prefill::is_registered_full_causal_mask(mask)
+                            }
+                            #[cfg(not(target_family = "unix"))]
+                            {
+                                let _ = mask;
+                                false
+                            }
+                        }
+                        AttentionMask::None => false,
+                    };
+                if sparse_first_chunk && v100_flash_prefill_enabled() {
+                    if let Some(y) =
+                        self.v100_block_sparse_prefill(q, k, v, &selected, &n_selected)?
+                    {
+                        return Ok(y);
+                    }
+                }
+                let q_tokens = if seq_len == 1 {
+                    q.contiguous()?
+                        .reshape((n_tokens, self.num_heads, self.head_dim))?
+                } else {
+                    q.transpose(1, 2)?.contiguous()?.reshape((
+                        n_tokens,
+                        self.num_heads,
+                        self.head_dim,
+                    ))?
+                };
+                let active_owners: Vec<u64> = layout
+                    .raw_tail
+                    .as_ref()
+                    .map(|h| h.owners.iter().map(|&(owner, _)| owner as u64).collect())
+                    .unwrap_or_else(|| (0..layout.n_seqs as u64).collect());
+                return cold
+                    .sparse_attention(&crate::v100::qsa_cold_tier::ColdQsaAttnCall {
+                        qsa_ordinal: self.qsa_ordinal,
+                        q: &q_tokens,
+                        block_tables,
+                        kv_lens: &kv_lens,
+                        selected: &selected,
+                        n_selected: &n_selected,
+                        layout,
+                        n_q_heads: self.num_heads,
+                        n_kv_heads: self.num_kv_heads,
+                        block_size,
+                        topk: shape.topk,
+                        scale: self.sdpa_params.softmax_scale,
+                        active_owners: &active_owners,
+                    })?
+                    .reshape((b_sz, seq_len, ()));
+            }
             #[cfg(all(feature = "v100", target_family = "unix"))]
             if int8 {
                 if (2..=8).contains(&seq_len)
@@ -3480,6 +3747,7 @@ struct PagedAuxWrite<'a, 'm> {
 #[cfg(feature = "cuda")]
 struct PreparedPagedQsa<'m> {
     int8: bool,
+    host_only_kv: bool,
     block_size: usize,
     block_tables: Tensor,
     kv_lens: Tensor,
@@ -3587,12 +3855,32 @@ impl QsaPagedAuxLayer {
             .is_some()
     }
 
+    fn block_key_row_dims(&self, raw_tail: bool) -> (usize, DType) {
+        #[cfg(feature = "v100")]
+        if raw_tail
+            && crate::v100::enabled()
+            && crate::v100::qsa_indexer::index_i8_enabled()
+            && self.dtype == DType::F16
+            && self.head_dim == crate::cuda::qwen4_exp::QSA_HEAD_DIM
+            && self.compress_ratio == crate::cuda::qwen4_exp::QSA_RAW_TAIL_RATIO
+            && self.device.is_cuda()
+        {
+            return (crate::v100::qsa_indexer::BLOCK_KEY_I8_ROW_BYTES, DType::U8);
+        }
+        #[cfg(not(feature = "v100"))]
+        let _ = raw_tail;
+        (self.head_dim, self.dtype)
+    }
+
     fn ensure_aux_cache(&self, num_blocks: usize, block_size: usize) -> Result<QsaAuxCache> {
         let raw_tail = self.is_raw_tail();
+        let (bk_cols, bk_dtype) = self.block_key_row_dims(raw_tail);
         let blocks_per_kv = block_size / self.compress_ratio;
         let mut guard = self.aux_cache.lock().expect("QSA aux cache poisoned");
         if let Some(existing) = guard.as_ref() {
             if existing.block_keys.dim(0)? == num_blocks * blocks_per_kv
+                && existing.block_keys.dim(1)? == bk_cols
+                && existing.block_keys.dtype() == bk_dtype
                 && existing.block_keys.device().same_device(&self.device)
                 && match &existing.raw {
                     Some(raw) => !raw_tail && raw.dim(1)? == self.aux_width,
@@ -3613,8 +3901,8 @@ impl QsaPagedAuxLayer {
                 })
                 .transpose()?,
             block_keys: Tensor::zeros(
-                (num_blocks * blocks_per_kv, self.head_dim),
-                self.dtype,
+                (num_blocks * blocks_per_kv, bk_cols),
+                bk_dtype,
                 &self.device,
             )?,
         };
@@ -3660,12 +3948,14 @@ impl Qwen4PagedAuxStore {
                 );
             }
             let blocks_per_kv = block_size / layer.compress_ratio;
+            let raw_tail = layer.is_raw_tail();
+            let (bk_cols, bk_dtype) = layer.block_key_row_dims(raw_tail);
             let elem_bytes = layer.dtype.size_in_bytes();
             let block_keys_bytes = blocks_per_kv
-                .checked_mul(layer.head_dim)
-                .and_then(|n| n.checked_mul(elem_bytes))
+                .checked_mul(bk_cols)
+                .and_then(|n| n.checked_mul(bk_dtype.size_in_bytes()))
                 .ok_or_else(|| candle_core::Error::msg("QSA block_keys byte size overflow"))?;
-            let raw_bytes = if layer.is_raw_tail() {
+            let raw_bytes = if raw_tail {
                 0
             } else {
                 block_size
@@ -3683,7 +3973,7 @@ impl Qwen4PagedAuxStore {
             specs.push(crate::paged_attention::CompactAuxLayerSpec {
                 block_keys_bytes,
                 raw_bytes,
-                dtype: layer.dtype,
+                dtype: bk_dtype,
                 block_keys_offset,
                 raw_offset,
             });
@@ -3768,7 +4058,8 @@ impl crate::paged_attention::PagedKvAuxiliaryBlockStore for Qwen4PagedAuxStore {
                 candle_core::bail!("QSA auxiliary cache is not initialized");
             };
             let ids_gpu = device_block_indices(&layer.device, &block_ids_u32, &mut device_indices)?;
-            let bk_row_elems = (block_size / layer.compress_ratio) * layer.head_dim;
+            let (bk_cols, _) = layer.block_key_row_dims(layer.is_raw_tail());
+            let bk_row_elems = (block_size / layer.compress_ratio) * bk_cols;
             let bk_2d = aux.block_keys.reshape((num_gpu_blocks, bk_row_elems))?;
             let bk_gathered = bk_2d
                 .index_select(&ids_gpu, 0)?
@@ -3858,7 +4149,8 @@ impl crate::paged_attention::PagedKvAuxiliaryBlockStore for Qwen4PagedAuxStore {
             let aux = layer.ensure_aux_cache(num_gpu_blocks, block_size)?;
             let ids_gpu = device_block_indices(&layer.device, &block_ids_u32, &mut device_indices)?;
 
-            let bk_row_elems = (block_size / layer.compress_ratio) * layer.head_dim;
+            let (bk_cols, _) = layer.block_key_row_dims(layer.is_raw_tail());
+            let bk_row_elems = (block_size / layer.compress_ratio) * bk_cols;
             packed_host.clear();
             packed_host.reserve(block_ids.len() * spec.block_keys_bytes);
             for payload in payloads {

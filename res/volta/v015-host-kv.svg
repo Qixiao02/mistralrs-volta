@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 390" width="1200" height="390" role="img" aria-label="v0.1.5 Host-KV 16x512K 双旗舰实测跃升：左图 GLM-5.3 8 卡 4x500K 冷层解码 PP2 13.6 至 104.2 tok/s (7.66x)、HTP8 13.1 至 48.4 tok/s (3.7x)、总墙钟 662s 降至 533s、SHM 峰值仅 2.9 GiB；右图 Qwen3.8 4 卡 TP4 8M Host-KV + INT8 索引 3,537 MB/卡 (-46.9%)、482K 捞针精确命中 @ 63.0 tok/s、1K/16K/64K B=16 全正扩展 (16x64K 209.4 tok/s, 2.62x)" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#070C17"/><stop offset="1" stop-color="#0E182B"/></linearGradient>
+  <linearGradient id="lime" x1="0" x2="1"><stop offset="0" stop-color="#69A800"/><stop offset="1" stop-color="#C6F36B"/></linearGradient>
+  <linearGradient id="cyan" x1="0" x2="1"><stop offset="0" stop-color="#0284C7"/><stop offset="1" stop-color="#22D3EE"/></linearGradient>
+  <linearGradient id="purple" x1="0" x2="1"><stop offset="0" stop-color="#7E22CE"/><stop offset="1" stop-color="#C084FC"/></linearGradient>
+</defs>
+<rect x="1" y="1" width="1198" height="388" rx="18" fill="url(#bg)" stroke="#22324F" stroke-width="1.4"/>
+
+<!-- Left Panel: GLM-5.3 4x500K Cold-Tier Overhaul -->
+<rect x="20" y="20" width="570" height="350" rx="14" fill="#091222" stroke="#1E304F"/>
+<text x="40" y="50" font-size="17" fill="#F1F5F9" font-weight="700">GLM-5.3 8 卡 4×500K (2.1M) 冷层解码跃升</text>
+<rect x="444" y="31" width="128" height="24" rx="12" fill="#132E14" stroke="#4D8C1A"/>
+<text x="508" y="47" font-size="12" fill="#B8F347" text-anchor="middle" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">PP2 7.66× 提速</text>
+<text x="40" y="72" font-size="12" fill="#8EA3C4">2.1 KiB 池级异步 DMA + 192 MiB LRU + 跨 3 层 KDA 预取 + /dev/shm 去重</text>
+
+<text x="40" y="110" font-size="12.5" fill="#94A8C7">v0.1.4 PP2 500K 冷层</text>
+<rect x="200" y="96" width="42" height="18" rx="4" fill="#334155"/>
+<text x="252" y="110" font-size="12.5" fill="#94A8C7" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">13.6 tok/s (墙钟 662.3s)</text>
+
+<text x="40" y="140" font-size="12.5" fill="#A6E22E" font-weight="700">v0.1.5 PP2 500K 冷层</text>
+<rect x="200" y="126" width="232" height="18" rx="4" fill="url(#lime)"/>
+<text x="440" y="140" font-size="13" fill="#D9FF7A" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">104.2 tok/s (7.66×)</text>
+
+<text x="40" y="176" font-size="12.5" fill="#94A8C7">v0.1.4 HTP8 500K 冷层</text>
+<rect x="200" y="162" width="40" height="18" rx="4" fill="#334155"/>
+<text x="250" y="176" font-size="12.5" fill="#94A8C7" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">13.1 tok/s (串行 B=1)</text>
+
+<text x="40" y="206" font-size="12.5" fill="#22D3EE" font-weight="700">v0.1.5 HTP8 500K 冷层</text>
+<rect x="200" y="192" width="114" height="18" rx="4" fill="url(#cyan)"/>
+<text x="322" y="206" font-size="13" fill="#7FE3F5" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">48.4 / 43.4 tok/s (3.7×)</text>
+
+<line x1="40" y1="232" x2="570" y2="232" stroke="#18253E"/>
+<text x="40" y="258" font-size="13" fill="#CBD5E1" font-weight="600">资源与稳定性实测指标（8×V100，4×500K = 2.10M tokens）</text>
+<rect x="40" y="272" width="256" height="44" rx="8" fill="#0B1F16" stroke="#2D6A24"/>
+<text x="168" y="291" font-size="12" fill="#B8F347" text-anchor="middle" font-weight="700">PP2 总墙钟 532.9s (-19.5%)</text>
+<text x="168" y="308" font-size="11" fill="#CBD5E1" text-anchor="middle">/dev/shm 冷存峰值仅 2,944 MiB</text>
+
+<rect x="308" y="272" width="262" height="44" rx="8" fill="#0B1F2E" stroke="#1D5E8C"/>
+<text x="439" y="291" font-size="12" fill="#7FE3F5" text-anchor="middle" font-weight="700">PP2 共享前缀跨冷层 4/4 HIT</text>
+<text x="439" y="308" font-size="11" fill="#CBD5E1" text-anchor="middle">0 vote_min · 0 exit 70 · B=16 OK</text>
+
+<text x="40" y="346" font-size="11.5" fill="#7FA0C4">全线 4/4 Needle 命中 · PARITY=f83659b79a46 逐位一致 · DMAR=0 / Xid=0</text>
+
+<!-- Right Panel: Qwen3.8 4-GPU 8M (16x512K) Host-KV -->
+<rect x="610" y="20" width="570" height="350" rx="14" fill="#091222" stroke="#1E304F"/>
+<text x="630" y="50" font-size="17" fill="#F1F5F9" font-weight="700">Qwen3.8 4 卡 TP4 · 8M (16×512K) Host-KV</text>
+<rect x="1030" y="31" width="132" height="24" rx="12" fill="#0B2239" stroke="#1D5E8C"/>
+<text x="1096" y="47" font-size="12" fill="#7FE3F5" text-anchor="middle" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">INT8 省 46.9%</text>
+<text x="630" y="72" font-size="12" fill="#8EA3C4">ColdQsaTier + 2-head SHM 去重 + 自适应 2368 MiB LRU + 512K QSA 零截断</text>
+
+<text x="630" y="110" font-size="12.5" fill="#94A8C7">1K 稳态 B=8 → B=16</text>
+<rect x="786" y="96" width="234" height="18" rx="4" fill="url(#cyan)"/>
+<text x="1028" y="110" font-size="12.5" fill="#7FE3F5" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">226.4 → 272.9 (+20.5%)</text>
+
+<text x="630" y="140" font-size="12.5" fill="#A6E22E" font-weight="700">16K Host-KV B8→B16</text>
+<rect x="786" y="126" width="216" height="18" rx="4" fill="url(#lime)"/>
+<text x="1010" y="140" font-size="12.5" fill="#D9FF7A" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">204.5 → 251.5 (+23.0%)</text>
+
+<text x="630" y="170" font-size="12.5" fill="#A6E22E" font-weight="700">64K Host-KV B8→B16</text>
+<rect x="786" y="156" width="180" height="18" rx="4" fill="url(#lime)"/>
+<text x="974" y="170" font-size="12.5" fill="#D9FF7A" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">188.8 → 209.4 (+10.9%)</text>
+
+<text x="630" y="200" font-size="12.5" fill="#C084FC" font-weight="700">482K 捞针 (362K 处)</text>
+<rect x="786" y="186" width="108" height="18" rx="4" fill="url(#purple)"/>
+<text x="902" y="200" font-size="12.5" fill="#E9D5FF" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">63.0 tok/s (1/1 精确命中)</text>
+
+<line x1="630" y1="232" x2="1160" y2="232" stroke="#18253E"/>
+<text x="630" y="258" font-size="13" fill="#CBD5E1" font-weight="600">4 卡 V100-32GB 8M 池 (8,390,944 tok + MTP4) 显存账本</text>
+<rect x="630" y="272" width="258" height="44" rx="8" fill="#0B1F16" stroke="#2D6A24"/>
+<text x="759" y="291" font-size="12" fill="#B8F347" text-anchor="middle" font-weight="700">INT8 索引仅占 3,537 MB/卡</text>
+<text x="759" y="308" font-size="11" fill="#CBD5E1" text-anchor="middle">FP16 需 6,657 MB (-3.12 GB)</text>
+
+<rect x="900" y="272" width="260" height="44" rx="8" fill="#0B1F2E" stroke="#1D5E8C"/>
+<text x="1030" y="291" font-size="12" fill="#7FE3F5" text-anchor="middle" font-weight="700">auto LRU 2,368 MiB (90.4K槽)</text>
+<text x="1030" y="308" font-size="11" fill="#CBD5E1" text-anchor="middle">16×64K 稳态 204–218 tok/s</text>
+
+<text x="630" y="346" font-size="11.5" fill="#7FA0C4">全线 16/16 Needle 命中 · 2-head /dev/shm 仅 14.1 GiB/1M · DMAR=0 / Xid=0</text>
+</svg>
