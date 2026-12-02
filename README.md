@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="res/volta/banner.svg" alt="mistralrs-volta v0.1.3：Tesla V100 (SM70) 专属高速推理引擎，三旗舰统一 8 卡 HTP8、4 卡 TP4 与 PP2×TP4 协同，2M 分层 KV 池与 256K-1M 超长上下文" width="100%">
+<img src="res/volta/banner.svg" alt="mistralrs-volta v0.1.4：Tesla V100 (SM70) 专属高速推理引擎，GLM-5.3 Wave 4+5 全栈重铸、128K 解码 4.6x、INT4G16 与 4x500K (2.1M) 并发零崩溃" width="100%">
 
 <br/>
 
 **让无 FP8 / BF16 硬件的 Tesla V100 原生高速运行 256K–1M 超长上下文 NVFP4 / MXFP4 大模型**
 
-基于 [mistral.rs](https://github.com/EricLBuehler/mistral.rs) · 三旗舰主力：**GLM-5.3-Flash NVFP4**（8 卡 HTP8+2M KV / PP2×TP4）· **Qwen3.8-Flash-Next NVFP4**（4 卡 TP4+MTP4 / 8 卡 HTP8+MTP5）· **DeepSeek-V4.1-Flash MXFP4**（8 卡 HTP8 Wave 3C）
+基于 [mistral.rs](https://github.com/EricLBuehler/mistral.rs) · 三旗舰主力：**GLM-5.3-Flash NVFP4**（`v0.1.4` Wave 4+5 `HTP8+INT4G16` / `PP2 B23+2M ColdTier`）· **Qwen3.8-Flash-Next NVFP4**（4 卡 `TP4+MTP4` / 8 卡 `HTP8+MTP5`）· **DeepSeek-V4.1-Flash MXFP4**（8 卡 `HTP8` Wave 3C）
 
 [![Version](https://img.shields.io/badge/version-v0.1.4-A6E22E?style=flat-square)](https://github.com/Qixiao02/mistralrs-volta/releases/tag/v0.1.4)
 ![GPU](https://img.shields.io/badge/GPU-Tesla%20V100%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white)
@@ -16,17 +16,17 @@
 
 <br/>
 
-<img src="res/volta/stats.svg" alt="v0.1.0 核心性能对比：GLM-5.3-Flash 8卡 PP2xTP4 并发 B=8 公共窗口 451-473 tok/s（HTTP 峰值 556-600 tok/s，Greedy 619.6 tok/s），B=8 端到端 +45.7%~+51.0%，P99 ITL 降 42% 至 62.6 ms，PLD+DFlash2 单流 204.3 tok/s；Qwen3.8-Flash-Next 4卡 TP4+MTP4+L1/L2 LRU 实测 B=1 212-248 tok/s（2s 峰值 274.6），B=4 592.6，B=8 公共窗口 848.3-859.5 tok/s / 全程 E2E 672.6 tok/s 反超 1Cat 1.5.4-dev；21/21 四环境压测零 OOM 与零 DMAR" width="100%">
+<img src="res/volta/stats.svg" alt="v0.1.4 核心性能对比：GLM-5.3-Flash Wave 4+5 真实源码语料 48K 预填 6,135 tok/s (3.33x)、128K 预填 5,907 / PP2 6,673 tok/s、128K 解码暴涨 4.62x 至 148-161 tok/s、短文破 200-210 tok/s、4x500K (2.1M) 三套配置 24/24 全过零崩溃；Qwen3.8 TP4+MTP4 B=8 859.5 / E2E 672.6 tok/s；DSv4.1f 256K×8 全过" width="100%">
 
-<sub>注：卡片内均为同机实测前后对比；GLM-5.3 `v0.1.0` `B=8`（公共 `451.1–473.2`、HTTP 峰值 `556–600`、E2E `+51.0%`）、`Qwen3.8` `v0.1.0` `TP4+MTP4+L1/L2 LRU`（EnvC `212.3/226.3/592.6` 与 16K `B=1` `247.8`、`B=8` `859.5` / E2E `672.6 tok/s`）与 `v0.0.8`/`v0.0.9` HTTP 数据均出自发布验收与同机端到端对比；测试驱动矩阵峰值仅用于横向对照说明。完整出处与口径见 <a href="res/volta/DATA-SOURCES.md">数据来源清单</a>。</sub>
+<sub>注：卡片内均为同机实测前后对比；`v0.1.4` GLM-5.3 真实源码语料（`cached=0`、无跨岛 NVLink 双岛 + 严格 VT-d IOMMU）与 `4×500K`（`2.10M`）压测、`v0.1.3` HTP8 / DSv4.1f Wave 3C、`v0.1.0` Qwen3.8 `TP4+MTP4` 数据完整出处与口径见 <a href="res/volta/DATA-SOURCES.md">数据来源清单</a>。</sub>
 
 <br/><br/>
 
-<img src="res/volta/tech.svg" alt="v0.1.0 十大核心能力：原生 NVFP4 + W8 TC、I8G64 + R4I8 2.56x、512K-1M 冷热分层、融合 AR+HC+Norm、PLD+DF2 / MTP4 图、奇偶全图与零重捕、PP2xTP4 与双岛 TP8、统一 L1+L2 锁页 LRU、SPARSE_TOPK GPU 采样、21/21 混沌容错守护" width="100%">
+<img src="res/volta/tech.svg" alt="v0.1.4 十大核心能力：NVFP4 重排 (-40% ALU)、I8G64 + 批量 R4I8、弹性 2M 冷热分层、INT4G16 + 前向 DAG、KDA PTX + 融合路由、岛内 TP4 稀疏索引、HTP8 / PP2 B23 流水、PLD+DF2 / MTP5 图、统一 L1+L2 锁页 LRU、4x500K 2.1M 零崩溃" width="100%">
 
 <br/>
 
-[30 秒选型](#-30-秒选型指南) · [快速开始与最佳参数](#-快速开始) · [v0.1.3 三旗舰 HTP8 与核心特性](#-v013-三旗舰统一-htp8-与-sm70-核心技术特性) · [实测性能](#-实测性能) · [内存 KV 与 L2 LRU](#4-i8g64-kv-显存节省与主机内存host-ram缓存配置全解) · [架构与代码](#-架构与代码地图) · [已知边界](#-已知边界) · [文档索引](#-文档索引)
+[30 秒选型](#-30-秒选型指南) · [快速开始与最佳参数](#-快速开始) · [v0.1.4 三旗舰 HTP8 与核心特性](#-v014-三旗舰统一-htp8-与-sm70-核心技术特性) · [实测性能](#-实测性能) · [内存 KV 与 L2 LRU](#4-i8g64-kv-显存节省与主机内存host-ram缓存配置全解) · [架构与代码](#-架构与代码地图) · [已知边界](#-已知边界) · [文档索引](#-文档索引)
 
 </div>
 
@@ -40,13 +40,13 @@
 
 | 维度 | 🟢 GLM-5.3-Flash NVFP4（含 `Sage-S2.1-Flash` W4A16） | 🔵 Qwen3.8-Flash-Next NVFP4（含 `Swift-1.5` / `RadixArk`） | 🟣 DeepSeek-V4.1-Flash MXFP4（含 REAP 剪枝 / GGUF） |
 | --- | --- | --- | --- |
-| **硬件拓扑** | **8 × V100-SXM2-32GB**（**`v0.1.3` 首推单阶 `HTP8`** 或双岛 `PP2×TP4`） | **4 × V100**（`TP4 + MTP4`）或 **8 × V100**（**`v0.1.3` `HTP8 + MTP5 + EMA`**） | **8 × V100-SXM2-32GB**（**`v0.1.3` Wave 3C `HTP8`**；另支持 4 卡 GGUF） |
+| **硬件拓扑** | **8 × V100-SXM2-32GB**（**`v0.1.4` 首推 `HTP8+INT4G16`** 或 **`PP2 B23+2M ColdTier`**） | **4 × V100**（`TP4 + MTP4`）或 **8 × V100**（**`v0.1.3+` `HTP8 + MTP5 + EMA`**） | **8 × V100-SXM2-32GB**（**`v0.1.3+` Wave 3C `HTP8`**；另支持 4 卡 GGUF） |
 | **模型结构** | 45 层（34 KDA + 11 DSA MLA），288 专家 MoE，~195 GB + DFlash2 | 48 层（12 QSA + 36 GDN）+ 512 专家 + FP8 PLE + `MTP4/MTP5` | 40 层（稀疏 MQA + 压缩索引 + mHC）+ HF `MXFP4` 专家 + `FP8 Engram` |
 | **输入模态** | 文本 + 图片（24 层视觉编码器 TP 切分） | 文本为主，支持视觉塔扩展（`VISION=1`） | 文本 + 视觉扩展（mmproj ViT） |
-| **生成速度 `[M]`** | `HTP8+DFlash2`：`B=1` **`189–282`**、`B=4` **`268–303`**、`B=8` **`411–421 tok/s`**；`PP2` `B=8` 公共 **`451–473`**（峰 **`600`**） | `TP4+MTP4`：`B=1` **`212–248`**（峰 **`274.6`**）、`B=4` **`592.6`**、`B=8` 公共 **`859.5`** / E2E **`672.6 tok/s`**；8 卡支持 **`MTP5`** | 真实代码语料纯并发解码：`B=1` **`59.3–61.3`**、`B=4` **`101.9–121.6`**、`B=8` **`154.2–162.2 tok/s`**（`256K × 8` **`119.0 tok/s`**, `8/8 PASS`） |
-| **预填 / 首字 `[M]`** | `HTP8` 冷预填 **`7,064 tok/s`**（8K）/ **`6,914`**（16K）；70K/256K 命中 **`0.24 s / 0.58 s`**；就绪 **`51–83 s`** | 16K 8 路冷预填 **`7,982.2 tok/s`** · `B=1` TTFT **`163 ms`** · 128K **`9,092 tok/s`** · **16/16 大海捞针全过** | 真实代码语料（`cached=0`）：`16K` **`4,517–4,764`**、`32K` **`5,044–5,125`**、`128K` **`3,006`**、`256K` **`2,525 tok/s`** |
-| **显存与扩展** | **`v0.1.3` 2M 分层 KV 池（`2,097,152` 位置 = `8×256K`）** + 共享 `ColdLatentTier` + `PinnedSlabArena` | `I8G64` + `LeapQuant-R4I8` + **统一 KV/QSA/GDN `L1+L2 LRU`**（8 卡 HTP8 余量 ~14.2 GiB/卡） | **64 GiB 跨进程 `/dev/shm` 共享 Engram `RowCache`** + `PairHandoff` + `256K×8` 峰值 `29.7 GiB` |
-| **适合场景** | 8 卡高并发 Agent、代码编辑、工具调用、8 路 256K–1M 超长图文服务 | 4 卡/8 卡高吞吐 Agent、代码补全、长文档高频前缀复用与超低尾延迟 | 8 卡 DeepSeek-V4.1 MXFP4（含 REAP 剪枝）超长代码库分析与多并发推理 |
+| **生成速度 `[M]`** | `v0.1.4` `HTP8`（双岛严 IOMMU）：短文 **`200–210`**、`48K` **`147–173`**、`128K` **`142–161`**（**`4.6×`**）、`B=8` **`286–293`**（带跨岛 NVLink 节点可达 `380–450+`）；`PP2` 历史 `B=8` **`451–600`** | `TP4+MTP4`：`B=1` **`212–248`**（峰 **`274.6`**）、`B=4` **`592.6`**、`B=8` 公共 **`859.5`** / E2E **`672.6 tok/s`**；8 卡支持 **`MTP5`** | 真实代码语料纯并发解码：`B=1` **`59.3–61.3`**、`B=4` **`101.9–121.6`**、`B=8` **`154.2–162.2 tok/s`**（`256K × 8` **`119.0 tok/s`**, `8/8 PASS`） |
+| **预填 / 首字 `[M]`** | `v0.1.4` 真实源码：`HTP8` `16K` **`6,456`** / `48K` **`6,135`**（`3.33×`）/ `128K` **`5,907`**；`PP2 B23` `128K` **`6,673`**（`20.5 s`）；热恢复 **`0.24–0.58 s`** | 16K 8 路冷预填 **`7,982.2 tok/s`** · `B=1` TTFT **`163 ms`** · 128K **`9,092 tok/s`** · **16/16 大海捞针全过** | 真实代码语料（`cached=0`）：`16K` **`4,517–4,764`**、`32K` **`5,044–5,125`**、`128K` **`3,006`**、`256K` **`2,525 tok/s`** |
+| **显存与扩展** | **`v0.1.4` 弹性 2M 分层 KV 池（`4×500K = 2.1M` 三套配置 `24/24` 全过零崩溃）** + 批量 `LeapQuant` (`B=1..64`) | `I8G64` + `LeapQuant-R4I8` + **统一 KV/QSA/GDN `L1+L2 LRU`**（8 卡 HTP8 余量 ~14.2 GiB/卡） | **64 GiB 跨进程 `/dev/shm` 共享 Engram `RowCache`** + `PairHandoff` + `256K×8` 峰值 `29.7 GiB` |
+| **适合场景** | 8 卡超长多子代理（`4×125K` 至 `4×500K`）、代码编辑、工具调用与图文服务 | 4 卡/8 卡高吞吐 Agent、代码补全、长文档高频前缀复用与超低尾延迟 | 8 卡 DeepSeek-V4.1 MXFP4（含 REAP 剪枝）超长代码库分析与多并发推理 |
 
 > **选型提示**：同架构且采用标准 NVIDIA ModelOpt `NVFP4` / `W4A16_NVFP4`（每 16 个值一组 `E4M3` scale）或标准 HF `MXFP4`（每 32 个值一组 `E8M0` scale）的模型均可原生适配；第三方自定义压缩格式（如 `csf_32x2_v1` 或 `MXFP8` 稠密壳）需先离线解包为标准格式再加载。
 
@@ -338,6 +338,8 @@ LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
 | **`4×125K` 并发（`544,272 tok`, 0 错峰）** | — | **`4/4 OK` · `4/4 捞针` · `110.9s` (`166.5` 尾解码)** | **`4/4 OK` · `4/4 捞针` · `122.0s` (`147.0` 尾解码)** | 最低空闲显存 `3,140–3,208 MiB` |
 | **`4×500K` 极限并发（`2,100,470 tok`, `MAX_MODEL_LEN=550000`）** | — | **`4/4 OK` · `4/4 捞针` · `1,045.3s` (`min_free 2,332 MiB`)** | **+2M ColdTier：`4/4 OK` · `4/4 捞针` · `662.3s` (`min_free 2,438 MiB`, `0 WARN`)** | 纯 HBM PP2 亦 `4/4 OK` (`528.2s`, 准入限流+休眠零崩溃) |
 
+<p align="center"><img src="res/volta/glm-v014-wave5.svg" alt="GLM-5.3-Flash NVFP4 v0.1.4 Wave 4+5 性能跃升与 4x500K (2.1M) 极限并发：48K 预填 3.33x、128K 解码 4.62x 至 148-161 tok/s、短文 202-210 tok/s，4x500K 2.1M 三套配置 24/24 全过零崩溃" width="100%"></p>
+
 #### 🔹 `v0.1.3` 8 卡 Hierarchical TP8（HTP8）+ 2M 分层 `ColdLatentTier` 实测
 
 在 `v0.1.3` 首推档（`TOPOLOGY=tp8, GLM5_HIERARCHICAL_TP8=1, MISTRALRS_V100_ISLAND_AR_COMPRESS=1, GLM5_DENSE_W8=all, kv_tokens=2097152, GLM5_ACTIVE_HOT_KV_TOKENS=32768, GLM5_ACTIVE_COLD_RAM_MIB=16384`）下实机验证（`DMAR_DELTA=0, XID_DELTA=0`）：
@@ -609,7 +611,7 @@ V100 没有硬件 FP8，常规 `FP16` KV 会在长对话并发时迅速吃光 32
 
 ## 📦 版本演进
 
-<p align="center"><img src="res/volta/versions.svg" alt="版本演进线：v0.0.1-v0.0.4 Qwen3.8 长文 16/16 与 9,092 预填 -> v0.0.5-v0.0.6 GLM-5.3 8 卡上线与 73s 直读 -> v0.0.7-v0.0.8 DFlash2、PinnedSlab 204.3 与 512K-1M -> v0.0.9 LeapQuant-R4I8 与静态全图 -> v0.1.0-v0.1.2 Waves 1A-2A &amp; 5-10 与全链路稳定性加固 -> v0.1.3 当前：三旗舰统一 8 卡 HTP8、GLM 2M 分层 KV 池、Qwen3.8 MTP5 与 DeepSeek-V4.1f MXFP4 Wave 3C" width="100%"></p>
+<p align="center"><img src="res/volta/versions.svg" alt="版本演进线：v0.0.1-v0.0.4 Qwen3.8 长文 16/16 与 9,092 预填 -> v0.0.5-v0.0.6 GLM-5.3 8 卡上线与 73s 直读 -> v0.0.7-v0.0.9 DFlash2、PinnedSlab 与 LeapQuant -> v0.1.0-v0.1.2 Waves 与全链路抗挂死加固 -> v0.1.3 三旗舰统一 8 卡 HTP8 -> v0.1.4 当前：GLM Wave 4+5 SM70 全栈重铸、128K 解码 4.6x 与 4x500K (2.1M) 零崩溃" width="100%"></p>
 
 > 发布版本号按语义化版本 `v0.x.y` 维护；底层 Rust CLI crate 沿用上游 `0.9.4`。
 

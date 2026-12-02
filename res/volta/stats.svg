@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 330" width="1200" height="330" role="img" aria-label="主力旗舰实测对照（v0.1.0）：GLM-5.3-Flash 8卡 PP2xTP4 并发解码 B=8 公共窗口 451-473 tok/s（HTTP 峰值 556-600 tok/s，Greedy 619.6 tok/s），B=8 端到端提速至 +51.0%，P99 ITL 降 42% 至 62.6 ms，PLD+DFlash2 单流达 204.3 tok/s；Qwen3.8-Flash-Next 4卡 TP4+MTP4+L1/L2 LRU 实测 B=1 达 212-248 tok/s（2s 峰值 274.6 tok/s），B=4 592.6 tok/s，B=8 公共窗口 848.3-859.5 tok/s、全程 E2E 672.6 tok/s 反超 1Cat 1.5.4-dev；21/21 四环境混沌压测零 OOM 与零 DMAR" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 330" width="1200" height="330" role="img" aria-label="v0.1.4 主力旗舰实测对照：GLM-5.3-Flash 8卡双岛 Wave 4+5 真实源码语料 HTP8 48K 预填 6,135 tok/s (3.33x)、128K 预填 5,907 / PP2 6,673 tok/s、128K 解码暴涨 4.62x 至 148-161 tok/s、短文突破 200-210 tok/s、B=8 292.7 tok/s；Qwen3.8 TP4+MTP4 B=8 859.5 / E2E 672.6 tok/s；4x500K (2.1M) 三套配置 24/24 全过零崩溃" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
 <defs>
   <linearGradient id="cbg" x1="0" y1="0" x2="1" y2="1">
     <stop offset="0" stop-color="#070C17"/>
@@ -32,87 +32,87 @@
 <g transform="translate(0, 4)">
   <rect width="388" height="320" rx="18" fill="url(#cbg)" stroke="#1E304F" stroke-width="1.4"/>
   <rect class="cardPulse" width="388" height="320" rx="18" fill="none" stroke="#76B900" stroke-width="1.3"/>
-  <text x="22" y="34" font-size="16" fill="#F1F5F9" font-weight="700">生成有多快？（v0.1.0 实测 tok/s）</text>
-  <text x="22" y="54" font-size="12" fill="#8EA3C4">越大越好 · Waves 1A–2A &amp; 5–10 双旗舰 HTTP 实测</text>
+  <text x="22" y="34" font-size="16" fill="#F1F5F9" font-weight="700">生成有多快？（v0.1.4 实测 tok/s）</text>
+  <text x="22" y="54" font-size="12" fill="#8EA3C4">越大越好 · Wave 4+5 真实源码语料与多旗舰实测</text>
 
-  <text x="22" y="88" font-size="12.5" fill="#CBD5E1" font-weight="600">GLM-5.3-Flash（8 卡 PP2×TP4）</text>
+  <text x="22" y="88" font-size="12.5" fill="#CBD5E1" font-weight="600">GLM-5.3-Flash（8 卡 HTP8 / PP2）</text>
   <rect x="276" y="73" width="90" height="20" rx="10" fill="#132E14" stroke="#4D8C1A"/>
-  <text x="321" y="87" font-size="11.5" fill="#B8F347" text-anchor="middle" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">E2E +51.0%</text>
+  <text x="321" y="87" font-size="11.5" fill="#B8F347" text-anchor="middle" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">128K 4.62×</text>
 
-  <text x="22" y="114" font-size="12" fill="#A6E22E" font-weight="700">B=8 并发峰</text>
-  <rect class="glowBar" x="120" y="101" width="136" height="16" rx="4" fill="url(#limeGlow)" filter="url(#barBloom)"/>
-  <text x="263" y="114" font-size="11.5" fill="#D9FF7A" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">451~525 (峰 600)</text>
+  <text x="22" y="114" font-size="12" fill="#A6E22E" font-weight="700">128K 解码</text>
+  <rect class="glowBar" x="116" y="101" width="108" height="16" rx="4" fill="url(#limeGlow)" filter="url(#barBloom)"/>
+  <text x="232" y="114" font-size="11.5" fill="#D9FF7A" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">148~161 (原 32.1)</text>
 
-  <text x="22" y="138" font-size="12" fill="#7FE3F5" font-weight="600">PLD+DFlash2</text>
-  <rect class="glowBar" x="120" y="125" width="74" height="16" rx="4" fill="url(#blueGlow)" filter="url(#barBloom)"/>
-  <text x="202" y="138" font-size="11.5" fill="#93C5FD" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">192.1~204.3 单流</text>
+  <text x="22" y="138" font-size="12" fill="#7FE3F5" font-weight="600">短文 / 48K</text>
+  <rect class="glowBar" x="116" y="125" width="132" height="16" rx="4" fill="url(#blueGlow)" filter="url(#barBloom)"/>
+  <text x="256" y="138" font-size="11.5" fill="#93C5FD" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">200~210 / 173</text>
 
-  <text x="22" y="162" font-size="12" fill="#8EA3C4">常规单流</text>
-  <rect class="glowBar" x="120" y="149" width="38" height="16" rx="4" fill="#334155"/>
-  <text x="166" y="162" font-size="11.5" fill="#94A8C7" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">84.8 tok/s (非推测)</text>
+  <text x="22" y="162" font-size="12" fill="#8EA3C4">B=8 并发</text>
+  <rect class="glowBar" x="116" y="149" width="146" height="16" rx="4" fill="#334155"/>
+  <text x="270" y="162" font-size="11" fill="#CBD5E1" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">293 (双岛) / 451+</text>
 
   <line x1="22" y1="178" x2="366" y2="178" stroke="#18253E"/>
 
-  <text x="22" y="202" font-size="12.5" fill="#CBD5E1" font-weight="600">Qwen3.8-Flash-Next (4 卡 MTP4)</text>
+  <text x="22" y="202" font-size="12.5" fill="#CBD5E1" font-weight="600">Qwen3.8 (TP4 MTP4) &amp; DSv4.1f</text>
   <rect x="272" y="187" width="94" height="20" rx="10" fill="#0B2239" stroke="#1D5E8C"/>
-  <text x="319" y="201" font-size="11" fill="#7FE3F5" text-anchor="middle" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">反超 1Cat 1.5.4</text>
+  <text x="319" y="201" font-size="11" fill="#7FE3F5" text-anchor="middle" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">三旗舰全加速</text>
 
-  <text x="22" y="228" font-size="12" fill="#38BDF8" font-weight="700">B=8 公共/E2E</text>
-  <rect class="glowBar" x="120" y="215" width="122" height="16" rx="4" fill="url(#cyanGlow)" filter="url(#barBloom)"/>
-  <text x="249" y="228" font-size="11" fill="#7FE3F5" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">859.5 (E2E 672.6)</text>
+  <text x="22" y="228" font-size="12" fill="#38BDF8" font-weight="700">Qwen B=8</text>
+  <rect class="glowBar" x="116" y="215" width="128" height="16" rx="4" fill="url(#cyanGlow)" filter="url(#barBloom)"/>
+  <text x="252" y="228" font-size="11" fill="#7FE3F5" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">859.5 (E2E 672.6)</text>
 
-  <text x="22" y="252" font-size="12" fill="#7FE3F5">B=1 MTP4</text>
-  <rect class="glowBar" x="120" y="239" width="66" height="16" rx="4" fill="#0284C7"/>
-  <text x="194" y="252" font-size="11.5" fill="#93C5FD" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">212~248 (峰 274.6)</text>
+  <text x="22" y="252" font-size="12" fill="#C084FC">DSv4.1 B=8</text>
+  <rect class="glowBar" x="116" y="239" width="66" height="16" rx="4" fill="#7E22CE"/>
+  <text x="190" y="252" font-size="11.5" fill="#D8B4FE" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">154~162 (256K×8过)</text>
 
   <line x1="22" y1="268" x2="366" y2="268" stroke="#18253E"/>
-  <text x="22" y="294" font-size="10.5" fill="#6F86A8">GLM P99 -42%(62.6ms) · Qwen B=4 592.6 · 预填 7978/9092</text>
+  <text x="22" y="294" font-size="10.5" fill="#6F86A8">带跨岛 NVLink 8-V100 上 GLM B=8 实测可达 380–450+ tok/s</text>
 </g>
 
 <g transform="translate(406, 4)">
   <rect width="388" height="320" rx="18" fill="url(#cbg)" stroke="#1E304F" stroke-width="1.4"/>
   <rect class="cardPulse" width="388" height="320" rx="18" fill="none" stroke="#22D3EE" stroke-width="1.3" style="animation-delay:-1.2s"/>
-  <text x="22" y="34" font-size="16" fill="#F1F5F9" font-weight="700">首字与启动快多少？（秒）</text>
-  <text x="22" y="54" font-size="12" fill="#8EA3C4">越短越好 · 锁页缓存秒出字 · 8 卡整机快速上线</text>
+  <text x="22" y="34" font-size="16" fill="#F1F5F9" font-weight="700">长预填与热恢复多快？（v0.1.4）</text>
+  <text x="22" y="54" font-size="12" fill="#8EA3C4">INT4G16 + NVFP4 重排 + KDA PTX · 48K 提速 3.33×</text>
 
-  <text x="22" y="88" font-size="13" fill="#CBD5E1" font-weight="600">超长文档前缀热命中首字等待</text>
+  <text x="22" y="88" font-size="13" fill="#CBD5E1" font-weight="600">GLM 真实代码库长文冷预填 (tok/s)</text>
   <rect x="276" y="73" width="90" height="20" rx="10" fill="#132E14" stroke="#4D8C1A"/>
-  <text x="321" y="87" font-size="11.5" fill="#B8F347" text-anchor="middle" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">快 67.7×</text>
+  <text x="321" y="87" font-size="11.5" fill="#B8F347" text-anchor="middle" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">48K 3.33×</text>
 
-  <text x="22" y="114" font-size="12" fill="#8EA3C4">256K 冷算</text>
-  <rect class="glowBar" x="122" y="101" width="180" height="15" rx="4" fill="#334155"/>
-  <text x="310" y="113" font-size="12.5" fill="#94A8C7" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">39.25 s</text>
+  <text x="22" y="114" font-size="12" fill="#8EA3C4">v0.1.3 48K</text>
+  <rect class="glowBar" x="116" y="101" width="48" height="15" rx="4" fill="#334155"/>
+  <text x="172" y="113" font-size="12" fill="#94A8C7" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">1,844 tok/s</text>
 
-  <text x="22" y="137" font-size="12" fill="#7FE3F5">旧显存层命中</text>
-  <rect class="glowBar" x="122" y="124" width="10" height="15" rx="3" fill="#0284C7"/>
-  <text x="140" y="136" font-size="12" fill="#7FE3F5" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">0.97 s (256K local)</text>
+  <text x="22" y="137" font-size="12" fill="#7FE3F5">HTP8 48/128K</text>
+  <rect class="glowBar" x="116" y="124" width="144" height="15" rx="4" fill="url(#cyanGlow)"/>
+  <text x="268" y="136" font-size="11.5" fill="#7FE3F5" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">6,135 / 5,907</text>
 
-  <text x="22" y="160" font-size="12" fill="#A6E22E" font-weight="700">锁页热恢复</text>
-  <rect class="glowBar" x="122" y="147" width="6" height="15" rx="2" fill="#C6F36B" filter="url(#barBloom)"/>
-  <text x="136" y="159" font-size="12" fill="#D9FF7A" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">0.24 s (70K) / 0.58 s (256K)</text>
+  <text x="22" y="160" font-size="12" fill="#A6E22E" font-weight="700">PP2 128K</text>
+  <rect class="glowBar" x="116" y="147" width="156" height="15" rx="4" fill="url(#limeGlow)" filter="url(#barBloom)"/>
+  <text x="280" y="159" font-size="11.5" fill="#D9FF7A" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">6,673 (20.5s)</text>
 
   <line x1="22" y1="178" x2="366" y2="178" stroke="#18253E"/>
 
-  <text x="22" y="204" font-size="13" fill="#CBD5E1" font-weight="600">8 卡启动到可接收请求时间</text>
+  <text x="22" y="204" font-size="13" fill="#CBD5E1" font-weight="600">锁页热前缀首字与 8 卡启动耗时</text>
   <rect x="276" y="189" width="90" height="20" rx="10" fill="#0B2239" stroke="#1D5E8C"/>
-  <text x="321" y="203" font-size="11.5" fill="#7FE3F5" text-anchor="middle" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">快 5.02×</text>
+  <text x="321" y="203" font-size="11.5" fill="#7FE3F5" text-anchor="middle" font-weight="700" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">快 67.7×</text>
 
-  <text x="22" y="232" font-size="12" fill="#8EA3C4">常规整张加载</text>
-  <rect class="glowBar" x="122" y="219" width="132" height="15" rx="4" fill="#334155"/>
-  <text x="261" y="231" font-size="11.5" fill="#94A8C7" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">256 s (66G)</text>
+  <text x="22" y="232" font-size="12" fill="#A6E22E" font-weight="700">锁页热恢复</text>
+  <rect class="glowBar" x="116" y="219" width="12" height="15" rx="3" fill="#C6F36B" filter="url(#barBloom)"/>
+  <text x="136" y="231" font-size="11.5" fill="#D9FF7A" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">0.24 s (70K) / 0.58 s (256K)</text>
 
   <text x="22" y="256" font-size="12" fill="#22D3EE" font-weight="700">分片直读启动</text>
-  <rect class="glowBar" x="122" y="243" width="30" height="15" rx="4" fill="url(#cyanGlow)" filter="url(#barBloom)"/>
-  <text x="160" y="255" font-size="12.5" fill="#7FE3F5" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">51 s (冷盘直读 73 s)</text>
+  <rect class="glowBar" x="116" y="243" width="38" height="15" rx="4" fill="url(#cyanGlow)" filter="url(#barBloom)"/>
+  <text x="162" y="255" font-size="12" fill="#7FE3F5" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">51–75 s (原 256 s)</text>
 
-  <text x="22" y="294" font-size="10.5" fill="#6F86A8">Qwen 16K TTFT 163ms · 32K 3.90s · GLM 36K 0.09s</text>
+  <text x="22" y="294" font-size="10.5" fill="#6F86A8">HTP8 16K 6,456 · MIXED_B4 5,121 · PP2 MIXED_B4 +26.6%</text>
 </g>
 
 <g transform="translate(812, 4)">
   <rect width="388" height="320" rx="18" fill="url(#cbg)" stroke="#1E304F" stroke-width="1.4"/>
   <rect class="cardPulse" width="388" height="320" rx="18" fill="none" stroke="#84CC16" stroke-width="1.3" style="animation-delay:-2.4s"/>
-  <text x="22" y="34" font-size="16" fill="#F1F5F9" font-weight="700">显存省多少？长文并发稳不稳？</text>
-  <text x="22" y="54" font-size="12" fill="#8EA3C4">PinnedSlabArena + L1/L2 LRU · 四环境混沌零 OOM</text>
+  <text x="22" y="34" font-size="16" fill="#F1F5F9" font-weight="700">显存省多少？2.1M 并发稳不稳？</text>
+  <text x="22" y="54" font-size="12" fill="#8EA3C4">弹性 2M ColdTier + 批量 R4I8 · 超极限零崩溃</text>
 
   <text x="22" y="88" font-size="13" fill="#CBD5E1" font-weight="600">每生成 1 词的 KV 显存开销（单卡字节）</text>
   <text x="22" y="114" font-size="12" fill="#8EA3C4">常规 FP16 缓存</text>
@@ -125,20 +125,20 @@
 
   <line x1="22" y1="156" x2="366" y2="156" stroke="#18253E"/>
 
-  <text x="22" y="182" font-size="13" fill="#CBD5E1" font-weight="600">KDA/GDN 循环状态压缩与主机 L2 缓存</text>
+  <text x="22" y="182" font-size="13" fill="#CBD5E1" font-weight="600">KDA/GDN 循环状态压缩与批量支持</text>
   <text x="22" y="208" font-size="12" fill="#8EA3C4">FP32 状态矩阵</text>
   <rect class="glowBar" x="126" y="195" width="144" height="15" rx="4" fill="#334155"/>
   <text x="278" y="207" font-size="12" fill="#94A8C7" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">65.5 KB / 头</text>
 
   <text x="22" y="232" font-size="12" fill="#22D3EE" font-weight="700">LeapQuant-R4I8</text>
   <rect class="glowBar" x="126" y="219" width="56" height="15" rx="4" fill="url(#cyanGlow)" filter="url(#barBloom)"/>
-  <text x="190" y="231" font-size="12" fill="#7FE3F5" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">降 2.56× + L1/L2 LRU</text>
+  <text x="190" y="231" font-size="12" fill="#7FE3F5" font-weight="800" font-family="'Cascadia Mono','Consolas','JetBrains Mono',monospace">降 2.56× · B=1..64</text>
 
   <line x1="22" y1="248" x2="366" y2="248" stroke="#18253E"/>
 
   <rect x="22" y="260" width="344" height="36" rx="8" fill="#0B1F16" stroke="#2D6A24"/>
-  <text x="194" y="283" font-size="12" fill="#B8F347" text-anchor="middle" font-weight="700">21/21 四环境混沌压测零 OOM · 0 panic · 0 DMAR</text>
+  <text x="194" y="283" font-size="11.5" fill="#B8F347" text-anchor="middle" font-weight="700">4×500K (2.1M) 并发 24/24 全过 · 24/24 捞针 · 0 DMAR</text>
 
-  <text x="22" y="311" font-size="11" fill="#6F86A8">GLM 256K/334K 0 OOM · Qwen L1+L2 恢复 627 块 (20K tok)</text>
+  <text x="22" y="311" font-size="10.5" fill="#6F86A8">PP2+2M ColdTier 662s (0 WARN) · HTP8 2M 零崩溃</text>
 </g>
 </svg>
