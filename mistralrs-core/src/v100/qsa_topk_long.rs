@@ -74,6 +74,10 @@ mod ffi {
     }
 }
 
+pub(crate) fn max_stride() -> usize {
+    unsafe { ffi::mistralrs_v100_qsa_topk_long_max_stride() as usize }
+}
+
 /// Each token's `topk` best blocks among the first `(pos + 1) / ratio` f32 `scores [tokens, stride]` columns, as
 /// i32 `(selected [tokens, topk], n_selected [tokens])`: ascending, `-1` padded, pivot ties to the lower block. `None`
 /// past the kernel's top-k or score stride.
@@ -124,6 +128,11 @@ pub(crate) fn select(
                 .transpose()?,
         )
     };
+    mistralrs_quant::v100_retain_capture_tensors(
+        [&scores, &selected, &n_selected]
+            .into_iter()
+            .chain(states.as_ref()),
+    )?;
     let args = TopkArgs {
         scores: dev_ptr(&scores)?,
         selected: dev_ptr(&selected)?,

@@ -54,8 +54,13 @@ constexpr size_t MAX_SMEM = 98304;
 constexpr int PLAN_THREADS = 512;
 constexpr int PLAN_WARPS = PLAN_THREADS / WARP;
 constexpr int WORD_BITS = 32;
-// 2048 bitmap words per query cover 65536 blocks, i.e. 256K keys.
-constexpr int PLAN_MAX_WORDS = 2048;
+// 4096 bitmap words cover 131072 blocks (512K keys), tiled in 2048-word passes to stay under Volta's 96 KiB SMEM.
+constexpr int PLAN_MAX_WORDS = 4096;
+constexpr int PLAN_TILE_WORDS = 2048;
+constexpr int PLAN_MAX_TILES = PLAN_MAX_WORDS / PLAN_TILE_WORDS;
+static_assert(PLAN_MAX_WORDS % PLAN_TILE_WORDS == 0, "plan word limit splits into equal tiles");
+static_assert((size_t)MAX_QUERIES * PLAN_TILE_WORDS * sizeof(uint32_t) + 2048 <= MAX_SMEM,
+              "plan tile bitmap fits within Volta dynamic shared memory");
 
 constexpr int DEQUANT_THREADS = 256;
 
@@ -132,9 +137,10 @@ __device__ __forceinline__ uint32_t seen_keys(uint32_t mask) {
   return mask & FULL_NIBBLE;
 }
 
-// Query i's blocks in bitmap word w: its selected blocks plus its incomplete tail block.
-__device__ __forceinline__ uint32_t member_word(const uint32_t *bits, int words, int i, int w, int pos) {
-  uint32_t m = bits[i * words + w];
+// Query i's blocks in tiled bitmap word (w0 + lw): its selected blocks plus its incomplete tail block.
+__device__ __forceinline__ uint32_t member_word(const uint32_t *bits, int tile_w, int w0, int i, int lw, int pos) {
+  uint32_t m = bits[i * tile_w + lw];
+  const int w = w0 + lw;
   const int seen = pos + 1;
   const int tail = seen / RATIO;
   if (seen % RATIO != 0 && tail / WORD_BITS == w) {
@@ -143,15 +149,16 @@ __device__ __forceinline__ uint32_t member_word(const uint32_t *bits, int words,
   return m;
 }
 
-// The blocks of word w by class: cls[c] for c in [1, CLASSES).
+// The blocks of tiled word (w0 + lw) by class: cls[c] for c in [1, CLASSES).
 template <int KernelRows>
-__device__ __forceinline__ void classify_word(const uint32_t *bits, int words, int w, int n_queries, int pos0,
-                                              int group, uint32_t (&cls)[GroupedGeometry<KernelRows>::CLASSES]) {
+__device__ __forceinline__ void classify_word(const uint32_t *bits, int tile_w, int w0, int lw, int n_queries,
+                                              int pos0, int group,
+                                              uint32_t (&cls)[GroupedGeometry<KernelRows>::CLASSES]) {
   constexpr int M_TILES = GroupedGeometry<KernelRows>::M_TILES;
   constexpr int CLASSES = GroupedGeometry<KernelRows>::CLASSES;
   uint32_t tiles[M_TILES] = {};
   for (int i = 0; i < n_queries; ++i) {
-    const uint32_t m = member_word(bits, words, i, w, pos0 + i);
+    const uint32_t m = member_word(bits, tile_w, w0, i, lw, pos0 + i);
     const uint32_t qt = query_tiles(i, group);
 #pragma unroll
     for (int t = 0; t < M_TILES; ++t) {
@@ -171,13 +178,16 @@ __device__ __forceinline__ void classify_word(const uint32_t *bits, int words, i
   }
 }
 
-// Token bits of block b for every query of the group: a full nibble when selected, the visible prefix of a tail.
-__device__ __forceinline__ uint32_t block_mask(const uint32_t *bits, int words, int b, int n_queries, int pos0) {
+// Token bits of block b in tile [w0, w0 + tile_w) for every query of the group.
+__device__ __forceinline__ uint32_t block_mask(const uint32_t *bits, int tile_w, int w0, int b, int n_queries,
+                                               int pos0) {
+  const int lw = b / WORD_BITS - w0;
+  const uint32_t bit = 1u << (b % WORD_BITS);
   uint32_t mask = 0u;
   for (int i = 0; i < n_queries; ++i) {
     const int seen = pos0 + i + 1;
     uint32_t nib = 0u;
-    if (bits[i * words + b / WORD_BITS] >> (b % WORD_BITS) & 1u) {
+    if ((bits[i * tile_w + lw] & bit) != 0u) {
       nib = FULL_NIBBLE;
     } else if (b == seen / RATIO) {
       nib = (1u << (seen % RATIO)) - 1u;
@@ -187,8 +197,34 @@ __device__ __forceinline__ uint32_t block_mask(const uint32_t *bits, int words, 
   return mask;
 }
 
-// grid (groups), PLAN_THREADS threads, queries * plan_words(kv_len) u32 of dynamic shared memory (a bitmap per query).
-// Lists each group's blocks in class order, ascending within a class; token t sits at kv position kv_len - tokens + t.
+__device__ __forceinline__ void scatter_plan_tile(uint32_t *bits, int tile_w, int w0,
+                                                  const int32_t *__restrict__ selected,
+                                                  const int32_t *__restrict__ n_selected, int t0, int n_queries,
+                                                  int pos0, int topk, int tid) {
+  for (int w = tid; w < n_queries * tile_w; w += PLAN_THREADS) {
+    bits[w] = 0u;
+  }
+  __syncthreads();
+  const int b_begin = w0 * WORD_BITS;
+  const int b_end = (w0 + tile_w) * WORD_BITS;
+  for (int i = 0; i < n_queries; ++i) {
+    const int t = t0 + i;
+    const int complete = (pos0 + i + 1) / RATIO;
+    const int hi = min(complete, b_end);
+    const int32_t *row = selected + (size_t)t * topk;
+    const int n = n_selected[t];
+    for (int j = tid; j < n; j += PLAN_THREADS) {
+      const int b = row[j];
+      if (b >= b_begin && b < hi) {
+        atomicOr(&bits[i * tile_w + (b - b_begin) / WORD_BITS], 1u << (b % WORD_BITS));
+      }
+    }
+  }
+  __syncthreads();
+}
+
+// grid (groups), PLAN_THREADS threads, queries * min(plan_words, PLAN_TILE_WORDS) u32 dynamic SMEM.
+// Lists each group's blocks in class order, ascending within a class; token t sits at kv_len - tokens + t.
 template <int KernelRows>
 __global__ void __launch_bounds__(PLAN_THREADS)
     qsa_grouped_plan_kernel(const int32_t *__restrict__ selected, const int32_t *__restrict__ n_selected,
@@ -197,8 +233,8 @@ __global__ void __launch_bounds__(PLAN_THREADS)
                             int32_t *__restrict__ plan_count) {
   constexpr int CLASSES = GroupedGeometry<KernelRows>::CLASSES;
   extern __shared__ uint32_t bits[];
-  __shared__ int warp_total[PLAN_WARPS][CLASSES];
-  __shared__ int class_base[CLASSES];
+  __shared__ int warp_total[PLAN_MAX_TILES][PLAN_WARPS][CLASSES];
+  __shared__ int tile_class_base[PLAN_MAX_TILES][CLASSES];
   const int grp = blockIdx.x;
   const int tid = threadIdx.x;
   const int lane = tid % WARP;
@@ -207,87 +243,89 @@ __global__ void __launch_bounds__(PLAN_THREADS)
   const int n_queries = min(queries, tokens - t0);
   const int pos0 = kv_len - tokens + t0;
   const int words = plan_words(pos0 + n_queries);
+  const int n_tiles = (words + PLAN_TILE_WORDS - 1) / PLAN_TILE_WORDS;
 
-  for (int w = tid; w < n_queries * words; w += PLAN_THREADS) {
-    bits[w] = 0u;
-  }
-  __syncthreads();
-  for (int i = 0; i < n_queries; ++i) {
-    const int t = t0 + i;
-    const int complete = (pos0 + i + 1) / RATIO;
-    const int32_t *row = selected + (size_t)t * topk;
-    const int n = n_selected[t];
-    for (int j = tid; j < n; j += PLAN_THREADS) {
-      const int b = row[j];
-      // shared-memory bound; the indexer only selects complete blocks
-      if (b >= 0 && b < complete) {
-        atomicOr(&bits[i * words + b / WORD_BITS], 1u << (b % WORD_BITS));
+  int before[PLAN_MAX_TILES][CLASSES] = {};
+  for (int tile = 0; tile < n_tiles; ++tile) {
+    const int w0 = tile * PLAN_TILE_WORDS;
+    const int tile_w = min(PLAN_TILE_WORDS, words - w0);
+    scatter_plan_tile(bits, tile_w, w0, selected, n_selected, t0, n_queries, pos0, topk, tid);
+    // Each thread walks a contiguous run of words, so thread order is block order within a class.
+    const int per = (tile_w + PLAN_THREADS - 1) / PLAN_THREADS;
+    const int lw_begin = min(tile_w, tid * per);
+    const int lw_end = min(tile_w, lw_begin + per);
+    int count[CLASSES] = {};
+    for (int lw = lw_begin; lw < lw_end; ++lw) {
+      uint32_t cls[CLASSES];
+      classify_word<KernelRows>(bits, tile_w, w0, lw, n_queries, pos0, group, cls);
+#pragma unroll
+      for (int c = 1; c < CLASSES; ++c) {
+        count[c] += __popc(cls[c]);
       }
     }
-  }
-  __syncthreads();
-
-  // Each thread walks a contiguous run of words, so thread order is block order within a class.
-  const int per = (words + PLAN_THREADS - 1) / PLAN_THREADS;
-  const int w_begin = min(words, tid * per);
-  const int w_end = min(words, w_begin + per);
-  int count[CLASSES] = {};
-  for (int w = w_begin; w < w_end; ++w) {
-    uint32_t cls[CLASSES];
-    classify_word<KernelRows>(bits, words, w, n_queries, pos0, group, cls);
 #pragma unroll
     for (int c = 1; c < CLASSES; ++c) {
-      count[c] += __popc(cls[c]);
-    }
-  }
-  int before[CLASSES] = {};
+      int v = count[c];
 #pragma unroll
-  for (int c = 1; c < CLASSES; ++c) {
-    int v = count[c];
-#pragma unroll
-    for (int o = 1; o < WARP; o <<= 1) {
-      const int up = __shfl_up_sync(FULL_MASK, v, o);
-      if (lane >= o) {
-        v += up;
+      for (int o = 1; o < WARP; o <<= 1) {
+        const int up = __shfl_up_sync(FULL_MASK, v, o);
+        if (lane >= o) {
+          v += up;
+        }
+      }
+      before[tile][c] = v - count[c];
+      if (lane == WARP - 1) {
+        warp_total[tile][warp][c] = v;
       }
     }
-    before[c] = v - count[c];
-    if (lane == WARP - 1) {
-      warp_total[warp][c] = v;
-    }
+    __syncthreads();
   }
-  __syncthreads();
   if (tid == 0) {
     int base = 0;
     for (int c = 1; c < CLASSES; ++c) {
-      class_base[c] = base;
-      for (int w = 0; w < PLAN_WARPS; ++w) {
-        base += warp_total[w][c];
+      for (int tile = 0; tile < n_tiles; ++tile) {
+        tile_class_base[tile][c] = base;
+        for (int w = 0; w < PLAN_WARPS; ++w) {
+          base += warp_total[tile][w][c];
+        }
       }
     }
     plan_count[grp] = base;
   }
   __syncthreads();
-  int next[CLASSES] = {};
-#pragma unroll
-  for (int c = 1; c < CLASSES; ++c) {
-    next[c] = class_base[c] + before[c];
-    for (int w = 0; w < warp; ++w) {
-      next[c] += warp_total[w][c];
-    }
-  }
+
   int32_t *out_block = plan_block + (size_t)grp * stride;
   uint32_t *out_mask = plan_mask + (size_t)grp * stride;
-  for (int w = w_begin; w < w_end; ++w) {
-    uint32_t cls[CLASSES];
-    classify_word<KernelRows>(bits, words, w, n_queries, pos0, group, cls);
+  // Emit the last tile first because its bitmaps are already resident in bits[].
+  for (int tile = n_tiles - 1; tile >= 0; --tile) {
+    const int w0 = tile * PLAN_TILE_WORDS;
+    const int tile_w = min(PLAN_TILE_WORDS, words - w0);
+    if (tile < n_tiles - 1) {
+      __syncthreads();
+      scatter_plan_tile(bits, tile_w, w0, selected, n_selected, t0, n_queries, pos0, topk, tid);
+    }
+    int next[CLASSES] = {};
 #pragma unroll
     for (int c = 1; c < CLASSES; ++c) {
-      for (uint32_t m = cls[c]; m != 0u; m &= m - 1u) {
-        const int b = w * WORD_BITS + __ffs(static_cast<int>(m)) - 1;
-        out_block[next[c]] = b;
-        out_mask[next[c]] = block_mask(bits, words, b, n_queries, pos0);
-        ++next[c];
+      next[c] = tile_class_base[tile][c] + before[tile][c];
+      for (int w = 0; w < warp; ++w) {
+        next[c] += warp_total[tile][w][c];
+      }
+    }
+    const int per = (tile_w + PLAN_THREADS - 1) / PLAN_THREADS;
+    const int lw_begin = min(tile_w, tid * per);
+    const int lw_end = min(tile_w, lw_begin + per);
+    for (int lw = lw_begin; lw < lw_end; ++lw) {
+      uint32_t cls[CLASSES];
+      classify_word<KernelRows>(bits, tile_w, w0, lw, n_queries, pos0, group, cls);
+#pragma unroll
+      for (int c = 1; c < CLASSES; ++c) {
+        for (uint32_t m = cls[c]; m != 0u; m &= m - 1u) {
+          const int b = (w0 + lw) * WORD_BITS + __ffs(static_cast<int>(m)) - 1;
+          out_block[next[c]] = b;
+          out_mask[next[c]] = block_mask(bits, tile_w, w0, b, n_queries, pos0);
+          ++next[c];
+        }
       }
     }
   }
@@ -633,7 +671,9 @@ struct PlanDispatch {
 };
 
 template <int KernelRows> cudaError_t launch_plan(const PlanDispatch &args) {
-  const size_t smem = (size_t)args.queries * plan_words(args.kv_len) * sizeof(uint32_t);
+  const int words = plan_words(args.kv_len);
+  const int tile_words = words < PLAN_TILE_WORDS ? words : PLAN_TILE_WORDS;
+  const size_t smem = (size_t)args.queries * tile_words * sizeof(uint32_t);
   const cudaError_t err = cudaFuncSetAttribute(qsa_grouped_plan_kernel<KernelRows>,
                                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
   if (err != cudaSuccess) {
@@ -873,8 +913,14 @@ namespace verify_tc {
 
 constexpr int VERIFY_PLAN_THREADS = 256;
 constexpr int VERIFY_PLAN_WARPS = VERIFY_PLAN_THREADS / WARP;
-constexpr int VERIFY_MAX_WORDS = 2048;
+// 4096 bitmap words cover 131072 blocks (512K keys) within default 48 KiB static SMEM (~40.1 KiB total).
+constexpr int VERIFY_MAX_WORDS = 4096;
 constexpr int VERIFY_SMEM_MASKS = 4104;
+static_assert((size_t)VERIFY_MAX_WORDS * (sizeof(uint32_t) + sizeof(uint16_t)) +
+                  (size_t)VERIFY_SMEM_MASKS * sizeof(uint32_t) +
+                  (size_t)(VERIFY_PLAN_WARPS + 1) * sizeof(int) <=
+                  48 * 1024,
+              "verify plan static smem fits 48 KiB");
 
 constexpr int VERIFY_WARPS_4 = 4;
 constexpr int VERIFY_WARPS_6 = 6;
@@ -1695,6 +1741,10 @@ static inline void launch_verify_tc(const MistralrsQsaVerifyTcParams &params,
 }
 
 } // namespace verify_tc
+
+extern "C" int32_t mistralrs_v100_qsa_grouped_max_blocks() { return PLAN_MAX_WORDS * WORD_BITS; }
+
+extern "C" int32_t mistralrs_v100_qsa_verify_max_blocks() { return verify_tc::VERIFY_MAX_WORDS * WORD_BITS; }
 
 extern "C" int32_t mistralrs_v100_qsa_verify_splits(
     int32_t n_seqs, int32_t q_len, int32_t q_heads, int32_t kv_heads, int32_t max_blocks) {

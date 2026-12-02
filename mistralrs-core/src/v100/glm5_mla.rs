@@ -33,7 +33,8 @@ pub(crate) const X_WIDTH: usize = Q_LORA + KV_DIM + 2 * INDEX_DIM + INDEX_HEADS;
 /// Most rows the per-head GEMV takes; larger batches go through batched GEMMs.
 pub(crate) const GEMV_MAX_TOKENS: usize = 8;
 pub(crate) const MAX_TREE_VERIFY_ROWS: usize = 16;
-pub(crate) const MAX_MULTI_VERIFY_SLOTS: usize = 8;
+pub(crate) const MAX_MULTI_VERIFY_SLOTS: usize = 16;
+pub(crate) const MAX_KPOOL_SHARD_WORLD: usize = 4;
 const GROUP_HEADS: usize = 16;
 const HALF_GROUP_HEADS: usize = 8;
 const HALF_GROUP_MAX_ROWS: usize = 4;
@@ -152,6 +153,8 @@ mod ffi {
         pub dcp_size: i32,
         pub dcp_rank: i32,
         pub dcp_pad: i32,
+        pub kpool_shard_world: i32,
+        pub kpool_shard_rank: i32,
     }
 
     pub(super) const MLA_COMMIT_BATCH_MAX: usize = 32;
@@ -193,6 +196,8 @@ mod ffi {
         pub accepted: i32,
         pub cap: i32,
         pub tier_max_blocks: i32,
+        pub kpool_shard_world: i32,
+        pub kpool_shard_rank: i32,
     }
 
     #[repr(C)]
@@ -215,6 +220,8 @@ mod ffi {
         pub multi_slots: [MultiVerifyMlaSlot; super::MAX_MULTI_VERIFY_SLOTS],
         pub n_multi_slots: i32,
         pub multi_pad: i32,
+        pub kpool_shard_world: i32,
+        pub kpool_shard_rank: i32,
     }
 
     #[repr(C)]
@@ -328,6 +335,23 @@ mod ffi {
             stream: i64,
         ) -> i32;
         pub(super) fn mistralrs_v100_glm5_mla_topk(p: *const TopkParams, stream: i64) -> i32;
+        pub(super) fn mistralrs_v100_glm5_mla_pack_sharded_topk(
+            scores: u64,
+            local_sel: u64,
+            packed: u64,
+            rows: i32,
+            stride: i32,
+            shard_world: i32,
+            shard_rank: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_glm5_mla_merge_sharded_topk(
+            gathered: u64,
+            out: u64,
+            rows: i32,
+            shard_world: i32,
+            stream: i64,
+        ) -> i32;
         pub(super) fn mistralrs_v100_glm5_mla_stage_q(
             src: u64,
             dst: u64,
@@ -496,6 +520,8 @@ pub(crate) struct LatentCache {
     lat_cap: usize,
     dcp_size: usize,
     dcp_rank: usize,
+    kpool_shard_world: usize,
+    kpool_shard_rank: usize,
     format: LatentFormat,
     latent: Tensor,
     kpool: Tensor,
@@ -552,6 +578,8 @@ impl LatentCache {
             lat_cap,
             dcp_size,
             dcp_rank,
+            kpool_shard_world: 1,
+            kpool_shard_rank: 0,
             format,
             latent,
             kpool: Tensor::zeros((batch, cap / KPOOL, INDEX_DIM), DType::F16, device)?,
@@ -567,16 +595,32 @@ impl LatentCache {
     }
 
     pub(crate) fn new_kpool_only(device: &Device, tokens: usize) -> Result<Self> {
+        Self::new_kpool_only_sharded(device, tokens, 1, 0)
+    }
+
+    pub(crate) fn new_kpool_only_sharded(
+        device: &Device,
+        tokens: usize,
+        shard_world: usize,
+        shard_rank: usize,
+    ) -> Result<Self> {
+        let world = shard_world.max(1);
+        if world > MAX_KPOOL_SHARD_WORLD || shard_rank >= world {
+            candle_core::bail!("invalid MLA kpool shard geometry rank={shard_rank} world={world}");
+        }
         let cap = tokens.max(1).div_ceil(CAP_ALIGN) * CAP_ALIGN;
+        let local_pools = (cap / KPOOL).div_ceil(world).max(1);
         Ok(Self {
             batch: 1,
             cap,
             lat_cap: 1,
             dcp_size: 1,
             dcp_rank: 0,
+            kpool_shard_world: world,
+            kpool_shard_rank: shard_rank,
             format: LatentFormat::I8G64,
             latent: Tensor::zeros((1, 1, LATENT_I8_ROW_BYTES), DType::U8, device)?,
-            kpool: Tensor::zeros((1, cap / KPOOL, INDEX_DIM), DType::F16, device)?,
+            kpool: Tensor::zeros((1, local_pools, INDEX_DIM), DType::F16, device)?,
             ring: Tensor::zeros((1, KPOOL, RING_ROW), DType::F16, device)?,
             verify_rows: Tensor::zeros((MAX_TREE_VERIFY_ROWS, RING_ROW), DType::F16, device)?,
             past: None,
@@ -603,6 +647,8 @@ impl LatentCache {
             lat_cap: cap,
             dcp_size: 1,
             dcp_rank: 0,
+            kpool_shard_world: 1,
+            kpool_shard_rank: 0,
             format: LatentFormat::I8G64,
             latent,
             kpool,
@@ -736,6 +782,24 @@ impl LatentCache {
 
     pub(crate) fn dcp_rank(&self) -> usize {
         self.dcp_rank
+    }
+
+    pub(crate) fn kpool_shard_world(&self) -> usize {
+        self.kpool_shard_world
+    }
+
+    pub(crate) fn kpool_shard_rank(&self) -> usize {
+        self.kpool_shard_rank
+    }
+
+    pub(crate) fn kpool_local_pools(&self, global_pools: usize) -> usize {
+        if self.kpool_shard_world <= 1 {
+            global_pools
+        } else if global_pools > self.kpool_shard_rank {
+            (global_pools - 1 - self.kpool_shard_rank) / self.kpool_shard_world + 1
+        } else {
+            0
+        }
     }
 
     pub(crate) fn dcp_local_rows(&self, seqlen: usize) -> usize {
@@ -1128,6 +1192,8 @@ pub(crate) fn commit_tree_verified(
         accepted: int(accepted)?,
         cap: int(cache.cap)?,
         tier_max_blocks: cache.tier_max_blocks()?,
+        kpool_shard_world: int(cache.kpool_shard_world)?,
+        kpool_shard_rank: int(cache.kpool_shard_rank)?,
     };
     status("verify tree commit", unsafe {
         ffi::mistralrs_v100_glm5_mla_commit_tree(&params, stream(cache.ring.device())?)
@@ -1198,6 +1264,8 @@ fn finish_launch_into(
         dcp_size: int(cache.dcp_size)?,
         dcp_rank: int(cache.dcp_rank)?,
         dcp_pad: cache.tier_max_blocks()?,
+        kpool_shard_world: int(cache.kpool_shard_world)?,
+        kpool_shard_rank: int(cache.kpool_shard_rank)?,
     };
     Ok((w_idx, params))
 }
@@ -1248,9 +1316,18 @@ struct ScoreShape {
 
 impl ScoreShape {
     fn of(cache: &LatentCache, step: Step) -> Self {
-        let stride = match (cache.device_past(step), DecodeBucket::of(step)) {
+        let base_stride = match (cache.device_past(step), DecodeBucket::of(step)) {
             (Some(_), DecodeBucket::Sparse { stride }) => stride,
             _ => (step.total() / KPOOL).max(1).div_ceil(SCORE_STRIDE_ALIGN) * SCORE_STRIDE_ALIGN,
+        };
+        let stride = if cache.kpool_shard_world > 1 {
+            base_stride
+                .div_ceil(cache.kpool_shard_world)
+                .max(1)
+                .div_ceil(SCORE_STRIDE_ALIGN)
+                * SCORE_STRIDE_ALIGN
+        } else {
+            base_stride
         };
         Self {
             stride,
@@ -1318,6 +1395,8 @@ fn score_launch_shaped(
         multi_slots: [ffi::MultiVerifyMlaSlot::EMPTY; MAX_MULTI_VERIFY_SLOTS],
         n_multi_slots: 0,
         multi_pad: 0,
+        kpool_shard_world: int(cache.kpool_shard_world)?,
+        kpool_shard_rank: int(cache.kpool_shard_rank)?,
     };
     Ok(ScoreLaunch {
         params,
@@ -1596,7 +1675,9 @@ fn launch_index_score(
     has_device_past: bool,
     s: i64,
 ) -> Result<()> {
-    if should_use_ks_prefill_score(step, has_device_past, launch.params.tree_mode != 0) {
+    if launch.params.kpool_shard_world <= 1
+        && should_use_ks_prefill_score(step, has_device_past, launch.params.tree_mode != 0)
+    {
         let p = &launch.params;
         let ks = ffi::PrefillScoreParams {
             iq: p.iq,
@@ -2331,10 +2412,120 @@ pub(crate) fn attention_tree(
     Ok(out)
 }
 
+pub(crate) fn pack_sharded_topk(
+    scores: &Tensor,
+    local_sel: &Tensor,
+    shard_world: usize,
+    shard_rank: usize,
+) -> Result<Tensor> {
+    let (rows, stride) = scores.dims2()?;
+    expect("scores", scores, DType::F32, &[rows, stride])?;
+    expect("local_sel", local_sel, DType::I32, &[rows, TOPK_POOLS])?;
+    let device = scores.device();
+    let packed = unsafe { Tensor::empty((rows, 2 * TOPK_POOLS), DType::U32, device)? };
+    status("pack sharded topk", unsafe {
+        ffi::mistralrs_v100_glm5_mla_pack_sharded_topk(
+            ptr(scores)?,
+            ptr(local_sel)?,
+            ptr(&packed)?,
+            int(rows)?,
+            int(stride)?,
+            int(shard_world)?,
+            int(shard_rank)?,
+            stream(device)?,
+        )
+    })?;
+    Ok(packed)
+}
+
+pub(crate) fn merge_sharded_topk(
+    gathered: &Tensor,
+    rows: usize,
+    shard_world: usize,
+) -> Result<Tensor> {
+    expect(
+        "gathered sharded topk",
+        gathered,
+        DType::U32,
+        &[shard_world * rows, 2 * TOPK_POOLS],
+    )?;
+    let device = gathered.device();
+    let out = unsafe { Tensor::empty((rows, TOPK_POOLS), DType::I32, device)? };
+    status("merge sharded topk", unsafe {
+        ffi::mistralrs_v100_glm5_mla_merge_sharded_topk(
+            ptr(gathered)?,
+            ptr(&out)?,
+            int(rows)?,
+            int(shard_world)?,
+            stream(device)?,
+        )
+    })?;
+    Ok(out)
+}
+
+pub(crate) fn index_select_sharded_local(
+    qp: &Tensor,
+    q_col: usize,
+    w_idx: &Tensor,
+    cache: &LatentCache,
+    step: Step,
+) -> Result<Tensor> {
+    let has_device_past = cache.device_past(step).is_some();
+    let launch = score_launch(qp, q_col, w_idx, cache, step)?;
+    let device = qp.device();
+    launch_index_score(&launch, step, has_device_past, stream(device)?)?;
+    let local_sel = top_pools(&launch, step.rows(), device)?;
+    pack_sharded_topk(
+        &launch.scores,
+        &local_sel,
+        cache.kpool_shard_world,
+        cache.kpool_shard_rank,
+    )
+}
+
+pub(crate) fn absorb_select_sharded_local(
+    qp: &Tensor,
+    q_col: usize,
+    w_idx: &Tensor,
+    w_k: &Tensor,
+    cache: &LatentCache,
+    step: Step,
+) -> Result<(Tensor, Tensor)> {
+    let rows = step.rows();
+    if rows != 1 {
+        candle_core::bail!("glm5 mla fused absorb + sharded index score takes one row, got {rows}");
+    }
+    let heads = w_k.dim(0)?;
+    let launch = score_launch(qp, q_col, w_idx, cache, step)?;
+    let (q_abs, absorb) = head_gemv_launch(qp, 0, QK_DIM, w_k)?;
+    let device = qp.device();
+    status("absorb + sharded index score", unsafe {
+        ffi::mistralrs_v100_glm5_mla_qside(&launch.params, &absorb, stream(device)?)
+    })?;
+    let local_sel = top_pools(&launch, rows, device)?;
+    let packed = pack_sharded_topk(
+        &launch.scores,
+        &local_sel,
+        cache.kpool_shard_world,
+        cache.kpool_shard_rank,
+    )?;
+    Ok((q_abs.reshape((rows, heads, KV_DIM))?, packed))
+}
+
 pub(crate) fn finish_ragged(
     xp: &Tensor,
     w: &FinishWeights<'_>,
     r: RaggedLaunch<'_>,
+) -> Result<Finished> {
+    finish_ragged_with_shard(xp, w, r, 1, 0)
+}
+
+pub(crate) fn finish_ragged_with_shard(
+    xp: &Tensor,
+    w: &FinishWeights<'_>,
+    r: RaggedLaunch<'_>,
+    kpool_shard_world: usize,
+    kpool_shard_rank: usize,
 ) -> Result<Finished> {
     let rows = r.batch;
     expect("xp", xp, DType::F16, &[rows, X_WIDTH])?;
@@ -2377,6 +2568,8 @@ pub(crate) fn finish_ragged(
         dcp_size: int(r.dcp_size.max(1))?,
         dcp_rank: int(r.dcp_rank)?,
         dcp_pad: 0,
+        kpool_shard_world: int(kpool_shard_world.max(1))?,
+        kpool_shard_rank: int(kpool_shard_rank)?,
     };
     status("ragged finish", unsafe {
         ffi::mistralrs_v100_glm5_mla_finish(&params, stream(device)?)
@@ -2390,6 +2583,32 @@ pub(crate) fn index_select_ragged(
     w_idx: &Tensor,
     r: RaggedLaunch<'_>,
 ) -> Result<Tensor> {
+    let (launch, local_sel) = index_select_ragged_inner(qp, q_col, w_idx, r, 1, 0)?;
+    let _ = launch;
+    Ok(local_sel)
+}
+
+pub(crate) fn index_select_ragged_sharded_local(
+    qp: &Tensor,
+    q_col: usize,
+    w_idx: &Tensor,
+    r: RaggedLaunch<'_>,
+    shard_world: usize,
+    shard_rank: usize,
+) -> Result<Tensor> {
+    let (launch, local_sel) =
+        index_select_ragged_inner(qp, q_col, w_idx, r, shard_world, shard_rank)?;
+    pack_sharded_topk(&launch.scores, &local_sel, shard_world, shard_rank)
+}
+
+fn index_select_ragged_inner(
+    qp: &Tensor,
+    q_col: usize,
+    w_idx: &Tensor,
+    r: RaggedLaunch<'_>,
+    kpool_shard_world: usize,
+    kpool_shard_rank: usize,
+) -> Result<(ScoreLaunch, Tensor)> {
     let rows = r.batch;
     let step = r.step();
     let (qp_rows, width) = qp.dims2()?;
@@ -2408,9 +2627,19 @@ pub(crate) fn index_select_ragged(
     }
     expect("w_idx", w_idx, DType::F32, &[rows, INDEX_HEADS])?;
     let device = qp.device();
-    let stride = match (r.graph, DecodeBucket::of(step)) {
+    let base_stride = match (r.graph, DecodeBucket::of(step)) {
         (true, DecodeBucket::Sparse { stride }) => stride,
         _ => (step.total() / KPOOL).max(1).div_ceil(SCORE_STRIDE_ALIGN) * SCORE_STRIDE_ALIGN,
+    };
+    let world = kpool_shard_world.max(1);
+    let stride = if world > 1 {
+        base_stride
+            .div_ceil(world)
+            .max(1)
+            .div_ceil(SCORE_STRIDE_ALIGN)
+            * SCORE_STRIDE_ALIGN
+    } else {
+        base_stride
     };
     let scores = unsafe { Tensor::empty((rows, stride), DType::F32, device)? };
     let lengths = unsafe { Tensor::empty(rows, DType::I32, device)? };
@@ -2434,6 +2663,8 @@ pub(crate) fn index_select_ragged(
             multi_slots: [ffi::MultiVerifyMlaSlot::EMPTY; MAX_MULTI_VERIFY_SLOTS],
             n_multi_slots: 0,
             multi_pad: 0,
+            kpool_shard_world: int(world)?,
+            kpool_shard_rank: int(kpool_shard_rank)?,
         },
         scores,
         lengths,
@@ -2442,7 +2673,8 @@ pub(crate) fn index_select_ragged(
     status("ragged index score", unsafe {
         ffi::mistralrs_v100_glm5_mla_index_score(&launch.params, stream(device)?)
     })?;
-    top_pools(&launch, rows, device)
+    let sel = top_pools(&launch, rows, device)?;
+    Ok((launch, sel))
 }
 
 pub(crate) fn attention_ragged(
@@ -2645,6 +2877,13 @@ pub(crate) fn finish_multi_verify(
     // Safety: finish_kernel writes every row of `q_lora` and `w_idx`.
     let q_lora = unsafe { Tensor::empty((total_rows, Q_LORA), DType::F16, device)? };
     let w_idx = unsafe { Tensor::empty((total_rows, INDEX_HEADS), DType::F32, device)? };
+    let shard_world = slots[0].cache.kpool_shard_world;
+    let shard_rank = slots[0].cache.kpool_shard_rank;
+    for sl in &slots[1..] {
+        if sl.cache.kpool_shard_world != shard_world || sl.cache.kpool_shard_rank != shard_rank {
+            candle_core::bail!("glm5 mla multi verify slots must share kpool shard geometry");
+        }
+    }
     let params = ffi::FinishParams {
         x: ptr(xp)?,
         q_norm: ptr(w.q_norm)?,
@@ -2676,6 +2915,8 @@ pub(crate) fn finish_multi_verify(
         dcp_size: int(dcp_size)?,
         dcp_rank: int(dcp_rank)?,
         dcp_pad: 0,
+        kpool_shard_world: int(shard_world)?,
+        kpool_shard_rank: int(shard_rank)?,
     };
     status("finish multi verify", unsafe {
         ffi::mistralrs_v100_glm5_mla_finish_multi_verify(&params, stream(device)?)
@@ -2693,10 +2934,39 @@ pub(crate) fn index_select_multi_verify(
     w_idx: &Tensor,
     slots: &[MultiVerifySlot<'_>],
 ) -> Result<Tensor> {
+    let (_launch, sel) = index_select_multi_verify_inner(qp, q_col, w_idx, slots)?;
+    Ok(sel)
+}
+
+pub(crate) fn index_select_multi_verify_sharded_local(
+    qp: &Tensor,
+    q_col: usize,
+    w_idx: &Tensor,
+    slots: &[MultiVerifySlot<'_>],
+) -> Result<Tensor> {
+    let shard_world = slots[0].cache.kpool_shard_world;
+    let shard_rank = slots[0].cache.kpool_shard_rank;
+    let (launch, local_sel) = index_select_multi_verify_inner(qp, q_col, w_idx, slots)?;
+    pack_sharded_topk(&launch.scores, &local_sel, shard_world, shard_rank)
+}
+
+fn index_select_multi_verify_inner(
+    qp: &Tensor,
+    q_col: usize,
+    w_idx: &Tensor,
+    slots: &[MultiVerifySlot<'_>],
+) -> Result<(ScoreLaunch, Tensor)> {
     let total_rows = qp.dim(0)?;
     let width = validate_qp(qp, q_col, total_rows)?;
     expect("w_idx", w_idx, DType::F32, &[total_rows, INDEX_HEADS])?;
     let (multi_slots, _, _, _) = build_multi_verify_slots(slots, total_rows)?;
+    let shard_world = slots[0].cache.kpool_shard_world;
+    let shard_rank = slots[0].cache.kpool_shard_rank;
+    for sl in &slots[1..] {
+        if sl.cache.kpool_shard_world != shard_world || sl.cache.kpool_shard_rank != shard_rank {
+            candle_core::bail!("glm5 mla multi verify slots must share kpool shard geometry");
+        }
+    }
     let mut max_stride = SCORE_STRIDE_ALIGN;
     let mut slot_rows = [0usize; MAX_MULTI_VERIFY_SLOTS];
     for (i, sl) in slots.iter().enumerate() {
@@ -2728,6 +2998,8 @@ pub(crate) fn index_select_multi_verify(
             multi_slots,
             n_multi_slots: int(slots.len())?,
             multi_pad: 0,
+            kpool_shard_world: int(shard_world)?,
+            kpool_shard_rank: int(shard_rank)?,
         },
         scores,
         lengths,
@@ -2736,7 +3008,8 @@ pub(crate) fn index_select_multi_verify(
     status("multi verify index score", unsafe {
         ffi::mistralrs_v100_glm5_mla_index_score(&launch.params, stream(device)?)
     })?;
-    top_pools(&launch, total_rows, device)
+    let sel = top_pools(&launch, total_rows, device)?;
+    Ok((launch, sel))
 }
 
 pub(crate) fn attention_multi_verify(

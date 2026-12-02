@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure};
@@ -6,7 +7,7 @@ use anyhow::{bail, ensure};
 #[cfg(not(unix))]
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
 #[cfg(unix)]
 use {
@@ -21,12 +22,14 @@ use {
 
 pub const MAX_VOTE_RANKS: usize = 16;
 pub const MAX_VOTE_WORDS: usize = 4;
+pub const VOTE_TIMEOUT_ENV: &str = "MISTRALRS_VOTE_MIN_TIMEOUT_S";
+pub const DEFAULT_VOTE_TIMEOUT_SECS: u64 = 30;
+pub const MIN_VOTE_TIMEOUT_SECS: u64 = 5;
 
 const VOTE_MAGIC: u64 = 0x4d52_535f_564f_5445;
 const VOTE_VERSION: u32 = 2;
 const VOTE_PAGE_BYTES: usize = 4096;
 const DIAG_CAP: usize = 512;
-const VOTE_TIMEOUT_SECS: u64 = 30;
 const OPEN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const LIVENESS_SPIN_MASK: u64 = 0xffff;
 const MAX_SESSION_LEN: usize = 64;
@@ -35,6 +38,22 @@ const DIAG_LOCKED: u32 = 1;
 const DIAG_LOCK_MAX_SPINS: u64 = 1_000_000;
 #[cfg(unix)]
 const SHM_DIR: &str = "/dev/shm";
+
+pub fn resolve_vote_timeout_secs_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map_or(DEFAULT_VOTE_TIMEOUT_SECS, |secs| {
+            secs.max(MIN_VOTE_TIMEOUT_SECS)
+        })
+}
+
+fn configured_vote_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        let secs = resolve_vote_timeout_secs_from(std::env::var(VOTE_TIMEOUT_ENV).ok().as_deref());
+        Duration::from_secs(secs)
+    })
+}
 
 #[repr(C, align(64))]
 struct VoteHeader {
@@ -205,7 +224,8 @@ impl StageVoteRing {
         }
         my_slot.epoch[bucket].store(epoch, Ordering::Release);
 
-        let deadline = Instant::now() + Duration::from_secs(VOTE_TIMEOUT_SECS);
+        let timeout = configured_vote_timeout();
+        let deadline = Instant::now() + timeout;
         for peer_rank in 0..self.world_size {
             if peer_rank == self.global_rank {
                 continue;
@@ -229,8 +249,9 @@ impl StageVoteRing {
                         }
                     }
                     if Instant::now() >= deadline {
+                        let secs = timeout.as_secs();
                         bail!(
-                            "vote_min timed out after {VOTE_TIMEOUT_SECS}s waiting for rank {peer_rank} at epoch {epoch}"
+                            "vote_min timed out after {secs}s waiting for rank {peer_rank} at epoch {epoch}"
                         );
                     }
                     std::thread::yield_now();
@@ -702,5 +723,40 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn resolve_vote_timeout_secs_defaults_clamps_and_parses() {
+        assert_eq!(
+            resolve_vote_timeout_secs_from(None),
+            DEFAULT_VOTE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            resolve_vote_timeout_secs_from(Some("")),
+            DEFAULT_VOTE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            resolve_vote_timeout_secs_from(Some("  ")),
+            DEFAULT_VOTE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            resolve_vote_timeout_secs_from(Some("abc")),
+            DEFAULT_VOTE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            resolve_vote_timeout_secs_from(Some("0")),
+            DEFAULT_VOTE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            resolve_vote_timeout_secs_from(Some("1")),
+            MIN_VOTE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            resolve_vote_timeout_secs_from(Some("4")),
+            MIN_VOTE_TIMEOUT_SECS
+        );
+        assert_eq!(resolve_vote_timeout_secs_from(Some("5")), 5);
+        assert_eq!(resolve_vote_timeout_secs_from(Some(" 120 ")), 120);
+        assert_eq!(resolve_vote_timeout_secs_from(Some("300")), 300);
     }
 }

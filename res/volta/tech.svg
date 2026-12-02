@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 144" width="1200" height="144" role="img" aria-label="v0.1.4 十大核心能力：NVFP4 重排 (-40% ALU)、I8G64 + 批量 R4I8、弹性 2M 冷热分层、INT4G16 + 前向 DAG、KDA PTX + 融合路由、岛内 TP4 稀疏索引、HTP8 / PP2 B23 流水、PLD+DF2 / MTP5 图、统一 L1+L2 锁页 LRU、4x500K 2.1M 零崩溃" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 144" width="1200" height="144" role="img" aria-label="v0.1.5 十大核心能力：NVFP4 重排 (-40% ALU)、2.1 KiB 池级冷存 LRU、Qwen 8M Host-KV、INT8 136B block_keys、INT4G16 + 前向 DAG、512K QSA 零截断、B=16 MTP4 / 8+8 投机、/dev/shm 4x 去重、KDA/GDN 批量 R4I8、PP2 抗死锁零崩溃" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
 <defs>
   <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#070C17"/><stop offset="1" stop-color="#0F1B30"/></linearGradient>
   <filter id="pillBloom" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="2" result="b"/><feComponentTransfer in="b" result="db"><feFuncA type="linear" slope=".5"/></feComponentTransfer><feMerge><feMergeNode in="db"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
@@ -10,38 +10,38 @@
 
   <rect x="244" y="2" width="224" height="60" rx="30" fill="url(#bg)" stroke="#22324F" stroke-width="1.5"/>
   <g transform="translate(262 18)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M4 7 C4 3 24 3 24 7 V21 C24 25 4 25 4 21 Z M4 7 C4 11 24 11 24 7 M4 14 C4 18 24 18 24 14" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
-  <text x="304" y="38" font-size="14.5" fill="#E6EDF7" font-weight="600">I8G64 + 批量 R4I8</text>
+  <text x="304" y="38" font-size="14" fill="#E6EDF7" font-weight="600">2.1 KiB 池级异步 LRU</text>
 
   <rect x="488" y="2" width="224" height="60" rx="30" fill="url(#bg)" stroke="#22324F" stroke-width="1.5"/>
   <g transform="translate(506 18)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M2 14 C7 5 21 5 26 14 C21 23 7 23 2 14 Z M14 10 A4 4 0 1 0 14 18 A4 4 0 0 0 14 10" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
-  <text x="548" y="38" font-size="14.5" fill="#E6EDF7" font-weight="600">弹性 2M 冷热分层</text>
+  <text x="548" y="38" font-size="14" fill="#E6EDF7" font-weight="600">Qwen 8M Host-KV</text>
 
   <rect x="732" y="2" width="224" height="60" rx="30" fill="url(#bg)" stroke="#1E5670" stroke-width="1.5"/>
   <g transform="translate(750 18)"><circle cx="14" cy="14" r="19" fill="#0A2233"/><path d="M11 17 L17 11 M9 13 L6 16 A4.2 4.2 0 0 0 12 22 L15 19 M19 15 L22 12 A4.2 4.2 0 0 0 16 6 L13 9" fill="none" stroke="#22D3EE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
-  <text x="790" y="38" font-size="14" fill="#E6EDF7" font-weight="600">INT4G16 + 前向 DAG</text>
+  <text x="790" y="38" font-size="14" fill="#E6EDF7" font-weight="600">INT8 136B 稀疏索引</text>
 
   <rect x="976" y="2" width="224" height="60" rx="30" fill="url(#bg)" stroke="#2F5A1A" stroke-width="1.5"/>
   <g transform="translate(994 18)" filter="url(#pillBloom)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M4 6 L12 14 L4 22 M14 6 L22 14 L14 22" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
-  <text x="1034" y="38" font-size="14" fill="#E6EDF7" font-weight="600">KDA PTX + 融合路由</text>
+  <text x="1034" y="38" font-size="14" fill="#E6EDF7" font-weight="600">INT4G16 + 前向 DAG</text>
 
   <rect x="0" y="82" width="224" height="60" rx="30" fill="url(#bg)" stroke="#22324F" stroke-width="1.5"/>
   <g transform="translate(18 98)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M5 23 A2.5 2.5 0 1 0 5 18 A2.5 2.5 0 0 0 5 23 M14 10 A2.5 2.5 0 1 0 14 5 A2.5 2.5 0 0 0 14 10 M23 23 A2.5 2.5 0 1 0 23 18 A2.5 2.5 0 0 0 23 23 M7 19 L12 10 M16 10 L21 19 M8 21 H20" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
-  <text x="58" y="118" font-size="14.5" fill="#E6EDF7" font-weight="600">岛内 TP4 稀疏索引</text>
+  <text x="58" y="118" font-size="14" fill="#E6EDF7" font-weight="600">512K QSA 零截断</text>
 
   <rect x="244" y="82" width="224" height="60" rx="30" fill="url(#bg)" stroke="#22324F" stroke-width="1.5"/>
   <g transform="translate(262 98)"><circle cx="14" cy="14" r="19" fill="#0A2233"/><path d="M3 8 H12 V20 H3 Z M16 8 H25 V20 H16 Z M12 14 H16" fill="none" stroke="#22D3EE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
-  <text x="302" y="118" font-size="14" fill="#E6EDF7" font-weight="600">HTP8 / PP2 B23 流水</text>
+  <text x="302" y="118" font-size="14" fill="#E6EDF7" font-weight="600">B=16 MTP4 / 8+8 投机</text>
 
   <rect x="488" y="82" width="224" height="60" rx="30" fill="url(#bg)" stroke="#1E5670" stroke-width="1.5"/>
   <g transform="translate(506 98)" filter="url(#pillBloom)"><circle cx="14" cy="14" r="19" fill="#0A2233"/><path d="M14 3 L25 9 L14 15 L3 9 Z M3 14 L14 20 L25 14 M3 19 L14 25 L25 19" fill="none" stroke="#22D3EE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
-  <text x="546" y="118" font-size="14" fill="#E6EDF7" font-weight="600">统一 L1+L2 锁页 LRU</text>
+  <text x="546" y="118" font-size="14" fill="#E6EDF7" font-weight="600">/dev/shm 4× 去重</text>
 
   <rect x="732" y="82" width="224" height="60" rx="30" fill="url(#bg)" stroke="#2F5A1A" stroke-width="1.5"/>
   <g transform="translate(750 98)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M4 7 H24 M4 14 H18 M4 21 H22" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
-  <text x="790" y="118" font-size="14" fill="#E6EDF7" font-weight="600">PLD+DF2 / MTP5 图</text>
+  <text x="790" y="118" font-size="14" fill="#E6EDF7" font-weight="600">KDA/GDN 批量 R4I8</text>
 
   <rect x="976" y="82" width="224" height="60" rx="30" fill="url(#bg)" stroke="#2F5A1A" stroke-width="1.5"/>
   <g transform="translate(994 98)" filter="url(#pillBloom)"><circle cx="14" cy="14" r="19" fill="#0F2A12"/><path d="M14 2 L24 6 V13 C24 19 20 24 14 26 C8 24 4 19 4 13 V6 Z M10 14 L13 17 L19 10" fill="none" stroke="#A6E22E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
-  <text x="1034" y="118" font-size="14" fill="#E6EDF7" font-weight="600">4×500K 2.1M 零崩溃</text>
+  <text x="1034" y="118" font-size="14" fill="#E6EDF7" font-weight="600">PP2 抗死锁零崩溃</text>
 </g>
 </svg>

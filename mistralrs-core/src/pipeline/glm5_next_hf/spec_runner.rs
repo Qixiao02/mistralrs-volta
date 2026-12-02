@@ -912,19 +912,24 @@ pub const MULTI_SPEC_MAX_SLOTS_ENV: &str = "GLM5_MULTI_SPEC_MAX_SLOTS";
 pub const PP_MULTI_SPEC_MAX_SLOTS_ENV: &str = "GLM5_PP_MULTI_SPEC_MAX_SLOTS";
 pub const PP_MULTI_SPEC_ROWS_ENV: &str = "GLM5_PP_MULTI_SPEC_ROWS";
 pub const PP_MULTI_THINK_ROWS_ENV: &str = "GLM5_PP_MULTI_THINK_ROWS";
-const PP_MULTI_SPEC_MB_MAX_SLOTS: usize = 4;
+const PP_MULTI_SPEC_BASE_SLOTS: usize = 4;
+const PP_MULTI_SPEC_MB_MAX_SLOTS: usize = MAX_MULTI_SPEC_SLOTS;
+pub const MAX_MULTI_SPEC_BATCH_SLOTS: usize = 2 * MAX_MULTI_SPEC_SLOTS;
 pub const DEFAULT_PP_MULTI_SPEC_MAX_SLOTS: usize = 2 * PP_MULTI_SPEC_MB_MAX_SLOTS;
-pub const DEFAULT_PP_MULTI_SPEC_ROWS: usize = PP_MULTI_SPEC_MB_MAX_SLOTS * (1 + DRAFTS);
+pub const DEFAULT_PP_MULTI_SPEC_ROWS: usize = PP_MULTI_SPEC_BASE_SLOTS * (1 + DRAFTS);
 pub const DEFAULT_PP_MULTI_THINK_ROWS: usize = 16;
-const SINGLE_STAGE_GRAPH_MULTI_SPEC_MAX_SLOTS: usize = MAX_MULTI_SPEC_SLOTS;
+const SINGLE_STAGE_GRAPH_MULTI_SPEC_MAX_SLOTS: usize = MAX_MULTI_SPEC_BATCH_SLOTS;
 const MAX_MULTI_DECODE_ROWS: usize = MAX_MULTI_VERIFY_ROWS;
 const ADAPTIVE_SPEC_K_MID_ENV: &str = "GLM5_ADAPTIVE_SPEC_K_MID";
 const ADAPTIVE_SPEC_K_LARGE_ENV: &str = "GLM5_ADAPTIVE_SPEC_K_LARGE";
+const ADAPTIVE_SPEC_K_XLARGE_ENV: &str = "GLM5_ADAPTIVE_SPEC_K_XLARGE";
 const ADAPTIVE_SPEC_K_SMALL_BATCH: usize = 7;
 const ADAPTIVE_SPEC_K_MID_BATCH: usize = 7;
 const ADAPTIVE_SPEC_K_LARGE_BATCH: usize = 7;
+const ADAPTIVE_SPEC_K_XLARGE_BATCH: usize = 3;
 const ADAPTIVE_SPEC_SMALL_MAX_SLOTS: usize = 2;
 const ADAPTIVE_SPEC_MID_MAX_SLOTS: usize = 4;
+const ADAPTIVE_SPEC_LARGE_MAX_SLOTS: usize = MAX_MULTI_SPEC_SLOTS;
 
 fn configured_adaptive_spec_k_mid() -> usize {
     static MID: OnceLock<usize> = OnceLock::new();
@@ -948,15 +953,45 @@ fn configured_adaptive_spec_k_large() -> usize {
     })
 }
 
+fn configured_adaptive_spec_k_xlarge() -> usize {
+    static XLARGE: OnceLock<usize> = OnceLock::new();
+    *XLARGE.get_or_init(|| {
+        std::env::var(ADAPTIVE_SPEC_K_XLARGE_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(ADAPTIVE_SPEC_K_XLARGE_BATCH)
+            .clamp(1, MAX_BLOCK)
+    })
+}
+
 // Purely derived from active batch size and process-global env so all HTP8 ranks stay lockstep within 64 rows.
 pub(crate) fn adaptive_multi_spec_k(active_slots: usize) -> usize {
     if active_slots <= ADAPTIVE_SPEC_SMALL_MAX_SLOTS {
         ADAPTIVE_SPEC_K_SMALL_BATCH
     } else if active_slots <= ADAPTIVE_SPEC_MID_MAX_SLOTS {
         configured_adaptive_spec_k_mid()
-    } else {
+    } else if active_slots <= ADAPTIVE_SPEC_LARGE_MAX_SLOTS {
         configured_adaptive_spec_k_large()
+    } else {
+        configured_adaptive_spec_k_xlarge()
     }
+}
+
+pub(crate) fn multi_spec_chunk_ranges(total_slots: usize) -> Vec<std::ops::Range<usize>> {
+    if total_slots == 0 {
+        return Vec::new();
+    }
+    if total_slots <= MAX_MULTI_SPEC_SLOTS {
+        return vec![0..total_slots];
+    }
+    if total_slots <= MAX_MULTI_SPEC_BATCH_SLOTS {
+        let split = total_slots.div_ceil(2);
+        return vec![0..split, split..total_slots];
+    }
+    (0..total_slots)
+        .step_by(MAX_MULTI_SPEC_SLOTS)
+        .map(|start| start..(start + MAX_MULTI_SPEC_SLOTS).min(total_slots))
+        .collect()
 }
 
 fn configured_multi_spec_max_slots() -> Option<usize> {
@@ -1001,10 +1036,17 @@ fn configured_pp_multi_think_rows() -> usize {
     })
 }
 
-fn multi_chunk_k_cap(n_slots: usize) -> usize {
-    (configured_pp_multi_spec_rows() / n_slots.max(1))
+fn multi_chunk_hw_k_cap(n_slots: usize) -> usize {
+    (MAX_MULTI_VERIFY_ROWS / n_slots.max(1))
         .saturating_sub(1)
         .min(MAX_BLOCK)
+}
+
+fn multi_chunk_k_cap(n_slots: usize) -> usize {
+    let max_rows = configured_pp_multi_spec_rows().min(MAX_MULTI_VERIFY_ROWS);
+    (max_rows / n_slots.max(1))
+        .saturating_sub(1)
+        .min(multi_chunk_hw_k_cap(n_slots))
 }
 
 struct PreparedMultiChunk {
@@ -1061,10 +1103,10 @@ impl<M: PassModel> Glm5NextRunner<M> {
 
     fn multi_spec_max_slots(&self) -> usize {
         if let Some(cap) = configured_multi_spec_max_slots() {
-            return cap.min(MAX_MULTI_SPEC_SLOTS);
+            return cap.min(MAX_MULTI_SPEC_BATCH_SLOTS);
         }
         if self.cfg.decode == Glm5NextDecode::Eager {
-            return MAX_MULTI_SPEC_SLOTS;
+            return MAX_MULTI_SPEC_BATCH_SLOTS;
         }
         // Pipelined graph decode uses two-microbatch multi-slot speculation via `can_two_microbatch_multi_spec`.
         if self.stage.is_some() {
@@ -1181,6 +1223,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
             slot_verify.push(ids_b);
         }
         let pad_rows = (self.cfg.decode == Glm5NextDecode::Graph
+            && n_slots * gear_target <= MAX_MULTI_VERIFY_ROWS
             && chunk
                 .iter()
                 .zip(slots.iter())
@@ -1203,13 +1246,14 @@ impl<M: PassModel> Glm5NextRunner<M> {
             offset += v_rows;
         }
         let verify_wire_len = 2 * n_slots;
+        let wire_stride = k_cap.min(DRAFTS);
         PreparedMultiChunk {
             slices,
             verify_ids,
             slot_verify,
             total_rows: offset,
             k_cap,
-            record_rows: verify_wire_len + n_slots * DRAFTS,
+            record_rows: verify_wire_len + n_slots * wire_stride,
         }
     }
 
@@ -1409,6 +1453,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
         } = commit;
         let n_slots = rows.len();
         let verify_wire_len = 2 * n_slots;
+        let wire_stride = prep.k_cap.min(DRAFTS);
         let (verify_wire, drafts_all) = exchanged.split_at(verify_wire_len);
         let mut emitted_per_slot = Vec::with_capacity(n_slots);
         let mut stopped_flags = Vec::with_capacity(n_slots);
@@ -1446,7 +1491,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
             } else {
                 let next_k =
                     self.multi_slot_draft_budget(rows[i].seq_id, &slots[i].1, n_slots, prep.k_cap);
-                let wire_b = &drafts_all[(i * DRAFTS)..((i + 1) * DRAFTS)];
+                let wire_b = &drafts_all[(i * wire_stride)..((i + 1) * wire_stride)];
                 slots[i]
                     .1
                     .spec
@@ -1718,9 +1763,10 @@ impl<M: PassModel> Glm5NextRunner<M> {
             }
         }
 
+        let wire_stride = prep.k_cap.min(DRAFTS);
         let mut published = verify_wire;
         for wire in &wire_per_slot {
-            published.extend_from_slice(wire);
+            published.extend_from_slice(&wire[..wire_stride]);
         }
         let exchanged = exchange_tokens(runtime, prep.record_rows, Some(&published))?;
         let verify_wire_len = 2 * n_slots;
@@ -1730,7 +1776,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
                 slots[i].1.spec.set_drafts(Vec::new());
             } else {
                 let next_k = next_ks[i];
-                let wire_b = &final_flat[(i * DRAFTS)..((i + 1) * DRAFTS)];
+                let wire_b = &final_flat[(i * wire_stride)..((i + 1) * wire_stride)];
                 slots[i].1.spec.set_sampled_drafts(
                     unpack_wire_drafts(wire_b, next_k),
                     sparse_per_slot[i].take(),
@@ -1903,21 +1949,12 @@ impl<M: PassModel> Glm5NextRunner<M> {
     pub(super) fn run_multi_speculative_decode(&mut self, rows: &[StepRow]) -> Result<StepOutput> {
         self.finish_zero_pass_step()?;
         self.plan_ahead(rows)?;
-        let mut all_emitted = Vec::with_capacity(rows.len());
-        for chunk in rows.chunks(MAX_MULTI_SPEC_SLOTS) {
-            let mut slots = Vec::with_capacity(chunk.len());
-            for row in chunk {
-                match self.states.checkout(row.seq_id) {
-                    Ok(slot) => slots.push((row.seq_id, slot)),
-                    Err(err) => {
-                        for (id, s) in slots {
-                            self.states.put_back(id, s);
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            let res = self.run_multi_speculative_chunk(chunk, &mut slots);
+        let total_slots = rows.len();
+        let mut all_emitted = Vec::with_capacity(total_slots);
+        for range in multi_spec_chunk_ranges(total_slots) {
+            let chunk = &rows[range];
+            let mut slots = self.checkout_multi_slots(chunk)?;
+            let res = self.run_multi_speculative_chunk(chunk, total_slots, &mut slots);
             for (id, slot) in slots {
                 self.states.put_back(id, slot);
             }
@@ -1930,10 +1967,11 @@ impl<M: PassModel> Glm5NextRunner<M> {
     fn prepare_adaptive_multi_chunk(
         &mut self,
         chunk: &[StepRow],
+        total_slots: usize,
         slots: &mut [(usize, Slot<M::Cache, M::SpecState>)],
     ) -> PreparedMultiChunk {
         let n_slots = chunk.len();
-        let k_cap = adaptive_multi_spec_k(n_slots).min(MAX_BLOCK);
+        let k_cap = adaptive_multi_spec_k(total_slots).min(multi_chunk_hw_k_cap(n_slots));
         let mut slot_verify: Vec<Vec<u32>> = Vec::with_capacity(n_slots);
         let mut gear_target = 1usize;
         for (row, (_, slot)) in chunk.iter().zip(slots.iter_mut()) {
@@ -2107,10 +2145,11 @@ impl<M: PassModel> Glm5NextRunner<M> {
     fn run_multi_speculative_chunk(
         &mut self,
         chunk: &[StepRow],
+        total_slots: usize,
         slots: &mut [(usize, Slot<M::Cache, M::SpecState>)],
     ) -> Result<Vec<Vec<u32>>> {
         let n_slots = chunk.len();
-        let prep = self.prepare_adaptive_multi_chunk(chunk, slots);
+        let prep = self.prepare_adaptive_multi_chunk(chunk, total_slots, slots);
         let specs: Vec<RowSampleSpec> =
             if self.stage.is_none() && chunk.iter().all(|row| row.microbatch_sample.is_some()) {
                 chunk
@@ -2190,7 +2229,8 @@ impl<M: PassModel> Glm5NextRunner<M> {
                     .commit_multi_verified(&mut cache_refs, &accepted_per_slot)?;
             }
             let active_count = stopped_flags.iter().filter(|&&s| !s).count();
-            let next_k_cap = adaptive_multi_spec_k(active_count).min(MAX_BLOCK);
+            let next_total = total_slots.saturating_sub(n_slots.saturating_sub(active_count));
+            let next_k_cap = adaptive_multi_spec_k(next_total).min(multi_chunk_hw_k_cap(n_slots));
             for i in 0..n_slots {
                 if stopped_flags[i] {
                     slots[i].1.spec.set_drafts(Vec::new());
@@ -2360,7 +2400,8 @@ impl<M: PassModel> Glm5NextRunner<M> {
         }
 
         let active_count = stopped_flags.iter().filter(|&&s| !s).count();
-        let next_k_cap = adaptive_multi_spec_k(active_count).min(MAX_BLOCK);
+        let next_total = total_slots.saturating_sub(n_slots.saturating_sub(active_count));
+        let next_k_cap = adaptive_multi_spec_k(next_total).min(multi_chunk_hw_k_cap(n_slots));
         let mut next_ks = Vec::with_capacity(n_slots);
         let mut active_indices = Vec::with_capacity(active_count);
         let mut active_sampled = Vec::with_capacity(active_count);
@@ -3652,6 +3693,8 @@ mod spec_runner_tests {
         device: Device,
         multi_enabled: bool,
         tree_enabled: bool,
+        has_cold_tier: bool,
+        evicted_cold_blocks: bool,
         good_cycle: Vec<usize>,
         telemetry: Arc<FakeTelemetry>,
     }
@@ -3680,9 +3723,17 @@ mod spec_runner_tests {
                 device: Device::Cpu,
                 multi_enabled,
                 tree_enabled,
+                has_cold_tier: false,
+                evicted_cold_blocks: false,
                 good_cycle,
                 telemetry,
             }
+        }
+
+        fn with_cold_tier(mut self, has_cold_tier: bool, evicted_cold_blocks: bool) -> Self {
+            self.has_cold_tier = has_cold_tier;
+            self.evicted_cold_blocks = evicted_cold_blocks;
+            self
         }
 
         fn own_tap_count(&self) -> usize {
@@ -3897,8 +3948,24 @@ mod spec_runner_tests {
             self.tree_enabled
         }
 
+        fn supports_tree_spec_slot(&self, _cache: &FakeMultiCache) -> bool {
+            let staged = !(self.spec.embed && self.spec.head);
+            self.tree_enabled
+                && crate::pipeline::glm5_next_hf::stage_model::staged_supports_tree_spec(
+                    staged,
+                    self.has_cold_tier,
+                    false,
+                    !self.evicted_cold_blocks,
+                )
+        }
+
         fn supports_discardable_verify(&self, _cache: &FakeMultiCache) -> bool {
-            true
+            let staged = !(self.spec.embed && self.spec.head);
+            crate::pipeline::glm5_next_hf::stage_model::staged_supports_discardable_verify(
+                staged,
+                self.has_cold_tier,
+                !self.evicted_cold_blocks,
+            )
         }
 
         fn discard_uncommitted_verify(&self, cache: &mut FakeMultiCache) {
@@ -5678,8 +5745,9 @@ mod spec_runner_tests {
     #[test]
     fn adaptive_multi_spec_k_caps_verify_rows_within_budget() {
         assert_eq!(MAX_MULTI_SPEC_SLOTS, 8);
-        assert_eq!(SINGLE_STAGE_GRAPH_MULTI_SPEC_MAX_SLOTS, 8);
-        assert_eq!(DEFAULT_PP_MULTI_SPEC_MAX_SLOTS, 8);
+        assert_eq!(MAX_MULTI_SPEC_BATCH_SLOTS, 16);
+        assert_eq!(SINGLE_STAGE_GRAPH_MULTI_SPEC_MAX_SLOTS, 16);
+        assert_eq!(DEFAULT_PP_MULTI_SPEC_MAX_SLOTS, 16);
         assert_eq!(adaptive_multi_spec_k(1), 7);
         assert_eq!(adaptive_multi_spec_k(2), 7);
         assert_eq!(adaptive_multi_spec_k(3), 7);
@@ -5688,12 +5756,22 @@ mod spec_runner_tests {
         assert_eq!(adaptive_multi_spec_k(6), 7);
         assert_eq!(adaptive_multi_spec_k(7), 7);
         assert_eq!(adaptive_multi_spec_k(8), 7);
-        for b in 1..=MAX_MULTI_SPEC_SLOTS {
-            let rows = b * (adaptive_multi_spec_k(b) + 1);
-            assert!(
-                rows <= MAX_MULTI_VERIFY_ROWS,
-                "B={b} exceeded MAX_MULTI_VERIFY_ROWS: {rows}"
-            );
+        assert_eq!(adaptive_multi_spec_k(9), 3);
+        assert_eq!(adaptive_multi_spec_k(16), 3);
+        assert_eq!(multi_spec_chunk_ranges(8), vec![0..8]);
+        assert_eq!(multi_spec_chunk_ranges(9), vec![0..5, 5..9]);
+        assert_eq!(multi_spec_chunk_ranges(16), vec![0..8, 8..16]);
+        for b in 1..=MAX_MULTI_SPEC_BATCH_SLOTS {
+            let k = adaptive_multi_spec_k(b);
+            for range in multi_spec_chunk_ranges(b) {
+                let n = range.len();
+                assert!(n <= MAX_MULTI_SPEC_SLOTS);
+                let rows = n * (k.min(multi_chunk_hw_k_cap(n)) + 1);
+                assert!(
+                    rows <= MAX_MULTI_VERIFY_ROWS,
+                    "B={b} chunk {range:?} exceeded MAX_MULTI_VERIFY_ROWS: {rows}"
+                );
+            }
         }
     }
 
@@ -5992,5 +6070,326 @@ mod spec_runner_tests {
             tel1.multi_verify_max_rows.load(Ordering::Relaxed),
             DEFAULT_PP_MULTI_SPEC_ROWS
         );
+    }
+
+    #[test]
+    fn b16_eight_plus_eight_multi_spec_decode_schedules_htp8_and_pp2_within_row_budget() {
+        const BATCH: usize = 16;
+
+        // 1. Single-stage (HTP8) B=16 schedules two 8-slot multi-verify chunks (<= 32 rows each).
+        let htp8_cfg = RunnerConfig {
+            kv: Glm5NextKvFormat::default(),
+            handoff: Glm5NextHandoff::Whole,
+            pass_rows: 8192,
+            shared_rows: DEFAULT_SHARED_ROWS,
+            depth: NonZeroUsize::new(1).unwrap(),
+            head: Glm5NextHead::Auto,
+            decode: Glm5NextDecode::Graph,
+            microbatches: Glm5NextMicrobatches::Auto,
+            kv_tokens: usize::MAX,
+            gpu_cache_mib: None,
+            ram_cache_mib: 0,
+            serve: Glm5NextServeTuning::BASELINE,
+            spec_k: DRAFTS,
+        };
+        let tel_htp8 = Arc::new(FakeTelemetry::default());
+        let model = FakeMultiTreeModel::new(
+            true,
+            true,
+            true,
+            false,
+            vec![3, 2, 1],
+            Arc::clone(&tel_htp8),
+        );
+        let mut r = Glm5NextRunner::new(model, htp8_cfg, 0, 1, None);
+        let mut last_toks = vec![0u32; BATCH];
+        let mut positions = vec![0usize; BATCH];
+        for i in 0..BATCH {
+            let prompt = vec![((i % 7) + 2) as u32, ((i % 5) + 4) as u32, 9];
+            let ChunkOutcome::Done { output, .. } = r
+                .run_chunk(
+                    ChunkRequest {
+                        seq_id: i + 1,
+                        start: 0,
+                        tokens: &prompt,
+                        capacity: 256,
+                        max_new_remaining: 64,
+                        stop_tokens: &[],
+                        speculate: true,
+                    },
+                    true,
+                )
+                .unwrap()
+            else {
+                panic!("expected Done on prefill");
+            };
+            let StepOutput::ExchangedTokens(first) = output else {
+                panic!("expected ExchangedTokens");
+            };
+            positions[i] = prompt.len();
+            last_toks[i] = first[0];
+        }
+        for _ in 0..3 {
+            let batch: Vec<StepRow> = (0..BATCH)
+                .map(|i| decode_row(i + 1, positions[i], last_toks[i], 64, &[]))
+                .collect();
+            assert!(r.can_multi_speculate_decode(&batch, true));
+            let StepOutput::ExchangedMultiTokens(per_seq) = r.run(&batch, true).unwrap() else {
+                panic!("expected ExchangedMultiTokens on B=16 HTP8 decode");
+            };
+            assert_eq!(per_seq.len(), BATCH);
+            for (i, emitted) in per_seq.into_iter().enumerate() {
+                assert!(!emitted.is_empty());
+                positions[i] += emitted.len();
+                last_toks[i] = *emitted.last().unwrap();
+            }
+        }
+        assert!(tel_htp8.multi_verify_max_rows.load(Ordering::Relaxed) <= MAX_MULTI_VERIFY_ROWS);
+        assert_eq!(
+            tel_htp8.multi_verify_max_rows.load(Ordering::Relaxed),
+            MAX_MULTI_SPEC_SLOTS * (adaptive_multi_spec_k(BATCH) + 1)
+        );
+        let ids: Vec<usize> = (1..=BATCH).collect();
+        r.release(&ids);
+
+        // 2. Two-stage (PP2) B=16 schedules 8+8 two-microbatch interleaved multi-spec within 32 rows/mb.
+        let pp_cfg = RunnerConfig {
+            kv: Glm5NextKvFormat::default(),
+            handoff: Glm5NextHandoff::Whole,
+            pass_rows: 8192,
+            shared_rows: DEFAULT_SHARED_ROWS,
+            depth: NonZeroUsize::new(2).unwrap(),
+            head: Glm5NextHead::Auto,
+            decode: Glm5NextDecode::Graph,
+            microbatches: Glm5NextMicrobatches::Auto,
+            kv_tokens: usize::MAX,
+            gpu_cache_mib: None,
+            ram_cache_mib: 0,
+            serve: Glm5NextServeTuning::BASELINE,
+            spec_k: DRAFTS,
+        };
+        let (l0, l1) = LoopbackLink::pair();
+        let tel0 = Arc::new(FakeTelemetry::default());
+        let tel1 = Arc::new(FakeTelemetry::default());
+        let run_stage = |idx: usize,
+                         link: Arc<dyn crate::pipeline_parallel::StageLink>,
+                         tel: Arc<FakeTelemetry>| {
+            let mut r = build_stage_runner(idx, link, pp_cfg, true, true, vec![3, 2, 1], tel);
+            let mut last_toks = vec![0u32; BATCH];
+            let mut positions = vec![0usize; BATCH];
+            let mut total_emitted = vec![Vec::<u32>::new(); BATCH];
+            for i in 0..BATCH {
+                let prompt = vec![((i % 7) + 2) as u32, ((i % 5) + 4) as u32, 9];
+                let ChunkOutcome::Done { output, .. } = r
+                    .run_chunk(
+                        ChunkRequest {
+                            seq_id: i + 1,
+                            start: 0,
+                            tokens: &prompt,
+                            capacity: 256,
+                            max_new_remaining: 64,
+                            stop_tokens: &[],
+                            speculate: true,
+                        },
+                        true,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected Done on prefill");
+                };
+                let StepOutput::ExchangedTokens(first) = output else {
+                    panic!("expected ExchangedTokens");
+                };
+                positions[i] = prompt.len();
+                last_toks[i] = first[0];
+                total_emitted[i].push(first[0]);
+            }
+            let mut warm_hits = 0usize;
+            for step in 0..3 {
+                let batch: Vec<StepRow> = (0..BATCH)
+                    .map(|i| decode_row(i + 1, positions[i], last_toks[i], 64, &[]))
+                    .collect();
+                assert!(r.can_two_microbatch_multi_spec(&batch, true));
+                if step > 0 {
+                    assert!(r.matches_warm_two_microbatch_multi_spec(&batch, true));
+                    warm_hits += 1;
+                }
+                let StepOutput::ExchangedMultiTokens(per_seq) = r.run(&batch, true).unwrap() else {
+                    panic!("expected ExchangedMultiTokens on B=16 PP2 decode");
+                };
+                assert_eq!(per_seq.len(), BATCH);
+                for (i, emitted) in per_seq.into_iter().enumerate() {
+                    positions[i] += emitted.len();
+                    last_toks[i] = *emitted.last().unwrap();
+                    total_emitted[i].extend(emitted);
+                }
+            }
+            let ids: Vec<usize> = (1..=BATCH).collect();
+            r.release(&ids);
+            (total_emitted, warm_hits)
+        };
+        let tel0_bg = Arc::clone(&tel0);
+        let tel1_bg = Arc::clone(&tel1);
+        let (s0, s1) = std::thread::scope(|s| {
+            let tail = s.spawn(|| run_stage(1, l1, tel1_bg));
+            let head = run_stage(0, l0, tel0_bg);
+            (head, tail.join().unwrap())
+        });
+        assert_eq!(s0.0, s1.0);
+        assert_eq!(s0.1, 2);
+        assert_eq!(s1.1, 2);
+        assert!(tel0.multi_verify_max_rows.load(Ordering::Relaxed) <= MAX_MULTI_VERIFY_ROWS);
+        assert_eq!(
+            tel0.multi_verify_max_rows.load(Ordering::Relaxed),
+            DEFAULT_PP_MULTI_SPEC_ROWS
+        );
+        assert_eq!(
+            tel1.multi_verify_max_rows.load(Ordering::Relaxed),
+            DEFAULT_PP_MULTI_SPEC_ROWS
+        );
+    }
+
+    #[test]
+    fn pp2_asymmetric_cold_eviction_cannot_deadlock_multi_spec_or_tree_spec() {
+        let cfg = RunnerConfig {
+            kv: Glm5NextKvFormat::default(),
+            handoff: Glm5NextHandoff::Whole,
+            pass_rows: 8192,
+            shared_rows: DEFAULT_SHARED_ROWS,
+            depth: NonZeroUsize::new(2).unwrap(),
+            head: Glm5NextHead::Auto,
+            decode: Glm5NextDecode::Graph,
+            microbatches: Glm5NextMicrobatches::Auto,
+            kv_tokens: usize::MAX,
+            gpu_cache_mib: None,
+            ram_cache_mib: 0,
+            serve: Glm5NextServeTuning::BASELINE,
+            spec_k: DRAFTS,
+        };
+        for (s0_evicted, s1_evicted) in [(true, false), (false, true)] {
+            let (l0, l1) = LoopbackLink::pair();
+            let tel0 = Arc::new(FakeTelemetry::default());
+            let tel1 = Arc::new(FakeTelemetry::default());
+            let run_stage = |idx: usize,
+                             link: Arc<dyn crate::pipeline_parallel::StageLink>,
+                             evicted: bool,
+                             tel: Arc<FakeTelemetry>| {
+                let model =
+                    FakeMultiTreeModel::new(idx == 0, idx == 1, true, true, vec![3, 2, 1], tel)
+                        .with_cold_tier(true, evicted);
+                let mut r = Glm5NextRunner::new(model, cfg, 0, 1, None);
+                let handoff = HandoffSpec::new(vec![HandoffField {
+                    name: "streams_taps",
+                    dtype: DType::F32,
+                    row_elems: FakeMultiTreeModel::row_elems(),
+                }])
+                .unwrap();
+                let runtime = StageRuntime::new(
+                    format!("{idx}/2:2@cold_asym").parse().unwrap(),
+                    LAYERS,
+                    handoff,
+                    PipelineSchedule::Lockstep,
+                    link,
+                    Device::Cpu,
+                    0,
+                )
+                .unwrap();
+                r.attach_stage(runtime).unwrap();
+
+                let mut positions = vec![0usize; 4];
+                let mut last_toks = vec![0u32; 4];
+                let mut emitted_all = vec![Vec::<u32>::new(); 4];
+                for i in 0..4 {
+                    let prompt = vec![(i as u32) * 3 + 1, (i as u32) * 3 + 2, (i as u32) * 3 + 3];
+                    let ChunkOutcome::Done { output, .. } = r
+                        .run_chunk(
+                            ChunkRequest {
+                                seq_id: i + 1,
+                                start: 0,
+                                tokens: &prompt,
+                                capacity: 256,
+                                max_new_remaining: 64,
+                                stop_tokens: &[],
+                                speculate: true,
+                            },
+                            true,
+                        )
+                        .unwrap()
+                    else {
+                        panic!("expected Done on prefill");
+                    };
+                    let StepOutput::ExchangedTokens(first) = output else {
+                        panic!("expected ExchangedTokens");
+                    };
+                    positions[i] = prompt.len();
+                    last_toks[i] = first[0];
+                    emitted_all[i].push(first[0]);
+                }
+
+                // B=1 decode must agree on linear (not tree) on both stages despite asymmetric eviction.
+                let single = [decode_row(1, positions[0], last_toks[0], 64, &[])];
+                let StepOutput::ExchangedTokens(single_out) = r.run(&single, true).unwrap() else {
+                    panic!("expected ExchangedTokens on B=1 speculative decode");
+                };
+                assert!(!single_out.is_empty());
+                positions[0] += single_out.len();
+                last_toks[0] = *single_out.last().unwrap();
+                emitted_all[0].extend_from_slice(&single_out);
+
+                // B=4 two-microbatch multi-spec followed by a new prompt chunk (calls flush_prefetched).
+                for _ in 0..3 {
+                    let batch: Vec<StepRow> = (0..4)
+                        .map(|i| decode_row(i + 1, positions[i], last_toks[i], 64, &[]))
+                        .collect();
+                    assert!(r.can_two_microbatch_multi_spec(&batch, true));
+                    let StepOutput::ExchangedMultiTokens(per_seq) = r.run(&batch, true).unwrap()
+                    else {
+                        panic!("expected ExchangedMultiTokens on B=4 PP2 decode");
+                    };
+                    assert!(
+                        r.prefetched_multi.is_none(),
+                        "cold-tier PP2 must not arm unvoted prefetched_multi"
+                    );
+                    for (i, emitted) in per_seq.into_iter().enumerate() {
+                        positions[i] += emitted.len();
+                        last_toks[i] = *emitted.last().unwrap();
+                        emitted_all[i].extend(emitted);
+                    }
+                }
+                let next_prompt = vec![10u32, 11, 12];
+                let ChunkOutcome::Done { .. } = r
+                    .run_chunk(
+                        ChunkRequest {
+                            seq_id: 5,
+                            start: 0,
+                            tokens: &next_prompt,
+                            capacity: 256,
+                            max_new_remaining: 64,
+                            stop_tokens: &[],
+                            speculate: true,
+                        },
+                        true,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected Done on post-multi-spec prefill chunk");
+                };
+                let histories: Vec<Vec<u32>> = (1..=4)
+                    .map(|id| r.states.get(id).unwrap().state.seen.clone())
+                    .collect();
+                r.release(&[1, 2, 3, 4, 5]);
+                (emitted_all, histories)
+            };
+
+            let (s0, s1) = std::thread::scope(|s| {
+                let tail = s.spawn(|| run_stage(1, l1, s1_evicted, Arc::clone(&tel1)));
+                let head = run_stage(0, l0, s0_evicted, Arc::clone(&tel0));
+                (head, tail.join().unwrap())
+            });
+            assert_eq!(s0.0, s1.0);
+            assert_eq!(s0.1, s1.1);
+            assert_eq!(tel0.tree_verify_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(tel1.tree_verify_calls.load(Ordering::Relaxed), 0);
+        }
     }
 }

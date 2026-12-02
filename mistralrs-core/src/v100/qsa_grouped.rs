@@ -35,8 +35,8 @@ fn sg_query_limit() -> Result<Option<usize>> {
 }
 
 /// Keeps each later prompt chunk's k/v in a dense `[kv_len, kv_heads, 256]` f16 pair so the grouped kernel reads
-/// it directly and no per-chunk page gather runs. Experimental and off by default (`=1` enables it; keep disabled
-/// unless validating against GPU-side hang regression).
+/// it directly and no per-chunk page gather runs. Experimental and off by default: `=1` enables it, anything
+/// else gathers every time (kept opt-in because a GPU-side hang was observed under experimental staging).
 const SG_STAGING_ENV: &str = "MISTRALRS_V100_QSA_SG_STAGING";
 
 static SG_STAGING: OnceLock<bool> = OnceLock::new();
@@ -550,6 +550,8 @@ mod ffi {
     }
 
     extern "C" {
+        pub(super) fn mistralrs_v100_qsa_grouped_max_blocks() -> i32;
+        pub(super) fn mistralrs_v100_qsa_verify_max_blocks() -> i32;
         pub(super) fn mistralrs_v100_qsa_verify_splits(
             n_seqs: i32,
             q_len: i32,
@@ -1056,6 +1058,19 @@ const VERIFY_TC_MAX_QUERIES: usize = 8;
 const VERIFY_HEAD_DIM: usize = 256;
 const VERIFY_RATIO: usize = 4;
 const VERIFY_ALIGN_BYTES: u64 = 16;
+#[allow(dead_code)]
+const PLAN_MAX_WORDS_EXPECTED: usize = 4096;
+#[allow(dead_code)]
+const VERIFY_MAX_WORDS_EXPECTED: usize = 4096;
+#[allow(dead_code)]
+const WORD_BITS: usize = 32;
+#[allow(dead_code)]
+pub(crate) const QSA_GROUPED_MAX_BLOCKS: usize = PLAN_MAX_WORDS_EXPECTED * WORD_BITS;
+
+#[allow(dead_code)]
+pub(crate) fn grouped_max_blocks() -> usize {
+    unsafe { ffi::mistralrs_v100_qsa_grouped_max_blocks() as usize }
+}
 
 fn verify_tc_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1095,11 +1110,13 @@ pub(crate) fn verify_attention_tc(args: &VerifyQsaTcArgs<'_>) -> Result<Option<T
         _ => return Ok(None),
     };
     let device = args.q.device();
+    let max_verify_blocks = unsafe { ffi::mistralrs_v100_qsa_verify_max_blocks() } as usize;
     if !(VERIFY_TC_MIN_QUERIES..=VERIFY_TC_MAX_QUERIES).contains(&args.q_len)
         || args.n_seqs == 0
         || tokens != args.n_seqs * args.q_len
         || head_dim != VERIFY_HEAD_DIM
         || args.ratio != VERIFY_RATIO
+        || args.max_blocks > max_verify_blocks
         || args.block_size == 0
         || !args.block_size.is_multiple_of(VERIFY_RATIO)
         || args.n_kv_heads == 0
@@ -1270,6 +1287,93 @@ mod tests {
         assert!(source.contains(&format!(
             "constexpr size_t GROUPED_INT8_PARAMS_BYTES = {INT8_PARAMS_BYTES};"
         )));
+    }
+
+    #[test]
+    fn grouped_and_verify_512k_word_limits_match_cuda() {
+        let source = include_str!("../cuda/v100/qsa_grouped.cu");
+        assert!(source.contains(&format!(
+            "constexpr int PLAN_MAX_WORDS = {PLAN_MAX_WORDS_EXPECTED};"
+        )));
+        assert!(source.contains(&format!(
+            "constexpr int VERIFY_MAX_WORDS = {VERIFY_MAX_WORDS_EXPECTED};"
+        )));
+        assert_eq!(QSA_GROUPED_MAX_BLOCKS, 131_072);
+        assert_eq!(grouped_max_blocks(), QSA_GROUPED_MAX_BLOCKS);
+        assert_eq!(
+            unsafe { ffi::mistralrs_v100_qsa_verify_max_blocks() as usize },
+            VERIFY_MAX_WORDS_EXPECTED * WORD_BITS
+        );
+        // 512K keys map to 4096 words; 512K + 1 crosses into word 4097.
+        assert!(unsafe {
+            ffi::mistralrs_v100_qsa_grouped_supported_with_queries(
+                RATIO as i32,
+                HEAD_DIM as i32,
+                524_288,
+                6,
+                8,
+            )
+        });
+        assert!(!unsafe {
+            ffi::mistralrs_v100_qsa_grouped_supported_with_queries(
+                RATIO as i32,
+                HEAD_DIM as i32,
+                524_289,
+                6,
+                8,
+            )
+        });
+    }
+
+    #[test]
+    fn plan_supports_512k_two_tile_without_truncation() -> Result<()> {
+        let Some(dev) = sm70_device()? else {
+            return Ok(());
+        };
+        let cases = [
+            Case {
+                kv_len: 300_003,
+                tokens: 19,
+                topk: 512,
+                q_heads: 6,
+                kv_heads: 1,
+            },
+            Case {
+                kv_len: 524_288,
+                tokens: 21,
+                topk: 512,
+                q_heads: 6,
+                kv_heads: 1,
+            },
+        ];
+        for case in cases {
+            let mut rng = Rng::new(case.kv_len as u64 ^ 0x512);
+            let (mut sel, nsel) = selections(&case, &mut rng);
+            // Force boundary blocks across the 2048-word (65536-block) tile seam and near 512K.
+            let max_blk = ((case.kv_len - case.tokens + 1) / RATIO).saturating_sub(1) as i32;
+            sel[0] = 0;
+            sel[1] = 65_535;
+            sel[2] = 65_536.min(max_blk);
+            sel[3] = max_blk;
+            let selected = Tensor::from_vec(sel.clone(), (case.tokens, case.topk), &dev)?;
+            let n_selected = Tensor::from_vec(nsel.clone(), case.tokens, &dev)?;
+            let group = case.q_heads / case.kv_heads;
+            let queries = queries_per_cta(group).unwrap();
+            let plan = plan_with_queries(&selected, &n_selected, case.kv_len, group, queries)?;
+            let blocks = plan.blocks.to_vec2::<i32>()?;
+            let masks = plan.masks.to_vec2::<u32>()?;
+            let counts = plan.counts.to_vec1::<i32>()?;
+            for (grp, want) in host_plan(&case, &sel, &nsel, queries).iter().enumerate() {
+                let n = counts[grp] as usize;
+                let got = blocks[grp][..n]
+                    .iter()
+                    .copied()
+                    .zip(masks[grp][..n].iter().copied())
+                    .collect::<Vec<_>>();
+                assert_eq!(&got, want, "{case:?} queries {queries} group {grp}");
+            }
+        }
+        Ok(())
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1563,7 +1667,8 @@ mod tests {
                         attention_int8_with_query_limit(&args, Some(queries), read)
                             .map(Option::unwrap)
                     };
-                    let expected = attention_with_query_limit(&reference, Some(queries))?.unwrap();
+                    let expected =
+                        attention_with_query_limit(&reference, Some(queries), None)?.unwrap();
                     let actual = run(QsaPagedChunkRead::Direct)?;
                     let got = host_f32(&actual)?;
                     let want = host_f32(&expected)?;
@@ -1886,7 +1991,7 @@ mod tests {
             })?;
 
             for limit in SG_QUERY_LIMITS {
-                let got = attention_with_query_limit(&args, Some(limit))?
+                let got = attention_with_query_limit(&args, Some(limit), None)?
                     .expect("the grouped kernel takes these shapes");
                 let (g, w) = (host_f32(&got)?, host_f32(&want)?);
                 assert!(
@@ -1911,7 +2016,7 @@ mod tests {
                     "{case:?} limit={limit}: max_abs={max_abs} cosine={cosine}"
                 );
 
-                let again = attention_with_query_limit(&args, Some(limit))?
+                let again = attention_with_query_limit(&args, Some(limit), None)?
                     .expect("the grouped kernel takes these shapes");
                 assert_eq!(
                     bits(&got)?,

@@ -4,7 +4,7 @@
 //! a deterministic top-k; see `src/cuda/v100/qsa_indexer.cu`.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use candle_core::{DType, Result, Tensor, D};
 
@@ -15,12 +15,24 @@ use crate::cuda::qwen4_exp::{dev_ptr, PagedView, Q4Paged, Q4Tokens, QsaShape, To
 const WORKSPACE_BYTES: usize = 128 << 20;
 const HEADS: usize = 4;
 const HEAD_DIM: usize = 128;
+// Per-block symmetric INT8 block_keys: 128 signed i8 + 1 f16 scale + 6B pad (8B aligned, 1.88x smaller than f16).
+#[allow(dead_code)]
+pub(crate) const BLOCK_KEY_I8_ROW_BYTES: usize = 136;
+#[allow(dead_code)]
+pub(crate) const BLOCK_KEY_I8_SCALE_OFFSET: usize = HEAD_DIM;
+#[allow(dead_code)]
+pub(crate) const MAX_INDEX_BLOCKS: usize = 1 << 17;
+const INDEX_I8_ENV: &str = "MISTRALRS_V100_QSA_INDEX_I8";
 // Score rows are padded to 4-column multiples so every row stays 16B float4-aligned even at odd lengths.
 const QUERY_TILE: usize = 32;
 const KEY_TILE: usize = 64;
 const SCORE_COL_ALIGN: usize = 4;
-// Queries and keys are read as 16-byte vectors.
+// Queries and f16 keys are read as 16-byte vectors; packed INT8 keys are read as 8-byte uint2 vectors.
 const VEC_BYTES: u64 = 16;
+const I8_VEC_BYTES: u64 = 8;
+// Long decode rows past 128K blocks hand off scoring to qsa_topk_long for multi-CTA radix top-k.
+const TOPK_LONG_MIN_BLOCKS: usize = 32_768;
+const TOPK_LONG_MAX_DECODE_ROWS: usize = 16;
 // TP4 splits down to 320 rows (80 local rows per rank) once enough key blocks are visible.
 const SHARE_MIN_ROWS: usize = 320;
 const SHARE_MIN_BLOCKS: usize = 16_384;
@@ -29,6 +41,12 @@ const SHARE_MIN_BLOCKS_8K: usize = 2048;
 const SHARE_MIN_BLOCKS_2K: usize = 512;
 // Keep RowShare strictly within one NVLink2 island (<= 4 GPUs); cross-island TP=8 AllGather moves 96 MiB/chunk.
 const SHARE_MAX_ISLAND_WORLD: usize = 4;
+
+#[allow(dead_code)]
+pub(crate) fn index_i8_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var(INDEX_I8_ENV).as_deref() == Ok("1"))
+}
 
 /// Every rank scores an equal share of a prompt chunk's rows, whole query tiles each, and NCCL gathers the shares: the
 /// indexer inputs are replicated, and each row keeps the tile it has unsplit, so the selection is bit-identical.
@@ -116,14 +134,15 @@ impl Fit {
         })
     }
 
-    /// f16 on CUDA, 4 heads of 128, and score rows of at most the kernel's `limit` blocks.
+    /// f16 queries on CUDA, 4 heads of 128, f16 [N, 128] or INT8 [N, 136] keys, within kernel block limit.
     fn admits(&self, limit: usize) -> bool {
+        let keys_ok = (self.keys == DType::F16 && self.key_dim == HEAD_DIM)
+            || (self.keys == DType::U8 && self.key_dim == BLOCK_KEY_I8_ROW_BYTES);
         self.q == DType::F16
-            && self.keys == DType::F16
+            && keys_ok
             && self.cuda
             && self.heads == HEADS
             && self.q_dim == HEAD_DIM
-            && self.key_dim == HEAD_DIM
             && self.stride <= limit
     }
 }
@@ -146,9 +165,13 @@ struct SelectArgs {
     ratio: i32,
     topk: i32,
     out_row0: i32,
+    keys_i8: i32,
+    shared_prefix_blocks: i32,
 }
 
 mod ffi {
+    use core::ffi::c_void;
+
     use super::SelectArgs;
 
     extern "C" {
@@ -159,12 +182,164 @@ mod ffi {
             row_end: i32,
             stream: i64,
         ) -> i32;
+        pub(super) fn mistralrs_v100_qsa_tc_score_only(
+            args: SelectArgs,
+            row_begin: i32,
+            row_end: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_qsa_pack_block_keys_i8(
+            src_f16: *const c_void,
+            dst_i8: *mut c_void,
+            n_blocks: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_qsa_dequant_block_keys_i8(
+            src_i8: *const c_void,
+            dst_f16: *mut c_void,
+            n_blocks: i32,
+            stream: i64,
+        ) -> i32;
     }
 }
 
+/// Longest leading run of complete 4-token blocks backed by identical physical pages across all sequences.
+#[allow(dead_code)]
+pub(crate) fn detect_shared_prefix_blocks(
+    block_tables: &[Vec<u32>],
+    kv_lens: &[usize],
+    block_size: usize,
+    ratio: usize,
+) -> usize {
+    if block_tables.len() < 2
+        || block_tables.len() != kv_lens.len()
+        || block_size == 0
+        || ratio == 0
+        || !block_size.is_multiple_of(ratio)
+    {
+        return 0;
+    }
+    let min_complete_blocks = kv_lens.iter().map(|&len| len / ratio).min().unwrap_or(0);
+    let blocks_per_page = block_size / ratio;
+    let max_full_pages = min_complete_blocks / blocks_per_page;
+    let first = &block_tables[0];
+    let mut shared_pages = 0usize;
+    while shared_pages < max_full_pages && shared_pages < first.len() {
+        let page = first[shared_pages];
+        if block_tables[1..]
+            .iter()
+            .all(|tbl| tbl.get(shared_pages).copied() == Some(page))
+        {
+            shared_pages += 1;
+        } else {
+            break;
+        }
+    }
+    shared_pages * blocks_per_page
+}
+
+#[allow(dead_code)]
+pub(crate) fn pack_block_keys_i8_into(src_f16: &Tensor, dst_i8: &Tensor) -> Result<()> {
+    let (n_blocks, dim) = src_f16.dims2()?;
+    let (dst_blocks, dst_bytes) = dst_i8.dims2()?;
+    if src_f16.dtype() != DType::F16
+        || dim != HEAD_DIM
+        || dst_i8.dtype() != DType::U8
+        || dst_blocks != n_blocks
+        || dst_bytes != BLOCK_KEY_I8_ROW_BYTES
+        || !src_f16.device().is_cuda()
+        || !src_f16.device().same_device(dst_i8.device())
+        || !dst_i8.is_contiguous()
+    {
+        candle_core::bail!(
+            "v100 QSA pack_block_keys_i8_into shape/dtype mismatch: src {:?} {:?}, dst {:?} {:?}",
+            src_f16.dims(),
+            src_f16.dtype(),
+            dst_i8.dims(),
+            dst_i8.dtype()
+        );
+    }
+    let src = src_f16.contiguous()?;
+    let src = if dev_ptr(&src)?.is_multiple_of(I8_VEC_BYTES) {
+        src
+    } else {
+        src.force_contiguous()?
+    };
+    let dst_ptr = dev_ptr(dst_i8)?;
+    if !dst_ptr.is_multiple_of(I8_VEC_BYTES) {
+        candle_core::bail!("v100 QSA pack_block_keys_i8_into destination must be 8-byte aligned");
+    }
+    mistralrs_quant::v100_retain_capture_tensors([&src, dst_i8])?;
+    let n_i32 = i32::try_from(n_blocks).map_err(candle_core::Error::wrap)?;
+    let stream = src.device().as_cuda_device()?.cuda_stream().cu_stream() as i64;
+    let status = unsafe {
+        ffi::mistralrs_v100_qsa_pack_block_keys_i8(
+            dev_ptr(&src)? as *const _,
+            dst_ptr as *mut _,
+            n_i32,
+            stream,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("v100 QSA pack_block_keys_i8 failed with CUDA status {status}");
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn pack_block_keys_i8(src_f16: &Tensor) -> Result<Tensor> {
+    let (n_blocks, _) = src_f16.dims2()?;
+    let dst = unsafe {
+        Tensor::empty(
+            (n_blocks, BLOCK_KEY_I8_ROW_BYTES),
+            DType::U8,
+            src_f16.device(),
+        )?
+    };
+    pack_block_keys_i8_into(src_f16, &dst)?;
+    Ok(dst)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dequant_block_keys_i8(src_i8: &Tensor) -> Result<Tensor> {
+    let (n_blocks, row_bytes) = src_i8.dims2()?;
+    if src_i8.dtype() != DType::U8
+        || row_bytes != BLOCK_KEY_I8_ROW_BYTES
+        || !src_i8.device().is_cuda()
+    {
+        candle_core::bail!(
+            "v100 QSA dequant_block_keys_i8 expects CUDA u8 [N, {BLOCK_KEY_I8_ROW_BYTES}], got {:?} {:?}",
+            src_i8.dims(),
+            src_i8.dtype()
+        );
+    }
+    let src = src_i8.contiguous()?;
+    let src = if dev_ptr(&src)?.is_multiple_of(I8_VEC_BYTES) {
+        src
+    } else {
+        src.force_contiguous()?
+    };
+    let dst = unsafe { Tensor::empty((n_blocks, HEAD_DIM), DType::F16, src.device())? };
+    mistralrs_quant::v100_retain_capture_tensors([&src, &dst])?;
+    let n_i32 = i32::try_from(n_blocks).map_err(candle_core::Error::wrap)?;
+    let stream = src.device().as_cuda_device()?.cuda_stream().cu_stream() as i64;
+    let status = unsafe {
+        ffi::mistralrs_v100_qsa_dequant_block_keys_i8(
+            dev_ptr(&src)? as *const _,
+            dev_ptr(&dst)? as *mut _,
+            n_i32,
+            stream,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("v100 QSA dequant_block_keys_i8 failed with CUDA status {status}");
+    }
+    Ok(dst)
+}
+
 /// [`crate::cuda::qwen4_exp::qsa_select`] on tensor cores: each token's `topk` best blocks with ties to the lower
-/// block, in ascending order and `-1` padded, plus `n_selected`. `None` outside the kernel's range (f16, 4 heads of
-/// 128, at most its block count per row). With a `share`, a chunk large enough to pay for it is split over the ranks.
+/// block, in ascending order and `-1` padded, plus `n_selected`. Accepts f16 `[N, 128]` or INT8 `[N, 136]` block keys
+/// up to 512K (`131_072` blocks). With a `share`, a chunk large enough to pay for it is split over the ranks.
 pub(crate) fn qsa_select(
     q: &Tensor,
     block_keys: &Tensor,
@@ -174,6 +349,20 @@ pub(crate) fn qsa_select(
     max_blocks: usize,
     share: Option<&RowShare>,
 ) -> Result<Option<(Tensor, Tensor)>> {
+    qsa_select_with_prefix(q, block_keys, layout, paged, shape, max_blocks, 0, share)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qsa_select_with_prefix(
+    q: &Tensor,
+    block_keys: &Tensor,
+    layout: &TokenLayout,
+    paged: &PagedView<'_>,
+    shape: &QsaShape,
+    max_blocks: usize,
+    shared_prefix_blocks: usize,
+    share: Option<&RowShare>,
+) -> Result<Option<(Tensor, Tensor)>> {
     let s = Selection {
         q,
         block_keys,
@@ -181,6 +370,7 @@ pub(crate) fn qsa_select(
         paged,
         shape,
         max_blocks,
+        shared_prefix_blocks: shared_prefix_blocks.min(max_blocks),
     };
     let limit = unsafe { ffi::mistralrs_v100_qsa_tc_max_blocks() } as usize;
     if !Fit::of(&s)?.admits(limit) {
@@ -237,6 +427,7 @@ struct Selection<'a> {
     paged: &'a PagedView<'a>,
     shape: &'a QsaShape,
     max_blocks: usize,
+    shared_prefix_blocks: usize,
 }
 
 fn select(s: &Selection<'_>, workspace_bytes: usize) -> Result<Option<(Tensor, Tensor)>> {
@@ -246,7 +437,7 @@ fn select(s: &Selection<'_>, workspace_bytes: usize) -> Result<Option<(Tensor, T
 
 /// Selections of rows `rows` (starting on a query tile), token `t` at row `t - rows.start` of fresh `[out_rows, topk]` /
 /// `[out_rows]` buffers; rows past `rows.len()` are left unwritten. The shapes are [`Fit::admits`]'s; `None` only for
-/// q or keys off a 16-byte boundary.
+/// misaligned q or keys.
 fn select_rows(
     s: &Selection<'_>,
     workspace_bytes: usize,
@@ -255,8 +446,10 @@ fn select_rows(
 ) -> Result<Option<(Tensor, Tensor)>> {
     let stride = score_stride(s.max_blocks);
     let q = s.q.contiguous()?;
+    let keys_i8 = s.block_keys.dtype() == DType::U8;
+    let key_align = if keys_i8 { I8_VEC_BYTES } else { VEC_BYTES };
     let (q_ptr, keys_ptr) = (dev_ptr(&q)?, dev_ptr(s.block_keys)?);
-    if !q_ptr.is_multiple_of(VEC_BYTES) || !keys_ptr.is_multiple_of(VEC_BYTES) {
+    if !q_ptr.is_multiple_of(VEC_BYTES) || !keys_ptr.is_multiple_of(key_align) {
         fallback_once(s);
         return Ok(None);
     }
@@ -264,6 +457,52 @@ fn select_rows(
     let chunk_rows =
         ((workspace_bytes / row_bytes / QUERY_TILE).max(1) * QUERY_TILE).min(rows.len().max(1));
     let device = q.device();
+    let stream = device.as_cuda_device()?.cuda_stream().cu_stream() as i64;
+    let use_topk_long = rows.start == 0
+        && out_rows == rows.len()
+        && !rows.is_empty()
+        && rows.len() <= TOPK_LONG_MAX_DECODE_ROWS
+        && chunk_rows >= rows.len()
+        && s.max_blocks > TOPK_LONG_MIN_BLOCKS
+        && stride <= super::qsa_topk_long::max_stride();
+    if use_topk_long {
+        // Safety: score_only writes every active block score in `[0..rows.len(), ..nb]`.
+        let scores = unsafe { Tensor::empty((rows.len(), stride), DType::F32, device)? };
+        mistralrs_quant::v100_retain_capture_tensors([&q, s.block_keys, &scores])?;
+        let args = SelectArgs {
+            q: q_ptr,
+            keys: keys_ptr,
+            scores: dev_ptr(&scores)?,
+            selected: 0,
+            n_selected: 0,
+            layout: tokens_ffi(s.layout)?,
+            paged: paged_ffi(s.paged)?,
+            stride: stride as i32,
+            chunk_rows: rows.len() as i32,
+            ratio: s.shape.ratio as i32,
+            topk: s.shape.topk as i32,
+            out_row0: 0,
+            keys_i8: i32::from(keys_i8),
+            shared_prefix_blocks: s.shared_prefix_blocks as i32,
+        };
+        let status = unsafe {
+            ffi::mistralrs_v100_qsa_tc_score_only(args, rows.start as i32, rows.end as i32, stream)
+        };
+        if status != 0 {
+            candle_core::bail!(
+                "v100 QSA tensor-core indexer score_only failed with CUDA status {status}"
+            );
+        }
+        if let Some(picks) = super::qsa_topk_long::select(
+            &scores,
+            s.layout,
+            s.paged,
+            s.shape,
+            super::qsa_topk_long::RadixRows::Upstream,
+        )? {
+            return Ok(Some(picks));
+        }
+    }
     // Safety: the top-k reads only the scores the score kernel wrote and writes every element of `rows`; callers
     // read nothing else.
     let (scores, selected, n_selected) = unsafe {
@@ -273,6 +512,13 @@ fn select_rows(
             Tensor::empty(out_rows, DType::I32, device)?,
         )
     };
+    mistralrs_quant::v100_retain_capture_tensors([
+        &q,
+        s.block_keys,
+        &scores,
+        &selected,
+        &n_selected,
+    ])?;
     let args = SelectArgs {
         q: q_ptr,
         keys: keys_ptr,
@@ -286,14 +532,11 @@ fn select_rows(
         ratio: s.shape.ratio as i32,
         topk: s.shape.topk as i32,
         out_row0: rows.start as i32,
+        keys_i8: i32::from(keys_i8),
+        shared_prefix_blocks: s.shared_prefix_blocks as i32,
     };
     let status = unsafe {
-        ffi::mistralrs_v100_qsa_tc_select(
-            args,
-            rows.start as i32,
-            rows.end as i32,
-            device.as_cuda_device()?.cuda_stream().cu_stream() as i64,
-        )
+        ffi::mistralrs_v100_qsa_tc_select(args, rows.start as i32, rows.end as i32, stream)
     };
     if status != 0 {
         candle_core::bail!("v100 QSA tensor-core indexer failed with CUDA status {status}");
@@ -340,8 +583,9 @@ mod tests {
     use candle_core::{DType, Device, Result, Tensor};
 
     use super::{
-        floor_blocks, score_stride, select, select_share, share_rows, splits, Fit, Selection,
-        SplitFloor, HEADS, HEAD_DIM, QUERY_TILE, SCORE_COL_ALIGN, VEC_BYTES,
+        detect_shared_prefix_blocks, floor_blocks, score_stride, select, select_share, share_rows,
+        splits, Fit, Selection, SplitFloor, BLOCK_KEY_I8_ROW_BYTES, BLOCK_KEY_I8_SCALE_OFFSET,
+        HEADS, HEAD_DIM, MAX_INDEX_BLOCKS, QUERY_TILE, SCORE_COL_ALIGN, VEC_BYTES,
     };
     use crate::cuda::qwen4_exp::{self as kernels, dev_ptr, PagedView, QsaShape, TokenLayout};
 
@@ -544,6 +788,7 @@ mod tests {
                 paged,
                 shape: &self.shape,
                 max_blocks: self.max_blocks,
+                shared_prefix_blocks: 0,
             }
         }
     }
@@ -951,6 +1196,329 @@ mod tests {
             assert_eq!(gathered.selected, whole.selected, "world {world}");
             assert_eq!(gathered.n_selected, whole.n_selected, "world {world}");
         }
+        Ok(())
+    }
+
+    fn quantize_block_key_i8_host(src: &[f32]) -> [u8; BLOCK_KEY_I8_ROW_BYTES] {
+        assert_eq!(src.len(), HEAD_DIM);
+        let mut amax = 0.0f32;
+        for &v in src {
+            amax = amax.max(v.abs());
+        }
+        let raw_scale = (amax / 127.0).min(65504.0);
+        let scale_h = half::f16::from_f32(raw_scale);
+        let scale_f = scale_h.to_f32();
+        let inv_scale = if scale_f > 0.0 { 1.0 / scale_f } else { 0.0 };
+        let mut out = [0u8; BLOCK_KEY_I8_ROW_BYTES];
+        for (i, &v) in src.iter().enumerate() {
+            let q = (v * inv_scale).round_ties_even().clamp(-127.0, 127.0) as i8;
+            out[i] = q as u8;
+        }
+        out[BLOCK_KEY_I8_SCALE_OFFSET..BLOCK_KEY_I8_SCALE_OFFSET + 2]
+            .copy_from_slice(&scale_h.to_bits().to_le_bytes());
+        out
+    }
+
+    fn dequantize_block_key_i8_host(row: &[u8]) -> [f32; HEAD_DIM] {
+        assert_eq!(row.len(), BLOCK_KEY_I8_ROW_BYTES);
+        let scale_bits = u16::from_le_bytes([
+            row[BLOCK_KEY_I8_SCALE_OFFSET],
+            row[BLOCK_KEY_I8_SCALE_OFFSET + 1],
+        ]);
+        let scale_h = half::f16::from_bits(scale_bits);
+        let mut out = [0.0f32; HEAD_DIM];
+        for (i, dst) in out.iter_mut().enumerate() {
+            let q = half::f16::from_f32(f32::from(row[i] as i8));
+            *dst = half::f16::from_f32(q.to_f32() * scale_h.to_f32()).to_f32();
+        }
+        out
+    }
+
+    #[test]
+    fn fit_admits_int8_block_keys_and_512k_limit() {
+        let source = include_str!("../cuda/v100/qsa_indexer.cu");
+        assert!(source.contains("constexpr int MAX_BLOCKS = 1 << 17;"));
+        assert!(source.contains("constexpr int KEY_I8_ROW_BYTES = 136;"));
+        assert_eq!(MAX_INDEX_BLOCKS, 131_072);
+        let i8_fit = Fit {
+            q: DType::F16,
+            keys: DType::U8,
+            cuda: true,
+            heads: HEADS,
+            q_dim: HEAD_DIM,
+            key_dim: BLOCK_KEY_I8_ROW_BYTES,
+            stride: score_stride(MAX_INDEX_BLOCKS),
+        };
+        assert!(i8_fit.admits(MAX_INDEX_BLOCKS));
+        assert!(!Fit {
+            key_dim: HEAD_DIM,
+            ..i8_fit
+        }
+        .admits(MAX_INDEX_BLOCKS));
+        assert!(!Fit {
+            stride: score_stride(MAX_INDEX_BLOCKS + 1),
+            ..i8_fit
+        }
+        .admits(MAX_INDEX_BLOCKS));
+    }
+
+    #[test]
+    fn int8_block_keys_host_quant_and_score_parity() {
+        let mut rng = Rng(SEED ^ 0x1818);
+        let n_blocks = 64usize;
+        let q: Vec<f32> = (0..HEADS * HEAD_DIM).map(|_| rng.unit()).collect();
+        let mut max_rel_err = 0.0f64;
+        for _ in 0..n_blocks {
+            let key: Vec<f32> = (0..HEAD_DIM)
+                .map(|_| half::f16::from_f32(rng.unit() * 2.0).to_f32())
+                .collect();
+            let packed = quantize_block_key_i8_host(&key);
+            let deq = dequantize_block_key_i8_host(&packed);
+            let score = |k: &[f32]| -> f64 {
+                q.chunks_exact(HEAD_DIM)
+                    .map(|qh| {
+                        qh.iter()
+                            .zip(k)
+                            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                            .sum::<f64>()
+                            .max(0.0)
+                    })
+                    .sum()
+            };
+            let s_ref = score(&key);
+            let s_i8 = score(&deq);
+            let err = (s_ref - s_i8).abs() / (1.0 + s_ref.abs());
+            max_rel_err = max_rel_err.max(err);
+        }
+        assert!(
+            max_rel_err < 0.02,
+            "INT8 block_key relative score error {max_rel_err} too large"
+        );
+    }
+
+    #[test]
+    fn detect_shared_prefix_blocks_finds_common_page_prefix() {
+        let tables = vec![
+            vec![10, 20, 30, 40, 50],
+            vec![10, 20, 30, 41, 51],
+            vec![10, 20, 30, 42, 52],
+        ];
+        assert_eq!(
+            detect_shared_prefix_blocks(&tables, &[160, 160, 160], BLOCK_SIZE, RATIO),
+            3 * (BLOCK_SIZE / RATIO)
+        );
+        // Short sequence caps shared prefix below the physical page match.
+        assert_eq!(
+            detect_shared_prefix_blocks(&tables, &[160, 68, 160], BLOCK_SIZE, RATIO),
+            2 * (BLOCK_SIZE / RATIO)
+        );
+        // Single sequence has no cross-sequence dedup.
+        assert_eq!(
+            detect_shared_prefix_blocks(&tables[..1], &[160], BLOCK_SIZE, RATIO),
+            0
+        );
+    }
+
+    #[cfg(feature = "v100")]
+    #[test]
+    fn cuda_int8_block_keys_and_shared_prefix_match_fp16_and_unshared() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let mut rng = Rng(SEED ^ 0x5120_1808);
+        // 8 sequences sharing 256 pages (2048 blocks = 8192 tokens) + distinct suffixes.
+        let n_seqs = 8usize;
+        let shared_pages = 256usize;
+        let suffix_pages = 32usize;
+        let total_pages = shared_pages + n_seqs * suffix_pages;
+        let key_rows = total_pages * (BLOCK_SIZE / RATIO);
+        let shared_blocks = shared_pages * (BLOCK_SIZE / RATIO);
+        let perm = rng.permutation(total_pages);
+        let prefix_pages = perm[..shared_pages].to_vec();
+        let mut pages = Vec::with_capacity(n_seqs);
+        let mut kv_lens = Vec::with_capacity(n_seqs);
+        for s in 0..n_seqs {
+            let mut p = prefix_pages.clone();
+            let off = shared_pages + s * suffix_pages;
+            p.extend_from_slice(&perm[off..off + suffix_pages]);
+            pages.push(p);
+            kv_lens.push((shared_pages + suffix_pages) * BLOCK_SIZE - (s % 7));
+        }
+        let spans = (0..n_seqs).map(|s| (s, 1usize)).collect::<Vec<_>>();
+        let width = shared_pages + suffix_pages;
+        let mut flat_tables = vec![0u32; n_seqs * width];
+        for (row, p) in flat_tables.chunks_mut(width).zip(&pages) {
+            for (dst, &pg) in row.iter_mut().zip(p) {
+                *dst = pg as u32;
+            }
+        }
+        let tables = Tensor::from_vec(flat_tables, (n_seqs, width), &device)?;
+        let layout = TokenLayout::from_host(&spans, &kv_lens, n_seqs, &device)?;
+        let kv_lens_t = layout.kv_lens.clone().expect("kv_lens");
+        let paged = PagedView {
+            block_tables: &tables,
+            kv_lens: &kv_lens_t,
+            block_size: BLOCK_SIZE,
+        };
+        let shape = QsaShape {
+            ratio: RATIO,
+            topk: TOPK,
+            half_rot: HALF_ROT,
+            n_index_heads: HEADS,
+        };
+        let max_blocks = kv_lens.iter().copied().max().unwrap_or(0) / RATIO;
+        let q = Tensor::from_vec(
+            (0..n_seqs * HEADS * HEAD_DIM)
+                .map(|_| rng.unit())
+                .collect::<Vec<_>>(),
+            (n_seqs, HEADS, HEAD_DIM),
+            &device,
+        )?
+        .to_dtype(DType::F16)?;
+        let keys_f16 = Tensor::from_vec(
+            (0..key_rows * HEAD_DIM)
+                .map(|_| rng.unit() * 2.0)
+                .collect::<Vec<_>>(),
+            (key_rows, HEAD_DIM),
+            &device,
+        )?
+        .to_dtype(DType::F16)?;
+
+        // FP16 shared-prefix path must be bit-identical to unshared FP16 path.
+        let unshared_f16 = Picks::new(
+            super::qsa_select_with_prefix(
+                &q, &keys_f16, &layout, &paged, &shape, max_blocks, 0, None,
+            )?
+            .expect("unshared f16"),
+        )?;
+        let shared_f16 = Picks::new(
+            super::qsa_select_with_prefix(
+                &q,
+                &keys_f16,
+                &layout,
+                &paged,
+                &shape,
+                max_blocks,
+                shared_blocks,
+                None,
+            )?
+            .expect("shared f16"),
+        )?;
+        assert_eq!(shared_f16.selected, unshared_f16.selected);
+        assert_eq!(shared_f16.n_selected, unshared_f16.n_selected);
+
+        // INT8 pack -> dequant round-trip matches INT8 TC scorer bit-for-bit on both shared & unshared.
+        let keys_i8 = super::pack_block_keys_i8(&keys_f16)?;
+        let keys_deq = super::dequant_block_keys_i8(&keys_i8)?;
+        let from_deq = Picks::new(
+            super::qsa_select_with_prefix(
+                &q, &keys_deq, &layout, &paged, &shape, max_blocks, 0, None,
+            )?
+            .expect("deq f16"),
+        )?;
+        let unshared_i8 = Picks::new(
+            super::qsa_select_with_prefix(
+                &q, &keys_i8, &layout, &paged, &shape, max_blocks, 0, None,
+            )?
+            .expect("unshared i8"),
+        )?;
+        let shared_i8 = Picks::new(
+            super::qsa_select_with_prefix(
+                &q,
+                &keys_i8,
+                &layout,
+                &paged,
+                &shape,
+                max_blocks,
+                shared_blocks,
+                None,
+            )?
+            .expect("shared i8"),
+        )?;
+        assert_eq!(unshared_i8.selected, from_deq.selected);
+        assert_eq!(unshared_i8.n_selected, from_deq.n_selected);
+        assert_eq!(shared_i8.selected, from_deq.selected);
+        assert_eq!(shared_i8.n_selected, from_deq.n_selected);
+        Ok(())
+    }
+
+    #[cfg(feature = "v100")]
+    #[test]
+    fn cuda_tc_indexer_supports_past_256k_blocks_without_truncation() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        // 70_000 logical blocks (> 65_536 = 256K ceiling) backed by recycled physical pages so VRAM stays tiny.
+        let n_blocks = 70_000usize;
+        let kv_len = n_blocks * RATIO;
+        let pages_needed = kv_len.div_ceil(BLOCK_SIZE);
+        let phys_pages = 16usize;
+        let key_rows = phys_pages * (BLOCK_SIZE / RATIO);
+        let mut keys_host = vec![0.0f32; key_rows * HEAD_DIM];
+        // Page 15 (blocks 120..127) gets large positive values; put page 15 ONLY at the end (> 65_536 blocks).
+        for blk in 0..8 {
+            let row = (15 * 8 + blk) * HEAD_DIM;
+            keys_host[row] = 8.0;
+        }
+        let mut tbl = vec![0u32; pages_needed];
+        let tail_start_page = pages_needed - 64;
+        for slot in &mut tbl[tail_start_page..] {
+            *slot = 15;
+        }
+        let keys =
+            Tensor::from_vec(keys_host, (key_rows, HEAD_DIM), &device)?.to_dtype(DType::F16)?;
+        let tables = Tensor::from_vec(tbl, (1, pages_needed), &device)?;
+        let layout = TokenLayout::from_host(&[(0, 1)], &[kv_len], 1, &device)?;
+        let kv_lens_t = layout.kv_lens.clone().expect("kv_lens");
+        let paged = PagedView {
+            block_tables: &tables,
+            kv_lens: &kv_lens_t,
+            block_size: BLOCK_SIZE,
+        };
+        let shape = QsaShape {
+            ratio: RATIO,
+            topk: TOPK,
+            half_rot: HALF_ROT,
+            n_index_heads: HEADS,
+        };
+        let mut q_host = vec![0.0f32; HEADS * HEAD_DIM];
+        q_host[0] = 1.0;
+        let q = Tensor::from_vec(q_host, (1, HEADS, HEAD_DIM), &device)?.to_dtype(DType::F16)?;
+        let picks = Picks::new(
+            super::qsa_select(&q, &keys, &layout, &paged, &shape, n_blocks, None)?
+                .expect("70K blocks (> 256K) must stay on TC indexer"),
+        )?;
+        assert_eq!(picks.n_selected[0] as usize, TOPK);
+        let first_hot = (tail_start_page * (BLOCK_SIZE / RATIO)) as i32;
+        assert!(first_hot > 65_535);
+        assert!(
+            picks
+                .row(0)
+                .iter()
+                .all(|&b| b >= first_hot && b < n_blocks as i32),
+            "expected all topk blocks >= {first_hot}, got first={:?}",
+            &picks.row(0)[..8]
+        );
+        // Also test a 32-token prompt chunk (> TOPK_LONG_MAX_DECODE_ROWS) so qsa_tc_topk_kernel itself runs past 65536.
+        let chunk_tokens = 32usize;
+        let layout_chunk =
+            TokenLayout::from_host(&[(0, chunk_tokens)], &[kv_len], chunk_tokens, &device)?;
+        let kv_lens_chunk = layout_chunk.kv_lens.clone().expect("kv_lens");
+        let paged_chunk = PagedView {
+            block_tables: &tables,
+            kv_lens: &kv_lens_chunk,
+            block_size: BLOCK_SIZE,
+        };
+        let q_chunk = q.repeat((chunk_tokens, 1, 1))?.contiguous()?;
+        let picks_chunk = Picks::new(
+            super::qsa_select(
+                &q_chunk,
+                &keys,
+                &layout_chunk,
+                &paged_chunk,
+                &shape,
+                n_blocks,
+                None,
+            )?
+            .expect("70K prompt chunk must stay on TC indexer"),
+        )?;
+        assert_eq!(picks_chunk.row(chunk_tokens - 1), picks.row(0));
         Ok(())
     }
 }

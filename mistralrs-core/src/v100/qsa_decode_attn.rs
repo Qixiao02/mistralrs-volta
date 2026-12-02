@@ -9,6 +9,8 @@ use crate::cuda::qwen4_exp::{dev_ptr, QsaAttentionArgs, ATTN_HEAD_DIM};
 const FALLBACK_SITE: &str = "qsa attention warp-block";
 const VEC_ALIGN_BYTES: u64 = 16;
 const INT8_SPARSE_RATIO: usize = 4;
+const STAGED_POOL_KEYS: usize = 4;
+const STAGED_I8G64_ROW_BYTES: usize = 264;
 
 mod ffi {
     use core::ffi::c_void;
@@ -34,9 +36,34 @@ mod ffi {
         pub part_ml: *mut f32,
     }
 
+    #[repr(C)]
+    pub(super) struct StagedAttnParams {
+        pub q: *const c_void,
+        pub k_pools: *const c_void,
+        pub v_pools: *const c_void,
+        pub pool_slots: *const i32,
+        pub n_pools: *const i32,
+        pub tail_live: *const i32,
+        pub out: *mut c_void,
+        pub part_acc: *mut f32,
+        pub part_ml: *mut f32,
+        pub n_tokens: i32,
+        pub slot_stride: i32,
+        pub n_q_heads: i32,
+        pub n_kv_heads: i32,
+        pub splits: i32,
+        pub packed_int8: i32,
+        pub scale: f32,
+        pub pad: i32,
+    }
+
     extern "C" {
         pub(super) fn mistralrs_v100_qsa_decode_attn_int8(
             params: *const Int8DecodeParams,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_qsa_decode_attn_staged(
+            params: *const StagedAttnParams,
             stream: i64,
         ) -> i32;
         pub(super) fn mistralrs_v100_qsa_decode_attn_supported(
@@ -312,6 +339,164 @@ pub(crate) fn attention_int8(args: &QsaAttentionArgs<'_>) -> Result<Tensor> {
     Ok(out.clone())
 }
 
+#[allow(dead_code)]
+pub(crate) struct QsaStagedAttnArgs<'a> {
+    pub q: &'a Tensor,
+    pub k_pools: &'a Tensor,
+    pub v_pools: &'a Tensor,
+    pub pool_slots: Option<&'a Tensor>,
+    pub n_pools: &'a Tensor,
+    pub tail_live: Option<&'a Tensor>,
+    pub slot_stride: usize,
+    pub n_kv_heads: usize,
+    pub scale: f32,
+}
+
+#[allow(dead_code)]
+pub(crate) fn attention_staged_int8(args: &QsaStagedAttnArgs<'_>) -> Result<Tensor> {
+    attention_staged_impl(args, true)
+}
+
+#[allow(dead_code)]
+pub(crate) fn attention_staged_f16(args: &QsaStagedAttnArgs<'_>) -> Result<Tensor> {
+    attention_staged_impl(args, false)
+}
+
+#[allow(dead_code)]
+fn attention_staged_impl(args: &QsaStagedAttnArgs<'_>, packed_int8: bool) -> Result<Tensor> {
+    use half::f16;
+
+    let (n_tokens, n_q_heads, head_dim) = args.q.dims3()?;
+    if args.q.dtype() != DType::F16
+        || head_dim != ATTN_HEAD_DIM
+        || n_tokens == 0
+        || n_q_heads == 0
+        || args.n_kv_heads == 0
+        || !n_q_heads.is_multiple_of(args.n_kv_heads)
+        || args.slot_stride == 0
+        || args.n_pools.dtype() != DType::I32
+        || args.n_pools.dims() != [n_tokens]
+        || !args.q.device().is_cuda()
+    {
+        candle_core::bail!(
+            "staged QSA attention requires CUDA f16 [B, H, 256] queries and i32 [B] n_pools"
+        );
+    }
+    if let Some(slots) = args.pool_slots {
+        if slots.dtype() != DType::I32 || slots.dims() != [n_tokens, args.slot_stride] {
+            candle_core::bail!(
+                "staged QSA pool_slots expects i32 [{n_tokens}, {}], got {:?} {:?}",
+                args.slot_stride,
+                slots.dtype(),
+                slots.dims()
+            );
+        }
+    }
+    if let Some(tail) = args.tail_live {
+        if tail.dtype() != DType::I32 || tail.dims() != [n_tokens] {
+            candle_core::bail!(
+                "staged QSA tail_live expects i32 [{n_tokens}], got {:?} {:?}",
+                tail.dtype(),
+                tail.dims()
+            );
+        }
+    }
+    let expected_dtype = if packed_int8 { DType::U8 } else { DType::F16 };
+    let unit_elems = if packed_int8 {
+        args.n_kv_heads * STAGED_POOL_KEYS * STAGED_I8G64_ROW_BYTES
+    } else {
+        args.n_kv_heads * STAGED_POOL_KEYS * ATTN_HEAD_DIM
+    };
+    if args.k_pools.dtype() != expected_dtype
+        || args.v_pools.dtype() != expected_dtype
+        || args.k_pools.elem_count() != args.v_pools.elem_count()
+        || !args.k_pools.elem_count().is_multiple_of(unit_elems)
+    {
+        candle_core::bail!(
+            "staged QSA pools shape/dtype mismatch: k {:?} {:?}, v {:?} {:?}",
+            args.k_pools.dtype(),
+            args.k_pools.dims(),
+            args.v_pools.dtype(),
+            args.v_pools.dims()
+        );
+    }
+    let q = args.q.contiguous()?;
+    let q = if (q.layout().start_offset() * size_of::<f16>())
+        .is_multiple_of(VEC_ALIGN_BYTES as usize)
+    {
+        q
+    } else {
+        q.copy()?
+    };
+    let k_pools = args.k_pools.contiguous()?;
+    let v_pools = args.v_pools.contiguous()?;
+    if !packed_int8
+        && (!dev_ptr(&k_pools)?.is_multiple_of(VEC_ALIGN_BYTES)
+            || !dev_ptr(&v_pools)?.is_multiple_of(VEC_ALIGN_BYTES))
+    {
+        candle_core::bail!("staged f16 QSA pools must be 16-byte aligned");
+    }
+    let n_pools = args.n_pools.contiguous()?;
+    let pool_slots = args.pool_slots.map(Tensor::contiguous).transpose()?;
+    let tail_live = args.tail_live.map(Tensor::contiguous).transpose()?;
+    let int = |value: usize| i32::try_from(value).map_err(candle_core::Error::wrap);
+    let splits = unsafe {
+        ffi::mistralrs_v100_qsa_decode_attn_splits(
+            int(n_tokens)?,
+            int(n_q_heads)?,
+            int(args.n_kv_heads)?,
+            int(args.slot_stride.saturating_sub(1))?,
+        )
+    } as usize;
+    let device = q.device();
+    let partial_rows = n_tokens * n_q_heads * splits;
+    let (out, part_acc, part_ml) = unsafe {
+        (
+            Tensor::empty(q.shape(), DType::F16, device)?,
+            (splits > 1)
+                .then(|| Tensor::empty((partial_rows, ATTN_HEAD_DIM), DType::F32, device))
+                .transpose()?,
+            (splits > 1)
+                .then(|| Tensor::empty((partial_rows, 2), DType::F32, device))
+                .transpose()?,
+        )
+    };
+    mistralrs_quant::v100_retain_capture_tensors(
+        [&q, &k_pools, &v_pools, &n_pools, &out]
+            .into_iter()
+            .chain(pool_slots.as_ref())
+            .chain(tail_live.as_ref())
+            .chain(part_acc.as_ref())
+            .chain(part_ml.as_ref()),
+    )?;
+    let opt_ptr = |t: Option<&Tensor>| t.map_or(Ok(0), dev_ptr);
+    let params = ffi::StagedAttnParams {
+        q: dev_ptr(&q)? as *const _,
+        k_pools: dev_ptr(&k_pools)? as *const _,
+        v_pools: dev_ptr(&v_pools)? as *const _,
+        pool_slots: opt_ptr(pool_slots.as_ref())? as *const i32,
+        n_pools: dev_ptr(&n_pools)? as *const i32,
+        tail_live: opt_ptr(tail_live.as_ref())? as *const i32,
+        out: dev_ptr(&out)? as *mut _,
+        part_acc: opt_ptr(part_acc.as_ref())? as *mut f32,
+        part_ml: opt_ptr(part_ml.as_ref())? as *mut f32,
+        n_tokens: int(n_tokens)?,
+        slot_stride: int(args.slot_stride)?,
+        n_q_heads: int(n_q_heads)?,
+        n_kv_heads: int(args.n_kv_heads)?,
+        splits: int(splits)?,
+        packed_int8: i32::from(packed_int8),
+        scale: args.scale,
+        pad: 0,
+    };
+    let stream = device.as_cuda_device()?.cuda_stream().cu_stream() as i64;
+    let status = unsafe { ffi::mistralrs_v100_qsa_decode_attn_staged(&params, stream) };
+    if status != 0 {
+        candle_core::bail!("staged QSA attention failed with CUDA status {status}");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use candle_core::{DType, Device, Result, Tensor};
@@ -339,7 +524,7 @@ mod tests {
     const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
     // 1.5K keeps every block selected, 8K and 32K select 512 of them; each length ends in a partial block.
     const KV_LENS: [usize; 3] = [1539, 8193, 32770];
-    const DECODE_ROWS: [usize; 3] = [1, 2, 8];
+    const DECODE_ROWS: [usize; 4] = [1, 2, 8, 16];
     const PROMPT_ROWS: usize = 64;
     const PADDING_ROWS: usize = 2;
     // Enough rows for one split per query, so the kernel writes its output without the reduce.
@@ -347,6 +532,7 @@ mod tests {
     const MAX_ABS_DIFF: f32 = 2e-3;
     const MIN_COSINE: f64 = 0.9999;
     const INT8_PARAMS_BYTES: usize = 160;
+    const STAGED_PARAMS_BYTES: usize = 104;
 
     #[test]
     fn int8_sparse_launch_context_matches_cuda_abi() {
@@ -354,6 +540,13 @@ mod tests {
         assert_eq!(size_of::<super::ffi::Int8DecodeParams>(), INT8_PARAMS_BYTES);
         assert!(source.contains(&format!(
             "constexpr size_t INT8_DECODE_PARAMS_BYTES = {INT8_PARAMS_BYTES};"
+        )));
+        assert_eq!(
+            size_of::<super::ffi::StagedAttnParams>(),
+            STAGED_PARAMS_BYTES
+        );
+        assert!(source.contains(&format!(
+            "constexpr size_t STAGED_ATTN_PARAMS_BYTES = {STAGED_PARAMS_BYTES};"
         )));
     }
 
@@ -752,6 +945,150 @@ mod tests {
                 &format!("token-major prompt, {q_heads} heads"),
             )?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn staged_pool_b16_f16_and_int8_match_paged_attention() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        if !mistralrs_paged_attn::v100_flash_prefill_available(&device) {
+            return Ok(());
+        }
+        let mut rng = Rng(SEED ^ 0x16_57a9);
+        let kv_lens = decode_lens(2051, 16);
+        let spec = Spec {
+            kv_lens: &kv_lens,
+            rows: 1,
+            padding: 0,
+            token_major: true,
+        };
+        let case = Case::build(&device, &spec, Q_HEADS, &mut rng)?;
+        let expected_f16 = case.run(true)?;
+
+        // Gather each sequence's selected 4-key pools + partial tail into compact pool tensors.
+        let tables = case.block_tables.to_vec2::<u32>()?;
+        let sel = case.selected.to_vec2::<i32>()?;
+        let nsel = case.n_selected.to_vec1::<i32>()?;
+        let k_host = case.key_cache.flatten_all()?.to_vec1::<half::f16>()?;
+        let v_host = case.value_cache.flatten_all()?.to_vec1::<half::f16>()?;
+        let n_tokens = kv_lens.len();
+        let slot_stride = TOPK + 1;
+        let mut pool_slots = vec![-1i32; n_tokens * slot_stride];
+        let mut n_pools = vec![0i32; n_tokens];
+        let mut tail_live = vec![0i32; n_tokens];
+        let mut k_pools_vec: Vec<half::f16> = Vec::new();
+        let mut v_pools_vec: Vec<half::f16> = Vec::new();
+        let mut next_slot = 0i32;
+        let mut push_pool = |seq: usize, first_pos: usize, live: usize| -> i32 {
+            let page = tables[seq][first_pos / BLOCK_SIZE] as usize;
+            let off = first_pos % BLOCK_SIZE;
+            for j in 0..RATIO {
+                if j < live {
+                    let base = ((page * KV_HEADS) * BLOCK_SIZE + off + j) * HEAD_DIM;
+                    k_pools_vec.extend_from_slice(&k_host[base..base + HEAD_DIM]);
+                    v_pools_vec.extend_from_slice(&v_host[base..base + HEAD_DIM]);
+                } else {
+                    k_pools_vec.extend(std::iter::repeat_n(half::f16::ZERO, HEAD_DIM));
+                    v_pools_vec.extend(std::iter::repeat_n(half::f16::ZERO, HEAD_DIM));
+                }
+            }
+            let id = next_slot;
+            next_slot += 1;
+            id
+        };
+        for (t, &kv_len) in kv_lens.iter().enumerate() {
+            let ns = nsel[t] as usize;
+            n_pools[t] = ns as i32;
+            for gi in 0..ns {
+                let first = (sel[t][gi] as usize) * RATIO;
+                pool_slots[t * slot_stride + gi] = push_pool(t, first, RATIO);
+            }
+            let tail_start = (kv_len / RATIO) * RATIO;
+            let live = kv_len - tail_start;
+            tail_live[t] = live as i32;
+            if live > 0 {
+                pool_slots[t * slot_stride + ns] = push_pool(t, tail_start, live);
+            }
+        }
+        let n_pool_slots = next_slot as usize;
+        let k_pools = Tensor::from_vec(
+            k_pools_vec,
+            (n_pool_slots, KV_HEADS, RATIO, HEAD_DIM),
+            &device,
+        )?;
+        let v_pools = Tensor::from_vec(
+            v_pools_vec,
+            (n_pool_slots, KV_HEADS, RATIO, HEAD_DIM),
+            &device,
+        )?;
+        let pool_slots_t = Tensor::from_vec(pool_slots, (n_tokens, slot_stride), &device)?;
+        let n_pools_t = Tensor::from_vec(n_pools, n_tokens, &device)?;
+        let tail_live_t = Tensor::from_vec(tail_live, n_tokens, &device)?;
+
+        let staged_f16 = super::attention_staged_f16(&super::QsaStagedAttnArgs {
+            q: &case.q,
+            k_pools: &k_pools,
+            v_pools: &v_pools,
+            pool_slots: Some(&pool_slots_t),
+            n_pools: &n_pools_t,
+            tail_live: Some(&tail_live_t),
+            slot_stride,
+            n_kv_heads: KV_HEADS,
+            scale: SCALE,
+        })?;
+        assert_eq!(bits(&staged_f16)?, bits(&expected_f16)?);
+
+        // Quantize the same pool pages to I8G64 (reshape into 32-row chunks for quantize_pages).
+        let pad_pools = n_pool_slots.next_multiple_of(BLOCK_SIZE / RATIO);
+        let pad_extra = pad_pools - n_pool_slots;
+        let (k_pad, v_pad) = if pad_extra > 0 {
+            let z = Tensor::zeros((pad_extra, KV_HEADS, RATIO, HEAD_DIM), DType::F16, &device)?;
+            (
+                Tensor::cat(&[&k_pools, &z], 0)?,
+                Tensor::cat(&[&v_pools, &z], 0)?,
+            )
+        } else {
+            (k_pools.clone(), v_pools.clone())
+        };
+        let pages_n = pad_pools / (BLOCK_SIZE / RATIO);
+        let k_as_pages = k_pad.reshape((pages_n, KV_HEADS, BLOCK_SIZE, HEAD_DIM))?;
+        let v_as_pages = v_pad.reshape((pages_n, KV_HEADS, BLOCK_SIZE, HEAD_DIM))?;
+        let packed = crate::v100::qsa_int8_test::quantize_pages(&k_as_pages, &v_as_pages)?;
+        let k_pools_i8 =
+            packed
+                .key
+                .reshape((pad_pools, KV_HEADS, RATIO, super::STAGED_I8G64_ROW_BYTES))?;
+        let v_pools_i8 =
+            packed
+                .value
+                .reshape((pad_pools, KV_HEADS, RATIO, super::STAGED_I8G64_ROW_BYTES))?;
+        let staged_i8 = super::attention_staged_int8(&super::QsaStagedAttnArgs {
+            q: &case.q,
+            k_pools: &k_pools_i8,
+            v_pools: &v_pools_i8,
+            pool_slots: Some(&pool_slots_t),
+            n_pools: &n_pools_t,
+            tail_live: Some(&tail_live_t),
+            slot_stride,
+            n_kv_heads: KV_HEADS,
+            scale: SCALE,
+        })?;
+        let ref_f16 = super::attention_staged_f16(&super::QsaStagedAttnArgs {
+            q: &case.q,
+            k_pools: &packed
+                .reference_key
+                .reshape((pad_pools, KV_HEADS, RATIO, HEAD_DIM))?,
+            v_pools: &packed
+                .reference_value
+                .reshape((pad_pools, KV_HEADS, RATIO, HEAD_DIM))?,
+            pool_slots: Some(&pool_slots_t),
+            n_pools: &n_pools_t,
+            tail_live: Some(&tail_live_t),
+            slot_stride,
+            n_kv_heads: KV_HEADS,
+            scale: SCALE,
+        })?;
+        assert_eq!(bits(&staged_i8)?, bits(&ref_f16)?);
         Ok(())
     }
 }

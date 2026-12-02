@@ -18,7 +18,8 @@ use super::moe_front::MoeFront;
 use crate::QuantMethod;
 
 pub(crate) const K_ALIGN: usize = 32;
-pub const GEMV_MAX_ROUTES: usize = 640;
+pub const GEMV_MAX_ROUTES: usize = 800;
+pub const V100_MOE_FRONT_MAX_TOKENS: usize = 80;
 pub const V100_MOE_SHARED_TC_HANDOFF_TOKENS: usize = 24;
 
 const X_ALIGN_HALVES: usize = 8;
@@ -209,7 +210,7 @@ mod ffi {
     }
 }
 
-/// Fused MoE router + shared-expert decode helper for SM70 (`M <= 64`), handing off `shared_expert`
+/// Fused MoE router + shared-expert decode helper for SM70 (`M <= 80`), handing off `shared_expert`
 /// to `W8A16` (or `FP16`) Tensor Cores above [`V100_MOE_SHARED_TC_HANDOFF_TOKENS`].
 #[derive(Clone, Debug)]
 pub struct V100MoeDecodeFront {
@@ -635,14 +636,25 @@ impl V100MoeDecodeFront {
         let Ok((tokens, _)) = xs_flat.dims2() else {
             return Ok(None);
         };
-        if tokens == 0 || tokens > V100_DENSE_MAX_TOKENS {
+        if tokens == 0 || tokens > V100_MOE_FRONT_MAX_TOKENS {
             return Ok(None);
         }
         if tokens > V100_MOE_SHARED_TC_HANDOFF_TOKENS {
             if let (Some(gu_w8), Some(down_w8)) = (&self.shared_gate_up_w8, &self.shared_down_w8) {
-                let Some(router_logits) = super::gemv::forward(xs_flat, &self.router_w_f16, None)?
-                else {
-                    return Ok(None);
+                let router_logits = if tokens <= V100_DENSE_MAX_TOKENS {
+                    let Some(logits) = super::gemv::forward(xs_flat, &self.router_w_f16, None)?
+                    else {
+                        return Ok(None);
+                    };
+                    logits
+                } else {
+                    if xs_flat.dtype() != DType::F16 {
+                        return Ok(None);
+                    }
+                    let xs_c = xs_flat.contiguous()?;
+                    let logits = xs_c.matmul(&self.router_w_f16.t()?)?;
+                    retain_graph_tensors([&xs_c])?;
+                    logits
                 };
                 let Some((weights, ids)) = super::moe_front::router_topk_softmax(
                     &router_logits,
@@ -664,6 +676,48 @@ impl V100MoeDecodeFront {
                     &self.router_w_f16,
                     &router_logits,
                     &gate_up,
+                    &weights,
+                    &ids,
+                    &shared_out,
+                ])?;
+                return Ok(Some(MoeFront {
+                    weights,
+                    ids,
+                    shared_out,
+                }));
+            }
+            if tokens > V100_DENSE_MAX_TOKENS {
+                if xs_flat.dtype() != DType::F16 {
+                    return Ok(None);
+                }
+                let xs_c = xs_flat.contiguous()?;
+                let router_logits = xs_c.matmul(&self.router_w_f16.t()?)?;
+                let Some((weights, ids)) = super::moe_front::router_topk_softmax(
+                    &router_logits,
+                    top_k,
+                    renormalize,
+                    output_scale,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let shared_gu_w =
+                    self.router_and_shared_f16
+                        .narrow(0, self.n_experts, 2 * self.shared_inter)?;
+                let gate_up = xs_c.matmul(&shared_gu_w.t()?)?;
+                let gate = gate_up.narrow(1, 0, self.shared_inter)?;
+                let up = gate_up.narrow(1, self.shared_inter, self.shared_inter)?;
+                let act = (candle_nn::ops::silu(&gate)? * up)?;
+                let shared_out = act.matmul(&self.shared_down_f16.t()?)?;
+                retain_graph_tensors([
+                    xs_flat,
+                    &xs_c,
+                    &self.router_w_f16,
+                    &self.router_and_shared_f16,
+                    &self.shared_down_f16,
+                    &router_logits,
+                    &gate_up,
+                    &act,
                     &weights,
                     &ids,
                     &shared_out,
@@ -2210,7 +2264,13 @@ mod tests {
     }
 
     #[test]
-    fn moe_decode_front_supports_m1_to_64() -> Result<()> {
+    fn moe_decode_limits_cover_batch16_mtp4() {
+        assert_eq!(GEMV_MAX_ROUTES, 800);
+        assert_eq!(V100_MOE_FRONT_MAX_TOKENS, 80);
+    }
+
+    #[test]
+    fn moe_decode_front_supports_m1_to_80() -> Result<()> {
         let Some(dev) = sm70_device() else {
             return Ok(());
         };
@@ -2226,13 +2286,15 @@ mod tests {
         let sd = (Tensor::randn(0f32, 1.0, (HIDDEN, SHARED_INTER), &dev)? / 12.0)?
             .to_dtype(DType::F16)?;
         let front = V100MoeDecodeFront::new(&rw, &sg, &su, &sd)?.expect("SM70 front");
-        for tokens in [1usize, 5, 24, 40, 64] {
+        for tokens in [1usize, 5, 24, 40, 64, 80] {
             let x = Tensor::randn(0f32, 1.0, (tokens, HIDDEN), &dev)?.to_dtype(DType::F16)?;
             let out = front.forward(&x, TOP_K, true, 1.0)?.expect("supported");
             assert_eq!(out.ids.dims(), [tokens, TOP_K]);
             assert_eq!(out.weights.dims(), [tokens, TOP_K]);
             assert_eq!(out.shared_out.dims(), [tokens, HIDDEN]);
         }
+        let x81 = Tensor::randn(0f32, 1.0, (81, HIDDEN), &dev)?.to_dtype(DType::F16)?;
+        assert!(front.forward(&x81, TOP_K, true, 1.0)?.is_none());
         Ok(())
     }
 }

@@ -47,7 +47,7 @@ constexpr int GATE_UP_SHORT_TAIL = 4;
 constexpr int DECODE_TILE_M = 8;
 constexpr int DECODE_TILE_HALF_M = 4;
 constexpr int MAX_DECODE_EXPERTS = 1024;
-constexpr int MAX_DECODE_ROUTES = 640;
+constexpr int MAX_DECODE_ROUTES = 800;
 constexpr int BIN_WARPS = 8;
 constexpr int BIN_THREADS = BIN_WARPS * WARP;
 constexpr int BIN_EXP_PER_THREAD = MAX_DECODE_EXPERTS / BIN_THREADS;
@@ -1321,6 +1321,7 @@ struct __align__(16) BinSmem {
   int32_t warp_tiles[BIN_WARPS];
   int32_t total_tiles;
 };
+static_assert(sizeof(BinSmem) <= 48 * 1024, "BinSmem exceeds SM70 static shared memory");
 
 __device__ __forceinline__ unsigned int match_same_u32(unsigned int mask, uint32_t val) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700

@@ -38,6 +38,14 @@ constexpr int BLOCK_TOKENS = 1024;
 constexpr int BLOCK_SHIFT = 10;
 constexpr int BLOCK_MASK = BLOCK_TOKENS - 1;
 constexpr int POOLS_PER_BLOCK = BLOCK_TOKENS / KPOOL;
+constexpr int POOL_KV_BYTES = KPOOL * KV_DIM;
+constexpr int POOL_SCALE_BYTES = KPOOL * LAT_SCALE_BYTES;
+constexpr int POOL_TOTAL_BYTES = POOL_KV_BYTES + POOL_SCALE_BYTES;
+constexpr int POOL_TOTAL_VECS = POOL_TOTAL_BYTES / static_cast<int>(sizeof(uint4));
+constexpr int MAX_BATCH_COLD_SLOTS = 16;
+constexpr int POOL_SCATTER_THREADS = 128;
+constexpr int MAX_POOL_SCATTER_CTAS = 2048;
+static_assert(POOL_TOTAL_BYTES == 2112 && (POOL_TOTAL_BYTES % 16) == 0, "4-token pool is 16-byte aligned");
 
 constexpr int MAX_TIER_TOKENS = 1 << 20;
 constexpr int MAX_TIER_BLOCKS = MAX_TIER_TOKENS / BLOCK_TOKENS;
@@ -136,7 +144,10 @@ struct TierFinishParams {
   float rms_eps;
   float ln_eps;
   float w_scale;
+  int32_t kpool_shard_world;
+  int32_t kpool_shard_rank;
 };
+static_assert(sizeof(TierFinishParams) <= 4096, "TierFinishParams fits SM70 4KB param limit");
 
 __device__ __forceinline__ float pool_value(const float (&k)[KPOOL], const float (&g)[KPOOL], const float *ape, int d) {
   float sc[KPOOL];
@@ -158,7 +169,12 @@ __device__ __forceinline__ float pool_value(const float (&k)[KPOOL], const float
 }
 
 __device__ __forceinline__ __half *tier_pool_row(const TierFinishParams &p, int pool) {
-  return p.kpool + static_cast<size_t>(pool) * IDX_DIM;
+  const int local_pool = p.kpool_shard_world > 1 ? (pool / p.kpool_shard_world) : pool;
+  return p.kpool + static_cast<size_t>(local_pool) * IDX_DIM;
+}
+
+__device__ __forceinline__ bool tier_owns_pool(const TierFinishParams &p, int pool) {
+  return p.kpool_shard_world <= 1 || (pool % p.kpool_shard_world) == p.kpool_shard_rank;
 }
 
 __global__ void __launch_bounds__(FIN_THREADS) tier_finish_kernel(const TierFinishParams p) {
@@ -292,11 +308,18 @@ __global__ void __launch_bounds__(FIN_THREADS) tier_finish_kernel(const TierFini
   }
   kk[KPOOL - 1] = __half2float(kn);
   gg[KPOOL - 1] = __half2float(g);
-  __half *prow = tier_pool_row(p, pos / KPOOL);
+  const int completed_pool = pos / KPOOL;
+  if (!tier_owns_pool(p, completed_pool)) {
+    return;
+  }
+  __half *prow = tier_pool_row(p, completed_pool);
   prow[tid] = __float2half_rn(pool_value(kk, gg, p.ape, tid));
 }
 
 __device__ __forceinline__ void tier_compress_pool(const TierFinishParams &p, int pool, int s_prev) {
+  if (!tier_owns_pool(p, pool)) {
+    return;
+  }
   const int d = threadIdx.x;
   float kk[KPOOL];
   float gg[KPOOL];
@@ -638,6 +661,157 @@ __global__ void __launch_bounds__(SPAN_THREADS) unpack_span_kernel(const TierSpa
   }
 }
 
+struct PoolScatterParams {
+  const unsigned char *staged_pools;
+  unsigned char *pool_cache;
+  const int32_t *dst_slots;
+  int32_t count;
+  int32_t pool_cap;
+};
+static_assert(sizeof(PoolScatterParams) <= 4096, "PoolScatterParams fits SM70 4KB param limit");
+
+__global__ void __launch_bounds__(POOL_SCATTER_THREADS) scatter_staged_pools_kernel(const PoolScatterParams p) {
+  for (int i = static_cast<int>(blockIdx.x); i < p.count; i += static_cast<int>(gridDim.x)) {
+    const int dst_slot = __ldg(p.dst_slots + i);
+    if (dst_slot < 0 || dst_slot >= p.pool_cap) {
+      continue;
+    }
+    const uint4 *src =
+        reinterpret_cast<const uint4 *>(p.staged_pools + static_cast<size_t>(i) * POOL_TOTAL_BYTES);
+    uint4 *dst = reinterpret_cast<uint4 *>(p.pool_cache + static_cast<size_t>(dst_slot) * POOL_TOTAL_BYTES);
+    for (int v = static_cast<int>(threadIdx.x); v < POOL_TOTAL_VECS; v += POOL_SCATTER_THREADS) {
+      dst[v] = __ldg(src + v);
+    }
+  }
+}
+
+struct BatchColdSlotDesc {
+  const uint64_t *kv_block_ptrs;
+  const uint64_t *scale_block_ptrs;
+  int32_t max_blocks;
+  int32_t unique_offset;
+  int32_t unique_count;
+  int32_t compact_tok_base;
+  int32_t tail_src_base;
+  int32_t tail_dst_base;
+  int32_t tail_tokens;
+  int32_t tail_work_offset;
+};
+
+struct BatchPoolGatherParams {
+  const unsigned char *pool_cache;
+  const int32_t *unique_pools;
+  const int32_t *pool_cache_slots;
+  unsigned char *compact_latent_i8;
+  BatchColdSlotDesc slots[MAX_BATCH_COLD_SLOTS];
+  int32_t n_slots;
+  int32_t total_unique;
+  int32_t pool_cap;
+  int32_t compact_cap;
+  int32_t total_tail_tokens;
+  int32_t pad0;
+};
+static_assert(sizeof(BatchPoolGatherParams) <= 4096, "BatchPoolGatherParams fits SM70 4KB param limit");
+
+__global__ void __launch_bounds__(GATHER_THREADS)
+gather_compact_from_pool_cache_kernel(const BatchPoolGatherParams p) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int tok_j = tid >> 5;
+  const int vec = tid & 31;
+  const int total_work = p.total_unique + p.total_tail_tokens;
+  for (int work = static_cast<int>(blockIdx.x); work < total_work; work += static_cast<int>(gridDim.x)) {
+    if (work < p.total_unique) {
+      int si = 0;
+#pragma unroll
+      for (int i = 1; i < MAX_BATCH_COLD_SLOTS; ++i) {
+        if (i < p.n_slots && work >= p.slots[i].unique_offset) {
+          si = i;
+        }
+      }
+      const BatchColdSlotDesc &sl = p.slots[si];
+      const int u_local = work - sl.unique_offset;
+      if (u_local < 0 || u_local >= sl.unique_count) {
+        continue;
+      }
+      const int dst_tok = sl.compact_tok_base + u_local * KPOOL + tok_j;
+      if (dst_tok < 0 || dst_tok >= p.compact_cap) {
+        continue;
+      }
+      unsigned char *dst_row = p.compact_latent_i8 + static_cast<size_t>(dst_tok) * LAT_I8_ROW_BYTES;
+      const int cache_slot = __ldg(p.pool_cache_slots + work);
+      if (cache_slot >= 0 && cache_slot < p.pool_cap && p.pool_cache != nullptr) {
+        const unsigned char *src_pool = p.pool_cache + static_cast<size_t>(cache_slot) * POOL_TOTAL_BYTES;
+        reinterpret_cast<uint4 *>(dst_row)[vec] =
+            __ldg(reinterpret_cast<const uint4 *>(src_pool + static_cast<size_t>(tok_j) * KV_DIM) + vec);
+        if (vec == 0) {
+          *reinterpret_cast<uint4 *>(dst_row + KV_DIM) =
+              __ldg(reinterpret_cast<const uint4 *>(src_pool + POOL_KV_BYTES) + tok_j);
+        }
+      } else {
+        const int orig_pool = __ldg(p.unique_pools + work);
+        if (orig_pool < 0 || sl.kv_block_ptrs == nullptr || sl.scale_block_ptrs == nullptr) {
+          continue;
+        }
+        const int src_tok = orig_pool * KPOOL + tok_j;
+        const int blk = src_tok >> BLOCK_SHIFT;
+        const int off = src_tok & BLOCK_MASK;
+        if (blk < 0 || blk >= sl.max_blocks) {
+          continue;
+        }
+        const uint64_t kv_base = __ldg(sl.kv_block_ptrs + blk);
+        const uint64_t sc_base = __ldg(sl.scale_block_ptrs + blk);
+        if (kv_base == 0u || sc_base == 0u) {
+          continue;
+        }
+        const unsigned char *kv_src =
+            reinterpret_cast<const unsigned char *>(kv_base) + static_cast<size_t>(off) * KV_DIM;
+        const unsigned char *sc_src =
+            reinterpret_cast<const unsigned char *>(sc_base) + static_cast<size_t>(off) * LAT_SCALE_BYTES;
+        reinterpret_cast<uint4 *>(dst_row)[vec] = __ldg(reinterpret_cast<const uint4 *>(kv_src) + vec);
+        if (vec == 0) {
+          *reinterpret_cast<uint4 *>(dst_row + KV_DIM) = __ldg(reinterpret_cast<const uint4 *>(sc_src));
+        }
+      }
+    } else if (tid < WARP) {
+      const int tail_work = work - p.total_unique;
+      int si = 0;
+#pragma unroll
+      for (int i = 1; i < MAX_BATCH_COLD_SLOTS; ++i) {
+        if (i < p.n_slots && tail_work >= p.slots[i].tail_work_offset) {
+          si = i;
+        }
+      }
+      const BatchColdSlotDesc &sl = p.slots[si];
+      const int local_tail = tail_work - sl.tail_work_offset;
+      if (local_tail < 0 || local_tail >= sl.tail_tokens || sl.kv_block_ptrs == nullptr ||
+          sl.scale_block_ptrs == nullptr) {
+        continue;
+      }
+      const int src_tok = sl.tail_src_base + local_tail;
+      const int dst_tok = sl.tail_dst_base + local_tail;
+      const int blk = src_tok >> BLOCK_SHIFT;
+      const int off = src_tok & BLOCK_MASK;
+      if (src_tok < 0 || blk < 0 || blk >= sl.max_blocks || dst_tok < 0 || dst_tok >= p.compact_cap) {
+        continue;
+      }
+      const uint64_t kv_base = __ldg(sl.kv_block_ptrs + blk);
+      const uint64_t sc_base = __ldg(sl.scale_block_ptrs + blk);
+      if (kv_base == 0u || sc_base == 0u) {
+        continue;
+      }
+      const unsigned char *kv_src =
+          reinterpret_cast<const unsigned char *>(kv_base) + static_cast<size_t>(off) * KV_DIM;
+      const unsigned char *sc_src =
+          reinterpret_cast<const unsigned char *>(sc_base) + static_cast<size_t>(off) * LAT_SCALE_BYTES;
+      unsigned char *dst_row = p.compact_latent_i8 + static_cast<size_t>(dst_tok) * LAT_I8_ROW_BYTES;
+      reinterpret_cast<uint4 *>(dst_row)[tid] = __ldg(reinterpret_cast<const uint4 *>(kv_src) + tid);
+      if (tid == 0) {
+        *reinterpret_cast<uint4 *>(dst_row + KV_DIM) = __ldg(reinterpret_cast<const uint4 *>(sc_src));
+      }
+    }
+  }
+}
+
 } // namespace
 
 extern "C" int mistralrs_v100_glm5_mla_tier_update_dir(const DirUpdateBatch *batch, int64_t stream) {
@@ -777,5 +951,40 @@ extern "C" int mistralrs_v100_glm5_mla_tier_unpack_span(const TierSpanParams *pa
   }
   const int ctas = max(1, min((p.len + SPAN_WARPS - 1) / SPAN_WARPS, MAX_SPAN_CTAS));
   unpack_span_kernel<<<ctas, SPAN_THREADS, 0, reinterpret_cast<cudaStream_t>(stream)>>>(p);
+  return launch_status();
+}
+
+extern "C" int mistralrs_v100_glm5_mla_tier_scatter_pools(const PoolScatterParams *params, int64_t stream) {
+  if (params == nullptr) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const PoolScatterParams p = *params;
+  if (p.count <= 0) {
+    return 0;
+  }
+  if (p.pool_cap <= 0 || p.staged_pools == nullptr || p.pool_cache == nullptr || p.dst_slots == nullptr) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const int ctas = max(1, min(p.count, MAX_POOL_SCATTER_CTAS));
+  scatter_staged_pools_kernel<<<ctas, POOL_SCATTER_THREADS, 0, reinterpret_cast<cudaStream_t>(stream)>>>(p);
+  return launch_status();
+}
+
+extern "C" int mistralrs_v100_glm5_mla_tier_gather_from_pool_cache(const BatchPoolGatherParams *params,
+                                                                   int64_t stream) {
+  if (params == nullptr) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const BatchPoolGatherParams p = *params;
+  if (p.n_slots <= 0 || p.n_slots > MAX_BATCH_COLD_SLOTS || p.compact_cap <= 0 || p.compact_latent_i8 == nullptr ||
+      (p.total_unique > 0 && (p.unique_pools == nullptr || p.pool_cache_slots == nullptr))) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const int total_work = p.total_unique + p.total_tail_tokens;
+  if (total_work <= 0) {
+    return 0;
+  }
+  const int ctas = max(1, min(total_work, MAX_GATHER_POOL_CTAS));
+  gather_compact_from_pool_cache_kernel<<<ctas, GATHER_THREADS, 0, reinterpret_cast<cudaStream_t>(stream)>>>(p);
   return launch_status();
 }

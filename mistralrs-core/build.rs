@@ -159,6 +159,7 @@ fn main() {
                 "src/cuda/v100/qsa_gate.cu",
                 "src/cuda/v100/qsa_splitk.cu",
                 "src/cuda/v100/qsa_topk_long.cu",
+                "src/cuda/v100/qsa_cold_tier.cu",
                 "src/cuda/v100/dsv41_attn.cu",
                 "src/cuda/v100/dsv41_attn_prep.cu",
                 "src/cuda/v100/dsv41_dspark_proposal.cu",

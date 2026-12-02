@@ -5,7 +5,8 @@
 static constexpr int LQ_K = 128;
 static constexpr int LQ_V = 128;
 static constexpr int LQ_ITERS = 2;
-static constexpr int LQ_MAX_VERIFY_ROWS = 8;
+static constexpr int LQ_FAST_VERIFY_ROWS = 8;
+static constexpr int LQ_MAX_VERIFY_ROWS = 16;
 static constexpr int LQ_MAX_CONV_WIDTH = 4;
 static constexpr int LQ_THREADS = 256;
 static constexpr int LQ_WARPS = LQ_THREADS / 32;
@@ -341,6 +342,14 @@ __global__ void __launch_bounds__(LQ_THREADS) lq_recurrence_step_kernel(
     __shared__ float sh_beta[MAX_ROWS];
     __shared__ float sh_base_decay[MAX_ROWS];
     __shared__ float sh_rms[MAX_ROWS][4];
+    static_assert(
+        sizeof(sh_q) + sizeof(sh_k_new) + sizeof(sh_s0_k) + sizeof(sh_s0_q) +
+            sizeof(sh_U) + sizeof(sh_Q) + sizeof(sh_sk) + sizeof(sh_sv) +
+            sizeof(sh_uk) + sizeof(sh_uq) + sizeof(sh_c_hist) + sizeof(sh_d_hist) +
+            sizeof(sh_c_new) + sizeof(sh_d_new) + sizeof(sh_g_hist) + sizeof(sh_g_new) +
+            sizeof(sh_beta) + sizeof(sh_base_decay) + sizeof(sh_rms) <= 48 * 1024,
+        "lq_recurrence_step_kernel shared memory exceeds SM70 48 KiB static limit"
+    );
 
     int h = hcnt[slot];
     if (h < 0) {
@@ -1301,6 +1310,125 @@ __global__ void __launch_bounds__(LQ_THREADS) lq_quantize_from_f32_kernel(
     lq_quantize_from_regs(tid, base, s, ws);
 }
 
+template <typename T>
+static void launch_lq_verify(
+    const void *mixed_qkv,
+    const void *conv_weight,
+    const void *conv_state,
+    void *conv_x_log,
+    void *convolved_out,
+    const void *b_gate,
+    const void *a_gate,
+    const float *a_log,
+    const float *dt_bias,
+    const void *z_gate,
+    const void *norm_weight,
+    const float *recurrent_state,
+    void *k_buf,
+    float *u_buf,
+    float *g_buf,
+    const int32_t *hcnt,
+    const int32_t *slot_indices,
+    void *out,
+    int batch_size,
+    int rows,
+    int conv_dim,
+    int conv_width,
+    int num_k_heads,
+    int num_v_heads,
+    int tiled_v_heads,
+    int sigmoid_gate,
+    float rms_eps,
+    int64_t qkv_stride_b,
+    int64_t qkv_stride_s,
+    int64_t b_stride_b,
+    int64_t b_stride_s,
+    int64_t a_stride_b,
+    int64_t a_stride_s,
+    int64_t z_stride_b,
+    int64_t z_stride_s,
+    dim3 conv_grid,
+    dim3 rec_grid,
+    cudaStream_t custream
+) {
+    lq_conv_verify_kernel<T><<<conv_grid, LQ_THREADS, 0, custream>>>(
+        static_cast<const T *>(mixed_qkv),
+        static_cast<const T *>(conv_weight),
+        static_cast<const T *>(conv_state),
+        static_cast<T *>(conv_x_log),
+        static_cast<T *>(convolved_out),
+        slot_indices,
+        batch_size,
+        rows,
+        conv_dim,
+        conv_width,
+        qkv_stride_b,
+        qkv_stride_s
+    );
+    // Keep rows <= 8 on the 24 KiB SMEM specialization (2 CTAs/SM); rows 9..16 use 44 KiB static SMEM.
+    if (rows <= LQ_FAST_VERIFY_ROWS) {
+        lq_recurrence_step_kernel<T, LQ_FAST_VERIFY_ROWS><<<rec_grid, LQ_THREADS, 0, custream>>>(
+            static_cast<const T *>(convolved_out),
+            static_cast<const T *>(b_gate),
+            static_cast<const T *>(a_gate),
+            a_log,
+            dt_bias,
+            static_cast<const T *>(z_gate),
+            static_cast<const T *>(norm_weight),
+            recurrent_state,
+            static_cast<__half *>(k_buf),
+            u_buf,
+            g_buf,
+            hcnt,
+            slot_indices,
+            static_cast<T *>(out),
+            batch_size,
+            rows,
+            num_k_heads,
+            num_v_heads,
+            tiled_v_heads,
+            sigmoid_gate,
+            rms_eps,
+            b_stride_b,
+            b_stride_s,
+            a_stride_b,
+            a_stride_s,
+            z_stride_b,
+            z_stride_s
+        );
+    } else {
+        lq_recurrence_step_kernel<T, LQ_MAX_VERIFY_ROWS><<<rec_grid, LQ_THREADS, 0, custream>>>(
+            static_cast<const T *>(convolved_out),
+            static_cast<const T *>(b_gate),
+            static_cast<const T *>(a_gate),
+            a_log,
+            dt_bias,
+            static_cast<const T *>(z_gate),
+            static_cast<const T *>(norm_weight),
+            recurrent_state,
+            static_cast<__half *>(k_buf),
+            u_buf,
+            g_buf,
+            hcnt,
+            slot_indices,
+            static_cast<T *>(out),
+            batch_size,
+            rows,
+            num_k_heads,
+            num_v_heads,
+            tiled_v_heads,
+            sigmoid_gate,
+            rms_eps,
+            b_stride_b,
+            b_stride_s,
+            a_stride_b,
+            a_stride_s,
+            z_stride_b,
+            z_stride_s
+        );
+    }
+}
+
 extern "C" void mistralrs_gdn_leapquant_verify(
     const void *mixed_qkv,
     const void *conv_weight,
@@ -1348,92 +1476,86 @@ extern "C" void mistralrs_gdn_leapquant_verify(
     const dim3 rec_grid(num_v_heads, batch_size);
 
     if (dtype == LQ_DTYPE_F16) {
-        lq_conv_verify_kernel<__half><<<conv_grid, LQ_THREADS, 0, custream>>>(
-            static_cast<const __half *>(mixed_qkv),
-            static_cast<const __half *>(conv_weight),
-            static_cast<const __half *>(conv_state),
-            static_cast<__half *>(conv_x_log),
-            static_cast<__half *>(convolved_out),
-            slot_indices,
-            batch_size,
-            rows,
-            conv_dim,
-            conv_width,
-            qkv_stride_b,
-            qkv_stride_s
-        );
-        lq_recurrence_step_kernel<__half, LQ_MAX_VERIFY_ROWS><<<rec_grid, LQ_THREADS, 0, custream>>>(
-            static_cast<const __half *>(convolved_out),
-            static_cast<const __half *>(b_gate),
-            static_cast<const __half *>(a_gate),
+        launch_lq_verify<__half>(
+            mixed_qkv,
+            conv_weight,
+            conv_state,
+            conv_x_log,
+            convolved_out,
+            b_gate,
+            a_gate,
             a_log,
             dt_bias,
-            static_cast<const __half *>(z_gate),
-            static_cast<const __half *>(norm_weight),
+            z_gate,
+            norm_weight,
             recurrent_state,
-            static_cast<__half *>(k_buf),
+            k_buf,
             u_buf,
             g_buf,
             hcnt,
             slot_indices,
-            static_cast<__half *>(out),
+            out,
             batch_size,
             rows,
+            conv_dim,
+            conv_width,
             num_k_heads,
             num_v_heads,
             tiled_v_heads,
             sigmoid_gate,
             rms_eps,
+            qkv_stride_b,
+            qkv_stride_s,
             b_stride_b,
             b_stride_s,
             a_stride_b,
             a_stride_s,
             z_stride_b,
-            z_stride_s
+            z_stride_s,
+            conv_grid,
+            rec_grid,
+            custream
         );
     } else {
-        lq_conv_verify_kernel<__nv_bfloat16><<<conv_grid, LQ_THREADS, 0, custream>>>(
-            static_cast<const __nv_bfloat16 *>(mixed_qkv),
-            static_cast<const __nv_bfloat16 *>(conv_weight),
-            static_cast<const __nv_bfloat16 *>(conv_state),
-            static_cast<__nv_bfloat16 *>(conv_x_log),
-            static_cast<__nv_bfloat16 *>(convolved_out),
-            slot_indices,
-            batch_size,
-            rows,
-            conv_dim,
-            conv_width,
-            qkv_stride_b,
-            qkv_stride_s
-        );
-        lq_recurrence_step_kernel<__nv_bfloat16, LQ_MAX_VERIFY_ROWS><<<rec_grid, LQ_THREADS, 0, custream>>>(
-            static_cast<const __nv_bfloat16 *>(convolved_out),
-            static_cast<const __nv_bfloat16 *>(b_gate),
-            static_cast<const __nv_bfloat16 *>(a_gate),
+        launch_lq_verify<__nv_bfloat16>(
+            mixed_qkv,
+            conv_weight,
+            conv_state,
+            conv_x_log,
+            convolved_out,
+            b_gate,
+            a_gate,
             a_log,
             dt_bias,
-            static_cast<const __nv_bfloat16 *>(z_gate),
-            static_cast<const __nv_bfloat16 *>(norm_weight),
+            z_gate,
+            norm_weight,
             recurrent_state,
-            static_cast<__half *>(k_buf),
+            k_buf,
             u_buf,
             g_buf,
             hcnt,
             slot_indices,
-            static_cast<__nv_bfloat16 *>(out),
+            out,
             batch_size,
             rows,
+            conv_dim,
+            conv_width,
             num_k_heads,
             num_v_heads,
             tiled_v_heads,
             sigmoid_gate,
             rms_eps,
+            qkv_stride_b,
+            qkv_stride_s,
             b_stride_b,
             b_stride_s,
             a_stride_b,
             a_stride_s,
             z_stride_b,
-            z_stride_s
+            z_stride_s,
+            conv_grid,
+            rec_grid,
+            custream
         );
     }
 }

@@ -106,7 +106,8 @@ struct RaggedMlaRow {
   int32_t pad0;
 };
 
-constexpr int MAX_MULTI_VERIFY_SLOTS = 8;
+constexpr int MAX_MULTI_VERIFY_SLOTS = 16;
+constexpr int MAX_KPOOL_SHARD_WORLD = 4;
 
 struct MultiVerifyMlaSlot {
   __half *latent;
@@ -177,7 +178,30 @@ struct FinishParams {
   int32_t dcp_size;
   int32_t dcp_rank;
   int32_t dcp_pad;
+  int32_t kpool_shard_world;
+  int32_t kpool_shard_rank;
 };
+static_assert(sizeof(FinishParams) <= 4096, "FinishParams fits SM70 4KB param limit");
+
+__device__ __forceinline__ int local_visible_pools(int global_vis, int shard_world, int shard_rank) {
+  if (shard_world <= 1) {
+    return global_vis;
+  }
+  return global_vis > shard_rank ? (global_vis - 1 - shard_rank) / shard_world + 1 : 0;
+}
+
+__device__ __forceinline__ bool owns_kpool(int pool, int shard_world, int shard_rank) {
+  return shard_world <= 1 || (pool % shard_world) == shard_rank;
+}
+
+__device__ __forceinline__ int local_kpool_idx(int pool, int shard_world) {
+  return shard_world > 1 ? (pool / shard_world) : pool;
+}
+
+__device__ __forceinline__ int local_kpool_stride(int cap, int shard_world) {
+  const int total_pools = cap / KPOOL;
+  return shard_world > 1 ? ((total_pools + shard_world - 1) / shard_world) : total_pools;
+}
 
 // softmax over the pool's slots of (gate + ape) per channel, weighting the slots' keys.
 __device__ __forceinline__ float pool_value(const float (&k)[KPOOL], const float (&g)[KPOOL], const float *ape, int d) {
@@ -200,7 +224,9 @@ __device__ __forceinline__ float pool_value(const float (&k)[KPOOL], const float
 }
 
 __device__ __forceinline__ __half *pool_row(const FinishParams &p, int bi, int pool) {
-  return p.kpool + ((size_t)bi * (p.cap / KPOOL) + pool) * IDX_DIM;
+  const int stride = local_kpool_stride(p.cap, p.kpool_shard_world);
+  const int lp = local_kpool_idx(pool, p.kpool_shard_world);
+  return p.kpool + ((size_t)bi * stride + lp) * IDX_DIM;
 }
 
 __global__ void __launch_bounds__(FIN_THREADS) finish_kernel(const FinishParams p) {
@@ -408,12 +434,21 @@ __global__ void __launch_bounds__(FIN_THREADS) finish_kernel(const FinishParams 
   }
   kk[KPOOL - 1] = __half2float(kn);
   gg[KPOOL - 1] = __half2float(g);
-  __half *prow = rm.kpool + ((size_t)bi * (rm.cap / KPOOL) + pos / KPOOL) * IDX_DIM;
+  const int completed_pool = pos / KPOOL;
+  if (!owns_kpool(completed_pool, p.kpool_shard_world, p.kpool_shard_rank)) {
+    return;
+  }
+  const int kstride = local_kpool_stride(rm.cap, p.kpool_shard_world);
+  const int lp = local_kpool_idx(completed_pool, p.kpool_shard_world);
+  __half *prow = rm.kpool + ((size_t)bi * kstride + lp) * IDX_DIM;
   prow[tid] = __float2half_rn(pool_value(kk, gg, p.ape, tid));
 }
 
 // A pool completed by a multi-token call: its tokens before `s_prev` from the ring, the rest from the scratch rows.
 __device__ __forceinline__ void compress_pool(const FinishParams &p, int bi, int pool, int s_prev) {
+  if (!owns_kpool(pool, p.kpool_shard_world, p.kpool_shard_rank)) {
+    return;
+  }
   const int d = threadIdx.x;
   float kk[KPOOL];
   float gg[KPOOL];
@@ -452,7 +487,7 @@ __global__ void __launch_bounds__(IDX_DIM) verify_pool_multi_kernel(const Finish
   }
   const int past = past_len(sl.past, sl.s_prev);
   const int pool = past / KPOOL + blockIdx.x;
-  if ((pool + 1) * KPOOL > past + sl.rows) {
+  if ((pool + 1) * KPOOL > past + sl.rows || !owns_kpool(pool, p.kpool_shard_world, p.kpool_shard_rank)) {
     return;
   }
   const int d = threadIdx.x;
@@ -466,7 +501,8 @@ __global__ void __launch_bounds__(IDX_DIM) verify_pool_multi_kernel(const Finish
     kk[j] = __half2float(src[d]);
     gg[j] = __half2float(src[IDX_DIM + d]);
   }
-  sl.kpool[(size_t)pool * IDX_DIM + d] = __float2half_rn(pool_value(kk, gg, p.ape, d));
+  const int lp = local_kpool_idx(pool, p.kpool_shard_world);
+  sl.kpool[(size_t)lp * IDX_DIM + d] = __float2half_rn(pool_value(kk, gg, p.ape, d));
 }
 
 struct CommitParams {
@@ -525,6 +561,8 @@ struct CommitTreeParams {
   int accepted;
   int cap;
   int tier_max_blocks;
+  int kpool_shard_world;
+  int kpool_shard_rank;
 };
 
 __global__ void __launch_bounds__(FIN_THREADS) compact_tree_kernel(const CommitTreeParams c) {
@@ -643,23 +681,27 @@ struct ScoreParams {
   MultiVerifyMlaSlot multi_slots[MAX_MULTI_VERIFY_SLOTS];
   int32_t n_multi_slots;
   int32_t multi_pad;
+  int32_t kpool_shard_world;
+  int32_t kpool_shard_rank;
 };
+static_assert(sizeof(ScoreParams) <= 4096, "ScoreParams fits SM70 4KB param limit");
 
 __device__ __forceinline__ int visible_pools(const ScoreParams &a, int t) {
+  int global_vis = 0;
   if (a.n_multi_slots > 0) {
     const int si = find_multi_slot(a.multi_slots, a.n_multi_slots, t);
     const MultiVerifyMlaSlot &sl = a.multi_slots[si];
     const int past = past_len(sl.past, sl.s_prev);
-    return min((past + (t - sl.row_offset) + 1) / KPOOL, sl.cap / KPOOL);
-  }
-  if (a.ragged != nullptr) {
+    global_vis = min((past + (t - sl.row_offset) + 1) / KPOOL, sl.cap / KPOOL);
+  } else if (a.ragged != nullptr) {
     const RaggedMlaRow rm = a.ragged[t];
-    return min((rm.past + 1) / KPOOL, rm.cap / KPOOL);
+    global_vis = min((rm.past + 1) / KPOOL, rm.cap / KPOOL);
+  } else if (a.tree_mode != 0) {
+    global_vis = min(past_len(a.past, a.s_prev) / KPOOL, a.cap_pools);
+  } else {
+    global_vis = min((past_len(a.past, a.s_prev) + t % a.s + 1) / KPOOL, a.cap_pools);
   }
-  if (a.tree_mode != 0) {
-    return min(past_len(a.past, a.s_prev) / KPOOL, a.cap_pools);
-  }
-  return min((past_len(a.past, a.s_prev) + t % a.s + 1) / KPOOL, a.cap_pools);
+  return local_visible_pools(global_vis, a.kpool_shard_world, a.kpool_shard_rank);
 }
 
 // Block (bx, by) of a score grid with gdy tile columns. G tokens (consecutive, one sequence) share the K tile.
@@ -705,10 +747,12 @@ template <int G> __device__ __forceinline__ void index_score_block(const ScorePa
 
   __half *slab = slab_s[warp];
   const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+  const int kpool_slot_stride =
+      a.kpool_shard_world > 1 ? ((a.cap_pools + a.kpool_shard_world - 1) / a.kpool_shard_world) : a.cap_pools;
   const __half *kpool_base =
       a.n_multi_slots > 0
           ? a.multi_slots[find_multi_slot(a.multi_slots, a.n_multi_slots, t0)].kpool
-          : (a.ragged != nullptr ? a.ragged[t0].kpool : (a.kpool + (size_t)slot * a.cap_pools * IDX_DIM));
+          : (a.ragged != nullptr ? a.ragged[t0].kpool : (a.kpool + (size_t)slot * kpool_slot_stride * IDX_DIM));
   auto fetch = [&](int first, uint4 (&rows)[TILE_ROWS / 2]) {
 #pragma unroll
     for (int i = 0; i < TILE_ROWS / 2; ++i) {
@@ -804,7 +848,8 @@ struct MultiVerifyKsAdapter {
   __device__ __forceinline__ int visible(int seq, int t) const {
     const MultiVerifyMlaSlot &sl = a.multi_slots[seq];
     const int past = past_len(sl.past, sl.s_prev);
-    return min((past + t + 1) / KPOOL, sl.cap / KPOOL);
+    const int g = min((past + t + 1) / KPOOL, sl.cap / KPOOL);
+    return local_visible_pools(g, a.kpool_shard_world, a.kpool_shard_rank);
   }
 
   __device__ __forceinline__ void write_lengths(int seq, int t, int v) const {
@@ -844,7 +889,8 @@ struct SingleVerifyKsAdapter {
 
   __device__ __forceinline__ int visible(int, int t) const {
     const int past = past_len(a.past, a.s_prev);
-    return a.tree_mode != 0 ? min(past / KPOOL, a.cap_pools) : min((past + t + 1) / KPOOL, a.cap_pools);
+    const int g = a.tree_mode != 0 ? min(past / KPOOL, a.cap_pools) : min((past + t + 1) / KPOOL, a.cap_pools);
+    return local_visible_pools(g, a.kpool_shard_world, a.kpool_shard_rank);
   }
 
   __device__ __forceinline__ void write_lengths(int, int t, int v) const { a.lengths[t] = v; }
@@ -1192,6 +1238,111 @@ __global__ void __launch_bounds__(TOPK_THREADS, 1) topk_merge_kernel(const TopkP
                [&](int slot, int e) { out[slot] = static_cast<int32_t>(at(e, 1)); }, sh);
 }
 
+constexpr int SHARD_MERGE_CAP = MAX_KPOOL_SHARD_WORLD * TOPK_POOLS;
+constexpr int PACK_SHARD_THREADS = TOPK_POOLS;
+constexpr uint32_t SHARD_POOL_EMPTY = 0xffffffffu;
+static_assert(SHARD_MERGE_CAP == 2048 && (SHARD_MERGE_CAP / 2) == TOPK_THREADS,
+              "2048-entry bitonic merge maps 1 pair per thread");
+
+__global__ void __launch_bounds__(PACK_SHARD_THREADS)
+pack_sharded_topk_kernel(const float *__restrict__ scores, const int32_t *__restrict__ local_sel,
+                         uint32_t *__restrict__ packed, int rows, int stride, int shard_world, int shard_rank) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int tx = static_cast<int>(threadIdx.x);
+  if (row >= rows || tx >= TOPK_POOLS) {
+    return;
+  }
+  const int lp = local_sel[(size_t)row * TOPK_POOLS + tx];
+  uint32_t *dst = packed + (size_t)row * (2 * TOPK_POOLS);
+  if (lp >= 0 && lp < stride) {
+    dst[tx] = order_key(scores[(size_t)row * stride + lp]);
+    dst[TOPK_POOLS + tx] = static_cast<uint32_t>(lp * shard_world + shard_rank);
+  } else {
+    dst[tx] = 0u;
+    dst[TOPK_POOLS + tx] = SHARD_POOL_EMPTY;
+  }
+}
+
+__global__ void __launch_bounds__(TOPK_THREADS, 1)
+merge_sharded_topk_rows_kernel(const uint32_t *__restrict__ gathered, int32_t *__restrict__ out, int rows,
+                               int shard_world) {
+  __shared__ TopkShared sh;
+  __shared__ uint32_t keys_s[SHARD_MERGE_CAP];
+  __shared__ uint32_t pools_s[SHARD_MERGE_CAP];
+  const int row = static_cast<int>(blockIdx.x);
+  const int tx = static_cast<int>(threadIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  for (int e = tx; e < SHARD_MERGE_CAP; e += TOPK_THREADS) {
+    const int w = e / TOPK_POOLS;
+    const int j = e % TOPK_POOLS;
+    if (w < shard_world) {
+      const uint32_t *src = gathered + ((size_t)w * rows + row) * (2 * TOPK_POOLS);
+      keys_s[e] = src[j];
+      pools_s[e] = src[TOPK_POOLS + j];
+    } else {
+      keys_s[e] = 0u;
+      pools_s[e] = SHARD_POOL_EMPTY;
+    }
+  }
+  __syncthreads();
+
+  // Sort candidates ascending by global pool id so tie-breaking and output order match replicated top-k exactly.
+  for (int k = 2; k <= SHARD_MERGE_CAP; k <<= 1) {
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      const int blk = tx / j;
+      const int off = tx % j;
+      const int i = blk * (2 * j) + off;
+      const int ixj = i + j;
+      const bool asc = (i & k) == 0;
+      const uint32_t pi = pools_s[i];
+      const uint32_t pj = pools_s[ixj];
+      if (asc ? (pi > pj) : (pi < pj)) {
+        pools_s[i] = pj;
+        pools_s[ixj] = pi;
+        const uint32_t ki = keys_s[i];
+        keys_s[i] = keys_s[ixj];
+        keys_s[ixj] = ki;
+      }
+      __syncthreads();
+    }
+  }
+
+  if (tx == 0) {
+    sh.valid = 0u;
+  }
+  __syncthreads();
+  for (int base = 0; base < SHARD_MERGE_CAP; base += TOPK_THREADS) {
+    const int e = base + tx;
+    const bool live = pools_s[e] != SHARD_POOL_EMPTY;
+    const int c = __syncthreads_count(live);
+    if (tx == 0) {
+      sh.valid += static_cast<uint32_t>(c);
+    }
+  }
+  __syncthreads();
+
+  int32_t *row_out = out + (size_t)row * TOPK_POOLS;
+  const int valid = static_cast<int>(sh.valid);
+  if (valid <= TOPK_POOLS) {
+    for (int j = tx; j < TOPK_POOLS; j += TOPK_THREADS) {
+      row_out[j] = j < valid ? static_cast<int32_t>(pools_s[j]) : -1;
+    }
+    return;
+  }
+  for (int j = tx; j < TOPK_POOLS; j += TOPK_THREADS) {
+    row_out[j] = -1;
+  }
+  __syncthreads();
+  auto key_of = [&](int e) { return keys_s[e]; };
+  topk_radix(key_of, valid, TOPK_POOLS, sh);
+  const uint32_t pivot = sh.prefix;
+  const uint32_t ties = sh.remaining;
+  topk_compact(key_of, valid, pivot, ties,
+               [&](int slot, int e) { row_out[slot] = static_cast<int32_t>(pools_s[e]); }, sh);
+}
+
 constexpr int STAGE_THREADS = 256;
 constexpr int STAGE_MAX_BLOCKS = 1024;
 constexpr int INDEX_K_BLK = 4096;
@@ -1416,6 +1567,7 @@ struct AttnParams {
   int32_t dcp_rank;
   int32_t prefill_bq;
 };
+static_assert(sizeof(AttnParams) <= 4096, "AttnParams fits SM70 4KB param limit");
 
 struct RowInfo {
   int bi;
@@ -3203,6 +3355,8 @@ extern "C" int mistralrs_v100_glm5_mla_commit_tree(const CommitTreeParams *param
   fp.s = c.accepted;
   fp.s_prev = c.past;
   fp.cap = c.cap;
+  fp.kpool_shard_world = c.kpool_shard_world;
+  fp.kpool_shard_rank = c.kpool_shard_rank;
   verify_pool_kernel<<<(c.accepted + KPOOL - 1) / KPOOL, IDX_DIM, 0, s>>>(fp);
   CommitParams cp{c.ring, c.scratch, c.past, c.accepted};
   commit_kernel<<<1, RING_ROW, 0, s>>>(cp);
@@ -3281,6 +3435,28 @@ extern "C" int mistralrs_v100_glm5_mla_topk(const TopkParams *params, int64_t st
     return launch_status();
   }
   topk_kernel<<<a.rows, TOPK_THREADS, 0, s>>>(a);
+  return launch_status();
+}
+
+extern "C" int mistralrs_v100_glm5_mla_pack_sharded_topk(const float *scores, const int32_t *local_sel,
+                                                         uint32_t *packed, int32_t rows, int32_t stride,
+                                                         int32_t shard_world, int32_t shard_rank, int64_t stream) {
+  if (rows <= 0 || stride <= 0 || shard_world <= 1 || shard_world > MAX_KPOOL_SHARD_WORLD || shard_rank < 0 ||
+      shard_rank >= shard_world || scores == nullptr || local_sel == nullptr || packed == nullptr) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  pack_sharded_topk_kernel<<<rows, PACK_SHARD_THREADS, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      scores, local_sel, packed, rows, stride, shard_world, shard_rank);
+  return launch_status();
+}
+
+extern "C" int mistralrs_v100_glm5_mla_merge_sharded_topk(const uint32_t *gathered, int32_t *out, int32_t rows,
+                                                          int32_t shard_world, int64_t stream) {
+  if (rows <= 0 || shard_world <= 1 || shard_world > MAX_KPOOL_SHARD_WORLD || gathered == nullptr || out == nullptr) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  merge_sharded_topk_rows_kernel<<<rows, TOPK_THREADS, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      gathered, out, rows, shard_world);
   return launch_status();
 }
 

@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-#[cfg(feature = "v100")]
-use candle_core::Device;
-use candle_core::{DType, IndexOp, Result, Tensor, D};
+use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_nn::Linear;
 use mistralrs_quant::{
     distributed::SumAllReduce, Comm, QuantMethod, QuantMethodConfig, Shard, ShardedVarBuilder,
@@ -397,6 +395,27 @@ impl Glm5NextMlaCache {
         {
             false
         }
+    }
+
+    pub fn has_sharded_kpool(&self) -> bool {
+        #[cfg(feature = "v100")]
+        {
+            matches!(&self.store, Some(MlaStore::Latent(s)) if s.kpool_shard_world() > 1)
+        }
+        #[cfg(not(feature = "v100"))]
+        {
+            false
+        }
+    }
+
+    pub fn prefetch_cold_layer_hint(&self, device: &Device) -> Result<()> {
+        #[cfg(feature = "v100")]
+        if let Some(tier) = &self.tier {
+            return tier.prefetch_cold_layer_hint(device);
+        }
+        #[cfg(not(feature = "v100"))]
+        let _ = device;
+        Ok(())
     }
 
     pub fn can_stay_hot_for_tree(&self) -> bool {
@@ -1166,6 +1185,287 @@ impl Glm5NextMla {
         self.unabsorb(&ctx, r.batch)
     }
 
+    #[cfg(feature = "v100")]
+    pub(super) fn forward_ragged_cold(
+        &self,
+        x: &Tensor,
+        caches: &mut [&mut Glm5NextMlaCache],
+        allow_partial: bool,
+    ) -> Result<(Tensor, bool)> {
+        let (b, s, hid) = x.dims3()?;
+        if !self.latent_kernels || b == 0 || b != caches.len() || s != 1 {
+            candle_core::bail!(
+                "GLM5 MLA ragged cold decode takes [B, 1, hidden] for B caches, got {:?} for {}",
+                x.dims(),
+                caches.len()
+            );
+        }
+        if self.dcp_comm.is_some() {
+            candle_core::bail!("ColdLatentTier ragged cold decode is incompatible with MLA DCP=2");
+        }
+        let dev = x.device();
+        let mut stores = Vec::with_capacity(b);
+        let mut tiers = Vec::with_capacity(b);
+        let mut ragged_rows = Vec::with_capacity(b);
+        let mut steps = Vec::with_capacity(b);
+        let mut max_past = 0usize;
+        for c in caches.iter_mut() {
+            c.wait_pending_restore_event(dev)?;
+            let store = c.latent_store(1, 1, dev)?;
+            ragged_rows.push(store.ragged_row(c.seqlen)?);
+            steps.push(kernels::Step {
+                batch: 1,
+                tokens: 1,
+                past: c.seqlen,
+            });
+            max_past = max_past.max(c.seqlen);
+            stores.push(store);
+            tiers.push(c.tier.clone());
+        }
+        let shard_world = stores[0].kpool_shard_world();
+        let shard_rank = stores[0].kpool_shard_rank();
+        let format = stores[0].format();
+        for store in &stores[1..] {
+            if store.kpool_shard_world() != shard_world || store.kpool_shard_rank() != shard_rank {
+                candle_core::bail!("GLM5 MLA ragged cold slots must share kpool shard geometry");
+            }
+        }
+        let row_bytes = std::mem::size_of::<kernels::RaggedMlaRow>();
+        let mut host_bytes = Vec::with_capacity(b * row_bytes);
+        for row in &ragged_rows {
+            let slice = unsafe {
+                std::slice::from_raw_parts(std::ptr::from_ref(row).cast::<u8>(), row_bytes)
+            };
+            host_bytes.extend_from_slice(slice);
+        }
+        let table = Tensor::from_vec(host_bytes, b * row_bytes, dev)?;
+        let r = kernels::RaggedLaunch {
+            table: &table,
+            byte_offset: 0,
+            batch: b,
+            max_past,
+            format,
+            graph: false,
+            dcp_size: self.dcp_size,
+            dcp_rank: self.dcp_rank,
+        };
+        let xs = x.to_dtype(DType::F16)?.reshape((b, hid))?.contiguous()?;
+        let xp = self.x_proj.forward(&xs)?;
+        let finished = kernels::finish_ragged_with_shard(
+            &xp,
+            &self.finish_weights(),
+            r,
+            shard_world,
+            shard_rank,
+        )?;
+        let qp = self.q_proj.forward(&finished.q_lora)?;
+        let q_col = self.local_heads * self.qk_nope_head_dim;
+        let sel = if r.step().sparse() {
+            if shard_world > 1 {
+                let local_packed = kernels::index_select_ragged_sharded_local(
+                    &qp,
+                    q_col,
+                    &finished.w_idx,
+                    r,
+                    shard_world,
+                    shard_rank,
+                )?;
+                Some(self.gather_sharded_kpool_topk(&local_packed, b, shard_world)?)
+            } else {
+                Some(kernels::index_select_ragged(
+                    &qp,
+                    q_col,
+                    &finished.w_idx,
+                    r,
+                )?)
+            }
+        } else {
+            None
+        };
+        let q_abs = self.absorb(&qp, b)?;
+        let cold_slots: Vec<cold_tier::ColdBatchSlot<'_>> = stores
+            .iter()
+            .zip(tiers.iter())
+            .zip(steps.iter())
+            .enumerate()
+            .map(|(i, ((store, tier), &step))| cold_tier::ColdBatchSlot {
+                cache: store,
+                tier: tier.as_ref(),
+                step,
+                row_offset: i,
+            })
+            .collect();
+        let ctx = cold_tier::ColdLatentTier::attend_batch_cold(
+            self.pool_cache_layer_id(),
+            &q_abs,
+            &cold_slots,
+            sel.as_ref(),
+            self.kq_scale as f32,
+            self.attn_rows(r.step()),
+        )?;
+        let v = self.unabsorb(&ctx, b)?;
+        let out = self.o_proj.forward(&v)?.reshape((b, 1, hid))?;
+        if allow_partial {
+            return Ok((out.to_dtype(x.dtype())?, true));
+        }
+        Ok((
+            self.all_reduce.sum_all_reduce(&out)?.to_dtype(x.dtype())?,
+            false,
+        ))
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn forward_multi_verify_cold(
+        &self,
+        x: &Tensor,
+        slices: &[super::spec_multi::MultiSlotSlice],
+        caches: &mut [&mut Glm5NextMlaCache],
+        allow_partial: bool,
+    ) -> Result<(Tensor, bool)> {
+        let (b_in, total_rows, hid) = x.dims3()?;
+        if !self.latent_kernels || b_in != 1 || slices.is_empty() || slices.len() != caches.len() {
+            candle_core::bail!(
+                "GLM5 MLA multi-verify cold expects [1, total_rows, hid] matching slices, got {:?} for {} slices",
+                x.dims(),
+                slices.len()
+            );
+        }
+        if self.dcp_comm.is_some() {
+            candle_core::bail!("ColdLatentTier multi-verify cold is incompatible with MLA DCP=2");
+        }
+        let dev = x.device();
+        let mut stores = Vec::with_capacity(slices.len());
+        let mut tiers = Vec::with_capacity(slices.len());
+        let mut steps = Vec::with_capacity(slices.len());
+        for (slice, c) in slices.iter().zip(caches.iter_mut()) {
+            c.wait_pending_restore_event(dev)?;
+            let store = c.latent_store(1, slice.rows, dev)?.verifying();
+            c.set_verify_rows(Some(slice.rows));
+            steps.push(kernels::Step {
+                batch: 1,
+                tokens: slice.rows,
+                past: c.seqlen,
+            });
+            stores.push(store);
+            tiers.push(c.tier.clone());
+        }
+        let shard_world = stores[0].kpool_shard_world();
+        let xs = x
+            .to_dtype(DType::F16)?
+            .reshape((total_rows, hid))?
+            .contiguous()?;
+        let xp = self.x_proj.forward(&xs)?;
+        let fw = self.finish_weights();
+        let mla_slots: Vec<kernels::MultiVerifySlot<'_>> = slices
+            .iter()
+            .zip(stores.iter())
+            .zip(steps.iter())
+            .map(|((slice, store), &step)| kernels::MultiVerifySlot {
+                cache: store,
+                step,
+                row_offset: slice.offset,
+            })
+            .collect();
+        let (q_lora, w_idx) = if mla_slots.len() <= kernels::MAX_MULTI_VERIFY_SLOTS {
+            let finished = kernels::finish_multi_verify(&xp, &fw, &mla_slots)?;
+            (finished.q_lora, finished.w_idx)
+        } else {
+            let mut q_parts = Vec::new();
+            let mut w_parts = Vec::new();
+            for chunk in mla_slots.chunks(kernels::MAX_MULTI_VERIFY_SLOTS) {
+                let row0 = chunk[0].row_offset;
+                let chunk_rows: usize = chunk.iter().map(|s| s.step.tokens).sum();
+                let rebased: Vec<kernels::MultiVerifySlot<'_>> = chunk
+                    .iter()
+                    .map(|s| kernels::MultiVerifySlot {
+                        cache: s.cache,
+                        step: s.step,
+                        row_offset: s.row_offset - row0,
+                    })
+                    .collect();
+                let xp_c = xp.narrow(0, row0, chunk_rows)?.contiguous()?;
+                let f = kernels::finish_multi_verify(&xp_c, &fw, &rebased)?;
+                q_parts.push(f.q_lora);
+                w_parts.push(f.w_idx);
+            }
+            (Tensor::cat(&q_parts, 0)?, Tensor::cat(&w_parts, 0)?)
+        };
+        let qp = self.q_proj.forward(&q_lora)?;
+        let q_abs = self.absorb(&qp, total_rows)?;
+        let q_col = self.local_heads * self.qk_nope_head_dim;
+        let sel = if steps.iter().any(|s| s.sparse()) {
+            if mla_slots.len() <= kernels::MAX_MULTI_VERIFY_SLOTS {
+                if shard_world > 1 {
+                    let packed = kernels::index_select_multi_verify_sharded_local(
+                        &qp, q_col, &w_idx, &mla_slots,
+                    )?;
+                    Some(self.gather_sharded_kpool_topk(&packed, total_rows, shard_world)?)
+                } else {
+                    Some(kernels::index_select_multi_verify(
+                        &qp, q_col, &w_idx, &mla_slots,
+                    )?)
+                }
+            } else {
+                let mut sel_parts = Vec::new();
+                for chunk in mla_slots.chunks(kernels::MAX_MULTI_VERIFY_SLOTS) {
+                    let row0 = chunk[0].row_offset;
+                    let chunk_rows: usize = chunk.iter().map(|s| s.step.tokens).sum();
+                    let rebased: Vec<kernels::MultiVerifySlot<'_>> = chunk
+                        .iter()
+                        .map(|s| kernels::MultiVerifySlot {
+                            cache: s.cache,
+                            step: s.step,
+                            row_offset: s.row_offset - row0,
+                        })
+                        .collect();
+                    let qp_c = qp.narrow(0, row0, chunk_rows)?.contiguous()?;
+                    let w_c = w_idx.narrow(0, row0, chunk_rows)?.contiguous()?;
+                    let part = if shard_world > 1 {
+                        let packed = kernels::index_select_multi_verify_sharded_local(
+                            &qp_c, q_col, &w_c, &rebased,
+                        )?;
+                        self.gather_sharded_kpool_topk(&packed, chunk_rows, shard_world)?
+                    } else {
+                        kernels::index_select_multi_verify(&qp_c, q_col, &w_c, &rebased)?
+                    };
+                    sel_parts.push(part);
+                }
+                Some(Tensor::cat(&sel_parts, 0)?)
+            }
+        } else {
+            None
+        };
+        let cold_slots: Vec<cold_tier::ColdBatchSlot<'_>> = slices
+            .iter()
+            .zip(stores.iter())
+            .zip(tiers.iter())
+            .zip(steps.iter())
+            .map(|(((slice, store), tier), &step)| cold_tier::ColdBatchSlot {
+                cache: store,
+                tier: tier.as_ref(),
+                step,
+                row_offset: slice.offset,
+            })
+            .collect();
+        let ctx = cold_tier::ColdLatentTier::attend_batch_cold(
+            self.pool_cache_layer_id(),
+            &q_abs,
+            &cold_slots,
+            sel.as_ref(),
+            self.kq_scale as f32,
+            self.attn_rows(steps[0]),
+        )?;
+        let v = self.unabsorb(&ctx, total_rows)?;
+        let out = self.o_proj.forward(&v)?.reshape((1, total_rows, hid))?;
+        if allow_partial {
+            return Ok((out.to_dtype(x.dtype())?, true));
+        }
+        Ok((
+            self.all_reduce.sum_all_reduce(&out)?.to_dtype(x.dtype())?,
+            false,
+        ))
+    }
+
     /// [`Self::forward_verify`] without the trailing tensor-parallel reduction.
     #[cfg(feature = "v100")]
     pub fn forward_verify_partial(
@@ -1349,6 +1649,8 @@ pub struct Glm5NextMla {
     pub(super) dcp_rank: usize,
     pub(super) index: IndexSharding,
     pub(super) index_gather: AllGather,
+    #[cfg(feature = "v100")]
+    island_kpool_gather: Option<AllGather>,
     decode_rows: DecodeRows,
     probe: Option<Arc<dyn MlaProbe>>,
     pub(super) local_heads: usize,
@@ -1398,6 +1700,57 @@ impl Glm5NextMla {
     /// Reports every pass on the V100 kernels to `probe`; `None` stops the reports.
     pub fn set_probe(&mut self, probe: Option<Arc<dyn MlaProbe>>) {
         self.probe = probe;
+    }
+
+    pub(super) fn prefetch_cold_layer_hint(
+        &self,
+        caches: &[&Glm5NextMlaCache],
+        device: &Device,
+    ) -> Result<()> {
+        #[cfg(feature = "v100")]
+        {
+            let tiers: Vec<&cold_tier::ColdLatentTier> =
+                caches.iter().filter_map(|c| c.tier.as_ref()).collect();
+            cold_tier::ColdLatentTier::prefetch_cold_layer_hint_batch(
+                self.pool_cache_layer_id(),
+                &tiers,
+                device,
+            )?;
+        }
+        #[cfg(not(feature = "v100"))]
+        let _ = (caches, device);
+        Ok(())
+    }
+
+    #[cfg(feature = "v100")]
+    fn pool_cache_layer_id(&self) -> usize {
+        self._tier_layer_guard
+            .as_ref()
+            .map_or(0, cold_tier::MlaLayerGuard::layer_id)
+    }
+
+    #[cfg(feature = "v100")]
+    fn gather_sharded_kpool_topk(
+        &self,
+        local_packed: &Tensor,
+        rows: usize,
+        shard_world: usize,
+    ) -> Result<Tensor> {
+        let gather = self
+            .island_kpool_gather
+            .as_ref()
+            .unwrap_or(&self.index_gather);
+        let gathered = gather.all_gather(local_packed)?;
+        let expected_rows = shard_world * rows;
+        let gathered = if self.island_kpool_gather.is_none() && gathered.dim(0)? > expected_rows {
+            let island_base = (self.index.rank / shard_world) * expected_rows;
+            gathered
+                .narrow(0, island_base, expected_rows)?
+                .contiguous()?
+        } else {
+            gathered
+        };
+        kernels::merge_sharded_topk(&gathered, rows, shard_world)
     }
 }
 
@@ -1555,14 +1908,27 @@ impl Glm5NextMla {
             tuning.index_decode,
         );
         #[cfg(feature = "v100")]
+        if let candle_core::DeviceLocation::Cuda { gpu_id } = device.location() {
+            index = index.with_gpu_id(Some(gpu_id));
+        }
+        #[cfg(feature = "v100")]
         #[allow(unused_mut)]
         let mut index_decode_reduce = None;
+        #[cfg(feature = "v100")]
+        #[allow(unused_mut)]
+        let mut island_kpool_gather: Option<AllGather> =
+            (index_world(comm) == cold_tier::ISLAND_TP_WORLD).then(|| AllGather::new(comm, 0));
         #[cfg(all(feature = "cuda", feature = "nccl", feature = "v100"))]
-        if index_plan::index_decode_island_tp4_enabled(index.world) {
+        if index.world == index_plan::DUAL_ISLAND_WORLD {
             if let Some(island) = comm.split_island(&device)? {
                 if island.world_size() >= 2 && island.world_size() < index.world {
-                    index = index.with_decode_group(island.rank(), island.world_size());
-                    index_decode_reduce = Some(SumAllReduce::new(&island));
+                    if index_plan::index_decode_island_tp4_enabled(index.world) {
+                        index = index.with_decode_group(island.rank(), island.world_size());
+                        index_decode_reduce = Some(SumAllReduce::new(&island));
+                    }
+                    if island.world_size() == cold_tier::ISLAND_TP_WORLD {
+                        island_kpool_gather = Some(AllGather::new(&island, 0));
+                    }
                 }
             }
         }
@@ -1591,6 +1957,8 @@ impl Glm5NextMla {
             dcp_rank: 0,
             index,
             index_gather: AllGather::new(comm, 0),
+            #[cfg(feature = "v100")]
+            island_kpool_gather,
             decode_rows: tuning.rows,
             probe: None,
             local_heads,
@@ -1839,7 +2207,10 @@ impl Glm5NextMla {
         step: kernels::Step,
         selections: Option<&mut Vec<(usize, Tensor)>>,
     ) -> Result<Tensor> {
-        if !store.verify_pass() && step.rows() > kernels::GEMV_MAX_TOKENS {
+        if !store.verify_pass()
+            && step.rows() > kernels::GEMV_MAX_TOKENS
+            && store.kpool_shard_world() <= 1
+        {
             if let (Some(q_b_lin), Some(wq_b_w)) = (&self.q_b_linear, &self.wq_b_weight) {
                 let rows = step.rows();
                 let route = self.index.route(IndexStep {
@@ -1973,7 +2344,8 @@ impl Glm5NextMla {
             return dcp.merge_v(&v_local, &lse, self.local_heads);
         }
         let ctx = match tier {
-            Some(t) if t.has_evicted_cold_blocks() => t.attention(
+            Some(t) if t.has_evicted_cold_blocks() => t.attention_for_layer(
+                self.pool_cache_layer_id(),
                 q_abs,
                 store,
                 sel,
@@ -2004,6 +2376,22 @@ impl Glm5NextMla {
         step: kernels::Step,
         shards: index_plan::PoolShards,
     ) -> Result<(Tensor, Tensor)> {
+        if store.kpool_shard_world() > 1 {
+            let (q_abs, local_packed) = kernels::absorb_select_sharded_local(
+                qp,
+                q_col,
+                w_idx,
+                &self.attn_k_b,
+                store,
+                step,
+            )?;
+            let sel = self.gather_sharded_kpool_topk(
+                &local_packed,
+                step.rows(),
+                store.kpool_shard_world(),
+            )?;
+            return Ok((q_abs, sel));
+        }
         let row = index_kernels::RowQside {
             qp,
             q_col,
@@ -2041,41 +2429,62 @@ impl Glm5NextMla {
             past: step.past,
             verify: store.verify_pass(),
         });
-        let (q_abs, sel, work) = match route {
-            IndexRoute::Dense => (self.absorb(qp, rows)?, None, MlaIndexWork::Dense),
-            IndexRoute::Replicated if rows == 1 => {
-                let (q_abs, sel) =
-                    kernels::absorb_select(qp, q_col, w_idx, &self.attn_k_b, store, step)?;
-                (q_abs, Some(sel), MlaIndexWork::Replicated)
-            }
-            IndexRoute::Replicated => {
-                let sel = kernels::index_select(qp, q_col, w_idx, store, step)?;
-                (self.absorb(qp, rows)?, Some(sel), MlaIndexWork::Replicated)
-            }
-            IndexRoute::RowShares(shares) => {
-                let (front, back) = shares.halves_of_rank(self.index.rank);
-                let scored = front.len() + back.len();
-                let share = kernels::RowShare {
-                    front,
-                    back,
-                    half: shares.half(),
-                };
-                let local = kernels::index_select_rows(qp, q_col, w_idx, store, step, share)?;
-                let sel = self.gather_row_shares(
-                    &local,
+        let (q_abs, sel, work) = if store.kpool_shard_world() > 1 && route != IndexRoute::Dense {
+            let shard_world = store.kpool_shard_world();
+            if rows == 1 {
+                let (q_abs, local_packed) = kernels::absorb_select_sharded_local(
+                    qp,
+                    q_col,
+                    w_idx,
+                    &self.attn_k_b,
                     store,
                     step,
-                    rows,
-                    shares.half(),
-                    shares.world(),
                 )?;
-                let work = MlaIndexWork::RowShare { rows: scored };
-                (self.absorb(qp, rows)?, Some(sel), work)
-            }
-            IndexRoute::PoolShards(shards) => {
-                let (q_abs, sel) =
-                    self.decode_pool_shard_select(qp, q_col, w_idx, store, step, shards)?;
+                let sel = self.gather_sharded_kpool_topk(&local_packed, rows, shard_world)?;
                 (q_abs, Some(sel), MlaIndexWork::PoolShard)
+            } else {
+                let local_packed =
+                    kernels::index_select_sharded_local(qp, q_col, w_idx, store, step)?;
+                let sel = self.gather_sharded_kpool_topk(&local_packed, rows, shard_world)?;
+                (self.absorb(qp, rows)?, Some(sel), MlaIndexWork::PoolShard)
+            }
+        } else {
+            match route {
+                IndexRoute::Dense => (self.absorb(qp, rows)?, None, MlaIndexWork::Dense),
+                IndexRoute::Replicated if rows == 1 => {
+                    let (q_abs, sel) =
+                        kernels::absorb_select(qp, q_col, w_idx, &self.attn_k_b, store, step)?;
+                    (q_abs, Some(sel), MlaIndexWork::Replicated)
+                }
+                IndexRoute::Replicated => {
+                    let sel = kernels::index_select(qp, q_col, w_idx, store, step)?;
+                    (self.absorb(qp, rows)?, Some(sel), MlaIndexWork::Replicated)
+                }
+                IndexRoute::RowShares(shares) => {
+                    let (front, back) = shares.halves_of_rank(self.index.rank);
+                    let scored = front.len() + back.len();
+                    let share = kernels::RowShare {
+                        front,
+                        back,
+                        half: shares.half(),
+                    };
+                    let local = kernels::index_select_rows(qp, q_col, w_idx, store, step, share)?;
+                    let sel = self.gather_row_shares(
+                        &local,
+                        store,
+                        step,
+                        rows,
+                        shares.half(),
+                        shares.world(),
+                    )?;
+                    let work = MlaIndexWork::RowShare { rows: scored };
+                    (self.absorb(qp, rows)?, Some(sel), work)
+                }
+                IndexRoute::PoolShards(shards) => {
+                    let (q_abs, sel) =
+                        self.decode_pool_shard_select(qp, q_col, w_idx, store, step, shards)?;
+                    (q_abs, Some(sel), MlaIndexWork::PoolShard)
+                }
             }
         };
         self.mark(step, MlaPhase::Index(work));
