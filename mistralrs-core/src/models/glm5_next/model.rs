@@ -176,13 +176,47 @@ fn pad_rows_to(t: &Tensor, target_rows: usize) -> Result<Tensor> {
     Tensor::cat(&[t, &pad], 0)
 }
 
+#[cfg_attr(not(feature = "v100"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TailOwnerSlice {
+    owner: usize,
+    local_start: usize,
+    dst_row: usize,
+    len: usize,
+}
+
+#[cfg_attr(not(feature = "v100"), allow(dead_code))]
+fn tail_owner_slices(range: MhcRowRange, tail_rows: usize) -> Vec<TailOwnerSlice> {
+    let tail_len = tail_rows.min(range.total_rows);
+    let tail_start = range.total_rows - tail_len;
+    let mut out = Vec::new();
+    for owner in 0..range.world {
+        let o_start = owner * range.per_rank;
+        let o_end = o_start.saturating_add(range.per_rank).min(range.total_rows);
+        let ov_start = o_start.max(tail_start);
+        let ov_end = o_end.min(range.total_rows);
+        if ov_end > ov_start {
+            out.push(TailOwnerSlice {
+                owner,
+                local_start: ov_start - o_start,
+                dst_row: ov_start - tail_start,
+                len: ov_end - ov_start,
+            });
+        }
+    }
+    out
+}
+
 #[cfg(feature = "v100")]
 pub(super) struct MhcIslandShard {
+    #[cfg(feature = "nccl")]
+    island_comm: Arc<Comm>,
     gather: AllGather,
     #[cfg(feature = "nccl")]
     p2p_ag: Option<mistralrs_quant::DualIslandStreamComm>,
     #[cfg(feature = "nccl")]
     transient_ag: std::sync::Mutex<Option<(usize, usize, Tensor)>>,
+    #[cfg_attr(not(feature = "nccl"), allow(dead_code))]
     rank: usize,
     world: usize,
 }
@@ -197,6 +231,8 @@ impl MhcIslandShard {
         #[cfg(not(feature = "nccl"))]
         let _ = (world_comm, device);
         Self {
+            #[cfg(feature = "nccl")]
+            island_comm: island_comm.clone(),
             gather: AllGather::new(island_comm, 0),
             #[cfg(feature = "nccl")]
             p2p_ag,
@@ -408,6 +444,82 @@ impl MhcIslandShard {
         }
     }
 
+    pub(super) fn gather_tail_tap(
+        &self,
+        out_local: &Tensor,
+        range: MhcRowRange,
+        hidden: usize,
+        tap_tail: Option<usize>,
+    ) -> Result<Tensor> {
+        let Some(tail_rows) = tap_tail.filter(|&k| k > 0 && k < range.total_rows) else {
+            let local_tap = super::hc::hc_mean(out_local)?
+                .to_dtype(DType::F16)?
+                .reshape((range.len, hidden))?;
+            return self.gather_rows(&local_tap, range);
+        };
+        #[cfg(feature = "nccl")]
+        if let (Comm::Nccl(nccl_comm), Device::Cuda(cuda_dev)) =
+            (self.island_comm.as_ref(), out_local.device())
+        {
+            use candle_core::cuda_backend::cudarc::driver::CudaView;
+            use candle_core::{CudaStorage, Storage};
+            use half::f16;
+
+            let slices = tail_owner_slices(range, tail_rows);
+            let tail_len = tail_rows.min(range.total_rows);
+            let local_tap = if let Some(mine) = slices.iter().find(|s| s.owner == self.rank) {
+                let narrowed = out_local.narrow(1, mine.local_start, mine.len)?;
+                Some(
+                    super::hc::hc_mean(&narrowed)?
+                        .to_dtype(DType::F16)?
+                        .reshape((mine.len, hidden))?
+                        .contiguous()?,
+                )
+            } else {
+                None
+            };
+            let stream = cuda_dev.cuda_stream();
+            stream
+                .context()
+                .bind_to_thread()
+                .map_err(candle_core::Error::wrap)?;
+            // Safety: disjoint tail owner broadcasts write every element before returning.
+            let mut dst = unsafe { cuda_dev.alloc::<f16>(tail_len * hidden)? };
+            for sl in &slices {
+                let dst_off = sl.dst_row * hidden;
+                let count = sl.len * hidden;
+                let mut recv = dst.slice_mut(dst_off..dst_off + count);
+                if sl.owner == self.rank {
+                    let src_tensor = local_tap.as_ref().expect("owner has local tail tap");
+                    let (st, lay) = src_tensor.storage_and_layout();
+                    let Storage::Cuda(cs) = &*st else {
+                        candle_core::bail!("mhc tail tap expected CUDA storage");
+                    };
+                    let o1 = lay.start_offset();
+                    let send = cs.as_cuda_slice::<f16>()?.slice(o1..o1 + count);
+                    nccl_comm
+                        .inner()
+                        .broadcast(Some(&send), &mut recv, sl.owner as i32)
+                        .map_err(candle_core::Error::debug)?;
+                } else {
+                    let none: Option<&CudaView<'_, f16>> = None;
+                    nccl_comm
+                        .inner()
+                        .broadcast(none, &mut recv, sl.owner as i32)
+                        .map_err(candle_core::Error::debug)?;
+                }
+            }
+            let storage = CudaStorage::wrap_cuda_slice(dst, cuda_dev.clone());
+            return Ok(Tensor::from((Storage::Cuda(storage), (tail_len, hidden))));
+        }
+        let local_tap = super::hc::hc_mean(out_local)?
+            .to_dtype(DType::F16)?
+            .reshape((range.len, hidden))?;
+        let full = self.gather_rows(&local_tap, range)?;
+        let tail_start = range.total_rows - tail_rows;
+        full.narrow(0, tail_start, tail_rows)?.contiguous()
+    }
+
     pub(super) fn gather_streams(
         &self,
         local: &Tensor,
@@ -505,6 +617,22 @@ enum KeepStreams {
     All,
     Last,
     None,
+}
+
+#[cfg(feature = "v100")]
+struct ShardedRunOpts<'a> {
+    keep: KeepStreams,
+    taps_of: &'a [usize],
+    tap_tail: Option<usize>,
+    probe: Option<&'a super::prefill_probe::PassProbe>,
+}
+
+#[cfg(feature = "v100")]
+pub struct TapTailOpts<'a> {
+    pub taps_of: &'a [usize],
+    pub path: super::spec::TapPath,
+    pub head_out: super::spec::TapHeadOut,
+    pub tap_tail: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -734,6 +862,18 @@ impl Glm5NextCache {
         self.layers
             .iter()
             .any(|l| matches!(l, Glm5NextLayerCache::Mla(m) if m.has_cold_tier()))
+    }
+
+    pub fn has_evicted_cold_blocks(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l, Glm5NextLayerCache::Mla(m) if m.has_evicted_cold_blocks()))
+    }
+
+    pub fn can_stay_hot_for_tree(&self) -> bool {
+        self.layers
+            .iter()
+            .all(|l| !matches!(l, Glm5NextLayerCache::Mla(m) if !m.can_stay_hot_for_tree()))
     }
 
     pub(crate) fn prepare_mid_chunk_kda_checkpoint(&mut self, offset: usize, codec: KdaCkptCodec) {
@@ -1445,12 +1585,16 @@ impl Glm5NextModel {
         &self,
         input: Glm5NextStageIn<'_>,
         cache: &mut Glm5NextCache,
-        keep: KeepStreams,
-        taps_of: &[usize],
-        probe: Option<&super::prefill_probe::PassProbe>,
+        opts: ShardedRunOpts<'_>,
     ) -> Result<Option<(Tensor, Vec<Tensor>, usize)>> {
         use crate::v100::glm5_next_mhc::{hc_hidden_supported, HC_STREAMS};
 
+        let ShardedRunOpts {
+            keep,
+            taps_of,
+            tap_tail,
+            probe,
+        } = opts;
         let Some(shard) = &self.island_shard else {
             return Ok(None);
         };
@@ -1498,10 +1642,7 @@ impl Glm5NextModel {
                 let global = self.spec.layers.start + i;
                 for (slot, &l) in taps.iter_mut().zip(taps_of) {
                     if l == global {
-                        let local_tap = super::hc::hc_mean(&out_local)?
-                            .to_dtype(DType::F16)?
-                            .reshape((range.len, hidden))?;
-                        *slot = Some(shard.gather_rows(&local_tap, range)?);
+                        *slot = Some(shard.gather_tail_tap(&out_local, range, hidden, tap_tail)?);
                     }
                 }
             }
@@ -1539,6 +1680,18 @@ impl Glm5NextModel {
         keep: KeepStreams,
         taps_of: &[usize],
     ) -> Result<Option<(Tensor, Vec<Tensor>, usize)>> {
+        self.run_stage_sharded_taps_tail(input, cache, keep, taps_of, None)
+    }
+
+    #[cfg(feature = "v100")]
+    fn run_stage_sharded_taps_tail(
+        &self,
+        input: Glm5NextStageIn<'_>,
+        cache: &mut Glm5NextCache,
+        keep: KeepStreams,
+        taps_of: &[usize],
+        tap_tail: Option<usize>,
+    ) -> Result<Option<(Tensor, Vec<Tensor>, usize)>> {
         if cache.layers.len() != self.layers.len() {
             candle_core::bail!(
                 "Glm5NextCache layer count {} does not match model layer count {}",
@@ -1547,12 +1700,80 @@ impl Glm5NextModel {
             );
         }
         let probe = self.probe_pass(&input, cache.seqlen);
-        let Some((streams, taps, s)) =
-            self.run_stage_sharded_inner(input, cache, keep, taps_of, probe)?
-        else {
-            return Ok(None);
+        self.run_stage_sharded_inner(
+            input,
+            cache,
+            ShardedRunOpts {
+                keep,
+                taps_of,
+                tap_tail,
+                probe,
+            },
+        )
+    }
+
+    #[cfg(feature = "v100")]
+    pub fn forward_stage_taps_tail(
+        &self,
+        input: Glm5NextStageIn<'_>,
+        cache: &mut Glm5NextCache,
+        opts: TapTailOpts<'_>,
+    ) -> Result<(Glm5NextStageOut, Vec<Tensor>)> {
+        use super::spec::{TapHeadOut, TapPath};
+
+        let TapTailOpts {
+            taps_of,
+            path,
+            head_out,
+            tap_tail,
+        } = opts;
+
+        if path == TapPath::Prefill {
+            if let Some(tail_rows) = tap_tail {
+                cache.sync_past()?;
+                let keep = if self.head.is_some() {
+                    KeepStreams::Last
+                } else {
+                    KeepStreams::All
+                };
+                if let Some((streams, taps, s)) =
+                    self.run_stage_sharded_taps_tail(input, cache, keep, taps_of, Some(tail_rows))?
+                {
+                    cache.seqlen += s;
+                    let out = if self.head.is_some() {
+                        match head_out {
+                            TapHeadOut::None => Glm5NextStageOut::Streams(streams),
+                            TapHeadOut::Logits => {
+                                Glm5NextStageOut::Logits(self.last_logits(&streams)?)
+                            }
+                            TapHeadOut::Greedy => {
+                                let last = streams.dim(1)? - 1;
+                                Glm5NextStageOut::Tokens(
+                                    self.greedy_tokens(&streams.narrow(1, last, 1)?, true)?,
+                                )
+                            }
+                        }
+                    } else {
+                        Glm5NextStageOut::Streams(streams)
+                    };
+                    return Ok((out, taps));
+                }
+            }
+        }
+        let (out, taps) = self.forward_stage_taps_opts(input, cache, taps_of, path, head_out)?;
+        let Some(tail_rows) = tap_tail.filter(|&k| k > 0) else {
+            return Ok((out, taps));
         };
-        Ok(Some((streams, taps, s)))
+        let mut trimmed = Vec::with_capacity(taps.len());
+        for t in taps {
+            let n = t.dim(0)?;
+            if tail_rows < n {
+                trimmed.push(t.narrow(0, n - tail_rows, tail_rows)?.contiguous()?);
+            } else {
+                trimmed.push(t);
+            }
+        }
+        Ok((out, trimmed))
     }
 
     fn run_stage_keep(
@@ -1570,9 +1791,16 @@ impl Glm5NextModel {
         }
         let probe = self.probe_pass(&input, cache.seqlen);
         #[cfg(feature = "v100")]
-        if let Some((streams, _taps, s)) =
-            self.run_stage_sharded_inner(input, cache, keep, &[], probe)?
-        {
+        if let Some((streams, _taps, s)) = self.run_stage_sharded_inner(
+            input,
+            cache,
+            ShardedRunOpts {
+                keep,
+                taps_of: &[],
+                tap_tail: None,
+                probe,
+            },
+        )? {
             cache.seqlen += s;
             return Ok(streams);
         }
@@ -1820,20 +2048,33 @@ impl Glm5NextModel {
             return self.forward_stage_head(input, cache, head);
         }
         #[cfg(feature = "v100")]
-        if self.supports_ragged_decode() && !caches.iter().any(|c| c.has_cold_tier()) {
-            let tables = self.build_ragged_tables(caches)?;
-            return self.forward_ragged_with_tables(
-                RaggedForward {
-                    input,
-                    mla_table: &tables.mla_table,
-                    kda_table: &tables.kda_table,
-                    max_past: tables.max_past,
-                    format: tables.format,
-                    graph: false,
-                    head,
-                },
-                caches,
-            );
+        if self.supports_ragged_decode() {
+            for cache in caches.iter_mut() {
+                cache.wait_pending_restore_events(self.device())?;
+                for layer_cache in &mut cache.layers {
+                    if let Glm5NextLayerCache::Mla(mla) = layer_cache {
+                        let _ = mla.latent_store(1, 1, self.device())?;
+                    }
+                }
+            }
+            if !caches.iter().any(|c| c.has_evicted_cold_blocks()) {
+                let tables = self.build_ragged_tables(caches)?;
+                if !caches.iter().any(|c| c.has_evicted_cold_blocks()) {
+                    return self.forward_ragged_with_tables(
+                        RaggedForward {
+                            input,
+                            mla_table: &tables.mla_table,
+                            kda_table: &tables.kda_table,
+                            max_past: tables.max_past,
+                            format: tables.format,
+                            graph: false,
+                            kda_leapquant: tables.kda_leapquant,
+                            head,
+                        },
+                        caches,
+                    );
+                }
+            }
         }
         self.forward_stage_ragged_fallback(input, caches, head)
     }
@@ -1924,6 +2165,9 @@ impl Glm5NextModel {
     ) -> Result<RaggedTables> {
         const _: () = assert!(std::mem::size_of::<crate::v100::glm5_mla::RaggedMlaRow>() == 48);
         const _: () = assert!(std::mem::size_of::<crate::v100::glm5_kda::RaggedKdaRow>() == 32);
+        const _: () = assert!(
+            std::mem::size_of::<crate::v100::glm5_kda_leapquant::RaggedLeapQuantKdaRow>() == 64
+        );
         let format = caches[0].format;
         let mut max_past = 0usize;
         for cache in caches.iter() {
@@ -1939,12 +2183,23 @@ impl Glm5NextModel {
             }
             max_past = max_past.max(cache.seqlen);
         }
+        let batch = caches.len();
+        let kda_leapquant = self.layers.iter().any(|l| l.uses_leapquant_ragged(batch))
+            && self
+                .layers
+                .iter()
+                .filter(|l| !l.is_mla())
+                .all(|l| l.uses_leapquant_ragged(batch));
         let mla_row_bytes = std::mem::size_of::<crate::v100::glm5_mla::RaggedMlaRow>();
-        let kda_row_bytes = std::mem::size_of::<crate::v100::glm5_kda::RaggedKdaRow>();
+        let kda_row_bytes = if kda_leapquant {
+            std::mem::size_of::<crate::v100::glm5_kda_leapquant::RaggedLeapQuantKdaRow>()
+        } else {
+            std::mem::size_of::<crate::v100::glm5_kda::RaggedKdaRow>()
+        };
         let mla_count = self.layers.iter().filter(|l| l.is_mla()).count();
         let kda_count = self.layers.len() - mla_count;
-        let mut mla_bytes = Vec::with_capacity((mla_count * caches.len() * mla_row_bytes).max(8));
-        let mut kda_bytes = Vec::with_capacity((kda_count * caches.len() * kda_row_bytes).max(8));
+        let mut mla_bytes = Vec::with_capacity((mla_count * batch * mla_row_bytes).max(8));
+        let mut kda_bytes = Vec::with_capacity((kda_count * batch * kda_row_bytes).max(8));
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             if layer.is_mla() {
                 for cache in caches.iter_mut() {
@@ -1956,6 +2211,19 @@ impl Glm5NextModel {
                         )
                     };
                     mla_bytes.extend_from_slice(raw);
+                }
+            } else if kda_leapquant {
+                for cache in caches.iter_mut() {
+                    let row = layer
+                        .ragged_kda_leapquant_row(&mut cache.layers[layer_idx], &self.device)?;
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(
+                            (&row as *const crate::v100::glm5_kda_leapquant::RaggedLeapQuantKdaRow)
+                                .cast::<u8>(),
+                            kda_row_bytes,
+                        )
+                    };
+                    kda_bytes.extend_from_slice(raw);
                 }
             } else {
                 for cache in caches.iter_mut() {
@@ -1981,6 +2249,7 @@ impl Glm5NextModel {
             kda_table: Tensor::from_slice(&kda_bytes, kda_bytes.len(), &self.device)?,
             max_past,
             format,
+            kda_leapquant,
         })
     }
 
@@ -2000,7 +2269,12 @@ impl Glm5NextModel {
             );
         }
         let mla_stride = batch * std::mem::size_of::<crate::v100::glm5_mla::RaggedMlaRow>();
-        let kda_stride = batch * std::mem::size_of::<crate::v100::glm5_kda::RaggedKdaRow>();
+        let kda_row_bytes = if f.kda_leapquant {
+            std::mem::size_of::<crate::v100::glm5_kda_leapquant::RaggedLeapQuantKdaRow>()
+        } else {
+            std::mem::size_of::<crate::v100::glm5_kda::RaggedKdaRow>()
+        };
+        let kda_stride = batch * kda_row_bytes;
         let (mut mla_off, mut kda_off) = (0usize, 0usize);
         let mut entry = self.layers[0].enter(&streams, self.act_dtype)?;
         for (i, layer) in self.layers.iter().enumerate() {
@@ -2021,6 +2295,7 @@ impl Glm5NextModel {
                 max_past: f.max_past,
                 format: f.format,
                 graph: f.graph,
+                kda_leapquant: f.kda_leapquant,
             };
             let (out, next_entry) = layer.forward_entered_ragged(
                 &streams,
@@ -2037,6 +2312,22 @@ impl Glm5NextModel {
         }
         for cache in caches.iter_mut() {
             cache.advance(1)?;
+        }
+        if f.kda_leapquant {
+            let capturing = matches!(
+                self.device
+                    .as_cuda_device()?
+                    .cuda_stream()
+                    .capture_status(),
+                Ok(status)
+                    if status
+                        != candle_core::cuda::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+            );
+            if !capturing {
+                for cache in caches.iter_mut() {
+                    cache.finish_decode_graph_step()?;
+                }
+            }
         }
         if self.head.is_none() {
             return Ok(Glm5NextStageOut::Streams(streams));
@@ -2080,6 +2371,7 @@ pub(super) struct RaggedTables {
     pub kda_table: Tensor,
     pub max_past: usize,
     pub format: Glm5NextKvFormat,
+    pub kda_leapquant: bool,
 }
 
 #[cfg(feature = "v100")]
@@ -2091,6 +2383,7 @@ pub(super) struct RaggedForward<'a> {
     pub max_past: usize,
     pub format: Glm5NextKvFormat,
     pub graph: bool,
+    pub kda_leapquant: bool,
     pub head: Glm5NextHeadMode,
 }
 
@@ -2480,7 +2773,72 @@ pub(crate) mod tests {
         let decode_logits = model.forward(&next_tok, &mut cache)?;
         assert_eq!(decode_logits.dims(), &[1, 1, cfg.vocab_size]);
         assert_eq!(cache.seqlen, 6);
+        assert!(!cache.has_evicted_cold_blocks());
+        assert!(cache.can_stay_hot_for_tree());
         Ok(())
+    }
+
+    #[test]
+    fn tail_owner_slices_partition_drafter_window_across_island_ranks() {
+        let r8k = compute_row_range(8192, 0, 4).unwrap();
+        let s8k = tail_owner_slices(r8k, 2048);
+        assert_eq!(
+            s8k,
+            vec![TailOwnerSlice {
+                owner: 3,
+                local_start: 0,
+                dst_row: 0,
+                len: 2048,
+            }]
+        );
+
+        let r4k = compute_row_range(4096, 0, 4).unwrap();
+        let s4k = tail_owner_slices(r4k, 2048);
+        assert_eq!(
+            s4k,
+            vec![
+                TailOwnerSlice {
+                    owner: 2,
+                    local_start: 0,
+                    dst_row: 0,
+                    len: 1024,
+                },
+                TailOwnerSlice {
+                    owner: 3,
+                    local_start: 0,
+                    dst_row: 1024,
+                    len: 1024,
+                },
+            ]
+        );
+
+        let r3k = compute_row_range(3000, 0, 4).unwrap();
+        let s3k = tail_owner_slices(r3k, 2048);
+        assert_eq!(
+            s3k,
+            vec![
+                TailOwnerSlice {
+                    owner: 1,
+                    local_start: 202,
+                    dst_row: 0,
+                    len: 548,
+                },
+                TailOwnerSlice {
+                    owner: 2,
+                    local_start: 0,
+                    dst_row: 548,
+                    len: 750,
+                },
+                TailOwnerSlice {
+                    owner: 3,
+                    local_start: 0,
+                    dst_row: 1298,
+                    len: 750,
+                },
+            ]
+        );
+        let covered: usize = s3k.iter().map(|s| s.len).sum();
+        assert_eq!(covered, 2048);
     }
 
     #[test]

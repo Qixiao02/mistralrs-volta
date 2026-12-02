@@ -44,7 +44,7 @@ fn p2p_rs_ag_enabled(world: usize, is_full_nvswitch: bool) -> bool {
     match p2p_rs_ag_setting() {
         P2pRsAgSetting::On => true,
         P2pRsAgSetting::Off => false,
-        P2pRsAgSetting::Auto => world == P2P_WORLD_8 && is_full_nvswitch,
+        P2pRsAgSetting::Auto => world == P2P_WORLD_4 || (world == P2P_WORLD_8 && is_full_nvswitch),
     }
 }
 
@@ -170,6 +170,10 @@ mod ffi {
             own_large_buf: *mut c_void,
             local_out: *mut u64,
             remote_out: *mut u64,
+        );
+        pub(super) fn mistralrs_v100_island_ar_large_scatter_ptr(
+            own_large_buf: *mut c_void,
+            scatter_out: *mut u64,
         );
     }
 }
@@ -643,14 +647,36 @@ impl PushAllReduce {
         self.all_reduce_to(xs, xs.dtype())
     }
 
-    fn all_reduce_nvswitch_k8_large(&self, xs: &Tensor, bytes: usize) -> Result<Option<Tensor>> {
+    pub(crate) fn p2p_large_scatter_ptr(&self) -> Option<u64> {
+        let world = self.bases.len();
+        if !self.p2p_world_eligible() || !p2p_rs_ag_enabled(world, self.is_full_nvswitch) {
+            return None;
+        }
+        let lbases = self.p2p_large_bases.as_ref()?;
+        let mut scatter_ptr = 0u64;
+        unsafe {
+            ffi::mistralrs_v100_island_ar_large_scatter_ptr(
+                lbases[self.rank] as *mut c_void,
+                &mut scatter_ptr,
+            );
+        }
+        (scatter_ptr != 0).then_some(scatter_ptr)
+    }
+
+    fn all_reduce_p2p_large(&self, xs: &Tensor, bytes: usize) -> Result<Option<Tensor>> {
         let world = self.bases.len();
         let Some(lbases) = &self.p2p_large_bases else {
             return Ok(None);
         };
-        if !p2p_rs_ag_enabled(world, self.is_full_nvswitch)
-            || !bytes.is_multiple_of(world * PACK_BYTES)
+        let align = world * PACK_BYTES;
+        if !self.p2p_world_eligible()
+            || !p2p_rs_ag_enabled(world, self.is_full_nvswitch)
+            || !bytes.is_multiple_of(align)
         {
+            return Ok(None);
+        }
+        let chunk_cap = (P2P_LARGE_MAX_BYTES / align) * align;
+        if chunk_cap == 0 {
             return Ok(None);
         }
         let Device::Cuda(dev) = xs.device() else {
@@ -676,7 +702,7 @@ impl PushAllReduce {
         let stream = dev.cuda_stream().cu_stream();
         let mut off = 0usize;
         while off < bytes {
-            let chunk_bytes = (bytes - off).min(P2P_LARGE_MAX_BYTES);
+            let chunk_bytes = (bytes - off).min(chunk_cap);
             let st_rs = unsafe {
                 ffi::mistralrs_v100_p2p_rs_f16_launch(
                     (in_base + off as u64) as *const c_void,
@@ -689,7 +715,7 @@ impl PushAllReduce {
                 )
             };
             if st_rs != 0 {
-                candle_core::bail!("v100 K=8 P2P RS failed with CUDA status {st_rs}");
+                candle_core::bail!("v100 P2P large RS failed with CUDA status {st_rs}");
             }
             let st_ag = unsafe {
                 ffi::mistralrs_v100_p2p_ag_f16_in_place_launch(
@@ -702,7 +728,7 @@ impl PushAllReduce {
                 )
             };
             if st_ag != 0 {
-                candle_core::bail!("v100 K=8 P2P AG failed with CUDA status {st_ag}");
+                candle_core::bail!("v100 P2P large AG failed with CUDA status {st_ag}");
             }
             off += chunk_bytes;
         }
@@ -720,9 +746,16 @@ impl PushAllReduce {
         let bytes = xs.elem_count() * xs.dtype().size_in_bytes();
         if self.is_full_nvswitch && world == P2P_WORLD_8 && bytes > NVSWITCH_1SHOT_MAX_BYTES {
             if xs.dtype() == DType::F16 && out_dtype == DType::F16 {
-                return self.all_reduce_nvswitch_k8_large(xs, bytes);
+                return self.all_reduce_p2p_large(xs, bytes);
             }
             return Ok(None);
+        }
+        if world == P2P_WORLD_4 && bytes > self.max_bytes {
+            if xs.dtype() == DType::F16 && out_dtype == DType::F16 {
+                if let Some(out) = self.all_reduce_p2p_large(xs, bytes)? {
+                    return Ok(Some(out));
+                }
+            }
         }
         let push_cap = if self.is_full_nvswitch && world == P2P_WORLD_8 {
             self.max_bytes.min(NVSWITCH_1SHOT_MAX_BYTES)

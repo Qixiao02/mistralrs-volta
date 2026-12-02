@@ -28,8 +28,129 @@ const ROW_DIM: usize = 0;
 const COL_DIM: usize = 1;
 const NVFP4_VALUES_PER_BYTE: usize = 2;
 const ROUTE_SHARD_MIN_ROWS: usize = 256;
+const EP2_INTERLEAVE_ENV: &str = "GLM5_EP2_INTERLEAVE";
+#[cfg(any(feature = "v100", test))]
+const NVFP4_FAST_PACK_ENV: &str = "GLM5_NVFP4_FAST_PACK";
+#[cfg(any(feature = "v100", test))]
+const FUSE_ROUTER_SHARED_ENV: &str = "GLM5_MOE_FUSE_ROUTER_SHARED";
+const CONTIGUOUS_STRIDE: usize = 1;
+const EP2_ISLANDS: usize = 2;
+const EP2_ISLAND_TP: usize = 4;
+const EP2_WORLD_SIZE: usize = EP2_ISLANDS * EP2_ISLAND_TP;
 #[cfg(feature = "v100")]
 const ROUTER_TC_ALIGN: usize = 8;
+
+fn parse_flag_default_on(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+fn parse_ep2_interleave(raw: Option<&str>) -> bool {
+    parse_flag_default_on(raw)
+}
+
+fn ep2_interleave_enabled() -> bool {
+    parse_ep2_interleave(std::env::var(EP2_INTERLEAVE_ENV).ok().as_deref())
+}
+
+#[cfg(feature = "v100")]
+fn nvfp4_fast_pack_enabled() -> bool {
+    parse_flag_default_on(std::env::var(NVFP4_FAST_PACK_ENV).ok().as_deref())
+}
+
+#[cfg(feature = "v100")]
+fn fuse_router_shared_enabled() -> bool {
+    parse_flag_default_on(std::env::var(FUSE_ROUTER_SHARED_ENV).ok().as_deref())
+}
+
+/// Arithmetic subset of routed experts: global IDs `base + local * stride` for `0 <= local < count`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertPartition {
+    pub base: usize,
+    pub stride: usize,
+    pub count: usize,
+}
+
+impl ExpertPartition {
+    pub const fn contiguous(base: usize, count: usize) -> Self {
+        Self {
+            base,
+            stride: CONTIGUOUS_STRIDE,
+            count,
+        }
+    }
+
+    pub const fn from_range(range: std::ops::Range<usize>) -> Self {
+        Self::contiguous(range.start, range.end.saturating_sub(range.start))
+    }
+
+    pub const fn strided(base: usize, stride: usize, count: usize) -> Self {
+        Self {
+            base,
+            stride: if stride == 0 {
+                CONTIGUOUS_STRIDE
+            } else {
+                stride
+            },
+            count,
+        }
+    }
+
+    pub const fn ep2(island: usize, total_experts: usize, interleave: bool) -> Self {
+        let per_island = total_experts / EP2_ISLANDS;
+        if interleave {
+            Self::strided(island, EP2_ISLANDS, per_island)
+        } else {
+            Self::contiguous(island * per_island, per_island)
+        }
+    }
+
+    pub const fn global_id(self, local: usize) -> usize {
+        let stride = if self.stride == 0 {
+            CONTIGUOUS_STRIDE
+        } else {
+            self.stride
+        };
+        self.base + local * stride
+    }
+
+    pub const fn map_local(self, global_id: usize) -> Option<usize> {
+        if global_id < self.base {
+            return None;
+        }
+        let rel = global_id - self.base;
+        let stride = if self.stride == 0 {
+            CONTIGUOUS_STRIDE
+        } else {
+            self.stride
+        };
+        if !rel.is_multiple_of(stride) {
+            return None;
+        }
+        let local = rel / stride;
+        if local < self.count {
+            Some(local)
+        } else {
+            None
+        }
+    }
+
+    pub const fn is_full(self, total_experts: usize) -> bool {
+        self.base == 0 && self.stride <= CONTIGUOUS_STRIDE && self.count == total_experts
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = usize> {
+        (0..self.count).map(move |local| self.global_id(local))
+    }
+}
 
 pub mod prefill_plan;
 
@@ -77,18 +198,17 @@ pub struct Glm5NextNvfp4Experts {
     pub up: Arc<dyn QuantMethod>,
     pub down: Arc<dyn QuantMethod>,
     swiglu_limit: f32,
-    expert_base: usize,
-    num_local_experts: usize,
+    partition: ExpertPartition,
     total_experts: usize,
     /// How a pass of more routes than the fused decode takes runs.
     prefill: MoePrefill,
 }
 
-/// One projection of every routed expert in `expert_range`: `[out, in]` logically, this rank's `split_axis` slice of it.
+/// One projection of every routed expert in `partition`: `[out, in]` logically, this rank's `split_axis` slice of it.
 struct StackSpec<'a> {
     host_experts: &'a ShardedVarBuilder,
     quant: &'a QuantizedConfig,
-    expert_range: std::ops::Range<usize>,
+    partition: ExpertPartition,
     out_dim: usize,
     in_dim: usize,
     split_axis: usize,
@@ -141,7 +261,7 @@ fn nvfp4_parts_reference(
         offset,
         rows,
     } = stack_geometry(s);
-    let num_experts = s.expert_range.len();
+    let num_experts = s.partition.count;
     let (mut weights, mut scales, mut globals, mut inputs) = (
         Vec::with_capacity(num_experts),
         Vec::with_capacity(num_experts),
@@ -149,7 +269,7 @@ fn nvfp4_parts_reference(
         Vec::with_capacity(num_experts),
     );
     let mut activation = Nvfp4ActivationMode::None;
-    for expert in s.expert_range.clone() {
+    for expert in s.partition.iter() {
         let vb = s.host_experts.pp(expert).pp(name);
         let Some(CheckpointLinearSpec::Nvfp4(spec)) = s.quant.resolve_checkpoint(&vb.prefix())?
         else {
@@ -310,10 +430,10 @@ fn nvfp4_parts_direct(
         )
     };
     let private = s.split_axis == ROW_DIM && s.tp.world_size > 1;
-    let experts = s.expert_range.len();
+    let experts = s.partition.count;
     let mut activation = Nvfp4ActivationMode::None;
     let mut tasks = Vec::with_capacity(experts);
-    for (local_idx, expert) in s.expert_range.clone().enumerate() {
+    for (local_idx, expert) in s.partition.iter().enumerate() {
         let prefix = format!("{}.{expert}.{name}", s.host_experts.prefix());
         let Some(CheckpointLinearSpec::Nvfp4(spec)) = s.quant.resolve_checkpoint(&prefix)? else {
             candle_core::bail!("GLM-5.3 routed expert `{prefix}` must be NVFP4");
@@ -402,6 +522,163 @@ fn nvfp4_parts_direct(
     })
 }
 
+#[cfg(feature = "v100")]
+#[derive(Debug)]
+struct FastPackedNvfp4 {
+    inner: Nvfp4Layer,
+    fallback_lock: std::sync::Mutex<()>,
+}
+
+#[cfg(feature = "v100")]
+impl FastPackedNvfp4 {
+    fn wrap(inner: Nvfp4Layer) -> Result<Arc<dyn QuantMethod>> {
+        let Some((weight, _, _)) = inner.v100_nvfp4_experts() else {
+            return Ok(Arc::new(inner));
+        };
+        if !crate::v100::glm5_moe_nvfp4::fast_pack_weight_inplace(weight)? {
+            return Ok(Arc::new(inner));
+        }
+        crate::v100::glm5_moe_nvfp4::register_fast_packed(weight);
+        Ok(Arc::new(Self {
+            inner,
+            fallback_lock: std::sync::Mutex::new(()),
+        }))
+    }
+
+    // Fallback QuantMethod calls expect standard lane-major nibbles; temporarily unpack in place.
+    fn with_unpacked<T>(&self, f: impl FnOnce(&Nvfp4Layer) -> Result<T>) -> Result<T> {
+        let _lock = self
+            .fallback_lock
+            .lock()
+            .expect("fast-packed nvfp4 fallback lock poisoned");
+        let weight = self.inner.v100_nvfp4_experts().map(|(w, _, _)| w.clone());
+        if let Some(w) = &weight {
+            crate::v100::glm5_moe_nvfp4::unregister_fast_packed(w);
+            crate::v100::glm5_moe_nvfp4::fast_unpack_weight_inplace(w)?;
+        }
+        struct RepackOnDrop(Option<Tensor>);
+        impl Drop for RepackOnDrop {
+            fn drop(&mut self) {
+                if let Some(w) = self.0.take() {
+                    if crate::v100::glm5_moe_nvfp4::fast_pack_weight_inplace(&w).unwrap_or(false) {
+                        crate::v100::glm5_moe_nvfp4::register_fast_packed(&w);
+                    }
+                }
+            }
+        }
+        let _repack = RepackOnDrop(weight);
+        f(&self.inner)
+    }
+}
+
+#[cfg(feature = "v100")]
+impl Drop for FastPackedNvfp4 {
+    fn drop(&mut self) {
+        if let Some((weight, _, _)) = self.inner.v100_nvfp4_experts() {
+            crate::v100::glm5_moe_nvfp4::unregister_fast_packed(weight);
+        }
+    }
+}
+
+#[cfg(feature = "v100")]
+impl QuantMethod for FastPackedNvfp4 {
+    fn new(_: mistralrs_quant::QuantMethodConfig) -> Result<Self> {
+        candle_core::bail!("FastPackedNvfp4 wraps a loaded Nvfp4Layer")
+    }
+
+    fn dequantize_w(&self) -> Result<Tensor> {
+        self.with_unpacked(|l| l.dequantize_w())
+    }
+
+    fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
+        self.with_unpacked(|l| l.forward_raw(a))
+    }
+
+    fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
+        self.with_unpacked(|l| l.gather_forward_raw(a, indices))
+    }
+
+    fn v100_nvfp4_experts(&self) -> Option<(&Tensor, &Tensor, &Tensor)> {
+        self.inner.v100_nvfp4_experts()
+    }
+
+    fn activation_quantization_scheme_for(
+        &self,
+        x: &Tensor,
+    ) -> Option<mistralrs_quant::ActivationQuantizationScheme> {
+        self.inner.activation_quantization_scheme_for(x)
+    }
+
+    fn nvfp4_input_calibration(&self) -> Option<mistralrs_quant::Nvfp4InputCalibration<'_>> {
+        self.inner.nvfp4_input_calibration()
+    }
+
+    fn activation_quantization_global_scale(&self) -> Option<f32> {
+        self.inner.activation_quantization_global_scale()
+    }
+
+    fn quantize_activation(&self, x: &Tensor) -> Result<mistralrs_quant::QuantizedActivation> {
+        self.inner.quantize_activation(x)
+    }
+
+    fn forward_quantized(&self, a: &mistralrs_quant::QuantizedActivation) -> Result<Tensor> {
+        self.with_unpacked(|l| l.forward_quantized(a))
+    }
+
+    fn quantized_act_type(&self) -> Option<DType> {
+        self.inner.quantized_act_type()
+    }
+
+    fn dtype_and_device(&self) -> (DType, candle_core::Device) {
+        self.inner.dtype_and_device()
+    }
+
+    fn has_bias(&self) -> bool {
+        self.inner.has_bias()
+    }
+
+    fn plan_isq(
+        &self,
+        request: &mistralrs_quant::IsqRequest,
+    ) -> Result<mistralrs_quant::IsqPlanParams> {
+        self.inner.plan_isq(request)
+    }
+
+    fn add_delta_w(&self, delta: &Tensor) -> Result<Arc<dyn QuantMethod>> {
+        self.with_unpacked(|l| l.add_delta_w(delta))
+    }
+
+    fn apply_isq(
+        self: Arc<Self>,
+        dtype: Option<mistralrs_quant::IsqType>,
+        device: candle_core::Device,
+        n_quantized: &std::sync::atomic::AtomicUsize,
+        imatrix_weight: Option<Vec<f32>>,
+        guard: mistralrs_quant::QuantizeOntoGuard,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        if dtype.is_none() {
+            if !self.inner.dtype_and_device().1.same_device(&device) {
+                candle_core::bail!("v100 NVFP4 experts stay on the device they were built on");
+            }
+            return Ok(self);
+        }
+        Arc::new(mistralrs_quant::UnquantLinear::new(
+            mistralrs_quant::QuantMethodConfig::Unquantized(candle_nn::Linear::new(
+                self.dequantize_w()?,
+                None,
+            )),
+        )?)
+        .apply_isq(dtype, device, n_quantized, imatrix_weight, guard)
+    }
+}
+
+#[cfg(feature = "v100")]
+impl mistralrs_quant::QuantizedSerde for FastPackedNvfp4 {
+    fn name(&self) -> &'static str {
+        mistralrs_quant::QuantizedSerde::name(&self.inner)
+    }
+}
+
 /// One NVFP4 layer of projection `name`'s expert stack, built from the direct loader's parts when there is one and from
 /// the reference parts otherwise (lane-major on SM70).
 fn nvfp4_stack(
@@ -423,6 +700,10 @@ fn nvfp4_stack(
         record_digest(format!("{prefix} input_scale"), input)?;
     }
     let layer = timed(LoadStep::Repack, || Nvfp4Layer::from_parts(parts))?;
+    #[cfg(feature = "v100")]
+    if nvfp4_fast_pack_enabled() {
+        return FastPackedNvfp4::wrap(layer);
+    }
     Ok(Arc::new(layer))
 }
 
@@ -445,7 +726,14 @@ impl Glm5NextNvfp4Experts {
         tp: Glm5NextTpRank,
         loader: Option<&Arc<Glm5NextDirectLoader>>,
     ) -> Result<Self> {
-        Self::load_range_with(experts_vb, cfg, quant, tp, 0..cfg.n_routed_experts, loader)
+        Self::load_partition_with(
+            experts_vb,
+            cfg,
+            quant,
+            tp,
+            ExpertPartition::contiguous(0, cfg.n_routed_experts),
+            loader,
+        )
     }
 
     pub fn load_range_with(
@@ -456,14 +744,31 @@ impl Glm5NextNvfp4Experts {
         expert_range: std::ops::Range<usize>,
         loader: Option<&Arc<Glm5NextDirectLoader>>,
     ) -> Result<Self> {
+        Self::load_partition_with(
+            experts_vb,
+            cfg,
+            quant,
+            tp,
+            ExpertPartition::from_range(expert_range),
+            loader,
+        )
+    }
+
+    pub fn load_partition_with(
+        experts_vb: &ShardedVarBuilder,
+        cfg: &Glm5NextConfig,
+        quant: &QuantizedConfig,
+        tp: Glm5NextTpRank,
+        partition: ExpertPartition,
+        loader: Option<&Arc<Glm5NextDirectLoader>>,
+    ) -> Result<Self> {
+        let partition = ExpertPartition::strided(partition.base, partition.stride, partition.count);
         let (h, inter) = (cfg.hidden_size, cfg.moe_intermediate_size);
-        let expert_base = expert_range.start;
-        let num_local_experts = expert_range.len();
         let host_experts = experts_vb.clone().set_device(candle_core::Device::Cpu);
         let spec = |out_dim, in_dim, split_axis| StackSpec {
             host_experts: &host_experts,
             quant,
-            expert_range: expert_range.clone(),
+            partition,
             out_dim,
             in_dim,
             split_axis,
@@ -480,19 +785,26 @@ impl Glm5NextNvfp4Experts {
             up: stack(&spec(inter, h, ROW_DIM), UP_PROJ)?,
             down: stack(&spec(h, inter, COL_DIM), DOWN_PROJ)?,
             swiglu_limit: cfg.swiglu_limit,
-            expert_base,
-            num_local_experts,
+            partition,
             total_experts: cfg.n_routed_experts,
             prefill: glm5_next_tuning().moe_prefill,
         })
     }
 
     pub fn expert_base(&self) -> usize {
-        self.expert_base
+        self.partition.base
+    }
+
+    pub fn expert_stride(&self) -> usize {
+        self.partition.stride
     }
 
     pub fn num_local_experts(&self) -> usize {
-        self.num_local_experts
+        self.partition.count
+    }
+
+    pub fn expert_partition(&self) -> ExpertPartition {
+        self.partition
     }
 
     pub fn total_experts(&self) -> usize {
@@ -510,7 +822,7 @@ impl Glm5NextNvfp4Experts {
     }
 
     fn filter_local_routes(&self, routes: Glm5NextRoutes<'_>) -> Result<(Tensor, Tensor)> {
-        if self.expert_base == 0 && self.num_local_experts == self.total_experts {
+        if self.partition.is_full(self.total_experts) {
             return Ok((routes.ids.clone(), routes.weights.clone()));
         }
         let (tokens, topk) = routes.ids.dims2()?;
@@ -520,13 +832,11 @@ impl Glm5NextNvfp4Experts {
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        let base = self.expert_base as u32;
-        let end = (self.expert_base + self.num_local_experts) as u32;
         let mut local_ids = Vec::with_capacity(raw_ids.len());
         let mut local_w = Vec::with_capacity(raw_w.len());
         for (&id, &w) in raw_ids.iter().zip(raw_w.iter()) {
-            if id >= base && id < end {
-                local_ids.push(id - base);
+            if let Some(local) = self.partition.map_local(id as usize) {
+                local_ids.push(local as u32);
                 local_w.push(w);
             } else {
                 local_ids.push(0);
@@ -559,7 +869,8 @@ impl Glm5NextNvfp4Experts {
                     weights: routes.weights,
                     shared,
                     swiglu_limit: self.swiglu_limit,
-                    expert_base: self.expert_base,
+                    expert_base: self.partition.base,
+                    expert_stride: self.partition.stride,
                 },
             )?;
             if let Some(out) = decoded {
@@ -592,7 +903,8 @@ impl Glm5NextNvfp4Experts {
                     weights: routes.weights,
                     shared,
                     swiglu_limit: self.swiglu_limit,
-                    expert_base: self.expert_base,
+                    expert_base: self.partition.base,
+                    expert_stride: self.partition.stride,
                 },
             )?;
             if let Some(out) = fused {
@@ -630,6 +942,8 @@ pub struct Glm5NextMoeNvfp4 {
     router_bf16: Option<Tensor>,
     #[cfg(feature = "v100")]
     router_f16: Option<Tensor>,
+    #[cfg(feature = "v100")]
+    router_shared_gate_up_f16: Option<Tensor>,
     e_score_correction_bias: Tensor,
     shared_experts: Glm5NextSharedExpert,
     /// The shared expert's contiguous f16 gate, up and down weights for the fused decode block.
@@ -686,7 +1000,7 @@ impl Glm5NextMoeNvfp4 {
             quant,
             tp,
             tp,
-            0..cfg.n_routed_experts,
+            ExpertPartition::contiguous(0, cfg.n_routed_experts),
             true,
             loader,
         )
@@ -710,30 +1024,22 @@ impl Glm5NextMoeNvfp4 {
         tp: Glm5NextTpRank,
         loader: Option<&Arc<Glm5NextDirectLoader>>,
     ) -> Result<Self> {
-        if tp.world_size != 8 || !cfg.n_routed_experts.is_multiple_of(2) {
+        if tp.world_size != EP2_WORLD_SIZE || !cfg.n_routed_experts.is_multiple_of(EP2_ISLANDS) {
             candle_core::bail!(
                 "Hybrid EP=2 x Island-TP=4 requires TP=8 and even n_routed_experts, got {:?} / {}",
                 tp,
                 cfg.n_routed_experts
             );
         }
-        let island = tp.rank / 4;
+        let island = tp.rank / EP2_ISLAND_TP;
         let routed_tp = Glm5NextTpRank {
-            rank: tp.rank & 3,
-            world_size: 4,
+            rank: tp.rank % EP2_ISLAND_TP,
+            world_size: EP2_ISLAND_TP,
         };
-        let per_island = cfg.n_routed_experts / 2;
-        let expert_range = (island * per_island)..((island + 1) * per_island);
+        let partition =
+            ExpertPartition::ep2(island, cfg.n_routed_experts, ep2_interleave_enabled());
         Self::load_partitioned_with(
-            vb,
-            cfg,
-            comm,
-            quant,
-            tp,
-            routed_tp,
-            expert_range,
-            false,
-            loader,
+            vb, cfg, comm, quant, tp, routed_tp, partition, false, loader,
         )
     }
 
@@ -745,7 +1051,7 @@ impl Glm5NextMoeNvfp4 {
         quant: &QuantizedConfig,
         shared_tp: Glm5NextTpRank,
         routed_tp: Glm5NextTpRank,
-        expert_range: std::ops::Range<usize>,
+        partition: ExpertPartition,
         allow_route_shard: bool,
         loader: Option<&Arc<Glm5NextDirectLoader>>,
     ) -> Result<Self> {
@@ -769,7 +1075,7 @@ impl Glm5NextMoeNvfp4 {
             })
             .transpose()?;
         #[cfg(feature = "v100")]
-        let router_f16 = vb
+        let mut router_f16 = vb
             .device()
             .is_cuda()
             .then(|| router.to_dtype(DType::F16)?.contiguous())
@@ -780,12 +1086,28 @@ impl Glm5NextMoeNvfp4 {
             Shard::default(),
             DType::F32,
         )?;
-        let shared_experts = Glm5NextSharedExpert::load_sharded(
+        #[cfg(feature = "v100")]
+        let fuse_router_arg = fuse_router_shared_enabled()
+            .then_some(router_f16.as_ref())
+            .flatten();
+        #[cfg(not(feature = "v100"))]
+        let fuse_router_arg: Option<&Tensor> = None;
+        let (shared_experts, fused_router_shared) = Glm5NextSharedExpert::load_sharded_with_router(
             vb.pp("shared_experts"),
             cfg,
             shared_tp.shard(ROW_DIM),
             shared_tp.shard(COL_DIM),
+            fuse_router_arg,
         )?;
+        #[cfg(feature = "v100")]
+        let router_shared_gate_up_f16 = if let Some(fused) = fused_router_shared {
+            router_f16 = Some(fused.narrow(0, 0, n_experts)?);
+            Some(fused)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "v100"))]
+        let _ = fused_router_shared;
         let shared_dense = shared_experts
             .dense_weights()
             .filter(|w| {
@@ -823,12 +1145,12 @@ impl Glm5NextMoeNvfp4 {
             .is_cuda()
             .then(|| crate::v100::glm5_moe_nvfp4::new_route_counter(vb.device()))
             .transpose()?;
-        let experts = Glm5NextNvfp4Experts::load_range_with(
+        let experts = Glm5NextNvfp4Experts::load_partition_with(
             &vb.pp("experts"),
             cfg,
             quant,
             routed_tp,
-            expert_range,
+            partition,
             loader,
         )?;
         let route_shard = (allow_route_shard && comm.world_size() > 1).then(|| RouterShard {
@@ -844,6 +1166,8 @@ impl Glm5NextMoeNvfp4 {
             router_bf16,
             #[cfg(feature = "v100")]
             router_f16,
+            #[cfg(feature = "v100")]
+            router_shared_gate_up_f16,
             e_score_correction_bias,
             shared_experts,
             shared_dense,
@@ -967,9 +1291,71 @@ impl Glm5NextMoeNvfp4 {
                 topk: self.num_experts_per_tok,
                 route_scale: self.routed_scaling_factor,
                 swiglu_limit: self.experts.swiglu_limit,
-                expert_base: self.experts.expert_base,
+                expert_base: self.experts.expert_base(),
+                expert_stride: self.experts.expert_stride(),
             },
         )
+    }
+
+    #[cfg(feature = "v100")]
+    fn fused_route_and_shared_act(&self, x: &Tensor) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+        let Some(fused_w) = &self.router_shared_gate_up_f16 else {
+            return Ok(None);
+        };
+        if !self.norm_topk_prob || !crate::v100::enabled() {
+            return Ok(None);
+        }
+        let (rows, hidden) = x.dims2()?;
+        let decode_max_rows =
+            crate::v100::glm5_moe_nvfp4::DECODE_MAX_ROUTES / self.num_experts_per_tok.max(1);
+        if rows <= decode_max_rows
+            || !hidden.is_multiple_of(ROUTER_TC_ALIGN)
+            || x.dtype() != DType::F16
+            || !x.device().is_cuda()
+        {
+            return Ok(None);
+        }
+        let (n_experts, _) = self.router.dims2()?;
+        let (fused_rows, wk) = fused_w.dims2()?;
+        if wk != hidden
+            || fused_rows <= n_experts
+            || !(fused_rows - n_experts).is_multiple_of(2)
+            || !fused_rows.is_multiple_of(ROUTER_TC_ALIGN)
+            || self.num_experts_per_tok != crate::v100::glm5_moe_nvfp4::GLM5_ROUTE_TOPK
+            || n_experts > crate::v100::glm5_moe_nvfp4::MAX_ROUTE_EXPERTS
+        {
+            return Ok(None);
+        }
+        let shared_inter = (fused_rows - n_experts) / 2;
+        let fused_out = router_shared_gemm_f16(x, fused_w)?;
+        crate::v100::glm5_moe_nvfp4::fused_route_swiglu_f16(
+            &fused_out,
+            &self.e_score_correction_bias,
+            n_experts,
+            shared_inter,
+            self.routed_scaling_factor,
+            self.shared_experts.swiglu_limit(),
+        )
+    }
+
+    #[cfg(feature = "v100")]
+    fn make_direct_shared_down(
+        &self,
+        shared_act: Tensor,
+    ) -> Result<Option<crate::v100::glm5_moe_prefill::DirectSharedDown>> {
+        if !fuse_router_shared_enabled() {
+            return Ok(None);
+        }
+        if let Some([_, _, down_f16]) = &self.shared_dense {
+            return crate::v100::glm5_moe_prefill::DirectSharedDown::new_f16(
+                shared_act,
+                down_f16.clone(),
+            );
+        }
+        if let Some(dense) = super::dense::lookup_v100_dense(&**self.shared_experts.down_proj()) {
+            return crate::v100::glm5_moe_prefill::DirectSharedDown::new_w8(shared_act, dense);
+        }
+        Ok(None)
     }
 
     /// This rank's partial output for `x: [tokens, hidden]` with the routing it used, `(out, weights, ids)`: the
@@ -980,6 +1366,40 @@ impl Glm5NextMoeNvfp4 {
             self.fused_block(x, crate::v100::glm5_moe_nvfp4::Glm5Nvfp4BlockPlan::Fused)?
         {
             return Ok((out.to_dtype(x.dtype())?, weights, ids));
+        }
+        #[cfg(feature = "v100")]
+        if self.experts.prefill == MoePrefill::Fused {
+            if let Some((weights, ids, shared_act)) = self.fused_route_and_shared_act(x)? {
+                if let Some(ds) = self.make_direct_shared_down(shared_act.clone())? {
+                    let _guard = crate::v100::glm5_moe_prefill::SharedDownDirectGuard::enter(ds);
+                    if let Some(out) = crate::v100::glm5_moe_prefill::moe_prefill(
+                        &crate::v100::glm5_moe_prefill::Glm5MoePrefill {
+                            gate: &*self.experts.gate,
+                            up: &*self.experts.up,
+                            down: &*self.experts.down,
+                            x,
+                            ids: &ids,
+                            weights: &weights,
+                            shared: x,
+                            swiglu_limit: self.experts.swiglu_limit,
+                            expert_base: self.experts.expert_base(),
+                            expert_stride: self.experts.expert_stride(),
+                        },
+                    )? {
+                        return Ok((out.to_dtype(x.dtype())?, weights, ids));
+                    }
+                }
+                let shared = self.shared_experts.down_proj().forward(&shared_act)?;
+                let out = self.experts.forward(
+                    x,
+                    Glm5NextRoutes {
+                        ids: &ids,
+                        weights: &weights,
+                    },
+                    &shared,
+                )?;
+                return Ok((out, weights, ids));
+            }
         }
         let (weights, ids) = self.route(x)?;
         let shared = self.shared_experts.forward_partial(x)?;
@@ -1011,6 +1431,7 @@ impl Glm5NextMoeNvfp4 {
             if crate::v100::comm_overlap::moe_2half_enabled()
                 && b * s >= crate::v100::comm_overlap::moe_2half_min_rows()
             {
+                let _direct_scope = crate::v100::glm5_moe_prefill::SharedDownDirectGuard::scoped();
                 if let Some(out) = ov.overlap_moe_2half_allreduce(
                     &crate::v100::comm_overlap::Moe2HalfCtx {
                         gate: &*self.experts.gate,
@@ -1018,11 +1439,24 @@ impl Glm5NextMoeNvfp4 {
                         down: &*self.experts.down,
                         x2d: &x2d,
                         swiglu_limit: self.experts.swiglu_limit,
-                        expert_base: self.experts.expert_base,
+                        expert_base: self.experts.expert_base(),
+                        expert_stride: self.experts.expert_stride(),
                         out_shape: (b, s, h),
                     },
                     |start, len| {
                         let xh = x2d.narrow(0, start, len)?.contiguous()?;
+                        if let Some((weights, ids, shared_act)) =
+                            self.fused_route_and_shared_act(&xh)?
+                        {
+                            if let Some(ds) = self.make_direct_shared_down(shared_act.clone())? {
+                                crate::v100::glm5_moe_prefill::set_direct_shared(Some(ds));
+                                return Ok((weights, ids, xh));
+                            }
+                            crate::v100::glm5_moe_prefill::set_direct_shared(None);
+                            let shared = self.shared_experts.down_proj().forward(&shared_act)?;
+                            return Ok((weights, ids, shared));
+                        }
+                        crate::v100::glm5_moe_prefill::set_direct_shared(None);
                         let (weights, ids) = self.route(&xh)?;
                         let shared = self.shared_experts.forward_partial(&xh)?;
                         Ok((weights, ids, shared))
@@ -1031,23 +1465,66 @@ impl Glm5NextMoeNvfp4 {
                     return Ok(out);
                 }
             }
-            let (weights, ids) = self.route(&x2d)?;
-            let shared = self.shared_experts.forward_partial(&x2d)?;
-            if let Some(out) = ov.overlap_moe_down_allreduce_2band(
-                &crate::v100::glm5_moe_prefill::Glm5MoePrefill {
-                    gate: &*self.experts.gate,
-                    up: &*self.experts.up,
-                    down: &*self.experts.down,
-                    x: &x2d,
-                    ids: &ids,
-                    weights: &weights,
-                    shared: &shared,
-                    swiglu_limit: self.experts.swiglu_limit,
-                    expert_base: self.experts.expert_base,
-                },
-                (b, s, h),
-            )? {
-                return Ok(out);
+            if let Some((weights, ids, shared_act)) = self.fused_route_and_shared_act(&x2d)? {
+                if let Some(ds) = self.make_direct_shared_down(shared_act.clone())? {
+                    let _guard = crate::v100::glm5_moe_prefill::SharedDownDirectGuard::enter(ds);
+                    if let Some(out) = ov.overlap_moe_down_allreduce_2band(
+                        &crate::v100::glm5_moe_prefill::Glm5MoePrefill {
+                            gate: &*self.experts.gate,
+                            up: &*self.experts.up,
+                            down: &*self.experts.down,
+                            x: &x2d,
+                            ids: &ids,
+                            weights: &weights,
+                            shared: &x2d,
+                            swiglu_limit: self.experts.swiglu_limit,
+                            expert_base: self.experts.expert_base(),
+                            expert_stride: self.experts.expert_stride(),
+                        },
+                        (b, s, h),
+                    )? {
+                        return Ok(out);
+                    }
+                } else {
+                    let shared = self.shared_experts.down_proj().forward(&shared_act)?;
+                    if let Some(out) = ov.overlap_moe_down_allreduce_2band(
+                        &crate::v100::glm5_moe_prefill::Glm5MoePrefill {
+                            gate: &*self.experts.gate,
+                            up: &*self.experts.up,
+                            down: &*self.experts.down,
+                            x: &x2d,
+                            ids: &ids,
+                            weights: &weights,
+                            shared: &shared,
+                            swiglu_limit: self.experts.swiglu_limit,
+                            expert_base: self.experts.expert_base(),
+                            expert_stride: self.experts.expert_stride(),
+                        },
+                        (b, s, h),
+                    )? {
+                        return Ok(out);
+                    }
+                }
+            } else {
+                let (weights, ids) = self.route(&x2d)?;
+                let shared = self.shared_experts.forward_partial(&x2d)?;
+                if let Some(out) = ov.overlap_moe_down_allreduce_2band(
+                    &crate::v100::glm5_moe_prefill::Glm5MoePrefill {
+                        gate: &*self.experts.gate,
+                        up: &*self.experts.up,
+                        down: &*self.experts.down,
+                        x: &x2d,
+                        ids: &ids,
+                        weights: &weights,
+                        shared: &shared,
+                        swiglu_limit: self.experts.swiglu_limit,
+                        expert_base: self.experts.expert_base(),
+                        expert_stride: self.experts.expert_stride(),
+                    },
+                    (b, s, h),
+                )? {
+                    return Ok(out);
+                }
             }
         }
         self.all_reduce.sum_all_reduce(&self.forward_partial(x)?)
@@ -1137,6 +1614,62 @@ fn router_gemm_f16_to_f32(x: &Tensor, router_f16: &Tensor) -> Result<Tensor> {
     Ok(logits)
 }
 
+/// Tensor-core `[router; shared_gate; shared_up]` GEMM (`x_f16 @ fused_w^T`) with f32 accumulation and f16 output.
+#[cfg(feature = "v100")]
+fn router_shared_gemm_f16(x: &Tensor, fused_w: &Tensor) -> Result<Tensor> {
+    use std::ffi::c_void;
+
+    use candle_core::cuda_backend::{
+        cudarc::cublas::{result::gemm_ex, sys},
+        WrapErr,
+    };
+
+    const ALPHA: f32 = 1.0;
+    const BETA: f32 = 0.0;
+    let (rows, k) = x.dims2()?;
+    let (out_cols, wk) = fused_w.dims2()?;
+    if wk != k {
+        candle_core::bail!("fused router+shared [{out_cols}, {wk}] does not match x [{rows}, {k}]");
+    }
+    let x_f16 = x.to_dtype(DType::F16)?.contiguous()?;
+    let w_f16 = fused_w.contiguous()?;
+    let c_int = |v: usize| i32::try_from(v).map_err(candle_core::Error::wrap);
+    let cuda = x.device().as_cuda_device()?;
+    cuda.cuda_stream()
+        .context()
+        .bind_to_thread()
+        .map_err(candle_core::Error::wrap)?;
+    let blas = cuda.cublas_handle();
+    // Safety: cuBLAS writes every element of out because BETA is 0.
+    let out = unsafe { Tensor::empty((rows, out_cols), DType::F16, x.device())? };
+    mistralrs_quant::v100_retain_capture_tensors([&w_f16, &x_f16, &out])?;
+    unsafe {
+        gemm_ex(
+            *blas.handle(),
+            sys::cublasOperation_t::CUBLAS_OP_T,
+            sys::cublasOperation_t::CUBLAS_OP_N,
+            c_int(out_cols)?,
+            c_int(rows)?,
+            c_int(k)?,
+            std::ptr::from_ref(&ALPHA).cast::<c_void>(),
+            router_cuda_ptr(&w_f16)? as *const c_void,
+            sys::cudaDataType_t::CUDA_R_16F,
+            c_int(k)?,
+            router_cuda_ptr(&x_f16)? as *const c_void,
+            sys::cudaDataType_t::CUDA_R_16F,
+            c_int(k)?,
+            std::ptr::from_ref(&BETA).cast::<c_void>(),
+            router_cuda_ptr(&out)? as *mut c_void,
+            sys::cudaDataType_t::CUDA_R_16F,
+            c_int(out_cols)?,
+            sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        )
+    }
+    .w()?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod htp8_moe_tests {
     use std::{collections::HashMap, sync::Arc};
@@ -1145,7 +1678,11 @@ mod htp8_moe_tests {
     use float8::F8E4M3;
     use mistralrs_quant::{Comm, Id, QuantizedConfig, ShardedSafeTensors, ShardedVarBuilder};
 
-    use super::{Glm5NextMoeNvfp4, Glm5NextTpRank};
+    use super::{
+        ep2_interleave_enabled, parse_ep2_interleave, parse_flag_default_on, ExpertPartition,
+        Glm5NextMoeNvfp4, Glm5NextNvfp4Experts, Glm5NextRoutes, Glm5NextTpRank,
+        FUSE_ROUTER_SHARED_ENV, NVFP4_FAST_PACK_ENV,
+    };
     use crate::models::glm5_next::config::{Glm5NextConfig, Glm5NextLayerType};
 
     fn tiny_moe_cfg() -> Glm5NextConfig {
@@ -1314,6 +1851,8 @@ mod htp8_moe_tests {
             flat_sum = (&flat_sum + flat_r.forward_partial(&x)?)?;
         }
 
+        let interleaved = ep2_interleave_enabled();
+        let want_stride = if interleaved { 2 } else { 1 };
         let mut island0 = Tensor::zeros(want.dims(), DType::F32, &dev)?;
         let mut island1 = Tensor::zeros(want.dims(), DType::F32, &dev)?;
         for rank in 0..8 {
@@ -1327,8 +1866,16 @@ mod htp8_moe_tests {
                     world_size: 8,
                 },
             )?;
+            let want_base = if interleaved {
+                rank / 4
+            } else if rank < 4 {
+                0
+            } else {
+                8
+            };
             assert_eq!(ep_r.experts().num_local_experts(), 8);
-            assert_eq!(ep_r.experts().expert_base(), if rank < 4 { 0 } else { 8 });
+            assert_eq!(ep_r.experts().expert_stride(), want_stride);
+            assert_eq!(ep_r.experts().expert_base(), want_base);
             let part = ep_r.forward_partial(&x)?;
             if rank < 4 {
                 island0 = (&island0 + part)?;
@@ -1351,7 +1898,343 @@ mod htp8_moe_tests {
             diff_flat <= 1e-4,
             "hybrid_ep2 vs flat_tp8 max_abs={diff_flat}"
         );
+
+        for interleave in [false, true] {
+            let mut sum = Tensor::zeros(want.dims(), DType::F32, &dev)?;
+            for rank in 0..8 {
+                let ep_r = Glm5NextMoeNvfp4::load_partitioned_with(
+                    vb.clone(),
+                    &cfg,
+                    &comm,
+                    &quant,
+                    Glm5NextTpRank {
+                        rank,
+                        world_size: 8,
+                    },
+                    Glm5NextTpRank {
+                        rank: rank % 4,
+                        world_size: 4,
+                    },
+                    ExpertPartition::ep2(rank / 4, cfg.n_routed_experts, interleave),
+                    false,
+                    None,
+                )?;
+                sum = (&sum + ep_r.forward_partial(&x)?)?;
+            }
+            let d = (&sum - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(
+                d <= 1e-4,
+                "hybrid_ep2 interleave={interleave} vs unsharded max_abs={d}"
+            );
+        }
         Ok(())
+    }
+
+    #[test]
+    fn expert_partition_ep2_coverage_roundtrip_and_env() {
+        const TOTAL_EXPERTS: usize = 288;
+        const PER_ISLAND: usize = TOTAL_EXPERTS / 2;
+
+        for (interleave, want_stride, want_bases) in [
+            (false, 1usize, [0usize, PER_ISLAND]),
+            (true, 2usize, [0usize, 1usize]),
+        ] {
+            let p0 = ExpertPartition::ep2(0, TOTAL_EXPERTS, interleave);
+            let p1 = ExpertPartition::ep2(1, TOTAL_EXPERTS, interleave);
+            assert_eq!(p0.base, want_bases[0]);
+            assert_eq!(p1.base, want_bases[1]);
+            assert_eq!(p0.stride, want_stride);
+            assert_eq!(p1.stride, want_stride);
+            assert_eq!(p0.count, PER_ISLAND);
+            assert_eq!(p1.count, PER_ISLAND);
+            assert!(!p0.is_full(TOTAL_EXPERTS));
+            assert!(!p1.is_full(TOTAL_EXPERTS));
+
+            let g0: Vec<usize> = p0.iter().collect();
+            let g1: Vec<usize> = p1.iter().collect();
+            assert_eq!(g0.len(), PER_ISLAND);
+            assert_eq!(g1.len(), PER_ISLAND);
+            if interleave {
+                assert!(g0.iter().all(|&g| g.is_multiple_of(2)));
+                assert!(g1.iter().all(|&g| !g.is_multiple_of(2)));
+            } else {
+                assert_eq!(g0, (0..PER_ISLAND).collect::<Vec<_>>());
+                assert_eq!(g1, (PER_ISLAND..TOTAL_EXPERTS).collect::<Vec<_>>());
+            }
+
+            for local in 0..PER_ISLAND {
+                let id0 = p0.global_id(local);
+                let id1 = p1.global_id(local);
+                assert_eq!(g0[local], id0);
+                assert_eq!(g1[local], id1);
+                assert_eq!(p0.map_local(id0), Some(local));
+                assert_eq!(p1.map_local(id0), None);
+                assert_eq!(p1.map_local(id1), Some(local));
+                assert_eq!(p0.map_local(id1), None);
+            }
+            assert_eq!(p0.map_local(TOTAL_EXPERTS), None);
+            assert_eq!(p1.map_local(TOTAL_EXPERTS), None);
+            assert_eq!(p0.map_local(TOTAL_EXPERTS + 1), None);
+            assert_eq!(p1.map_local(TOTAL_EXPERTS + 1), None);
+
+            let mut union = Vec::with_capacity(TOTAL_EXPERTS);
+            union.extend_from_slice(&g0);
+            union.extend_from_slice(&g1);
+            union.sort_unstable();
+            assert_eq!(union, (0..TOTAL_EXPERTS).collect::<Vec<_>>());
+        }
+
+        assert!(ExpertPartition::contiguous(0, TOTAL_EXPERTS).is_full(TOTAL_EXPERTS));
+        assert_eq!(
+            ExpertPartition::from_range(PER_ISLAND..TOTAL_EXPERTS),
+            ExpertPartition::ep2(1, TOTAL_EXPERTS, false)
+        );
+
+        assert!(parse_ep2_interleave(None));
+        for val in ["", "1", "true", "TRUE", "on", "yes"] {
+            assert!(parse_ep2_interleave(Some(val)), "expected true for `{val}`");
+        }
+        for val in ["0", " 0 ", "false", "FALSE", "off", "Off"] {
+            assert!(
+                !parse_ep2_interleave(Some(val)),
+                "expected false for `{val}`"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_local_routes_interleaved_ep2_sums_to_full() -> candle_core::Result<()> {
+        let dev = Device::Cpu;
+        let cfg = tiny_moe_cfg();
+        let (vb, quant) = synth_nvfp4_moe_vb(&cfg, &dev);
+        let tp = Glm5NextTpRank {
+            rank: 0,
+            world_size: 1,
+        };
+        let experts_vb = vb.pp("experts");
+        let full = Glm5NextNvfp4Experts::load_partition_with(
+            &experts_vb,
+            &cfg,
+            &quant,
+            tp,
+            ExpertPartition::contiguous(0, cfg.n_routed_experts),
+            None,
+        )?;
+        let island0 = Glm5NextNvfp4Experts::load_partition_with(
+            &experts_vb,
+            &cfg,
+            &quant,
+            tp,
+            ExpertPartition::ep2(0, cfg.n_routed_experts, true),
+            None,
+        )?;
+        let island1 = Glm5NextNvfp4Experts::load_partition_with(
+            &experts_vb,
+            &cfg,
+            &quant,
+            tp,
+            ExpertPartition::ep2(1, cfg.n_routed_experts, true),
+            None,
+        )?;
+
+        let tokens = 3usize;
+        let topk = cfg.num_experts_per_tok;
+        let ids_raw: Vec<u32> = vec![
+            0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, 0, 1, 4, 5, 10, 11, 14, 15,
+        ];
+        let w_raw: Vec<f32> = (0..ids_raw.len())
+            .map(|i| 0.1 + (i % 7) as f32 * 0.05)
+            .collect();
+        let ids = Tensor::from_vec(ids_raw.clone(), (tokens, topk), &dev)?;
+        let weights = Tensor::from_vec(w_raw.clone(), (tokens, topk), &dev)?;
+        let routes = Glm5NextRoutes {
+            ids: &ids,
+            weights: &weights,
+        };
+
+        let (ids0_t, w0_t) = island0.filter_local_routes(routes)?;
+        let (ids1_t, w1_t) = island1.filter_local_routes(routes)?;
+        let ids0 = ids0_t.flatten_all()?.to_vec1::<u32>()?;
+        let w0 = w0_t.flatten_all()?.to_vec1::<f32>()?;
+        let ids1 = ids1_t.flatten_all()?.to_vec1::<u32>()?;
+        let w1 = w1_t.flatten_all()?.to_vec1::<f32>()?;
+        for (i, (&g, &w)) in ids_raw.iter().zip(&w_raw).enumerate() {
+            if g.is_multiple_of(2) {
+                assert_eq!(ids0[i], g / 2);
+                assert_eq!(w0[i], w);
+                assert_eq!(ids1[i], 0);
+                assert_eq!(w1[i], 0.0);
+            } else {
+                assert_eq!(ids0[i], 0);
+                assert_eq!(w0[i], 0.0);
+                assert_eq!(ids1[i], (g - 1) / 2);
+                assert_eq!(w1[i], w);
+            }
+            assert!(((w0[i] + w1[i]) - w).abs() <= 1e-6);
+        }
+
+        let x_vals: Vec<f32> = (0..(tokens * cfg.hidden_size))
+            .map(|i| ((i as f32 * 0.193).cos()) * 0.7)
+            .collect();
+        let x = Tensor::from_vec(x_vals, (tokens, cfg.hidden_size), &dev)?;
+        let shared_vals: Vec<f32> = (0..(tokens * cfg.hidden_size))
+            .map(|i| ((i as f32 * 0.071).sin()) * 0.3)
+            .collect();
+        let shared = Tensor::from_vec(shared_vals, (tokens, cfg.hidden_size), &dev)?;
+        let zero_shared = Tensor::zeros((tokens, cfg.hidden_size), DType::F32, &dev)?;
+
+        let want = full.forward(&x, routes, &shared)?;
+        let got0 = island0.forward(&x, routes, &shared)?;
+        let got1 = island1.forward(&x, routes, &zero_shared)?;
+        let got = (&got0 + &got1)?;
+        let max_abs = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            max_abs <= 1e-4,
+            "interleaved EP2 filter_local_routes sum mismatch: max_abs={max_abs}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nvfp4_fast_pack_decode_is_bit_exact_and_bijective() {
+        const FAST_PACK_A_MASK: u32 = 0x8e8e_8e8e;
+        const FAST_PACK_B_MAG_MASK: u32 = 0x0e0e_0e0e;
+        const FAST_PACK_B_SIGN_MASK: u32 = 0x8080_8080;
+        const REF_SIGN_MASK: u32 = 0x8000_8000;
+        const REF_EXP_MANT_MASK: u32 = 0x0e00_0e00;
+        const FAST_PACK_PRMT_EVEN: u32 = 0x2404;
+        const FAST_PACK_PRMT_ODD: u32 = 0x3414;
+        const RANDOM_WORDS: usize = 100_000;
+
+        let byte_perm = |a: u32, b: u32, sel: u32| -> u32 {
+            let bytes = [
+                (a & 0xff) as u8,
+                ((a >> 8) & 0xff) as u8,
+                ((a >> 16) & 0xff) as u8,
+                ((a >> 24) & 0xff) as u8,
+                (b & 0xff) as u8,
+                ((b >> 8) & 0xff) as u8,
+                ((b >> 16) & 0xff) as u8,
+                ((b >> 24) & 0xff) as u8,
+            ];
+            let mut out = 0u32;
+            for i in 0..4 {
+                let idx = ((sel >> (i * 4)) & 0x7) as usize;
+                out |= (bytes[idx] as u32) << (i * 8);
+            }
+            out
+        };
+        let pack_byte = |a: u32, b: u32| -> u32 {
+            ((a & 0x8) << 4) | ((b & 0x7) << 4) | ((a & 0x7) << 1) | ((b >> 3) & 0x1)
+        };
+        let unpack_byte = |byte: u32| -> (u32, u32) {
+            (
+                ((byte >> 4) & 0x8) | ((byte >> 1) & 0x7),
+                ((byte & 0x1) << 3) | ((byte >> 4) & 0x7),
+            )
+        };
+        let fast_pack_u32 = |w: u32| -> u32 {
+            let b0 = pack_byte(w & 0xf, (w >> 8) & 0xf);
+            let b1 = pack_byte((w >> 4) & 0xf, (w >> 12) & 0xf);
+            let b2 = pack_byte((w >> 16) & 0xf, (w >> 24) & 0xf);
+            let b3 = pack_byte((w >> 20) & 0xf, (w >> 28) & 0xf);
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        };
+        let fast_unpack_u32 = |p: u32| -> u32 {
+            let (n0, n2) = unpack_byte(p & 0xff);
+            let (n1, n3) = unpack_byte((p >> 8) & 0xff);
+            let (n4, n6) = unpack_byte((p >> 16) & 0xff);
+            let (n5, n7) = unpack_byte((p >> 24) & 0xff);
+            n0 | (n1 << 4)
+                | (n2 << 8)
+                | (n3 << 12)
+                | (n4 << 16)
+                | (n5 << 20)
+                | (n6 << 24)
+                | (n7 << 28)
+        };
+        let decode_ref = |w: u32| -> [u32; 4] {
+            [
+                ((w << 12) & REF_SIGN_MASK) | ((w << 9) & REF_EXP_MANT_MASK),
+                ((w << 8) & REF_SIGN_MASK) | ((w << 5) & REF_EXP_MANT_MASK),
+                ((w << 4) & REF_SIGN_MASK) | ((w << 1) & REF_EXP_MANT_MASK),
+                (w & REF_SIGN_MASK) | ((w >> 3) & REF_EXP_MANT_MASK),
+            ]
+        };
+        let decode_fast = |p: u32| -> [u32; 4] {
+            let a = p & FAST_PACK_A_MASK;
+            let v0 = byte_perm(a, 0, FAST_PACK_PRMT_EVEN);
+            let v1 = byte_perm(a, 0, FAST_PACK_PRMT_ODD);
+            let bm = (p >> 3) & FAST_PACK_B_MAG_MASK;
+            let bs = p << 7;
+            // Mirrors PTX lop3.b32 ..., 0xf8 (A | (B & C)).
+            let b = bm | (bs & FAST_PACK_B_SIGN_MASK);
+            let v2 = byte_perm(b, 0, FAST_PACK_PRMT_EVEN);
+            let v3 = byte_perm(b, 0, FAST_PACK_PRMT_ODD);
+            [v0, v1, v2, v3]
+        };
+
+        // All 32 basis bits must permute bijectively with exact inverse and bit-exact decode.
+        let mut basis_images = 0u32;
+        for bit in 0..32u32 {
+            let w = 1u32 << bit;
+            let p = fast_pack_u32(w);
+            assert_eq!(p.count_ones(), 1, "basis bit {bit} not 1-bit permutation");
+            assert_eq!(basis_images & p, 0, "basis bit {bit} collided");
+            basis_images |= p;
+            assert_eq!(fast_unpack_u32(p), w, "roundtrip failed on basis bit {bit}");
+            assert_eq!(
+                decode_fast(p),
+                decode_ref(w),
+                "decode mismatch on basis bit {bit}"
+            );
+        }
+        assert_eq!(basis_images, u32::MAX);
+
+        // Exhaustive check of all 256 nibble-pair byte values at every byte lane.
+        for lane in 0..4u32 {
+            for val in 0..=255u32 {
+                let w = val << (lane * 8);
+                let p = fast_pack_u32(w);
+                assert_eq!(fast_unpack_u32(p), w);
+                assert_eq!(decode_fast(p), decode_ref(w));
+            }
+        }
+
+        // High-coverage randomized check including corner patterns.
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        for w in [
+            0u32,
+            u32::MAX,
+            0x8888_8888,
+            0x7777_7777,
+            0x0123_4567,
+            0x89ab_cdef,
+        ] {
+            let p = fast_pack_u32(w);
+            assert_eq!(fast_unpack_u32(p), w);
+            assert_eq!(decode_fast(p), decode_ref(w));
+        }
+        for _ in 0..RANDOM_WORDS {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let w = (seed >> 32) as u32;
+            let p = fast_pack_u32(w);
+            assert_eq!(fast_unpack_u32(p), w);
+            assert_eq!(decode_fast(p), decode_ref(w));
+        }
+
+        // Verify env flag defaults and disable values.
+        assert_eq!(NVFP4_FAST_PACK_ENV, "GLM5_NVFP4_FAST_PACK");
+        assert_eq!(FUSE_ROUTER_SHARED_ENV, "GLM5_MOE_FUSE_ROUTER_SHARED");
+        assert!(parse_flag_default_on(None));
+        for val in ["", "1", "true", "on"] {
+            assert!(parse_flag_default_on(Some(val)));
+        }
+        for val in ["0", " 0 ", "false", "FALSE", "off"] {
+            assert!(!parse_flag_default_on(Some(val)));
+        }
     }
 }
 
@@ -2369,7 +3252,7 @@ mod v100_tests {
                     let spec = StackSpec {
                         host_experts: &experts_vb,
                         quant: &quant,
-                        expert_range: 0..cfg.n_routed_experts,
+                        partition: ExpertPartition::contiguous(0, cfg.n_routed_experts),
                         out_dim,
                         in_dim,
                         split_axis,
@@ -2450,6 +3333,7 @@ mod v100_tests {
                 shared: &shared,
                 swiglu_limit: moe.experts.swiglu_limit,
                 expert_base: moe.experts.expert_base(),
+                expert_stride: moe.experts.expert_stride(),
             };
             for block_rows in [DownBlockRows::Small, DownBlockRows::Large] {
                 let probe = PrefillPass::with_atomic_free(&call, None, true)?.expect("af pass");
@@ -2509,46 +3393,348 @@ mod v100_tests {
                 );
             }
 
-            // Verify Hybrid EP2 partial expert_base > 0 with non-local routes (route_pos == -1).
-            let ep_range = (cfg.n_routed_experts / 2)..cfg.n_routed_experts;
-            let ep_experts = Glm5NextNvfp4Experts::load_range_with(
-                &vb.pp("experts"),
+            // Verify Hybrid EP2 contiguous and interleaved partitions with non-local routes.
+            let full_af = PrefillPass::with_atomic_free(&call, None, true)?.expect("full af");
+            full_af.dispatch()?;
+            let full_out = full_af.down(&full_af.gate_up()?)?;
+            let zero_shared = Tensor::zeros(shared.dims(), DType::F16, &dev)?;
+            for interleave in [false, true] {
+                let mut sum_af = Tensor::zeros(full_out.dims(), DType::F32, &dev)?;
+                for island in 0..2 {
+                    let ep_experts = Glm5NextNvfp4Experts::load_partition_with(
+                        &vb.pp("experts"),
+                        &cfg,
+                        &quant,
+                        Glm5NextTpRank {
+                            rank: 0,
+                            world_size: 1,
+                        },
+                        ExpertPartition::ep2(island, cfg.n_routed_experts, interleave),
+                        None,
+                    )?;
+                    let ep_shared = if island == 0 { &shared } else { &zero_shared };
+                    let ep_call = Glm5MoePrefill {
+                        gate: &*ep_experts.gate,
+                        up: &*ep_experts.up,
+                        down: &*ep_experts.down,
+                        x: &x,
+                        ids: &ids,
+                        weights: &weights,
+                        shared: ep_shared,
+                        swiglu_limit: ep_experts.swiglu_limit,
+                        expert_base: ep_experts.expert_base(),
+                        expert_stride: ep_experts.expert_stride(),
+                    };
+                    let ep_af =
+                        PrefillPass::with_atomic_free(&ep_call, None, true)?.expect("ep af");
+                    let ep_leg =
+                        PrefillPass::with_atomic_free(&ep_call, None, false)?.expect("ep leg");
+                    ep_af.dispatch()?;
+                    ep_leg.dispatch()?;
+                    let ep_out_af = ep_af.down(&ep_af.gate_up()?)?;
+                    let ep_out_leg = ep_leg.down(&ep_leg.gate_up()?)?;
+                    let ep_d = diff(
+                        &ep_out_af.to_device(&Device::Cpu)?,
+                        &ep_out_leg.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+                    )?;
+                    assert!(
+                        ep_d.rel_rms < REL_RMS_TOL,
+                        "EP2 interleave={interleave} island={island} h={hidden} i={inter}: rel_rms {}",
+                        ep_d.rel_rms
+                    );
+                    sum_af = (&sum_af + ep_out_af.to_dtype(DType::F32)?)?;
+                }
+                let sum_d = diff(
+                    &sum_af.to_device(&Device::Cpu)?,
+                    &full_out.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+                )?;
+                assert!(
+                    sum_d.rel_rms < REL_RMS_TOL,
+                    "EP2 interleave={interleave} sum vs full h={hidden} i={inter}: rel_rms {}",
+                    sum_d.rel_rms
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_ep2_decode_and_block_match_full() -> Result<()> {
+        let Some(dev) = sm70() else {
+            return Ok(());
+        };
+        let cfg = synthetic_config();
+        let tensors = synthetic_tensors(&cfg)?;
+        let quant: QuantizedConfig =
+            serde_json::from_str(MODELOPT_NVFP4).map_err(candle_core::Error::wrap)?;
+        let comm = Arc::new(Comm::from_device(Id::new(), &dev, 0, 1)?);
+        let vb = ShardedSafeTensors::wrap(tensors, DType::F16, dev.clone());
+        let ref_moe = Glm5NextMoeNvfp4::load_rank(
+            vb.clone(),
+            &cfg,
+            &comm,
+            &quant,
+            Glm5NextTpRank {
+                rank: 0,
+                world_size: 1,
+            },
+        )?;
+        let mut ep_ranks = Vec::with_capacity(8);
+        for rank in 0..8 {
+            ep_ranks.push(Glm5NextMoeNvfp4::load_partitioned_with(
+                vb.clone(),
                 &cfg,
+                &comm,
                 &quant,
                 Glm5NextTpRank {
-                    rank: 0,
-                    world_size: 1,
+                    rank,
+                    world_size: 8,
                 },
-                ep_range,
+                Glm5NextTpRank {
+                    rank: rank % 4,
+                    world_size: 4,
+                },
+                ExpertPartition::ep2(rank / 4, cfg.n_routed_experts, true),
+                false,
                 None,
-            )?;
-            let ep_call = Glm5MoePrefill {
-                gate: &*ep_experts.gate,
-                up: &*ep_experts.up,
-                down: &*ep_experts.down,
-                x: &x,
-                ids: &ids,
-                weights: &weights,
-                shared: &shared,
-                swiglu_limit: ep_experts.swiglu_limit,
-                expert_base: ep_experts.expert_base(),
-            };
-            let ep_af = PrefillPass::with_atomic_free(&ep_call, None, true)?.expect("ep af");
-            let ep_leg = PrefillPass::with_atomic_free(&ep_call, None, false)?.expect("ep leg");
-            ep_af.dispatch()?;
-            ep_leg.dispatch()?;
-            let ep_out_af = ep_af.down(&ep_af.gate_up()?)?;
-            let ep_out_leg = ep_leg.down(&ep_leg.gate_up()?)?;
-            let ep_d = diff(
-                &ep_out_af.to_device(&Device::Cpu)?,
-                &ep_out_leg.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+            )?);
+        }
+
+        // Cover M=1 (t1 front + ungrouped), M=4 (front + grouped), and M=16 (tc8 front + grouped).
+        for m in [1usize, 4, 16] {
+            let x = Tensor::randn(0f32, 1.0, (m, SYNTH_HIDDEN), &Device::Cpu)?
+                .to_dtype(DType::F16)?
+                .to_device(&dev)?;
+            let (want_block, want_w, want_ids) = ref_moe
+                .fused_block(&x, Glm5Nvfp4BlockPlan::Fused)?
+                .expect("ref fused block");
+            let mut got_block = Tensor::zeros(want_block.dims(), DType::F32, &dev)?;
+            for ep_r in &ep_ranks {
+                let (part, _, _) = ep_r
+                    .fused_block(&x, Glm5Nvfp4BlockPlan::Fused)?
+                    .expect("ep fused block");
+                got_block = (&got_block + part.to_dtype(DType::F32)?)?;
+            }
+            let bd = diff(
+                &got_block.to_device(&Device::Cpu)?,
+                &want_block.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
             )?;
             assert!(
-                ep_d.rel_rms < REL_RMS_TOL,
-                "EP2 h={hidden} i={inter}: rel_rms {}",
-                ep_d.rel_rms
+                bd.rel_rms < REL_RMS_TOL,
+                "interleaved EP2 block M={m}: rel_rms {}",
+                bd.rel_rms
+            );
+
+            assert_plans_agree(&ep_ranks[0], &x, "ep2-interleave-i0")?;
+            assert_plans_agree(&ep_ranks[4], &x, "ep2-interleave-i1")?;
+
+            let routes = Glm5NextRoutes {
+                ids: &want_ids,
+                weights: &want_w,
+            };
+            let shared_ref = ref_moe.shared_experts.forward_partial(&x)?;
+            let want_dec = ref_moe.experts.forward(&x, routes, &shared_ref)?;
+            let mut got_dec = Tensor::zeros(want_dec.dims(), DType::F32, &dev)?;
+            for ep_r in &ep_ranks {
+                let sh_r = ep_r.shared_experts.forward_partial(&x)?;
+                let part = ep_r.experts.forward(&x, routes, &sh_r)?;
+                got_dec = (&got_dec + part.to_dtype(DType::F32)?)?;
+            }
+            let dd = diff(
+                &got_dec.to_device(&Device::Cpu)?,
+                &want_dec.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+            )?;
+            assert!(
+                dd.rel_rms < REL_RMS_TOL,
+                "interleaved EP2 decode M={m}: rel_rms {}",
+                dd.rel_rms
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nvfp4_fast_pack_gpu_decode_is_bit_exact() -> Result<()> {
+        const COUNT: usize = 65_536;
+        let Some(dev) = sm70() else {
+            return Ok(());
+        };
+        let mut rng = Lcg(0x7061_636b_2026_0001);
+        let mut host_words = Vec::with_capacity(COUNT);
+        let mut host_scales = Vec::with_capacity(COUNT);
+        for &edge in &[
+            0u32,
+            u32::MAX,
+            0x8888_8888,
+            0x7777_7777,
+            0x0123_4567,
+            0x89ab_cdef,
+        ] {
+            host_words.push(edge);
+            host_scales.push(F8E4M3::from_f32(1.5).to_bits());
+        }
+        for b in 0..=255u32 {
+            host_words.push(b | (b << 8) | (b << 16) | (b << 24));
+            host_scales.push(b as u8);
+        }
+        while host_words.len() < COUNT {
+            host_words.push((rng.next() << 1) ^ rng.next());
+            host_scales.push((rng.next() & 0xff) as u8);
+        }
+        let words = Tensor::from_vec(host_words.clone(), COUNT, &dev)?;
+        let scales = Tensor::from_vec(host_scales, COUNT, &dev)?;
+        let (ref_out, fast_out) =
+            crate::v100::glm5_moe_nvfp4::fast_decode_parity_gpu(&words, &scales)?;
+        let ref_vec = ref_out.flatten_all()?.to_vec1::<u32>()?;
+        let fast_vec = fast_out.flatten_all()?.to_vec1::<u32>()?;
+        assert_eq!(ref_vec, fast_vec, "SM70 fast-pack decode must be bit-exact");
+
+        // Verify in-place pack + unpack roundtrip on u8 expert weight storage.
+        let raw_bytes: Vec<u8> = host_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let weight = Tensor::from_vec(raw_bytes.clone(), (1, 1024, 256), &dev)?;
+        assert!(crate::v100::glm5_moe_nvfp4::fast_pack_weight_inplace(
+            &weight
+        )?);
+        crate::v100::glm5_moe_nvfp4::fast_unpack_weight_inplace(&weight)?;
+        let roundtrip = weight.flatten_all()?.to_vec1::<u8>()?;
+        assert_eq!(
+            roundtrip, raw_bytes,
+            "SM70 fast-pack/unpack roundtrip must be bit-exact"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fused_router_shared_and_direct_down_match_unfused_prefill() -> Result<()> {
+        const ROWS: usize = 96;
+        let Some(dev) = sm70() else {
+            return Ok(());
+        };
+        let cfg = synthetic_config();
+        let tensors = synthetic_tensors(&cfg)?;
+        let quant: QuantizedConfig =
+            serde_json::from_str(MODELOPT_NVFP4).map_err(candle_core::Error::wrap)?;
+        let comm = Arc::new(Comm::from_device(Id::new(), &dev, 0, 1)?);
+        let vb = ShardedSafeTensors::wrap(tensors, DType::F16, dev.clone());
+        let moe = Glm5NextMoeNvfp4::load_rank(
+            vb,
+            &cfg,
+            &comm,
+            &quant,
+            Glm5NextTpRank {
+                rank: 0,
+                world_size: 1,
+            },
+        )?;
+        assert!(
+            moe.router_shared_gate_up_f16.is_some(),
+            "expected fused [router; shared_gate; shared_up] weight on SM70"
+        );
+        let x = Tensor::randn(0f32, 1.0, (ROWS, SYNTH_HIDDEN), &Device::Cpu)?
+            .to_dtype(DType::F16)?
+            .to_device(&dev)?;
+        let (fused_w, fused_ids, shared_act) = moe
+            .fused_route_and_shared_act(&x)?
+            .expect("fused route+shared_act");
+        let shared_from_fused = moe.shared_experts.down_proj().forward(&shared_act)?;
+        let shared_ref = moe.shared_experts.forward_partial(&x)?;
+        let sh_d = diff(
+            &shared_from_fused.to_device(&Device::Cpu)?,
+            &shared_ref.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+        )?;
+        assert!(
+            sh_d.rel_rms < REL_RMS_TOL,
+            "fused shared_act -> down_proj mismatch: rel_rms {}",
+            sh_d.rel_rms
+        );
+
+        let ds = moe
+            .make_direct_shared_down(shared_act)?
+            .expect("direct shared_down");
+        let ref_call = crate::v100::glm5_moe_prefill::Glm5MoePrefill {
+            gate: &*moe.experts.gate,
+            up: &*moe.experts.up,
+            down: &*moe.experts.down,
+            x: &x,
+            ids: &fused_ids,
+            weights: &fused_w,
+            shared: &shared_from_fused,
+            swiglu_limit: moe.experts.swiglu_limit,
+            expert_base: moe.experts.expert_base(),
+            expert_stride: moe.experts.expert_stride(),
+        };
+        let want_full =
+            crate::v100::glm5_moe_prefill::moe_prefill(&ref_call)?.expect("ref prefill");
+
+        let direct_call = crate::v100::glm5_moe_prefill::Glm5MoePrefill {
+            shared: &x,
+            ..ref_call
+        };
+        let got_full = {
+            let _guard = crate::v100::glm5_moe_prefill::SharedDownDirectGuard::enter(ds.clone());
+            crate::v100::glm5_moe_prefill::moe_prefill(&direct_call)?.expect("direct prefill")
+        };
+        let full_d = diff(
+            &got_full.to_device(&Device::Cpu)?,
+            &want_full.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+        )?;
+        assert!(
+            full_d.rel_rms < REL_RMS_TOL,
+            "direct shared_down full prefill mismatch: rel_rms {}",
+            full_d.rel_rms
+        );
+
+        let half_cols = SYNTH_HIDDEN / 2;
+        let pass = {
+            let _guard = crate::v100::glm5_moe_prefill::SharedDownDirectGuard::enter(ds);
+            crate::v100::glm5_moe_prefill::PrefillPass::new(&direct_call, None)?
+                .expect("direct pass")
+        };
+        assert!(pass.has_direct_shared_down());
+        pass.dispatch()?;
+        let act = pass.gate_up()?;
+        let mut band_parts = Vec::with_capacity(2);
+        let mut band_shared_parts = Vec::with_capacity(2);
+        for b in 0..2 {
+            let col_base = b * half_cols;
+            let io_a = Tensor::zeros((ROWS, half_cols), DType::F16, &dev)?;
+            pass.down_band_into(&crate::v100::glm5_moe_prefill::DownBand {
+                act: &act,
+                band_io: &io_a,
+                col_base,
+                cols: half_cols,
+            })?;
+            band_parts.push(io_a);
+
+            let io_b = Tensor::zeros((ROWS, half_cols), DType::F16, &dev)?;
+            pass.down_band_from_shared_into(&crate::v100::glm5_moe_prefill::DownBand {
+                act: &act,
+                band_io: &io_b,
+                col_base,
+                cols: half_cols,
+            })?;
+            band_shared_parts.push(io_b);
+        }
+        let stitched_a = Tensor::cat(&band_parts, 1)?;
+        let stitched_b = Tensor::cat(&band_shared_parts, 1)?;
+        let band_a_d = diff(
+            &stitched_a.to_device(&Device::Cpu)?,
+            &want_full.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+        )?;
+        let band_b_d = diff(
+            &stitched_b.to_device(&Device::Cpu)?,
+            &want_full.to_device(&Device::Cpu)?.to_dtype(DType::F32)?,
+        )?;
+        assert!(
+            band_a_d.rel_rms < REL_RMS_TOL,
+            "direct shared_down down_band_into mismatch: rel_rms {}",
+            band_a_d.rel_rms
+        );
+        assert!(
+            band_b_d.rel_rms < REL_RMS_TOL,
+            "direct shared_down down_band_from_shared_into mismatch: rel_rms {}",
+            band_b_d.rel_rms
+        );
         Ok(())
     }
 }

@@ -29,12 +29,37 @@ pub(crate) const TOPK_CHUNK: usize = 8192;
 pub(crate) const MERGE_MAX_CHUNKS: usize = 16;
 /// f32 fields of a candidate: the two halves of its order key and its pool + 1, zero for none.
 pub(crate) const CANDIDATE_FIELDS: usize = 3;
+pub(crate) const INDEX_DECODE_ISLAND_TP4_ENV: &str = "GLM5_INDEX_DECODE_ISLAND_TP4";
+pub(crate) const DUAL_ISLAND_WORLD: usize = 8;
+
+pub(crate) fn index_decode_island_tp4_enabled_from(raw: Option<&str>, world: usize) -> bool {
+    if world != DUAL_ISLAND_WORLD {
+        return false;
+    }
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("0") => false,
+        Some(s) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => false,
+        Some("1") => true,
+        Some(s) if s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => true,
+        _ => true,
+    }
+}
+
+#[cfg(all(feature = "cuda", feature = "nccl", feature = "v100"))]
+pub(crate) fn index_decode_island_tp4_enabled(world: usize) -> bool {
+    index_decode_island_tp4_enabled_from(
+        std::env::var(INDEX_DECODE_ISLAND_TP4_ENV).ok().as_deref(),
+        world,
+    )
+}
 
 /// The indexer's place in its tensor-parallel group and the switches that may split its work over the group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IndexSharding {
     pub rank: usize,
     pub world: usize,
+    pub decode_rank: usize,
+    pub decode_world: usize,
     pub rows: IndexShard,
     pub decode: IndexDecode,
 }
@@ -86,9 +111,18 @@ impl IndexSharding {
         Self {
             rank,
             world,
+            decode_rank: rank,
+            decode_world: world,
             rows,
             decode,
         }
+    }
+
+    // Dual-island HTP8 keeps kpool replicated so single-row decode shards within the 4-GPU NVLink2 island.
+    pub(crate) fn with_decode_group(mut self, decode_rank: usize, decode_world: usize) -> Self {
+        self.decode_rank = decode_rank;
+        self.decode_world = decode_world;
+        self
     }
 
     fn shares_rows(self, pools: usize) -> bool {
@@ -140,17 +174,18 @@ impl IndexSharding {
 
     /// The split of a single row's pools whose scores take `stride` slots, when the ranks split them.
     pub(crate) fn pool_shards(self, stride: usize) -> Option<PoolShards> {
-        if self.world < 2
+        let world = self.decode_world;
+        if world < 2
             || self.decode != IndexDecode::Sharded
             || stride < POOL_SHARD_MIN_STRIDE
-            || !stride.is_multiple_of(self.world * POOL_SHARD_ALIGN)
+            || !stride.is_multiple_of(world * POOL_SHARD_ALIGN)
         {
             return None;
         }
-        let capacity = stride / self.world;
+        let capacity = stride / world;
         let chunks = capacity.div_ceil(TOPK_CHUNK);
-        (self.world * chunks <= MERGE_MAX_CHUNKS).then_some(PoolShards {
-            world: self.world,
+        (world * chunks <= MERGE_MAX_CHUNKS).then_some(PoolShards {
+            world,
             capacity,
             chunks,
         })
@@ -279,6 +314,8 @@ impl PoolShards {
 
 /// Minimum tokens in a prefill score pass before dispatching the SM70 key-stationary indexer kernel.
 pub(crate) const KS_PREFILL_MIN_TOKENS: usize = 16;
+pub(crate) const KS_SINGLE_VERIFY_MIN_TOKENS: usize = 3;
+pub(crate) const KS_SINGLE_VERIFY_MAX_TOKENS: usize = 260;
 
 pub(crate) const fn should_use_ks_prefill_score(
     tokens: usize,
@@ -286,6 +323,11 @@ pub(crate) const fn should_use_ks_prefill_score(
     tree_mode: bool,
 ) -> bool {
     !has_device_past && !tree_mode && tokens >= KS_PREFILL_MIN_TOKENS
+}
+
+#[cfg(test)]
+pub(crate) const fn should_use_ks_single_verify_score(batch: usize, tokens: usize) -> bool {
+    batch == 1 && tokens >= KS_SINGLE_VERIFY_MIN_TOKENS && tokens <= KS_SINGLE_VERIFY_MAX_TOKENS
 }
 
 #[cfg(test)]
@@ -956,5 +998,44 @@ mod tests {
             assert!(order_key(pair[0]) < order_key(pair[1]), "{pair:?}");
         }
         assert_eq!(order_key(-0.0), order_key(0.0));
+    }
+
+    #[test]
+    fn island_tp4_decode_sharding_env_and_routing() {
+        assert!(index_decode_island_tp4_enabled_from(None, 8));
+        assert!(index_decode_island_tp4_enabled_from(Some("1"), 8));
+        assert!(index_decode_island_tp4_enabled_from(Some("true"), 8));
+        assert!(!index_decode_island_tp4_enabled_from(Some("0"), 8));
+        assert!(!index_decode_island_tp4_enabled_from(Some("off"), 8));
+        assert!(!index_decode_island_tp4_enabled_from(Some("false"), 8));
+        assert!(!index_decode_island_tp4_enabled_from(None, 4));
+        assert!(!index_decode_island_tp4_enabled_from(Some("1"), 4));
+
+        // Dual-island HTP8 keeps 8-way RowShares for prefill while sharding decode within the 4-GPU island.
+        let htp8 = IndexSharding::new(5, 8, IndexShard::Rows, IndexDecode::Sharded)
+            .with_decode_group(1, 4);
+        assert_eq!(htp8.rank, 5);
+        assert_eq!(htp8.world, 8);
+        assert_eq!(htp8.decode_rank, 1);
+        assert_eq!(htp8.decode_world, 4);
+        assert_eq!(
+            htp8.route(step(1, 1, 140_000)),
+            IndexRoute::PoolShards(PoolShards {
+                world: 4,
+                capacity: 16_384,
+                chunks: 2,
+            })
+        );
+        let IndexRoute::RowShares(prefill) = htp8.route(step(1, 4096, 8192)) else {
+            panic!("expected 8-way RowShares for prefill");
+        };
+        assert_eq!(prefill.world(), 8);
+
+        assert!(!should_use_ks_single_verify_score(1, 1));
+        assert!(!should_use_ks_single_verify_score(1, 2));
+        assert!(should_use_ks_single_verify_score(1, 3));
+        assert!(should_use_ks_single_verify_score(1, 8));
+        assert!(should_use_ks_single_verify_score(1, 16));
+        assert!(!should_use_ks_single_verify_score(2, 8));
     }
 }

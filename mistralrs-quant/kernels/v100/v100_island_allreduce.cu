@@ -35,10 +35,13 @@ constexpr int INT8_SB_IN_PACKS = INT8_GROUP_PACKS * INT8_SB_GROUPS;
 constexpr int INT8_SB_OUT_PACKS = 9;
 constexpr int INT6_SB_OUT_PACKS = 7;
 constexpr int INT5_SB_OUT_PACKS = 6;
+constexpr int INT4_SB_OUT_PACKS = 5;
+constexpr int INT4_MAX_Q = 7;
 constexpr int32_t COMPRESS_NONE = 0;
 constexpr int32_t COMPRESS_INT8 = 1;
 constexpr int32_t COMPRESS_INT6 = 2;
 constexpr int32_t COMPRESS_INT5 = 3;
+constexpr int32_t COMPRESS_INT4 = 4;
 constexpr int LARGE_STRIPE_Q_PACKS =
     ((LARGE_STRIPE_PACKS + INT8_SB_IN_PACKS - 1) / INT8_SB_IN_PACKS) *
     INT8_SB_OUT_PACKS;
@@ -1273,21 +1276,36 @@ __global__ void __launch_bounds__(LARGE_THREADS)
   }
 }
 
-template <int IN_ELEM, int OUT_ELEM>
+__device__ __forceinline__ int scatter_local_rs_idx(int pack_idx,
+                                                    int band_row_packs,
+                                                    int dst_row_packs,
+                                                    int dst_col_off) {
+  const int row = pack_idx / band_row_packs;
+  const int col = pack_idx - row * band_row_packs;
+  return row * dst_row_packs + dst_col_off + col;
+}
+
+template <int IN_ELEM, int OUT_ELEM, bool SCATTER = false>
 __global__ void __launch_bounds__(LARGE_THREADS)
     v100_island_large_add_kernel(int stripe_packs, int stripe_off,
                                  LargePeerBuffer *own, int island,
-                                 int num_islands, int remote_stride_packs) {
+                                 int num_islands, int remote_stride_packs,
+                                 uint4 *__restrict__ dst = nullptr,
+                                 int band_row_packs = 0,
+                                 int dst_row_packs = 0,
+                                 int dst_col_off = 0) {
   for (int idx = static_cast<int>(blockIdx.x) * LARGE_THREADS +
                  static_cast<int>(threadIdx.x);
        idx < stripe_packs;
        idx += static_cast<int>(gridDim.x) * LARGE_THREADS) {
-    const uint4 loc = own->stripe_local[stripe_off + idx];
+    const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + idx])
+                              : own->stripe_local[stripe_off + idx];
     if constexpr (IN_ELEM == ELEMENT_F16) {
       float4 tot_lo;
       float4 tot_hi;
       if (num_islands == 2) {
-        const uint4 rem = own->stripe_remote[stripe_off + idx];
+        const uint4 rem = SCATTER ? __ldg(&own->stripe_remote[stripe_off + idx])
+                                  : own->stripe_remote[stripe_off + idx];
         const float4 loc_lo = h4_to_f4(make_uint2(loc.x, loc.y));
         const float4 loc_hi = h4_to_f4(make_uint2(loc.z, loc.w));
         const float4 rem_lo = h4_to_f4(make_uint2(rem.x, rem.y));
@@ -1318,7 +1336,13 @@ __global__ void __launch_bounds__(LARGE_THREADS)
       }
       const uint2 h0 = f4_to_h4(tot_lo);
       const uint2 h1 = f4_to_h4(tot_hi);
-      own->stripe_local[stripe_off + idx] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+      const uint4 out_pack = make_uint4(h0.x, h0.y, h1.x, h1.y);
+      if constexpr (SCATTER) {
+        dst[scatter_local_rs_idx(idx, band_row_packs, dst_row_packs,
+                                 dst_col_off)] = out_pack;
+      } else {
+        own->stripe_local[stripe_off + idx] = out_pack;
+      }
     } else {
       float4 tot;
       if (num_islands == 2) {
@@ -1502,11 +1526,16 @@ __global__ void __launch_bounds__(LARGE_THREADS)
   }
 }
 
+template <bool SCATTER = false>
 __global__ void __launch_bounds__(LARGE_THREADS)
     v100_island_large_add_int8_kernel(int stripe_packs, int n_sbs,
                                       int stripe_off, LargePeerBuffer *own,
                                       int island, int num_islands,
-                                      int remote_stride_packs) {
+                                      int remote_stride_packs,
+                                      uint4 *__restrict__ dst = nullptr,
+                                      int band_row_packs = 0,
+                                      int dst_row_packs = 0,
+                                      int dst_col_off = 0) {
   const int t = static_cast<int>(threadIdx.x);
   const int g = t & (INT8_SB_GROUPS - 1);
   const int sbs_per_cta = LARGE_THREADS / INT8_SB_GROUPS;
@@ -1525,7 +1554,8 @@ __global__ void __launch_bounds__(LARGE_THREADS)
       const uint4 rem_q = own->stripe_remote[q_base + g];
 
       if (p0 < stripe_packs) {
-        const uint4 loc = own->stripe_local[stripe_off + p0];
+        const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p0])
+                                  : own->stripe_local[stripe_off + p0];
         const float4 rem_lo = dequant_i8_f4(rem_q.x, scale);
         const float4 rem_hi = dequant_i8_f4(rem_q.y, scale);
         const float4 loc_lo = h4_to_f4(make_uint2(loc.x, loc.y));
@@ -1536,10 +1566,17 @@ __global__ void __launch_bounds__(LARGE_THREADS)
             (island == 0) ? add_f4(loc_hi, rem_hi) : add_f4(rem_hi, loc_hi);
         const uint2 h0 = f4_to_h4(tot_lo);
         const uint2 h1 = f4_to_h4(tot_hi);
-        own->stripe_local[stripe_off + p0] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        const uint4 out_pack = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        if constexpr (SCATTER) {
+          dst[scatter_local_rs_idx(p0, band_row_packs, dst_row_packs,
+                                   dst_col_off)] = out_pack;
+        } else {
+          own->stripe_local[stripe_off + p0] = out_pack;
+        }
       }
       if (p1 < stripe_packs) {
-        const uint4 loc = own->stripe_local[stripe_off + p1];
+        const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p1])
+                                  : own->stripe_local[stripe_off + p1];
         const float4 rem_lo = dequant_i8_f4(rem_q.z, scale);
         const float4 rem_hi = dequant_i8_f4(rem_q.w, scale);
         const float4 loc_lo = h4_to_f4(make_uint2(loc.x, loc.y));
@@ -1550,7 +1587,13 @@ __global__ void __launch_bounds__(LARGE_THREADS)
             (island == 0) ? add_f4(loc_hi, rem_hi) : add_f4(rem_hi, loc_hi);
         const uint2 h0 = f4_to_h4(tot_lo);
         const uint2 h1 = f4_to_h4(tot_hi);
-        own->stripe_local[stripe_off + p1] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        const uint4 out_pack = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        if constexpr (SCATTER) {
+          dst[scatter_local_rs_idx(p1, band_row_packs, dst_row_packs,
+                                   dst_col_off)] = out_pack;
+        } else {
+          own->stripe_local[stripe_off + p1] = out_pack;
+        }
       }
     } else {
       float4 sum0_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1727,11 +1770,16 @@ __global__ void __launch_bounds__(LARGE_THREADS)
   }
 }
 
+template <bool SCATTER = false>
 __global__ void __launch_bounds__(LARGE_THREADS)
     v100_island_large_add_int6_kernel(int stripe_packs, int n_sbs,
                                       int stripe_off, LargePeerBuffer *own,
                                       int island, int num_islands,
-                                      int remote_stride_packs) {
+                                      int remote_stride_packs,
+                                      uint4 *__restrict__ dst = nullptr,
+                                      int band_row_packs = 0,
+                                      int dst_row_packs = 0,
+                                      int dst_col_off = 0) {
   const int t = static_cast<int>(threadIdx.x);
   const int g = t & (INT8_SB_GROUPS - 1);
   const int sbs_per_cta = LARGE_THREADS / INT8_SB_GROUPS;
@@ -1755,7 +1803,8 @@ __global__ void __launch_bounds__(LARGE_THREADS)
       const uint32_t w2 = q_u32[16 + g];
 
       if (p0 < stripe_packs) {
-        const uint4 loc = own->stripe_local[stripe_off + p0];
+        const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p0])
+                                  : own->stripe_local[stripe_off + p0];
         const float4 rem_lo = make_float4(
             dequant_bias_f(w0 & 0x3fu, 31, scale),
             dequant_bias_f((w0 >> 6) & 0x3fu, 31, scale),
@@ -1774,10 +1823,17 @@ __global__ void __launch_bounds__(LARGE_THREADS)
             (island == 0) ? add_f4(loc_hi, rem_hi) : add_f4(rem_hi, loc_hi);
         const uint2 h0 = f4_to_h4(tot_lo);
         const uint2 h1 = f4_to_h4(tot_hi);
-        own->stripe_local[stripe_off + p0] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        const uint4 out_pack = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        if constexpr (SCATTER) {
+          dst[scatter_local_rs_idx(p0, band_row_packs, dst_row_packs,
+                                   dst_col_off)] = out_pack;
+        } else {
+          own->stripe_local[stripe_off + p0] = out_pack;
+        }
       }
       if (p1 < stripe_packs) {
-        const uint4 loc = own->stripe_local[stripe_off + p1];
+        const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p1])
+                                  : own->stripe_local[stripe_off + p1];
         const float4 rem_lo = make_float4(
             dequant_bias_f((w1 >> 16) & 0x3fu, 31, scale),
             dequant_bias_f((w1 >> 22) & 0x3fu, 31, scale),
@@ -1796,7 +1852,13 @@ __global__ void __launch_bounds__(LARGE_THREADS)
             (island == 0) ? add_f4(loc_hi, rem_hi) : add_f4(rem_hi, loc_hi);
         const uint2 h0 = f4_to_h4(tot_lo);
         const uint2 h1 = f4_to_h4(tot_hi);
-        own->stripe_local[stripe_off + p1] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        const uint4 out_pack = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        if constexpr (SCATTER) {
+          dst[scatter_local_rs_idx(p1, band_row_packs, dst_row_packs,
+                                   dst_col_off)] = out_pack;
+        } else {
+          own->stripe_local[stripe_off + p1] = out_pack;
+        }
       }
     } else {
       float4 sum0_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1989,11 +2051,16 @@ __global__ void __launch_bounds__(LARGE_THREADS)
   }
 }
 
+template <bool SCATTER = false>
 __global__ void __launch_bounds__(LARGE_THREADS)
     v100_island_large_add_int5_kernel(int stripe_packs, int n_sbs,
                                       int stripe_off, LargePeerBuffer *own,
                                       int island, int num_islands,
-                                      int remote_stride_packs) {
+                                      int remote_stride_packs,
+                                      uint4 *__restrict__ dst = nullptr,
+                                      int band_row_packs = 0,
+                                      int dst_row_packs = 0,
+                                      int dst_col_off = 0) {
   const int t = static_cast<int>(threadIdx.x);
   const int g = t & (INT8_SB_GROUPS - 1);
   const int sbs_per_cta = LARGE_THREADS / INT8_SB_GROUPS;
@@ -2018,7 +2085,8 @@ __global__ void __launch_bounds__(LARGE_THREADS)
       const uint32_t w2 = (g & 1) ? (w2_pair >> 16) : (w2_pair & 0xffffu);
 
       if (p0 < stripe_packs) {
-        const uint4 loc = own->stripe_local[stripe_off + p0];
+        const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p0])
+                                  : own->stripe_local[stripe_off + p0];
         const float4 rem_lo = make_float4(
             dequant_bias_f(w0 & 0x1fu, 15, scale),
             dequant_bias_f((w0 >> 5) & 0x1fu, 15, scale),
@@ -2037,10 +2105,17 @@ __global__ void __launch_bounds__(LARGE_THREADS)
             (island == 0) ? add_f4(loc_hi, rem_hi) : add_f4(rem_hi, loc_hi);
         const uint2 h0 = f4_to_h4(tot_lo);
         const uint2 h1 = f4_to_h4(tot_hi);
-        own->stripe_local[stripe_off + p0] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        const uint4 out_pack = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        if constexpr (SCATTER) {
+          dst[scatter_local_rs_idx(p0, band_row_packs, dst_row_packs,
+                                   dst_col_off)] = out_pack;
+        } else {
+          own->stripe_local[stripe_off + p0] = out_pack;
+        }
       }
       if (p1 < stripe_packs) {
-        const uint4 loc = own->stripe_local[stripe_off + p1];
+        const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p1])
+                                  : own->stripe_local[stripe_off + p1];
         const float4 rem_lo = make_float4(
             dequant_bias_f((w1 >> 8) & 0x1fu, 15, scale),
             dequant_bias_f((w1 >> 13) & 0x1fu, 15, scale),
@@ -2059,7 +2134,13 @@ __global__ void __launch_bounds__(LARGE_THREADS)
             (island == 0) ? add_f4(loc_hi, rem_hi) : add_f4(rem_hi, loc_hi);
         const uint2 h0 = f4_to_h4(tot_lo);
         const uint2 h1 = f4_to_h4(tot_hi);
-        own->stripe_local[stripe_off + p1] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        const uint4 out_pack = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        if constexpr (SCATTER) {
+          dst[scatter_local_rs_idx(p1, band_row_packs, dst_row_packs,
+                                   dst_col_off)] = out_pack;
+        } else {
+          own->stripe_local[stripe_off + p1] = out_pack;
+        }
       }
     } else {
       float4 sum0_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -2117,6 +2198,278 @@ __global__ void __launch_bounds__(LARGE_THREADS)
                 dequant_bias_f((w2 >> 1) & 0x1fu, 15, scale),
                 dequant_bias_f((w2 >> 6) & 0x1fu, 15, scale),
                 dequant_bias_f((w2 >> 11) & 0x1fu, 15, scale));
+            sum1_lo = add_f4(sum1_lo, rem_lo);
+            sum1_hi = add_f4(sum1_hi, rem_hi);
+          }
+        }
+      }
+      if (p0 < stripe_packs) {
+        const uint2 h0 = f4_to_h4(sum0_lo);
+        const uint2 h1 = f4_to_h4(sum0_hi);
+        own->stripe_local[stripe_off + p0] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+      }
+      if (p1 < stripe_packs) {
+        const uint2 h0 = f4_to_h4(sum1_lo);
+        const uint2 h1 = f4_to_h4(sum1_hi);
+        own->stripe_local[stripe_off + p1] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+      }
+    }
+  }
+}
+
+template <int K>
+__global__ void __launch_bounds__(LARGE_THREADS)
+    v100_island_large_rs_int4_kernel(int total_packs, int stripe_packs,
+                                     int n_sbs, int scatter_off, int stripe_off,
+                                     int q_off, LargeIslandBases peers,
+                                     LargePeerBuffer *own, int lane) {
+  const int t = static_cast<int>(threadIdx.x);
+  const int g = t & (INT8_SB_GROUPS - 1);
+  const int warp_base = (t & 31) & ~(INT8_SB_GROUPS - 1);
+  const uint32_t sb_mask = 0xffu << warp_base;
+  const int sbs_per_cta = LARGE_THREADS / INT8_SB_GROUPS;
+  const int sb_stride = static_cast<int>(gridDim.x) * sbs_per_cta;
+  const int base_pack = lane * stripe_packs;
+
+  for (int sb = static_cast<int>(blockIdx.x) * sbs_per_cta + (t >> 3);
+       sb < n_sbs; sb += sb_stride) {
+    const int p0 = sb * INT8_SB_IN_PACKS + g;
+    const int p1 = p0 + INT8_SB_GROUPS;
+    const int gp0 = base_pack + p0;
+    const int gp1 = base_pack + p1;
+    float4 sum0_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 sum0_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 sum1_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 sum1_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (p0 < stripe_packs && gp0 < total_packs) {
+#pragma unroll
+      for (int p = 0; p < K; ++p) {
+        const int src_p = (lane + p) % K;
+        const uint4 raw =
+            ld_vol_u4(&peers.base[src_p]->scatter_data[scatter_off + gp0]);
+        sum0_lo = add_f4(sum0_lo, h4_to_f4(make_uint2(raw.x, raw.y)));
+        sum0_hi = add_f4(sum0_hi, h4_to_f4(make_uint2(raw.z, raw.w)));
+      }
+    }
+    if (p1 < stripe_packs && gp1 < total_packs) {
+#pragma unroll
+      for (int p = 0; p < K; ++p) {
+        const int src_p = (lane + p) % K;
+        const uint4 raw =
+            ld_vol_u4(&peers.base[src_p]->scatter_data[scatter_off + gp1]);
+        sum1_lo = add_f4(sum1_lo, h4_to_f4(make_uint2(raw.x, raw.y)));
+        sum1_hi = add_f4(sum1_hi, h4_to_f4(make_uint2(raw.z, raw.w)));
+      }
+    }
+
+    if (p0 < stripe_packs) {
+      const uint2 h0 = f4_to_h4(sum0_lo);
+      const uint2 h1 = f4_to_h4(sum0_hi);
+      own->stripe_local[stripe_off + p0] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+    }
+    if (p1 < stripe_packs) {
+      const uint2 h0 = f4_to_h4(sum1_lo);
+      const uint2 h1 = f4_to_h4(sum1_hi);
+      own->stripe_local[stripe_off + p1] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+    }
+
+    float max_abs = 0.0f;
+    max_abs = max_abs_f4(max_abs, sum0_lo);
+    max_abs = max_abs_f4(max_abs, sum0_hi);
+    max_abs = max_abs_f4(max_abs, sum1_lo);
+    max_abs = max_abs_f4(max_abs, sum1_hi);
+    const __half scale_h =
+        __float2half(max_abs * (1.0f / static_cast<float>(INT4_MAX_Q)));
+    const float scale_f = __half2float(scale_h);
+    const float inv_scale = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
+
+    const uint32_t q0 = quant_bias_u(sum0_lo.x, inv_scale, INT4_MAX_Q);
+    const uint32_t q1 = quant_bias_u(sum0_lo.y, inv_scale, INT4_MAX_Q);
+    const uint32_t q2 = quant_bias_u(sum0_lo.z, inv_scale, INT4_MAX_Q);
+    const uint32_t q3 = quant_bias_u(sum0_lo.w, inv_scale, INT4_MAX_Q);
+    const uint32_t q4 = quant_bias_u(sum0_hi.x, inv_scale, INT4_MAX_Q);
+    const uint32_t q5 = quant_bias_u(sum0_hi.y, inv_scale, INT4_MAX_Q);
+    const uint32_t q6 = quant_bias_u(sum0_hi.z, inv_scale, INT4_MAX_Q);
+    const uint32_t q7 = quant_bias_u(sum0_hi.w, inv_scale, INT4_MAX_Q);
+    const uint32_t q8 = quant_bias_u(sum1_lo.x, inv_scale, INT4_MAX_Q);
+    const uint32_t q9 = quant_bias_u(sum1_lo.y, inv_scale, INT4_MAX_Q);
+    const uint32_t q10 = quant_bias_u(sum1_lo.z, inv_scale, INT4_MAX_Q);
+    const uint32_t q11 = quant_bias_u(sum1_lo.w, inv_scale, INT4_MAX_Q);
+    const uint32_t q12 = quant_bias_u(sum1_hi.x, inv_scale, INT4_MAX_Q);
+    const uint32_t q13 = quant_bias_u(sum1_hi.y, inv_scale, INT4_MAX_Q);
+    const uint32_t q14 = quant_bias_u(sum1_hi.z, inv_scale, INT4_MAX_Q);
+    const uint32_t q15 = quant_bias_u(sum1_hi.w, inv_scale, INT4_MAX_Q);
+
+    const uint32_t w0 = q0 | (q1 << 4) | (q2 << 8) | (q3 << 12) | (q4 << 16) |
+                        (q5 << 20) | (q6 << 24) | (q7 << 28);
+    const uint32_t w1 = q8 | (q9 << 4) | (q10 << 8) | (q11 << 12) |
+                        (q12 << 16) | (q13 << 20) | (q14 << 24) | (q15 << 28);
+
+    const int q_base = q_off + sb * INT4_SB_OUT_PACKS;
+    uint32_t *q_u32 = reinterpret_cast<uint32_t *>(&own->stripe_q_local[q_base]);
+    q_u32[g] = w0;
+    q_u32[8 + g] = w1;
+
+    const uint32_t s_bits = static_cast<uint32_t>(__half_as_ushort(scale_h));
+    uint32_t packed_scales[4];
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const uint32_t lo = __shfl_sync(sb_mask, s_bits, warp_base + w * 2);
+      const uint32_t hi =
+          __shfl_sync(sb_mask, s_bits, warp_base + w * 2 + 1);
+      packed_scales[w] = lo | (hi << 16);
+    }
+    if (g == 0) {
+      own->stripe_q_local[q_base + 4] =
+          make_uint4(packed_scales[0], packed_scales[1], packed_scales[2],
+                     packed_scales[3]);
+    }
+  }
+}
+
+template <bool SCATTER = false>
+__global__ void __launch_bounds__(LARGE_THREADS)
+    v100_island_large_add_int4_kernel(int stripe_packs, int n_sbs,
+                                      int stripe_off, LargePeerBuffer *own,
+                                      int island, int num_islands,
+                                      int remote_stride_packs,
+                                      uint4 *__restrict__ dst = nullptr,
+                                      int band_row_packs = 0,
+                                      int dst_row_packs = 0,
+                                      int dst_col_off = 0) {
+  const int t = static_cast<int>(threadIdx.x);
+  const int g = t & (INT8_SB_GROUPS - 1);
+  const int sbs_per_cta = LARGE_THREADS / INT8_SB_GROUPS;
+  const int sb_stride = static_cast<int>(gridDim.x) * sbs_per_cta;
+
+  for (int sb = static_cast<int>(blockIdx.x) * sbs_per_cta + (t >> 3);
+       sb < n_sbs; sb += sb_stride) {
+    const int p0 = sb * INT8_SB_IN_PACKS + g;
+    const int p1 = p0 + INT8_SB_GROUPS;
+    if (num_islands == 2) {
+      const int q_base = stripe_off + sb * INT4_SB_OUT_PACKS;
+      const uint4 scales_u4 = own->stripe_remote[q_base + 4];
+      const unsigned short *scales_h16 =
+          reinterpret_cast<const unsigned short *>(&scales_u4);
+      const float scale = __half2float(__ushort_as_half(scales_h16[g]));
+
+      const uint32_t *q_u32 =
+          reinterpret_cast<const uint32_t *>(&own->stripe_remote[q_base]);
+      const uint32_t w0 = q_u32[g];
+      const uint32_t w1 = q_u32[8 + g];
+
+      if (p0 < stripe_packs) {
+        const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p0])
+                                  : own->stripe_local[stripe_off + p0];
+        const float4 rem_lo = make_float4(
+            dequant_bias_f(w0 & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w0 >> 4) & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w0 >> 8) & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w0 >> 12) & 0xfu, INT4_MAX_Q, scale));
+        const float4 rem_hi = make_float4(
+            dequant_bias_f((w0 >> 16) & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w0 >> 20) & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w0 >> 24) & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w0 >> 28) & 0xfu, INT4_MAX_Q, scale));
+        const float4 loc_lo = h4_to_f4(make_uint2(loc.x, loc.y));
+        const float4 loc_hi = h4_to_f4(make_uint2(loc.z, loc.w));
+        const float4 tot_lo =
+            (island == 0) ? add_f4(loc_lo, rem_lo) : add_f4(rem_lo, loc_lo);
+        const float4 tot_hi =
+            (island == 0) ? add_f4(loc_hi, rem_hi) : add_f4(rem_hi, loc_hi);
+        const uint2 h0 = f4_to_h4(tot_lo);
+        const uint2 h1 = f4_to_h4(tot_hi);
+        const uint4 out_pack = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        if constexpr (SCATTER) {
+          dst[scatter_local_rs_idx(p0, band_row_packs, dst_row_packs,
+                                   dst_col_off)] = out_pack;
+        } else {
+          own->stripe_local[stripe_off + p0] = out_pack;
+        }
+      }
+      if (p1 < stripe_packs) {
+        const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p1])
+                                  : own->stripe_local[stripe_off + p1];
+        const float4 rem_lo = make_float4(
+            dequant_bias_f(w1 & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w1 >> 4) & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w1 >> 8) & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w1 >> 12) & 0xfu, INT4_MAX_Q, scale));
+        const float4 rem_hi = make_float4(
+            dequant_bias_f((w1 >> 16) & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w1 >> 20) & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w1 >> 24) & 0xfu, INT4_MAX_Q, scale),
+            dequant_bias_f((w1 >> 28) & 0xfu, INT4_MAX_Q, scale));
+        const float4 loc_lo = h4_to_f4(make_uint2(loc.x, loc.y));
+        const float4 loc_hi = h4_to_f4(make_uint2(loc.z, loc.w));
+        const float4 tot_lo =
+            (island == 0) ? add_f4(loc_lo, rem_lo) : add_f4(rem_lo, loc_lo);
+        const float4 tot_hi =
+            (island == 0) ? add_f4(loc_hi, rem_hi) : add_f4(rem_hi, loc_hi);
+        const uint2 h0 = f4_to_h4(tot_lo);
+        const uint2 h1 = f4_to_h4(tot_hi);
+        const uint4 out_pack = make_uint4(h0.x, h0.y, h1.x, h1.y);
+        if constexpr (SCATTER) {
+          dst[scatter_local_rs_idx(p1, band_row_packs, dst_row_packs,
+                                   dst_col_off)] = out_pack;
+        } else {
+          own->stripe_local[stripe_off + p1] = out_pack;
+        }
+      }
+    } else {
+      float4 sum0_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 sum0_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 sum1_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 sum1_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      int rem_slot = 0;
+      for (int isl = 0; isl < num_islands; ++isl) {
+        if (isl == island) {
+          if (p0 < stripe_packs) {
+            const uint4 loc = own->stripe_local[stripe_off + p0];
+            sum0_lo = add_f4(sum0_lo, h4_to_f4(make_uint2(loc.x, loc.y)));
+            sum0_hi = add_f4(sum0_hi, h4_to_f4(make_uint2(loc.z, loc.w)));
+          }
+          if (p1 < stripe_packs) {
+            const uint4 loc = own->stripe_local[stripe_off + p1];
+            sum1_lo = add_f4(sum1_lo, h4_to_f4(make_uint2(loc.x, loc.y)));
+            sum1_hi = add_f4(sum1_hi, h4_to_f4(make_uint2(loc.z, loc.w)));
+          }
+        } else {
+          const int q_base = stripe_off + (rem_slot++) * remote_stride_packs +
+                             sb * INT4_SB_OUT_PACKS;
+          const uint4 scales_u4 = own->stripe_remote[q_base + 4];
+          const unsigned short *scales_h16 =
+              reinterpret_cast<const unsigned short *>(&scales_u4);
+          const float scale = __half2float(__ushort_as_half(scales_h16[g]));
+          const uint32_t *q_u32 =
+              reinterpret_cast<const uint32_t *>(&own->stripe_remote[q_base]);
+          const uint32_t w0 = q_u32[g];
+          const uint32_t w1 = q_u32[8 + g];
+          if (p0 < stripe_packs) {
+            const float4 rem_lo = make_float4(
+                dequant_bias_f(w0 & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w0 >> 4) & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w0 >> 8) & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w0 >> 12) & 0xfu, INT4_MAX_Q, scale));
+            const float4 rem_hi = make_float4(
+                dequant_bias_f((w0 >> 16) & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w0 >> 20) & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w0 >> 24) & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w0 >> 28) & 0xfu, INT4_MAX_Q, scale));
+            sum0_lo = add_f4(sum0_lo, rem_lo);
+            sum0_hi = add_f4(sum0_hi, rem_hi);
+          }
+          if (p1 < stripe_packs) {
+            const float4 rem_lo = make_float4(
+                dequant_bias_f(w1 & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w1 >> 4) & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w1 >> 8) & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w1 >> 12) & 0xfu, INT4_MAX_Q, scale));
+            const float4 rem_hi = make_float4(
+                dequant_bias_f((w1 >> 16) & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w1 >> 20) & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w1 >> 24) & 0xfu, INT4_MAX_Q, scale),
+                dequant_bias_f((w1 >> 28) & 0xfu, INT4_MAX_Q, scale));
             sum1_lo = add_f4(sum1_lo, rem_lo);
             sum1_hi = add_f4(sum1_hi, rem_hi);
           }
@@ -2625,7 +2978,8 @@ constexpr int P2P_AG_LOCAL_BLOCKS = 32;
 
 template <int K>
 __global__ void __launch_bounds__(LARGE_THREADS)
-    v100_p2p_ag_rotated_kernel(int stripe_packs, LargeIslandBases peers,
+    v100_p2p_ag_rotated_kernel(int stripe_packs, int stripe_off,
+                               LargeIslandBases peers,
                                uint4 *__restrict__ full_out, int lane) {
   int sl = 0;
   int peer_blocks = 0;
@@ -2654,7 +3008,7 @@ __global__ void __launch_bounds__(LARGE_THREADS)
     peer_blocks = gdim / K;
     peer_bid = bid / K;
   }
-  const uint4 *src = select_large_peer<K>(peers, sl)->stripe_local;
+  const uint4 *src = select_large_peer<K>(peers, sl)->stripe_local + stripe_off;
   uint4 *dst = full_out + static_cast<size_t>(sl) * stripe_packs;
   for (int i = peer_bid * LARGE_THREADS + static_cast<int>(threadIdx.x);
        i < stripe_packs; i += peer_blocks * LARGE_THREADS) {
@@ -2956,7 +3310,7 @@ cudaError_t launch_large_stage3_int8_for_clique(
   const int add_blocks = min(
       LARGE_MAX_BLOCKS,
       max(1, (n_sbs * INT8_SB_GROUPS + LARGE_THREADS - 1) / LARGE_THREADS));
-  v100_island_large_add_int8_kernel<<<add_blocks, LARGE_THREADS, 0, stream>>>(
+  v100_island_large_add_int8_kernel<false><<<add_blocks, LARGE_THREADS, 0, stream>>>(
       stripe_packs, n_sbs, 0, own, island, num_islands, remote_stride_packs);
   v100_island_large_barrier_kernel<K><<<1, THREADS, 0, stream>>>(peers, own, 1);
   const int ag_blocks =
@@ -3652,7 +4006,11 @@ cudaError_t launch_large_stage1_slot_for_clique(
     const int blocks = min(
         LARGE_MAX_BLOCKS,
         max(1, (n_sbs * INT8_SB_GROUPS + LARGE_THREADS - 1) / LARGE_THREADS));
-    if (use_int8 == COMPRESS_INT5) {
+    if (use_int8 == COMPRESS_INT4) {
+      v100_island_large_rs_int4_kernel<K><<<blocks, LARGE_THREADS, 0, stream>>>(
+          total_packs, stripe_packs, n_sbs, scatter_off, stripe_off, q_off,
+          peers, own, lane);
+    } else if (use_int8 == COMPRESS_INT5) {
       v100_island_large_rs_int5_kernel<K><<<blocks, LARGE_THREADS, 0, stream>>>(
           total_packs, stripe_packs, n_sbs, scatter_off, stripe_off, q_off,
           peers, own, lane);
@@ -3702,16 +4060,20 @@ cudaError_t launch_large_add_slot_for_clique(
     const int blocks = min(
         LARGE_MAX_BLOCKS,
         max(1, (n_sbs * INT8_SB_GROUPS + LARGE_THREADS - 1) / LARGE_THREADS));
-    if (use_int8 == COMPRESS_INT5) {
-      v100_island_large_add_int5_kernel<<<blocks, LARGE_THREADS, 0, stream>>>(
+    if (use_int8 == COMPRESS_INT4) {
+      v100_island_large_add_int4_kernel<false><<<blocks, LARGE_THREADS, 0, stream>>>(
+          stripe_packs, n_sbs, stripe_off, own, island, num_islands,
+          remote_stride_packs);
+    } else if (use_int8 == COMPRESS_INT5) {
+      v100_island_large_add_int5_kernel<false><<<blocks, LARGE_THREADS, 0, stream>>>(
           stripe_packs, n_sbs, stripe_off, own, island, num_islands,
           remote_stride_packs);
     } else if (use_int8 == COMPRESS_INT6) {
-      v100_island_large_add_int6_kernel<<<blocks, LARGE_THREADS, 0, stream>>>(
+      v100_island_large_add_int6_kernel<false><<<blocks, LARGE_THREADS, 0, stream>>>(
           stripe_packs, n_sbs, stripe_off, own, island, num_islands,
           remote_stride_packs);
     } else {
-      v100_island_large_add_int8_kernel<<<blocks, LARGE_THREADS, 0, stream>>>(
+      v100_island_large_add_int8_kernel<false><<<blocks, LARGE_THREADS, 0, stream>>>(
           stripe_packs, n_sbs, stripe_off, own, island, num_islands,
           remote_stride_packs);
     }
@@ -3723,6 +4085,53 @@ cudaError_t launch_large_add_slot_for_clique(
         <<<blocks, LARGE_THREADS, 0, stream>>>(stripe_packs, stripe_off, own,
                                                island, num_islands,
                                                remote_stride_packs);
+  }
+  return cudaGetLastError();
+}
+
+template <int K>
+cudaError_t launch_large_add_slot_scatter_for_clique(
+    void *dst, int64_t bytes, int stripe_off, int band_row_packs,
+    int dst_row_packs, int dst_col_off, int32_t use_int8, LargePeerBuffer *own,
+    int32_t island, cudaStream_t stream) {
+  const int total_packs = static_cast<int>(bytes / PACK_BYTES);
+  const int stripe_packs = (total_packs + K - 1) / K;
+  uint4 *dst_u4 = reinterpret_cast<uint4 *>(dst);
+  if (use_int8 != COMPRESS_NONE) {
+    const int n_sbs =
+        (stripe_packs + INT8_SB_IN_PACKS - 1) / INT8_SB_IN_PACKS;
+    const int blocks = min(
+        LARGE_MAX_BLOCKS,
+        max(1, (n_sbs * INT8_SB_GROUPS + LARGE_THREADS - 1) / LARGE_THREADS));
+    if (use_int8 == COMPRESS_INT4) {
+      v100_island_large_add_int4_kernel<true>
+          <<<blocks, LARGE_THREADS, 0, stream>>>(
+              stripe_packs, n_sbs, stripe_off, own, island, 2, 0, dst_u4,
+              band_row_packs, dst_row_packs, dst_col_off);
+    } else if (use_int8 == COMPRESS_INT5) {
+      v100_island_large_add_int5_kernel<true>
+          <<<blocks, LARGE_THREADS, 0, stream>>>(
+              stripe_packs, n_sbs, stripe_off, own, island, 2, 0, dst_u4,
+              band_row_packs, dst_row_packs, dst_col_off);
+    } else if (use_int8 == COMPRESS_INT6) {
+      v100_island_large_add_int6_kernel<true>
+          <<<blocks, LARGE_THREADS, 0, stream>>>(
+              stripe_packs, n_sbs, stripe_off, own, island, 2, 0, dst_u4,
+              band_row_packs, dst_row_packs, dst_col_off);
+    } else {
+      v100_island_large_add_int8_kernel<true>
+          <<<blocks, LARGE_THREADS, 0, stream>>>(
+              stripe_packs, n_sbs, stripe_off, own, island, 2, 0, dst_u4,
+              band_row_packs, dst_row_packs, dst_col_off);
+    }
+  } else {
+    const int blocks =
+        min(LARGE_MAX_BLOCKS,
+            max(1, (stripe_packs + LARGE_THREADS - 1) / LARGE_THREADS));
+    v100_island_large_add_kernel<ELEMENT_F16, ELEMENT_F16, true>
+        <<<blocks, LARGE_THREADS, 0, stream>>>(
+            stripe_packs, stripe_off, own, island, 2, 0, dst_u4, band_row_packs,
+            dst_row_packs, dst_col_off);
   }
   return cudaGetLastError();
 }
@@ -4983,6 +5392,49 @@ extern "C" int32_t mistralrs_v100_island_ar_large_add_flex_launch(
   return static_cast<int32_t>(cudaErrorInvalidValue);
 }
 
+extern "C" int32_t mistralrs_v100_island_ar_large_add_flex_scatter_launch(
+    void *dst, int64_t bytes, int32_t stripe_off, int32_t band_row_packs,
+    int32_t dst_row_packs, int32_t dst_col_off, int32_t use_int8,
+    const uint64_t *large_bases, int32_t island, int32_t lane,
+    int32_t clique_size, cudaStream_t stream) {
+  if (dst == nullptr || large_bases == nullptr || bytes <= 0 ||
+      bytes > LARGE_CHUNK_BYTES || bytes % PACK_BYTES != 0 || stripe_off < 0 || band_row_packs <= 0 ||
+      dst_row_packs < band_row_packs || dst_col_off < 0 ||
+      dst_col_off + band_row_packs > dst_row_packs || island < 0 ||
+      island >= NUM_ISLANDS || lane < 0 || lane >= clique_size ||
+      reinterpret_cast<uintptr_t>(dst) % PACK_BYTES != 0) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  const int total_packs = static_cast<int>(bytes / PACK_BYTES);
+  if (total_packs % (clique_size * band_row_packs) != 0) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  const int stripe_packs = total_packs / clique_size;
+  const int q_packs =
+      ((stripe_packs + INT8_SB_IN_PACKS - 1) / INT8_SB_IN_PACKS) *
+      INT8_SB_OUT_PACKS;
+  if (stripe_off + stripe_packs > LARGE_STRIPE_PACKS ||
+      (use_int8 != 0 && stripe_off + q_packs > LARGE_STRIPE_PACKS)) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  LargePeerBuffer *own =
+      reinterpret_cast<LargePeerBuffer *>(large_bases[lane]);
+  if (own == nullptr) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  if (clique_size == 4) {
+    return static_cast<int32_t>(launch_large_add_slot_scatter_for_clique<4>(
+        dst, bytes, stripe_off, band_row_packs, dst_row_packs, dst_col_off,
+        use_int8, own, island, stream));
+  }
+  if (clique_size == 2) {
+    return static_cast<int32_t>(launch_large_add_slot_scatter_for_clique<2>(
+        dst, bytes, stripe_off, band_row_packs, dst_row_packs, dst_col_off,
+        use_int8, own, island, stream));
+  }
+  return static_cast<int32_t>(cudaErrorInvalidValue);
+}
+
 extern "C" int32_t mistralrs_v100_island_ar_large_4band_col_flex_repack_rs_launch(
     void *out_rows, int32_t total_rows, const int32_t *band_row_packs,
     const int32_t *stripe_offs, int32_t out_row_start, int32_t out_row_len,
@@ -5347,8 +5799,8 @@ extern "C" int32_t mistralrs_v100_p2p_ag_f16_launch(
     cudaStream_t stream) {
   const int64_t max_local =
       static_cast<int64_t>(LARGE_STRIPE_PACKS) * PACK_BYTES;
-  if (in_stripe == nullptr || out_full == nullptr || local_bytes <= 0 ||
-      local_bytes > max_local ||
+  if (in_stripe == nullptr || out_full == nullptr || large_bases == nullptr ||
+      local_bytes <= 0 || local_bytes > max_local ||
       local_bytes * clique_size > LARGE_CHUNK_BYTES ||
       local_bytes % PACK_BYTES != 0 || lane < 0 || lane >= clique_size ||
       reinterpret_cast<uintptr_t>(in_stripe) % PACK_BYTES != 0 ||
@@ -5365,10 +5817,12 @@ extern "C" int32_t mistralrs_v100_p2p_ag_f16_launch(
   LargePeerBuffer *own = peers.base[lane];
   const size_t nbytes = static_cast<size_t>(local_bytes);
   const int stripe_packs = static_cast<int>(local_bytes / PACK_BYTES);
-  const cudaError_t cp = cudaMemcpyAsync(own->stripe_local, in_stripe, nbytes,
-                                         cudaMemcpyDeviceToDevice, stream);
-  if (cp != cudaSuccess) {
-    return static_cast<int32_t>(cp);
+  if (in_stripe != static_cast<const void *>(own->stripe_local)) {
+    const cudaError_t cp = cudaMemcpyAsync(own->stripe_local, in_stripe, nbytes,
+                                           cudaMemcpyDeviceToDevice, stream);
+    if (cp != cudaSuccess) {
+      return static_cast<int32_t>(cp);
+    }
   }
   const int per_peer = min(
       LARGE_MAX_BLOCKS / clique_size,
@@ -5377,17 +5831,17 @@ extern "C" int32_t mistralrs_v100_p2p_ag_f16_launch(
   if (clique_size == 8) {
     v100_island_large_barrier_kernel<8><<<1, THREADS, 0, stream>>>(peers, own, 1);
     v100_p2p_ag_rotated_kernel<8><<<ag_blocks, LARGE_THREADS, 0, stream>>>(
-        stripe_packs, peers, reinterpret_cast<uint4 *>(out_full), lane);
+        stripe_packs, 0, peers, reinterpret_cast<uint4 *>(out_full), lane);
     v100_island_large_barrier_kernel<8><<<1, THREADS, 0, stream>>>(peers, own, 1);
   } else if (clique_size == 4) {
     v100_island_large_barrier_kernel<4><<<1, THREADS, 0, stream>>>(peers, own, 1);
     v100_p2p_ag_rotated_kernel<4><<<ag_blocks, LARGE_THREADS, 0, stream>>>(
-        stripe_packs, peers, reinterpret_cast<uint4 *>(out_full), lane);
+        stripe_packs, 0, peers, reinterpret_cast<uint4 *>(out_full), lane);
     v100_island_large_barrier_kernel<4><<<1, THREADS, 0, stream>>>(peers, own, 1);
   } else if (clique_size == 2) {
     v100_island_large_barrier_kernel<2><<<1, THREADS, 0, stream>>>(peers, own, 1);
     v100_p2p_ag_rotated_kernel<2><<<ag_blocks, LARGE_THREADS, 0, stream>>>(
-        stripe_packs, peers, reinterpret_cast<uint4 *>(out_full), lane);
+        stripe_packs, 0, peers, reinterpret_cast<uint4 *>(out_full), lane);
     v100_island_large_barrier_kernel<2><<<1, THREADS, 0, stream>>>(peers, own, 1);
   } else {
     return static_cast<int32_t>(cudaErrorInvalidValue);
@@ -5400,8 +5854,8 @@ extern "C" int32_t mistralrs_v100_p2p_ag_f16_in_place_launch(
     int32_t lane, int32_t clique_size, cudaStream_t stream) {
   const int64_t max_local =
       static_cast<int64_t>(LARGE_STRIPE_PACKS) * PACK_BYTES;
-  if (out_full == nullptr || local_bytes <= 0 || local_bytes > max_local ||
-      local_bytes * clique_size > LARGE_CHUNK_BYTES ||
+  if (out_full == nullptr || large_bases == nullptr || local_bytes <= 0 ||
+      local_bytes > max_local || local_bytes * clique_size > LARGE_CHUNK_BYTES ||
       local_bytes % PACK_BYTES != 0 || lane < 0 || lane >= clique_size ||
       reinterpret_cast<uintptr_t>(out_full) % PACK_BYTES != 0) {
     return static_cast<int32_t>(cudaErrorInvalidValue);
@@ -5422,22 +5876,105 @@ extern "C" int32_t mistralrs_v100_p2p_ag_f16_in_place_launch(
   if (clique_size == 8) {
     v100_island_large_barrier_kernel<8><<<1, THREADS, 0, stream>>>(peers, own, 1);
     v100_p2p_ag_rotated_kernel<8><<<ag_blocks, LARGE_THREADS, 0, stream>>>(
-        stripe_packs, peers, reinterpret_cast<uint4 *>(out_full), lane);
+        stripe_packs, 0, peers, reinterpret_cast<uint4 *>(out_full), lane);
     v100_island_large_barrier_kernel<8><<<1, THREADS, 0, stream>>>(peers, own, 1);
   } else if (clique_size == 4) {
     v100_island_large_barrier_kernel<4><<<1, THREADS, 0, stream>>>(peers, own, 1);
     v100_p2p_ag_rotated_kernel<4><<<ag_blocks, LARGE_THREADS, 0, stream>>>(
-        stripe_packs, peers, reinterpret_cast<uint4 *>(out_full), lane);
+        stripe_packs, 0, peers, reinterpret_cast<uint4 *>(out_full), lane);
     v100_island_large_barrier_kernel<4><<<1, THREADS, 0, stream>>>(peers, own, 1);
   } else if (clique_size == 2) {
     v100_island_large_barrier_kernel<2><<<1, THREADS, 0, stream>>>(peers, own, 1);
     v100_p2p_ag_rotated_kernel<2><<<ag_blocks, LARGE_THREADS, 0, stream>>>(
-        stripe_packs, peers, reinterpret_cast<uint4 *>(out_full), lane);
+        stripe_packs, 0, peers, reinterpret_cast<uint4 *>(out_full), lane);
     v100_island_large_barrier_kernel<2><<<1, THREADS, 0, stream>>>(peers, own, 1);
   } else {
     return static_cast<int32_t>(cudaErrorInvalidValue);
   }
   return static_cast<int32_t>(cudaGetLastError());
+}
+
+// Alternating 16 MiB halves of stripe_local eliminate the post-AG exit barrier.
+extern "C" int32_t mistralrs_v100_p2p_ag_f16_in_place_slot_launch(
+    void *out_full, int64_t local_bytes, int32_t slot,
+    const uint64_t *large_bases, int32_t lane, int32_t clique_size,
+    cudaStream_t stream) {
+  const int64_t max_local =
+      static_cast<int64_t>(LARGE_HALF_STRIPE_PACKS) * PACK_BYTES;
+  if (out_full == nullptr || large_bases == nullptr || local_bytes <= 0 ||
+      local_bytes > max_local || local_bytes * clique_size > LARGE_CHUNK_BYTES ||
+      local_bytes % PACK_BYTES != 0 || (slot != 0 && slot != 1) || lane < 0 ||
+      lane >= clique_size ||
+      reinterpret_cast<uintptr_t>(out_full) % PACK_BYTES != 0) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  LargeIslandBases peers = {};
+  for (int i = 0; i < clique_size && i < MAX_LARGE_PEERS; ++i) {
+    if (large_bases[i] == 0) {
+      return static_cast<int32_t>(cudaErrorInvalidValue);
+    }
+    peers.base[i] = reinterpret_cast<LargePeerBuffer *>(large_bases[i]);
+  }
+  LargePeerBuffer *own = peers.base[lane];
+  const int stripe_packs = static_cast<int>(local_bytes / PACK_BYTES);
+  const int stripe_off = slot * LARGE_HALF_STRIPE_PACKS;
+  const int per_peer = min(
+      LARGE_MAX_BLOCKS / clique_size,
+      max(1, (stripe_packs + LARGE_THREADS - 1) / LARGE_THREADS));
+  const int ag_blocks = per_peer * clique_size;
+  if (clique_size == 8) {
+    v100_island_large_barrier_kernel<8><<<1, THREADS, 0, stream>>>(peers, own, 1);
+    v100_p2p_ag_rotated_kernel<8><<<ag_blocks, LARGE_THREADS, 0, stream>>>(
+        stripe_packs, stripe_off, peers, reinterpret_cast<uint4 *>(out_full),
+        lane);
+  } else if (clique_size == 4) {
+    v100_island_large_barrier_kernel<4><<<1, THREADS, 0, stream>>>(peers, own, 1);
+    v100_p2p_ag_rotated_kernel<4><<<ag_blocks, LARGE_THREADS, 0, stream>>>(
+        stripe_packs, stripe_off, peers, reinterpret_cast<uint4 *>(out_full),
+        lane);
+  } else if (clique_size == 2) {
+    v100_island_large_barrier_kernel<2><<<1, THREADS, 0, stream>>>(peers, own, 1);
+    v100_p2p_ag_rotated_kernel<2><<<ag_blocks, LARGE_THREADS, 0, stream>>>(
+        stripe_packs, stripe_off, peers, reinterpret_cast<uint4 *>(out_full),
+        lane);
+  } else {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+extern "C" int32_t mistralrs_v100_p2p_ag_f16_slot_launch(
+    const void *in_stripe, void *out_full, int64_t local_bytes, int32_t slot,
+    const uint64_t *large_bases, int32_t lane, int32_t clique_size,
+    cudaStream_t stream) {
+  const int64_t max_local =
+      static_cast<int64_t>(LARGE_HALF_STRIPE_PACKS) * PACK_BYTES;
+  if (in_stripe == nullptr || out_full == nullptr || large_bases == nullptr ||
+      local_bytes <= 0 || local_bytes > max_local ||
+      local_bytes * clique_size > LARGE_CHUNK_BYTES ||
+      local_bytes % PACK_BYTES != 0 || (slot != 0 && slot != 1) || lane < 0 ||
+      lane >= clique_size ||
+      reinterpret_cast<uintptr_t>(in_stripe) % PACK_BYTES != 0 ||
+      reinterpret_cast<uintptr_t>(out_full) % PACK_BYTES != 0) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  if (large_bases[lane] == 0) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  LargePeerBuffer *own =
+      reinterpret_cast<LargePeerBuffer *>(large_bases[lane]);
+  const int stripe_off = slot * LARGE_HALF_STRIPE_PACKS;
+  uint4 *dst_slot = own->stripe_local + stripe_off;
+  if (in_stripe != static_cast<const void *>(dst_slot)) {
+    const cudaError_t cp =
+        cudaMemcpyAsync(dst_slot, in_stripe, static_cast<size_t>(local_bytes),
+                        cudaMemcpyDeviceToDevice, stream);
+    if (cp != cudaSuccess) {
+      return static_cast<int32_t>(cp);
+    }
+  }
+  return mistralrs_v100_p2p_ag_f16_in_place_slot_launch(
+      out_full, local_bytes, slot, large_bases, lane, clique_size, stream);
 }
 
 extern "C" int32_t mistralrs_v100_p2p_rs_hc_combine_norm_f16_launch(
@@ -5471,11 +6008,13 @@ extern "C" int32_t mistralrs_v100_p2p_rs_hc_combine_norm_f16_launch(
     peers.base[i] = reinterpret_cast<LargePeerBuffer *>(large_bases[i]);
   }
   LargePeerBuffer *own = peers.base[lane];
-  const cudaError_t cp = cudaMemcpyAsync(
-      own->scatter_data, partial_out, static_cast<size_t>(total_bytes),
-      cudaMemcpyDeviceToDevice, stream);
-  if (cp != cudaSuccess) {
-    return static_cast<int32_t>(cp);
+  if (partial_out != static_cast<const void *>(own->scatter_data)) {
+    const cudaError_t cp = cudaMemcpyAsync(
+        own->scatter_data, partial_out, static_cast<size_t>(total_bytes),
+        cudaMemcpyDeviceToDevice, stream);
+    if (cp != cudaSuccess) {
+      return static_cast<int32_t>(cp);
+    }
   }
   const int threads = hidden / P2P_HC_HALVES_PER_PACK;
   if (clique_size == 8) {

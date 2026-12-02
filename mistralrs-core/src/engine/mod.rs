@@ -92,12 +92,85 @@ const PAGED_RECURRENT_PREFIX_VALIDATION_METRIC: &str =
 const PREFIX_CACHE_TOKENS_HIT_METRIC: &str = "mistralrs_prefix_cache_tokens_hit_total";
 const DEFAULT_SCHEDULER_RELEASE_KEEP_BYTES: usize = 256 * 1024 * 1024;
 const IDLE_WAVE_COALESCE: Duration = Duration::from_millis(6);
+const MIXED_DECODE_BURST_ENV: &str = "GLM5_MIXED_DECODE_BURST";
+const DEFAULT_MIXED_DECODE_BURST: usize = 3;
+const MIN_MIXED_DECODE_BURST: usize = 1;
+const MAX_MIXED_DECODE_BURST: usize = 32;
+const PP_PREFILL_BURST_TOKENS_ENV: &str = "GLM5_PP_PREFILL_BURST_TOKENS";
+const DEFAULT_PP_PREFILL_BURST_TOKENS: usize = 8192;
+const MIN_PP_PREFILL_BURST_TOKENS: usize = 1;
+const MAX_PP_PREFILL_BURST_TOKENS: usize = 65_536;
+const MAX_PP_PREFILL_BURST_CHUNKS: usize = 16;
 #[cfg(feature = "cuda")]
 const DEFAULT_SCHEDULER_PROMPT_WORKSPACE_BYTES: usize = 512 * 1024 * 1024;
 #[cfg(feature = "cuda")]
 const V100_PREFILL_EXTRA_BYTES_PER_TOKEN: usize = 48 * 1024;
 #[cfg(feature = "cuda")]
 const MIN_DOWNSHIFT_PREFILL_CHUNK: usize = 256;
+
+fn parse_mixed_decode_burst(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok())
+        .map_or(DEFAULT_MIXED_DECODE_BURST, |n| {
+            n.clamp(MIN_MIXED_DECODE_BURST, MAX_MIXED_DECODE_BURST)
+        })
+}
+
+fn configured_mixed_decode_burst() -> usize {
+    static BURST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BURST.get_or_init(|| {
+        parse_mixed_decode_burst(std::env::var(MIXED_DECODE_BURST_ENV).ok().as_deref())
+    })
+}
+
+fn parse_pp_prefill_burst_tokens(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok())
+        .map_or(DEFAULT_PP_PREFILL_BURST_TOKENS, |n| {
+            n.clamp(MIN_PP_PREFILL_BURST_TOKENS, MAX_PP_PREFILL_BURST_TOKENS)
+        })
+}
+
+fn configured_pp_prefill_burst_tokens() -> usize {
+    static BURST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BURST.get_or_init(|| {
+        parse_pp_prefill_burst_tokens(std::env::var(PP_PREFILL_BURST_TOKENS_ENV).ok().as_deref())
+    })
+}
+
+struct PpPrefillBurstState {
+    target_tokens: usize,
+    started_fresh_prompt: bool,
+    chunks: usize,
+    stage0_tokens: usize,
+}
+
+impl PpPrefillBurstState {
+    fn new(target_tokens: usize, started_fresh_prompt: bool) -> Self {
+        Self {
+            target_tokens,
+            started_fresh_prompt,
+            chunks: 0,
+            stage0_tokens: 0,
+        }
+    }
+
+    // Pure lockstep predicate (identical on Stage 0 and Stage 1) deciding whether to overlap another chunk.
+    fn should_continue(&mut self, processed: usize, cached_tokens: usize, finished: bool) -> bool {
+        if finished || processed == 0 {
+            return false;
+        }
+        self.chunks += 1;
+        let computed = processed.saturating_sub(cached_tokens);
+        // Chunk 0 on a fresh uncached prompt may claim warm_next in 0 ms on Stage 0; keep filling Stage 0 behind it.
+        if !(self.chunks == 1 && self.started_fresh_prompt && cached_tokens == 0) {
+            self.stage0_tokens = self.stage0_tokens.saturating_add(computed);
+        }
+        self.stage0_tokens < self.target_tokens && self.chunks < MAX_PP_PREFILL_BURST_CHUNKS
+    }
+}
 
 fn record_paged_recurrent_prefix_validation(outcome: &'static str, reason: &'static str) {
     metrics::counter!(
@@ -2680,82 +2753,111 @@ impl Engine {
                 SchedulerOutput::DefaultScheduler {
                     output: mut scheduled,
                 } => {
-                    if !scheduled.completion.is_empty() && !scheduled.prompt.is_empty() {
+                    let decode_burst = if !scheduled.completion.is_empty()
+                        && !scheduled.prompt.is_empty()
+                    {
                         let pipeline = get_mut_arcmutex!(self.pipeline);
                         let mut completion = scheduled.completion.into_vec();
                         completion.retain(|seq| pipeline.can_step_completion_sequence(*seq.id()));
                         scheduled.completion = completion.into_boxed_slice();
-                    }
+                        if !scheduled.completion.is_empty()
+                            && pipeline.supports_default_prefill_quantum()
+                            && !scheduled.prompt[0].return_raw_logits
+                            && !scheduled.completion[0].return_raw_logits
+                        {
+                            configured_mixed_decode_burst()
+                        } else {
+                            MIN_MIXED_DECODE_BURST
+                        }
+                    } else {
+                        MIN_MIXED_DECODE_BURST
+                    };
                     if !scheduled.completion.is_empty() {
-                        let decode_tokens = logger::DecodeTokenSnapshot::capture(
-                            scheduled.completion.iter().map(|seq| &**seq),
-                        );
-                        let current_completion_ids: Vec<usize> =
-                            scheduled.completion.iter().map(|seq| *seq.id()).collect();
-                        for seq in scheduled.completion.iter_mut() {
-                            seq.start_completion_timing();
-                        }
-                        self.progress.enter(EnginePhase::Decode);
-                        let res = {
-                            let mut pipeline = get_mut_arcmutex!(self.pipeline);
-                            let pre_op = if !self.no_kv_cache
-                                && last_completion_ids != current_completion_ids
-                            {
-                                CacheInstruction::In
-                            } else {
-                                CacheInstruction::Nothing
-                            };
-                            let post_op = if !self.no_kv_cache {
-                                CacheInstruction::Out
-                            } else {
-                                CacheInstruction::Reset {
-                                    load_preallocated_cache: false,
-                                    reset_non_granular: false,
+                        let mut active_completion = scheduled.completion.into_vec();
+                        for burst_idx in 0..decode_burst {
+                            if burst_idx > 0 {
+                                let pipeline = get_mut_arcmutex!(self.pipeline);
+                                active_completion.retain(|seq| {
+                                    seq.is_completion()
+                                        && pipeline.can_step_completion_sequence(*seq.id())
+                                });
+                                if active_completion.is_empty() {
+                                    break;
                                 }
+                            }
+                            let decode_tokens = logger::DecodeTokenSnapshot::capture(
+                                active_completion.iter().map(|seq| &**seq),
+                            );
+                            let current_completion_ids: Vec<usize> =
+                                active_completion.iter().map(|seq| *seq.id()).collect();
+                            for seq in active_completion.iter_mut() {
+                                seq.start_completion_timing();
+                            }
+                            self.progress.enter(EnginePhase::Decode);
+                            let res = {
+                                let mut pipeline = get_mut_arcmutex!(self.pipeline);
+                                let pre_op = if !self.no_kv_cache
+                                    && last_completion_ids != current_completion_ids
+                                {
+                                    CacheInstruction::In
+                                } else {
+                                    CacheInstruction::Nothing
+                                };
+                                let post_op = if !self.no_kv_cache {
+                                    CacheInstruction::Out
+                                } else {
+                                    CacheInstruction::Reset {
+                                        load_preallocated_cache: false,
+                                        reset_non_granular: false,
+                                    }
+                                };
+
+                                let return_raw_logits = active_completion[0].return_raw_logits;
+                                assert!(
+                                    active_completion
+                                        .iter()
+                                        .all(|seq| seq.return_raw_logits == return_raw_logits),
+                                    "All sequences must either return raw logits, or not."
+                                );
+
+                                pipeline
+                                    .step(
+                                        &mut active_completion,
+                                        false,
+                                        return_raw_logits,
+                                        &mut *get_mut_arcmutex!(self.prefix_cacher),
+                                        self.disable_eos_stop,
+                                        rng.clone(),
+                                        CacheBackendMetadata::DefaultInstructions {
+                                            pre_op,
+                                            post_op,
+                                        },
+                                        self.logger.as_ref(),
+                                    )
+                                    .await
                             };
 
-                            let return_raw_logits = scheduled.completion[0].return_raw_logits;
-                            assert!(
-                                scheduled
-                                    .completion
-                                    .iter()
-                                    .all(|seq| seq.return_raw_logits == return_raw_logits),
-                                "All sequences must either return raw logits, or not."
+                            let completion_exec_time = handle_pipeline_forward_error!(
+                                "completion step",
+                                res,
+                                &mut active_completion,
+                                self.pipeline,
+                                'lp,
+                                self.prefix_cacher
                             );
+                            for seq in active_completion.iter_mut() {
+                                seq.finish_completion_timing(completion_exec_time);
+                            }
 
-                            pipeline
-                                .step(
-                                    &mut scheduled.completion,
-                                    false,
-                                    return_raw_logits,
-                                    &mut *get_mut_arcmutex!(self.prefix_cacher),
-                                    self.disable_eos_stop,
-                                    rng.clone(),
-                                    CacheBackendMetadata::DefaultInstructions { pre_op, post_op },
-                                    self.logger.as_ref(),
-                                )
-                                .await
-                        };
+                            decode_tokens
+                                .record(&self.logger, active_completion.iter().map(|seq| &**seq));
+                            if let Some(ctrl) = cluster_vram.as_mut() {
+                                ctrl.note_tokens(active_completion.len());
+                            }
 
-                        let completion_exec_time = handle_pipeline_forward_error!(
-                            "completion step",
-                            res,
-                            &mut scheduled.completion,
-                            self.pipeline,
-                            'lp,
-                            self.prefix_cacher
-                        );
-                        for seq in scheduled.completion.iter_mut() {
-                            seq.finish_completion_timing(completion_exec_time);
+                            last_completion_ids = current_completion_ids;
                         }
-
-                        decode_tokens
-                            .record(&self.logger, scheduled.completion.iter().map(|seq| &**seq));
-                        if let Some(ctrl) = cluster_vram.as_mut() {
-                            ctrl.note_tokens(scheduled.completion.len());
-                        }
-
-                        last_completion_ids = current_completion_ids;
+                        scheduled.completion = active_completion.into_boxed_slice();
                     }
 
                     if !scheduled.prompt.is_empty() {
@@ -2769,169 +2871,214 @@ impl Engine {
                             )
                             .await;
                         self.progress.enter(EnginePhase::Prompt);
-                        let (prompt, prompt_result) = {
-                            let mut pipeline = get_mut_arcmutex!(self.pipeline);
+                        let (interleaved, pp_burst_target) = {
+                            let pipeline = get_mut_arcmutex!(self.pipeline);
                             let interleaved = pipeline.supports_default_prefill_quantum()
                                 && !scheduled.prompt[0].return_raw_logits;
-                            let prompt = if interleaved {
-                                let index = scheduled
-                                    .prompt
-                                    .iter()
-                                    .enumerate()
-                                    .min_by_key(|(_, seq)| {
-                                        (
-                                            seq.num_computed_tokens() == 0,
-                                            seq.num_computed_tokens(),
-                                            *seq.id(),
-                                        )
-                                    })
-                                    .unwrap()
-                                    .0;
-                                let next_hint_index = scheduled
-                                    .prompt
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(i, _)| *i != index)
-                                    .min_by_key(|(_, seq)| {
-                                        (
-                                            seq.num_computed_tokens() == 0,
-                                            seq.num_computed_tokens(),
-                                            *seq.id(),
-                                        )
-                                    })
-                                    .map(|(i, _)| i);
-                                pipeline.set_next_prefill_hint(
-                                    next_hint_index.map(|i| &*scheduled.prompt[i]),
-                                );
-                                &mut scheduled.prompt[index..=index]
-                            } else {
-                                pipeline.set_next_prefill_hint(None);
-                                scheduled.prompt.as_mut()
-                            };
-                            for seq in prompt.iter_mut() {
-                                seq.start_prompt_timing();
-                            }
-                            crate::speculative::autotuner::note_interruption();
-
-                            let result = if interleaved {
-                                let quantum_timer = Instant::now();
-                                pipeline
-                                    .step_default_prefill_quantum(
-                                        &mut *prompt[0],
-                                        &mut *get_mut_arcmutex!(self.prefix_cacher),
-                                        self.disable_eos_stop,
-                                        rng.clone(),
-                                    )
-                                    .await
-                                    .map(|step| (quantum_timer.elapsed(), Some(step)))
-                            } else {
-                                let post_op = if !self.no_kv_cache {
-                                    CacheInstruction::Out
-                                } else {
-                                    CacheInstruction::Reset {
-                                        load_preallocated_cache: false,
-                                        reset_non_granular: false,
-                                    }
-                                };
-                                let return_raw_logits = prompt[0].return_raw_logits;
-                                assert!(
-                                    prompt
-                                        .iter()
-                                        .all(|seq| seq.return_raw_logits == return_raw_logits),
-                                    "All sequences must either return raw logits, or not."
-                                );
-                                let pre_op = if prompt[0].token_offset() != 0 {
-                                    CacheInstruction::In
-                                } else {
-                                    CacheInstruction::Reset {
-                                        load_preallocated_cache: true,
-                                        reset_non_granular: false,
-                                    }
-                                };
-                                pipeline
-                                    .step(
-                                        prompt,
-                                        true,
-                                        return_raw_logits,
-                                        &mut *get_mut_arcmutex!(self.prefix_cacher),
-                                        self.disable_eos_stop,
-                                        rng.clone(),
-                                        CacheBackendMetadata::DefaultInstructions {
-                                            pre_op,
-                                            post_op,
-                                        },
-                                        self.logger.as_ref(),
-                                    )
-                                    .await
-                                    .map(|duration| (duration, None))
-                            };
-                            (prompt, result)
-                        };
-
-                        let (prompt_exec_time, quantum) = handle_pipeline_forward_error!(
-                            "prompt step",
-                            prompt_result,
-                            prompt,
-                            self.pipeline,
-                            'lp,
-                            self.prefix_cacher
-                        );
-
-                        let (computed_tokens, cached_tokens) = quantum.as_ref().map_or_else(
-                            || {
-                                let mut computed = 0usize;
-                                let mut cached = 0usize;
-                                for seq in prompt.iter() {
-                                    let total = seq.get_toks().len();
-                                    // Pipelines with an internal prefix cache keep token_offset == 0.
-                                    if seq.token_offset() == 0 && seq.prefix_cache_len() > 0 {
-                                        let hit = seq.prefix_cache_len().min(total);
-                                        cached = cached.saturating_add(hit);
-                                        computed =
-                                            computed.saturating_add(total.saturating_sub(hit));
-                                    } else {
-                                        computed = computed.saturating_add(total);
-                                    }
-                                }
-                                (computed, cached)
-                            },
-                            |step| {
-                                (
-                                    step.processed.saturating_sub(step.cached_tokens),
-                                    step.cached_tokens,
-                                )
-                            },
-                        );
-                        if computed_tokens > 0 {
-                            self.logger.add_prefill_tokens_processed(computed_tokens);
-                        }
-                        if let Some(ctrl) = cluster_vram.as_mut() {
-                            ctrl.note_tokens(computed_tokens.saturating_add(cached_tokens));
-                        }
-                        if cached_tokens > 0 {
-                            metrics::counter!(PREFIX_CACHE_TOKENS_HIT_METRIC)
-                                .increment(cached_tokens as u64);
-                        }
-
-                        for seq in prompt.iter_mut() {
-                            if seq.prefix_cache_len() > 0 && seq.record_prefix_cache_hit() {
-                                self.logger.add_prefix_cache_hit();
-                            }
-                            if let Some(step) = &quantum {
-                                seq.advance_num_computed_tokens(step.processed);
-                            }
-                            if quantum.as_ref().is_none_or(|step| step.finished)
-                                && !seq.is_finished_paged_attn()
+                            let target = if interleaved
+                                && pipeline.stage_runtime().is_some()
+                                && !scheduled.completion.is_empty()
                             {
-                                match seq.sequence_stepping_type() {
-                                    SeqStepType::OneShot => seq
-                                        .set_state(SequenceState::Done(StopReason::GeneratedImage)),
-                                    SeqStepType::PromptAndDecode => {
-                                        seq.set_state(SequenceState::RunningCompletion)
+                                Some(configured_pp_prefill_burst_tokens())
+                            } else {
+                                None
+                            };
+                            (interleaved, target)
+                        };
+                        let mut pp_burst = pp_burst_target.map(|target| {
+                            let index = scheduled
+                                .prompt
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, seq)| {
+                                    (
+                                        seq.num_computed_tokens() == 0,
+                                        seq.num_computed_tokens(),
+                                        *seq.id(),
+                                    )
+                                })
+                                .unwrap()
+                                .0;
+                            PpPrefillBurstState::new(
+                                target,
+                                scheduled.prompt[index].num_computed_tokens() == 0,
+                            )
+                        });
+                        loop {
+                            let (prompt, prompt_result) = {
+                                let mut pipeline = get_mut_arcmutex!(self.pipeline);
+                                let prompt = if interleaved {
+                                    let index = scheduled
+                                        .prompt
+                                        .iter()
+                                        .enumerate()
+                                        .min_by_key(|(_, seq)| {
+                                            (
+                                                seq.num_computed_tokens() == 0,
+                                                seq.num_computed_tokens(),
+                                                *seq.id(),
+                                            )
+                                        })
+                                        .unwrap()
+                                        .0;
+                                    let next_hint_index = scheduled
+                                        .prompt
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, _)| *i != index)
+                                        .min_by_key(|(_, seq)| {
+                                            (
+                                                seq.num_computed_tokens() == 0,
+                                                seq.num_computed_tokens(),
+                                                *seq.id(),
+                                            )
+                                        })
+                                        .map(|(i, _)| i);
+                                    pipeline.set_next_prefill_hint(
+                                        next_hint_index.map(|i| &*scheduled.prompt[i]),
+                                    );
+                                    &mut scheduled.prompt[index..=index]
+                                } else {
+                                    pipeline.set_next_prefill_hint(None);
+                                    scheduled.prompt.as_mut()
+                                };
+                                for seq in prompt.iter_mut() {
+                                    seq.start_prompt_timing();
+                                }
+                                crate::speculative::autotuner::note_interruption();
+
+                                let result = if interleaved {
+                                    let quantum_timer = Instant::now();
+                                    pipeline
+                                        .step_default_prefill_quantum(
+                                            &mut *prompt[0],
+                                            &mut *get_mut_arcmutex!(self.prefix_cacher),
+                                            self.disable_eos_stop,
+                                            rng.clone(),
+                                        )
+                                        .await
+                                        .map(|step| (quantum_timer.elapsed(), Some(step)))
+                                } else {
+                                    let post_op = if !self.no_kv_cache {
+                                        CacheInstruction::Out
+                                    } else {
+                                        CacheInstruction::Reset {
+                                            load_preallocated_cache: false,
+                                            reset_non_granular: false,
+                                        }
+                                    };
+                                    let return_raw_logits = prompt[0].return_raw_logits;
+                                    assert!(
+                                        prompt
+                                            .iter()
+                                            .all(|seq| seq.return_raw_logits == return_raw_logits),
+                                        "All sequences must either return raw logits, or not."
+                                    );
+                                    let pre_op = if prompt[0].token_offset() != 0 {
+                                        CacheInstruction::In
+                                    } else {
+                                        CacheInstruction::Reset {
+                                            load_preallocated_cache: true,
+                                            reset_non_granular: false,
+                                        }
+                                    };
+                                    pipeline
+                                        .step(
+                                            prompt,
+                                            true,
+                                            return_raw_logits,
+                                            &mut *get_mut_arcmutex!(self.prefix_cacher),
+                                            self.disable_eos_stop,
+                                            rng.clone(),
+                                            CacheBackendMetadata::DefaultInstructions {
+                                                pre_op,
+                                                post_op,
+                                            },
+                                            self.logger.as_ref(),
+                                        )
+                                        .await
+                                        .map(|duration| (duration, None))
+                                };
+                                (prompt, result)
+                            };
+
+                            let (prompt_exec_time, quantum) = handle_pipeline_forward_error!(
+                                "prompt step",
+                                prompt_result,
+                                prompt,
+                                self.pipeline,
+                                'lp,
+                                self.prefix_cacher
+                            );
+
+                            let (computed_tokens, cached_tokens) = quantum.as_ref().map_or_else(
+                                || {
+                                    let mut computed = 0usize;
+                                    let mut cached = 0usize;
+                                    for seq in prompt.iter() {
+                                        let total = seq.get_toks().len();
+                                        // Pipelines with an internal prefix cache keep token_offset == 0.
+                                        if seq.token_offset() == 0 && seq.prefix_cache_len() > 0 {
+                                            let hit = seq.prefix_cache_len().min(total);
+                                            cached = cached.saturating_add(hit);
+                                            computed =
+                                                computed.saturating_add(total.saturating_sub(hit));
+                                        } else {
+                                            computed = computed.saturating_add(total);
+                                        }
+                                    }
+                                    (computed, cached)
+                                },
+                                |step| {
+                                    (
+                                        step.processed.saturating_sub(step.cached_tokens),
+                                        step.cached_tokens,
+                                    )
+                                },
+                            );
+                            if computed_tokens > 0 {
+                                self.logger.add_prefill_tokens_processed(computed_tokens);
+                            }
+                            if let Some(ctrl) = cluster_vram.as_mut() {
+                                ctrl.note_tokens(computed_tokens.saturating_add(cached_tokens));
+                            }
+                            if cached_tokens > 0 {
+                                metrics::counter!(PREFIX_CACHE_TOKENS_HIT_METRIC)
+                                    .increment(cached_tokens as u64);
+                            }
+
+                            for seq in prompt.iter_mut() {
+                                if seq.prefix_cache_len() > 0 && seq.record_prefix_cache_hit() {
+                                    self.logger.add_prefix_cache_hit();
+                                }
+                                if let Some(step) = &quantum {
+                                    seq.advance_num_computed_tokens(step.processed);
+                                }
+                                if quantum.as_ref().is_none_or(|step| step.finished)
+                                    && !seq.is_finished_paged_attn()
+                                {
+                                    match seq.sequence_stepping_type() {
+                                        SeqStepType::OneShot => seq.set_state(SequenceState::Done(
+                                            StopReason::GeneratedImage,
+                                        )),
+                                        SeqStepType::PromptAndDecode => {
+                                            seq.set_state(SequenceState::RunningCompletion)
+                                        }
                                     }
                                 }
+                                seq.finish_prompt_timing(prompt_exec_time);
                             }
-                            seq.finish_prompt_timing(prompt_exec_time);
+                            let keep_bursting = match (pp_burst.as_mut(), quantum.as_ref()) {
+                                (Some(burst), Some(step)) => burst.should_continue(
+                                    step.processed,
+                                    step.cached_tokens,
+                                    step.finished,
+                                ),
+                                _ => false,
+                            };
+                            if !keep_bursting {
+                                break;
+                            }
                         }
                         last_completion_ids = vec![];
                     }
@@ -4066,5 +4213,75 @@ impl Engine {
                 writer.write_all(req.as_bytes()).unwrap();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mixed_burst_tests {
+    use super::*;
+
+    #[test]
+    fn parse_mixed_decode_burst_defaults_and_clamps() {
+        assert_eq!(parse_mixed_decode_burst(None), DEFAULT_MIXED_DECODE_BURST);
+        assert_eq!(
+            parse_mixed_decode_burst(Some("")),
+            DEFAULT_MIXED_DECODE_BURST
+        );
+        assert_eq!(
+            parse_mixed_decode_burst(Some("invalid")),
+            DEFAULT_MIXED_DECODE_BURST
+        );
+        assert_eq!(parse_mixed_decode_burst(Some("0")), MIN_MIXED_DECODE_BURST);
+        assert_eq!(parse_mixed_decode_burst(Some("1")), 1);
+        assert_eq!(parse_mixed_decode_burst(Some(" 4 ")), 4);
+        assert_eq!(
+            parse_mixed_decode_burst(Some("999")),
+            MAX_MIXED_DECODE_BURST
+        );
+    }
+
+    #[test]
+    fn parse_pp_prefill_burst_tokens_defaults_and_clamps() {
+        assert_eq!(
+            parse_pp_prefill_burst_tokens(None),
+            DEFAULT_PP_PREFILL_BURST_TOKENS
+        );
+        assert_eq!(
+            parse_pp_prefill_burst_tokens(Some("")),
+            DEFAULT_PP_PREFILL_BURST_TOKENS
+        );
+        assert_eq!(
+            parse_pp_prefill_burst_tokens(Some("bad")),
+            DEFAULT_PP_PREFILL_BURST_TOKENS
+        );
+        assert_eq!(
+            parse_pp_prefill_burst_tokens(Some("0")),
+            MIN_PP_PREFILL_BURST_TOKENS
+        );
+        assert_eq!(parse_pp_prefill_burst_tokens(Some(" 4096 ")), 4096);
+        assert_eq!(
+            parse_pp_prefill_burst_tokens(Some("999999")),
+            MAX_PP_PREFILL_BURST_TOKENS
+        );
+    }
+
+    #[test]
+    fn pp_prefill_burst_state_overlaps_fresh_warm_next_and_mid_prompt_chunks() {
+        // Mid-prompt 4K chunks pipeline 2 chunks (8192 tokens) before yielding to decode.
+        let mut mid = PpPrefillBurstState::new(8192, false);
+        assert!(mid.should_continue(4096, 0, false));
+        assert!(!mid.should_continue(4096, 0, false));
+
+        // Fresh uncached prompt gives chunk 0 free warm_next handoff slot + 2 Stage 0 compute chunks.
+        let mut fresh = PpPrefillBurstState::new(8192, true);
+        assert!(fresh.should_continue(4096, 0, false));
+        assert!(fresh.should_continue(4096, 0, false));
+        assert!(!fresh.should_continue(4096, 0, false));
+
+        // Early stop on finished or waiting chunk (processed == 0).
+        let mut fin = PpPrefillBurstState::new(8192, true);
+        assert!(!fin.should_continue(2048, 0, true));
+        let mut waiting = PpPrefillBurstState::new(8192, false);
+        assert!(!waiting.should_continue(0, 0, false));
     }
 }

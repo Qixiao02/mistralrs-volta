@@ -1,16 +1,20 @@
 //! Shapes and schedules of the fused NVFP4 routed-expert prefill: tile heights, grid splits, the column bands of the
 //! down projection and the device memory a pass takes. Pure arithmetic the SM70 launches and their host checks share.
 
-use std::{fmt, str::FromStr};
+use std::{fmt, str::FromStr, sync::OnceLock};
 
 /// Routed rows one mma.m8n8k4 sub-block multiplies; blocks past `tile.rows` are skipped.
 pub const ROW_BLOCK: usize = 8;
-/// Default gate/up tile height: 32 rows keep 3 CTAs (12 warps/SM) resident across the 4096-wide reduction.
+/// Default gate/up tile height: 32 rows keep 4 CTAs (16 warps/SM) resident at low route density.
 pub const GATE_UP_BLOCK_ROWS: usize = 32;
 pub const DOWN_BLOCK_ROWS_SMALL: usize = 32;
 pub const DOWN_BLOCK_ROWS_LARGE: usize = 64;
-/// Average routed rows per expert above which down switches to 64-row intra-CTA L1 weight reuse.
+/// Average routed rows per expert above which gate/up switches to 64-row co-op B-exchange tiles.
 pub const DOWN_LARGE_MIN_ROWS_PER_EXPERT: usize = 24;
+/// Average routed rows per expert above which W2 preload switches to 64-row 2-pass epilogue tiles.
+pub const DOWN_W2_LARGE_MIN_ROWS_PER_EXPERT: usize = 40;
+const GATE_UP_BLOCK_ROWS_ENV: &str = "GLM5_MOE_GATE_UP_BLOCK_ROWS";
+const DOWN_BLOCK_ROWS_ENV: &str = "GLM5_MOE_DOWN_BLOCK_ROWS";
 /// Output columns of one block: four warps across N, each on one 32-row lane-major weight tile.
 pub const BLOCK_COLS: usize = 128;
 /// Output columns of the 3-warp gate/up CTA used when `inter` divides 96 but not 128 (e.g. TP8 inter=192).
@@ -90,10 +94,31 @@ impl DownBlockRows {
         }
     }
 
-    pub const fn for_routes(_routes: usize, _experts: usize) -> Self {
-        // 32-row tiles outperform 64-row for down preload across 2K..8K tokens on SM70.
-        Self::Small
+    pub const fn for_routes(routes: usize, experts: usize) -> Self {
+        if experts > 0 && routes >= DOWN_W2_LARGE_MIN_ROWS_PER_EXPERT.saturating_mul(experts) {
+            Self::Large
+        } else {
+            Self::Small
+        }
     }
+}
+
+fn parse_block_rows_override(raw: Option<&str>) -> Option<DownBlockRows> {
+    raw.and_then(|s| s.parse::<DownBlockRows>().ok())
+}
+
+fn gate_up_block_rows_override() -> Option<DownBlockRows> {
+    static OVERRIDE: OnceLock<Option<DownBlockRows>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        parse_block_rows_override(std::env::var(GATE_UP_BLOCK_ROWS_ENV).ok().as_deref())
+    })
+}
+
+fn down_block_rows_override() -> Option<DownBlockRows> {
+    static OVERRIDE: OnceLock<Option<DownBlockRows>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        parse_block_rows_override(std::env::var(DOWN_BLOCK_ROWS_ENV).ok().as_deref())
+    })
 }
 
 impl FromStr for DownBlockRows {
@@ -134,16 +159,23 @@ pub struct PrefillPlan {
 
 impl PrefillPlan {
     pub fn new(shape: &PrefillShape) -> Self {
+        Self::new_with_overrides(
+            shape,
+            gate_up_block_rows_override(),
+            down_block_rows_override(),
+        )
+    }
+
+    pub fn new_with_overrides(
+        shape: &PrefillShape,
+        gate_up_override: Option<DownBlockRows>,
+        down_override: Option<DownBlockRows>,
+    ) -> Self {
         let routes = shape.routes();
-        let wn3_exact =
-            shape.inter.is_multiple_of(GATE_UP_WN3_COLS) && !shape.inter.is_multiple_of(BLOCK_COLS);
-        // 32-row tiles avoid local-stack spills and keep 3 CTAs/SM for inter <= 512 on SM70.
-        let gate_up_block_rows = if wn3_exact || shape.inter <= 512 {
-            DownBlockRows::Small
-        } else {
-            DownBlockRows::for_gate_up_routes(routes, shape.experts)
-        };
-        let down_block_rows = DownBlockRows::for_routes(routes, shape.experts);
+        let gate_up_block_rows = gate_up_override
+            .unwrap_or_else(|| DownBlockRows::for_gate_up_routes(routes, shape.experts));
+        let down_block_rows =
+            down_override.unwrap_or_else(|| DownBlockRows::for_routes(routes, shape.experts));
         Self {
             gate_up_block_rows,
             down_block_rows,
@@ -423,49 +455,56 @@ mod tests {
     }
 
     #[test]
-    fn down_tiles_default_to_small_for_sm70_occupancy() {
-        let edge = DOWN_LARGE_MIN_ROWS_PER_EXPERT * GLM_EXPERTS / GLM_TOPK;
-        for tokens in [33, edge - 1, edge, edge + 1, 4096, 8192] {
-            let plan = PrefillPlan::new(&glm(tokens, TP4));
-            assert_eq!(
-                plan.gate_up_block_rows,
-                DownBlockRows::Small,
-                "{tokens} tokens gate/up (inter=512)"
-            );
-            assert_eq!(
-                plan.down_block_rows,
-                DownBlockRows::Small,
-                "{tokens} tokens down"
-            );
-            let wide_plan = PrefillPlan::new(&glm(tokens, 2));
-            let expected_wide = if tokens >= edge {
+    fn block_row_heuristics_select_m64_at_prefill_density() {
+        let gu_edge = DOWN_LARGE_MIN_ROWS_PER_EXPERT * GLM_EXPERTS / GLM_TOPK;
+        let dn_edge = DOWN_W2_LARGE_MIN_ROWS_PER_EXPERT * GLM_EXPERTS / GLM_TOPK;
+        for tokens in [33, gu_edge - 1, gu_edge, dn_edge - 1, dn_edge, 4096, 8192] {
+            let plan = PrefillPlan::new_with_overrides(&glm(tokens, TP4), None, None);
+            let expected_gu = if tokens >= gu_edge {
+                DownBlockRows::Large
+            } else {
+                DownBlockRows::Small
+            };
+            let expected_dn = if tokens >= dn_edge {
                 DownBlockRows::Large
             } else {
                 DownBlockRows::Small
             };
             assert_eq!(
-                wide_plan.gate_up_block_rows, expected_wide,
+                plan.gate_up_block_rows, expected_gu,
+                "{tokens} tokens gate/up (inter=512)"
+            );
+            assert_eq!(plan.down_block_rows, expected_dn, "{tokens} tokens down");
+            let wide_plan = PrefillPlan::new_with_overrides(&glm(tokens, 2), None, None);
+            assert_eq!(
+                wide_plan.gate_up_block_rows, expected_gu,
                 "{tokens} tokens gate/up (inter=1024)"
             );
         }
     }
 
     #[test]
-    fn gate_up_wn3_inter_selects_small_tiles() {
+    fn gate_up_wn3_inter_uses_m64_when_dense_and_respects_overrides() {
         let tp8_glm53 = PrefillShape {
             inter: 192,
             ..glm(8192, TP4)
         };
-        assert_eq!(
-            PrefillPlan::new(&tp8_glm53).gate_up_block_rows,
-            DownBlockRows::Small
+        let dense = PrefillPlan::new_with_overrides(&tp8_glm53, None, None);
+        assert_eq!(dense.gate_up_block_rows, DownBlockRows::Large);
+        assert_eq!(dense.down_block_rows, DownBlockRows::Large);
+        let forced = PrefillPlan::new_with_overrides(
+            &tp8_glm53,
+            parse_block_rows_override(Some("32")),
+            parse_block_rows_override(Some("32")),
         );
-        let tp4_glm53 = PrefillShape {
-            inter: 384,
-            ..glm(8192, TP4)
+        assert_eq!(forced.gate_up_block_rows, DownBlockRows::Small);
+        assert_eq!(forced.down_block_rows, DownBlockRows::Small);
+        let sparse_tp8 = PrefillShape {
+            inter: 192,
+            ..glm(128, TP4)
         };
         assert_eq!(
-            PrefillPlan::new(&tp4_glm53).gate_up_block_rows,
+            PrefillPlan::new_with_overrides(&sparse_tp8, None, None).gate_up_block_rows,
             DownBlockRows::Small
         );
     }

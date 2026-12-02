@@ -8,8 +8,17 @@ use std::{
 };
 
 use candle_core::{
-    cuda_backend::cudarc::driver::{sys::CUdevice_attribute, DevicePtr},
-    DType, Device, Result, Storage, Tensor,
+    cuda_backend::{
+        cudarc::{
+            cublas::{result::gemm_ex, sys as cublas_sys},
+            driver::{
+                sys::{CUdevice_attribute, CUstreamCaptureStatus},
+                DevicePtr,
+            },
+        },
+        WrapErr,
+    },
+    DType, Device, DeviceLocation, Result, Storage, Tensor,
 };
 
 use crate::models::glm5_next::dense::policy::{
@@ -19,6 +28,10 @@ use crate::models::glm5_next::dense::policy::{
 const VEC_ALIGN_BYTES: u64 = 16;
 const F16_BYTES: usize = 2;
 const SM70: (i32, i32) = (7, 0);
+const GEMM_ALPHA: f32 = 1.0;
+const GEMM_BETA: f32 = 0.0;
+// Cap shared per-device dequant scratch at 64 MiB (covers KdaIn 6416x4096 in one pass; larger matrices tile rows).
+const DEQUANT_SCRATCH_MAX_HALVES: usize = 32 << 20;
 const KERNEL_LANES: i32 = 0;
 const KERNEL_TILED: i32 = 1;
 const KERNEL_TC: i32 = 2;
@@ -74,6 +87,14 @@ mod ffi {
             w: u64,
             q: u64,
             scales: u64,
+            n: i32,
+            k: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_glm5_dense_w8_dequant_f16(
+            q: u64,
+            scales: u64,
+            out: u64,
             n: i32,
             k: i32,
             stream: i64,
@@ -136,6 +157,96 @@ fn status(op: &str, code: i32) -> Result<()> {
 
 fn int(v: usize) -> Result<i32> {
     i32::try_from(v).map_err(candle_core::Error::wrap)
+}
+
+fn is_capturing(device: &Device) -> bool {
+    let Ok(cuda) = device.as_cuda_device() else {
+        return false;
+    };
+    !matches!(
+        cuda.cuda_stream().capture_status(),
+        Ok(CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+    )
+}
+
+static DEQUANT_SCRATCH: OnceLock<Mutex<HashMap<DeviceLocation, Tensor>>> = OnceLock::new();
+
+fn dequant_scratch_pool() -> &'static Mutex<HashMap<DeviceLocation, Tensor>> {
+    DEQUANT_SCRATCH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn purge_dequant_scratch(device: &Device) {
+    if let Some(pool) = DEQUANT_SCRATCH.get() {
+        if let Ok(mut guard) = pool.lock() {
+            guard.remove(&device.location());
+        }
+    }
+}
+
+pub(crate) const fn dequant_tile_rows(n: usize, k: usize) -> usize {
+    if n == 0 || k == 0 || k > DEQUANT_SCRATCH_MAX_HALVES {
+        return 0;
+    }
+    let raw = DEQUANT_SCRATCH_MAX_HALVES / k;
+    let aligned = if raw >= F16_VEC {
+        raw - raw % F16_VEC
+    } else {
+        raw
+    };
+    if n < aligned {
+        n
+    } else {
+        aligned
+    }
+}
+
+struct DequantScratchLease {
+    loc: DeviceLocation,
+    buf: Option<Tensor>,
+}
+
+impl DequantScratchLease {
+    fn acquire(device: &Device, needed_halves: usize) -> Result<Self> {
+        let loc = device.location();
+        let existing = dequant_scratch_pool()
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("glm5 dense dequant scratch poisoned".into()))?
+            .remove(&loc);
+        let buf = match existing {
+            Some(t)
+                if t.dtype() == DType::F16
+                    && t.is_contiguous()
+                    && t.elem_count() >= needed_halves =>
+            {
+                t
+            }
+            // Safety: dequant writes every active element before cuBLAS reads it.
+            _ => unsafe { Tensor::empty(needed_halves, DType::F16, device)? },
+        };
+        Ok(Self {
+            loc,
+            buf: Some(buf),
+        })
+    }
+
+    fn tensor(&self) -> &Tensor {
+        self.buf.as_ref().expect("dequant scratch leased")
+    }
+}
+
+impl Drop for DequantScratchLease {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            if let Ok(mut guard) = dequant_scratch_pool().lock() {
+                let keep = guard
+                    .get(&self.loc)
+                    .is_none_or(|cur| buf.elem_count() > cur.elem_count());
+                if keep {
+                    guard.insert(self.loc, buf);
+                }
+            }
+        }
+    }
 }
 
 fn sm70(device: &Device) -> Result<bool> {
@@ -377,9 +488,201 @@ impl DenseWeights {
         })
     }
 
+    pub(crate) fn has_full_w8(&self) -> bool {
+        self.w8.as_ref().is_some_and(|w8| w8.rows == self.n)
+    }
+
     pub(crate) fn full_w8_pair(&self) -> Option<(Tensor, Tensor)> {
         let w8 = self.w8.as_ref()?;
         (w8.rows == self.n).then(|| (w8.q.clone(), w8.scales.clone()))
+    }
+
+    /// Materializes a fresh `[n, k]` f16 copy from full 8-bit weights.
+    pub(crate) fn dequantize_w8_f16(&self) -> Result<Option<Tensor>> {
+        let Some(w8) = &self.w8 else {
+            return Ok(None);
+        };
+        if w8.rows != self.n {
+            return Ok(None);
+        }
+        let device = w8.q.device();
+        // Safety: the dequant kernel writes every element of out.
+        let out = unsafe { Tensor::empty((self.n, self.k), DType::F16, device)? };
+        status("8-bit dequant", unsafe {
+            ffi::mistralrs_v100_glm5_dense_w8_dequant_f16(
+                ptr(&w8.q)?,
+                ptr(&w8.scales)?,
+                ptr(&out)?,
+                int(self.n)?,
+                int(self.k)?,
+                stream(device)?,
+            )
+        })?;
+        Ok(Some(out))
+    }
+
+    // Safety: `dst_ptr` must address `rows * dst_ld` 16-byte aligned f16 elements on `x.device()`.
+    unsafe fn run_w8_dequant_gemm_cols(
+        &self,
+        w8: &W8Weights,
+        x: &Tensor,
+        col_start: usize,
+        cols: usize,
+        dst_ptr: u64,
+        dst_ld: usize,
+    ) -> Result<()> {
+        let (rows, _) = x.dims2()?;
+        let tile_rows = dequant_tile_rows(cols, self.k);
+        let x = x.contiguous()?;
+        let x = if ptr(&x)?.is_multiple_of(VEC_ALIGN_BYTES) {
+            x
+        } else {
+            x.copy()?
+        };
+        let x_ptr = ptr(&x)?;
+        let device = x.device();
+        let cuda = device.as_cuda_device()?;
+        let s = stream(device)?;
+        let blas = cuda.cublas_handle();
+
+        let scratch = DequantScratchLease::acquire(device, tile_rows * self.k)?;
+        let scratch_ptr = ptr(scratch.tensor())?;
+
+        let groups_per_row = self.k / W8_GROUP;
+        let q_base = ptr(&w8.q)?;
+        let scales_base = ptr(&w8.scales)?;
+        let dst_ld_i32 = int(dst_ld)?;
+        let k_i32 = int(self.k)?;
+        let rows_i32 = int(rows)?;
+        let mut off = 0usize;
+        while off < cols {
+            let chunk_n = tile_rows.min(cols - off);
+            let chunk_n_i32 = int(chunk_n)?;
+            let row_abs = col_start + off;
+            let q_ptr = q_base + (row_abs * self.k) as u64;
+            let scales_ptr = scales_base + (row_abs * groups_per_row * F16_BYTES) as u64;
+            status(
+                "8-bit dequant",
+                ffi::mistralrs_v100_glm5_dense_w8_dequant_f16(
+                    q_ptr,
+                    scales_ptr,
+                    scratch_ptr,
+                    chunk_n_i32,
+                    k_i32,
+                    s,
+                ),
+            )?;
+            let out_ptr = dst_ptr + (off * F16_BYTES) as u64;
+            gemm_ex(
+                *blas.handle(),
+                cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+                cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+                chunk_n_i32,
+                rows_i32,
+                k_i32,
+                std::ptr::from_ref(&GEMM_ALPHA).cast::<c_void>(),
+                scratch_ptr as *const c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_16F,
+                k_i32,
+                x_ptr as *const c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_16F,
+                k_i32,
+                std::ptr::from_ref(&GEMM_BETA).cast::<c_void>(),
+                out_ptr as *mut c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_16F,
+                dst_ld_i32,
+                cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+            .w()?;
+            off += chunk_n;
+        }
+        drop(scratch);
+        Ok(())
+    }
+
+    /// Writes `x @ dequant(w8[col_start..col_start + cols]).T` into `dst_ptr` (leading dim `dst_ld`) when bias-free.
+    ///
+    /// # Safety
+    /// `dst_ptr` must address `rows * dst_ld` 16-byte aligned `f16` elements on `x.device()`.
+    pub(crate) unsafe fn w8_dequant_gemm_cols_into_ptr(
+        &self,
+        x: &Tensor,
+        col_start: usize,
+        cols: usize,
+        dst_ptr: u64,
+        dst_ld: usize,
+    ) -> Result<bool> {
+        let Some(w8) = &self.w8 else {
+            return Ok(false);
+        };
+        if self.bias.is_some()
+            || w8.rows != self.n
+            || cols == 0
+            || col_start.checked_add(cols).is_none_or(|end| end > self.n)
+            || dst_ld < cols
+            || !dst_ptr.is_multiple_of(VEC_ALIGN_BYTES)
+            || x.dtype() != DType::F16
+            || !x.device().is_cuda()
+            || !x.device().same_device(w8.q.device())
+            || is_capturing(x.device())
+        {
+            return Ok(false);
+        }
+        let Ok((rows, k)) = x.dims2() else {
+            return Ok(false);
+        };
+        if rows == 0 || k != self.k || dequant_tile_rows(cols, self.k) == 0 {
+            return Ok(false);
+        }
+        self.run_w8_dequant_gemm_cols(w8, x, col_start, cols, dst_ptr, dst_ld)?;
+        Ok(true)
+    }
+
+    /// Writes `x @ dequant(w8).T` directly into `dst_ptr` (`[rows, dst_cols]` f16) when bias-free.
+    ///
+    /// # Safety
+    /// `dst_ptr` must address `rows * dst_cols` 16-byte aligned `f16` elements on `x.device()`.
+    pub(crate) unsafe fn w8_dequant_gemm_into_ptr(
+        &self,
+        x: &Tensor,
+        dst_ptr: u64,
+        dst_cols: usize,
+    ) -> Result<bool> {
+        if dst_cols != self.n {
+            return Ok(false);
+        }
+        self.w8_dequant_gemm_cols_into_ptr(x, 0, dst_cols, dst_ptr, dst_cols)
+    }
+
+    /// `x @ dequant(w8).T + bias` for `[rows, k]` f16 `x` via shared-scratch W8->F16 dequant and cuBLAS TC GEMM.
+    pub(crate) fn w8_dequant_gemm(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        let Some(w8) = &self.w8 else {
+            return Ok(None);
+        };
+        if w8.rows != self.n || x.dtype() != DType::F16 || !x.device().is_cuda() {
+            return Ok(None);
+        }
+        if !x.device().same_device(w8.q.device()) || is_capturing(x.device()) {
+            return Ok(None);
+        }
+        let Ok((rows, k)) = x.dims2() else {
+            return Ok(None);
+        };
+        if rows == 0 || k != self.k || dequant_tile_rows(self.n, self.k) == 0 {
+            return Ok(None);
+        }
+        let device = x.device();
+        // Safety: cuBLAS overwrites every element across the tiled output columns because beta is 0.
+        let y = unsafe { Tensor::empty((rows, self.n), DType::F16, device)? };
+        let y_ptr = ptr(&y)?;
+        // Safety: y is live contiguous f16 `[rows, self.n]` on device; Tensor::empty is 256-byte aligned.
+        unsafe { self.run_w8_dequant_gemm_cols(w8, x, 0, self.n, y_ptr, self.n)? };
+        let y = match &self.bias {
+            Some(bias) => y.broadcast_add(&bias.reshape((1, self.n))?)?,
+            None => y,
+        };
+        Ok(Some(y))
     }
 
     fn pass(&self, x: &Tensor) -> Result<Option<Pass>> {
@@ -519,5 +822,15 @@ mod tests {
     #[test]
     fn the_device_code_shares_the_host_limits() {
         assert_eq!(kernel_limits(), (MAX_PASS_ROWS, W8_GROUP));
+    }
+
+    #[test]
+    fn dequant_tile_rows_fits_attention_and_tiles_lm_head() {
+        assert_eq!(dequant_tile_rows(6416, 4096), 6416);
+        assert_eq!(dequant_tile_rows(4096, 2048), 4096);
+        assert_eq!(dequant_tile_rows(4096, 4096), 4096);
+        assert_eq!(dequant_tile_rows(38_720, 4096), 8192);
+        assert_eq!(dequant_tile_rows(0, 4096), 0);
+        assert_eq!(dequant_tile_rows(64, 0), 0);
     }
 }

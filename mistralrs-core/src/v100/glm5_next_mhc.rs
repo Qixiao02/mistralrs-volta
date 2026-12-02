@@ -92,7 +92,7 @@ const MHC_ZC_NUM_ISLANDS: usize = 2;
 const MHC_ZC_SHM_HEADER_BYTES: usize = 4096;
 #[cfg(all(feature = "v100", feature = "nccl", unix))]
 const MHC_ZC_TAG_STRIDE_BYTES: usize = 64;
-#[cfg(all(feature = "v100", feature = "nccl", unix))]
+#[cfg(any(test, all(feature = "v100", feature = "nccl", unix)))]
 const MHC_ZC_SLOT_BYTES: usize = 128 * 1024;
 #[cfg(all(feature = "v100", feature = "nccl", unix))]
 const MHC_ZC_SHM_BYTES: usize = MHC_ZC_SHM_HEADER_BYTES
@@ -1361,14 +1361,25 @@ mod fused_ar {
 
     #[cfg(all(feature = "nccl", unix))]
     #[inline]
+    unsafe fn zc_shm_tag_ptr(
+        shm_base: *mut u8,
+        slot: usize,
+        island: usize,
+        lane: usize,
+    ) -> *mut u32 {
+        let off = zc_shm_slot_index(slot, island, lane) * MHC_ZC_TAG_STRIDE_BYTES;
+        shm_base.add(off).cast::<u32>()
+    }
+
+    #[cfg(all(feature = "nccl", unix))]
+    #[inline]
     unsafe fn zc_shm_tag_ref<'a>(
         shm_base: *mut u8,
         slot: usize,
         island: usize,
         lane: usize,
     ) -> &'a std::sync::atomic::AtomicU32 {
-        let off = zc_shm_slot_index(slot, island, lane) * MHC_ZC_TAG_STRIDE_BYTES;
-        std::sync::atomic::AtomicU32::from_ptr(shm_base.add(off).cast::<u32>())
+        std::sync::atomic::AtomicU32::from_ptr(zc_shm_tag_ptr(shm_base, slot, island, lane))
     }
 
     #[cfg(all(feature = "nccl", unix))]
@@ -1390,6 +1401,7 @@ mod fused_ar {
         dev_ptr: u64,
         stop: Arc<std::sync::atomic::AtomicBool>,
         worker: Option<std::thread::JoinHandle<()>>,
+        shared_ar: Option<mistralrs_quant::DualIslandStreamComm>,
         context: Arc<CudaContext>,
         _shm: ZcProxyShm,
     }
@@ -1407,6 +1419,7 @@ mod fused_ar {
             island: usize,
             lane: usize,
             context: &Arc<CudaContext>,
+            shared_ar: Option<mistralrs_quant::DualIslandStreamComm>,
         ) -> std::result::Result<Self, i32> {
             context.bind_to_thread().map_err(|e| e.0 as i32)?;
             let zc_bytes = unsafe { ffi::mistralrs_v100_glm5_mhc_ar_zc_bridge_bytes() };
@@ -1451,6 +1464,46 @@ mod fused_ar {
                 return Err(-1);
             }
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if let Some(ar) = shared_ar {
+                let mut my_tags = [core::ptr::null_mut(); MHC_AR_RING_SLOTS as usize];
+                let mut rem_tags = [core::ptr::null(); MHC_AR_RING_SLOTS as usize];
+                let mut my_payloads = [core::ptr::null_mut(); MHC_AR_RING_SLOTS as usize];
+                let mut rem_payloads = [core::ptr::null(); MHC_AR_RING_SLOTS as usize];
+                for slot in 0..(MHC_AR_RING_SLOTS as usize) {
+                    unsafe {
+                        my_tags[slot] = zc_shm_tag_ptr(shm.ptr, slot, island, lane);
+                        rem_tags[slot] =
+                            zc_shm_tag_ptr(shm.ptr, slot, 1 - island, lane).cast_const();
+                        my_payloads[slot] = zc_shm_payload_ptr(shm.ptr, slot, island, lane);
+                        rem_payloads[slot] =
+                            zc_shm_payload_ptr(shm.ptr, slot, 1 - island, lane).cast_const();
+                    }
+                }
+                let registered = unsafe {
+                    ar.register_aux_zc_proxy(
+                        (
+                            tx_seq,
+                            tx_bytes,
+                            rx_seq,
+                            tx_data.cast_const(),
+                            rx_data,
+                            slot_stride,
+                        ),
+                        (my_tags, rem_tags, my_payloads, rem_payloads),
+                    )
+                };
+                if registered {
+                    return Ok(Self {
+                        host_ptr,
+                        dev_ptr: dev_ptr as u64,
+                        stop,
+                        worker: None,
+                        shared_ar: Some(ar),
+                        context: Arc::clone(context),
+                        _shm: shm,
+                    });
+                }
+            }
             let stop_w = Arc::clone(&stop);
             let shm_u = shm.ptr as usize;
             let tx_seq_u = tx_seq as usize;
@@ -1540,6 +1593,7 @@ mod fused_ar {
                 dev_ptr: dev_ptr as u64,
                 stop,
                 worker: Some(worker),
+                shared_ar: None,
                 context: Arc::clone(context),
                 _shm: shm,
             })
@@ -1549,6 +1603,9 @@ mod fused_ar {
     #[cfg(all(feature = "nccl", unix))]
     impl Drop for MhcZcProxyRuntime {
         fn drop(&mut self) {
+            if let Some(ar) = self.shared_ar.take() {
+                ar.unregister_aux_zc_proxy();
+            }
             self.stop.store(true, Ordering::Release);
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
@@ -1746,7 +1803,9 @@ mod fused_ar {
                         return Ok(hit.fused.clone());
                     }
                 }
-                let built = Self::init_nccl(nccl_comm.inner(), device, &context)?.map(Arc::new);
+                let shared_ar = mistralrs_quant::DualIslandStreamComm::existing_for_comm(comm);
+                let built =
+                    Self::init_nccl(nccl_comm.inner(), device, &context, shared_ar)?.map(Arc::new);
                 {
                     let mut entries = cache.lock().expect("mhc comm cache poisoned");
                     entries.push(CachedMhcComm {
@@ -1764,13 +1823,14 @@ mod fused_ar {
             comm: &candle_core::cuda_backend::cudarc::nccl::Comm,
             device: &Device,
             context: &Arc<CudaContext>,
+            shared_ar: Option<mistralrs_quant::DualIslandStreamComm>,
         ) -> Result<Option<Self>> {
             let (rank, world) = (comm.rank(), comm.world_size());
             let ordinal = context.ordinal();
             context.bind_to_thread().map_err(candle_core::Error::wrap)?;
             match world {
                 2 | 4 => Self::setup_clique(comm, device, context, rank, world, ordinal),
-                8 => Self::setup_island(comm, device, context, rank, ordinal),
+                8 => Self::setup_island(comm, device, context, rank, ordinal, shared_ar),
                 _ => Ok(None),
             }
         }
@@ -1874,6 +1934,7 @@ mod fused_ar {
             context: &Arc<CudaContext>,
             rank: usize,
             ordinal: usize,
+            shared_ar: Option<mistralrs_quant::DualIslandStreamComm>,
         ) -> Result<Option<Self>> {
             if !mhc_ar_env_flag_enabled(std::env::var(ISLAND_AR_ENV).ok().as_deref()) {
                 return Ok(None);
@@ -2104,6 +2165,7 @@ mod fused_ar {
             let mut bridge_dev_ptr = 0u64;
             let mut bridge_backing = BridgeBacking::None;
             let mut mode = MHC_AR_ISLAND;
+            let mut zc_shared_thread = false;
             if same_process {
                 let bridge_id =
                     u64::from_le_bytes(all[0][13..21].try_into().expect("bridge id slice"));
@@ -2181,9 +2243,10 @@ mod fused_ar {
                             name_str.and_then(|s| ZcProxyShm::open_peer(s).ok())
                         };
                         if let Some(shm) = shm {
-                            if let Ok(rt) =
-                                MhcZcProxyRuntime::new(shm, rank, island, lane_id, context)
-                            {
+                            if let Ok(rt) = MhcZcProxyRuntime::new(
+                                shm, rank, island, lane_id, context, shared_ar,
+                            ) {
+                                zc_shared_thread = rt.shared_ar.is_some();
                                 bridge_dev_ptr = rt.dev_ptr;
                                 bridge_backing = BridgeBacking::ZcProxy(rt);
                                 let compress_i8 = mhc_ar_opt_in_enabled(
@@ -2206,10 +2269,12 @@ mod fused_ar {
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = &mut mode;
+                    let _ = (&mut mode, &mut zc_shared_thread, shared_ar);
                     opened = false;
                 }
             }
+            #[cfg(not(unix))]
+            let _ = zc_shared_thread;
 
             let ready = Self {
                 peers,
@@ -2234,9 +2299,10 @@ mod fused_ar {
             #[cfg(unix)]
             if rank == 0 && (mode == MHC_AR_ISLAND_ZC || mode == MHC_AR_ISLAND_ZC_I8) {
                 tracing::info!(
-                    "[v100] GLM-5.3 mHC fused TP8 enabled via zc_proxy (compress_int8={}, slot_kib={})",
+                    "[v100] GLM-5.3 mHC fused TP8 enabled via zc_proxy (compress_int8={}, slot_kib={}, shared_thread={})",
                     mode == MHC_AR_ISLAND_ZC_I8,
-                    MHC_ZC_SLOT_BYTES >> 10
+                    MHC_ZC_SLOT_BYTES >> 10,
+                    zc_shared_thread
                 );
             }
             Ok(Some(ready))
@@ -3094,6 +3160,17 @@ mod tests {
             mhc_zc_mode_for_bytes(MHC_AR_ISLAND_ZC, 64 * 4096 * 2),
             MHC_AR_ISLAND_ZC
         );
+        // 1-CTA (M<=8) and 8-CTA (M=9..64) ZC stripe bytes at K=4 fit inside MHC_ZC_SLOT_BYTES.
+        const PACK_BYTES: usize = 16;
+        const I8_IN_PACKS: usize = 16;
+        const I8_OUT_PACKS: usize = 9;
+        for rows in 1..=64usize {
+            let stripe_packs = (rows * 4096 * 2 / PACK_BYTES) / 4;
+            let f16_tx = stripe_packs * PACK_BYTES;
+            let i8_tx = stripe_packs.div_ceil(I8_IN_PACKS) * I8_OUT_PACKS * PACK_BYTES;
+            assert!(f16_tx <= MHC_ZC_SLOT_BYTES, "rows={rows} f16_tx={f16_tx}");
+            assert!(i8_tx <= MHC_ZC_SLOT_BYTES, "rows={rows} i8_tx={i8_tx}");
+        }
     }
 
     #[test]

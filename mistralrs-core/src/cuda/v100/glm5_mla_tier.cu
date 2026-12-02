@@ -40,6 +40,8 @@ constexpr int BLOCK_MASK = BLOCK_TOKENS - 1;
 constexpr int POOLS_PER_BLOCK = BLOCK_TOKENS / KPOOL;
 
 constexpr int MAX_TIER_TOKENS = 1 << 20;
+constexpr int MAX_TIER_BLOCKS = MAX_TIER_TOKENS / BLOCK_TOKENS;
+constexpr int BLOCK_MASK_WORDS = MAX_TIER_BLOCKS / WARP;
 constexpr int MAX_TIER_POOLS = MAX_TIER_TOKENS / KPOOL;
 constexpr int BITSET_WORDS = MAX_TIER_POOLS / 32;
 constexpr int DEDUP_THREADS = 1024;
@@ -49,6 +51,9 @@ constexpr int POOLS_PER_THREAD_SHIFT = 8;
 constexpr int WORD_IN_THREAD_MASK = WORDS_PER_THREAD - 1;
 static_assert(BITSET_WORDS == 8192, "1M tokens at kpool=4 requires 8192 u32 words (32 KB)");
 static_assert(DEDUP_THREADS * WORDS_PER_THREAD == BITSET_WORDS, "bitset evenly partitions across CTA");
+static_assert(DEDUP_THREADS == MAX_TIER_BLOCKS && WORDS_PER_THREAD * 32 == POOLS_PER_BLOCK &&
+                  BLOCK_MASK_WORDS == DEDUP_WARPS,
+              "each dedup thread owns one 1024-token block for ballot mask");
 
 constexpr int FIN_THREADS = 256;
 constexpr int FIN_WARPS = FIN_THREADS / WARP;
@@ -336,11 +341,13 @@ struct TierGatherParams {
   const uint64_t *scale_block_ptrs;
   const int32_t *topk_in;
   int32_t *topk_out;
+  int32_t *remapped_pools_out;
   int32_t *unique_pools;
   int32_t *unique_count;
   int32_t *compact_past;
   unsigned char *compact_latent_i8;
   const int32_t *d_past;
+  uint32_t *used_block_mask;
   int32_t rows;
   int32_t width;
   int32_t token_mode;
@@ -349,7 +356,23 @@ struct TierGatherParams {
   int32_t max_blocks;
   int32_t base_pool;
   int32_t compact_cap;
+  int32_t skip_tail;
+  int32_t gather_pad;
 };
+
+__device__ __forceinline__ int compute_tail_tokens(const TierGatherParams &p) {
+  const int actual_past = past_len(p.d_past, p.s_prev);
+  return (actual_past & (KPOOL - 1)) + p.s;
+}
+
+__device__ __forceinline__ bool is_compact_overflow(const TierGatherParams &p, int unique_count) {
+  const int effective_base_pool = max(p.base_pool, COMPACT_MIN_BASE_POOL);
+  if (p.d_past == nullptr) {
+    return unique_count > effective_base_pool;
+  }
+  const int base_pool = max(unique_count, effective_base_pool);
+  return base_pool * KPOOL + compute_tail_tokens(p) > p.compact_cap;
+}
 
 __device__ __forceinline__ void copy_token_to_compact(
     const uint64_t *kv_block_ptrs,
@@ -359,11 +382,16 @@ __device__ __forceinline__ void copy_token_to_compact(
     int dst_tok,
     int lane) {
   const int blk = src_tok >> BLOCK_SHIFT;
+  const uint64_t kv_base = kv_block_ptrs[blk];
+  const uint64_t sc_base = scale_block_ptrs[blk];
+  if (kv_base == 0u || sc_base == 0u) {
+    return;
+  }
   const int off = src_tok & BLOCK_MASK;
   const unsigned char *kv_src =
-      reinterpret_cast<const unsigned char *>(kv_block_ptrs[blk]) + static_cast<size_t>(off) * KV_DIM;
+      reinterpret_cast<const unsigned char *>(kv_base) + static_cast<size_t>(off) * KV_DIM;
   const unsigned char *sc_src =
-      reinterpret_cast<const unsigned char *>(scale_block_ptrs[blk]) + static_cast<size_t>(off) * LAT_SCALE_BYTES;
+      reinterpret_cast<const unsigned char *>(sc_base) + static_cast<size_t>(off) * LAT_SCALE_BYTES;
   unsigned char *dst = compact_latent_i8 + static_cast<size_t>(dst_tok) * LAT_I8_ROW_BYTES;
   reinterpret_cast<uint4 *>(dst)[lane] = reinterpret_cast<const uint4 *>(kv_src)[lane];
   if (lane == 0) {
@@ -408,6 +436,12 @@ __global__ void __launch_bounds__(DEDUP_THREADS) union_dedup_remap_kernel(const 
     words[w] = seen[tid * WORDS_PER_THREAD + w];
     my_count += static_cast<uint32_t>(__popc(words[w]));
   }
+  if (p.used_block_mask != nullptr) {
+    const uint32_t blk_mask = __ballot_sync(FULL_MASK, my_count > 0u);
+    if (lane == 0) {
+      p.used_block_mask[warp] = blk_mask;
+    }
+  }
 
   uint32_t warp_scan = my_count;
 #pragma unroll
@@ -439,63 +473,83 @@ __global__ void __launch_bounds__(DEDUP_THREADS) union_dedup_remap_kernel(const 
   const uint32_t base = warp_base + warp_scan - my_count;
   thread_offset[tid] = base;
 
-  uint32_t cursor = base;
+  const int total_unique = static_cast<int>(warp_totals[DEDUP_WARPS - 1]);
+  const bool overflow = is_compact_overflow(p, total_unique);
+
+  if (!overflow) {
+    uint32_t cursor = base;
 #pragma unroll
-  for (int w = 0; w < WORDS_PER_THREAD; ++w) {
-    uint32_t mask = words[w];
-    const int pool_base = (tid * WORDS_PER_THREAD + w) * 32;
-    while (mask != 0u) {
-      const int bit = __ffs(mask) - 1;
-      if (static_cast<int>(cursor) * KPOOL < p.compact_cap) {
-        p.unique_pools[cursor] = pool_base + bit;
+    for (int w = 0; w < WORDS_PER_THREAD; ++w) {
+      uint32_t mask = words[w];
+      const int pool_base = (tid * WORDS_PER_THREAD + w) * 32;
+      while (mask != 0u) {
+        const int bit = __ffs(mask) - 1;
+        if (static_cast<int>(cursor) * KPOOL < p.compact_cap) {
+          p.unique_pools[cursor] = pool_base + bit;
+        }
+        ++cursor;
+        mask &= mask - 1u;
       }
-      ++cursor;
-      mask &= mask - 1u;
     }
   }
   if (tid == 0) {
-    const int u = static_cast<int>(warp_totals[DEDUP_WARPS - 1]);
-    *p.unique_count = u;
+    *p.unique_count = total_unique;
     if (p.compact_past != nullptr) {
       const int actual_past = past_len(p.d_past, p.s_prev);
-      const int base_pool = max(u, max(p.base_pool, COMPACT_MIN_BASE_POOL));
+      const int effective_base_pool = max(p.base_pool, COMPACT_MIN_BASE_POOL);
+      const int base_pool = overflow ? effective_base_pool : max(total_unique, effective_base_pool);
       *p.compact_past = base_pool * KPOOL + (actual_past & (KPOOL - 1));
     }
   }
   __syncthreads();
 
+  const bool write_pools = p.token_mode != 0 && p.remapped_pools_out != nullptr;
   for (int idx = tid; idx < total_elems; idx += DEDUP_THREADS) {
-    const int raw = __ldg(p.topk_in + idx);
     int32_t out_val = -1;
-    if (raw >= 0) {
-      const int pool = p.token_mode != 0 ? (raw >> 2) : raw;
-      if (pool < max_pools) {
-        const int owner = pool >> POOLS_PER_THREAD_SHIFT;
-        const int rem_w = (pool >> 5) & WORD_IN_THREAD_MASK;
-        const int bit = pool & 31;
-        uint32_t rank = thread_offset[owner];
-        for (int u = 0; u < rem_w; ++u) {
-          rank += static_cast<uint32_t>(__popc(seen[owner * WORDS_PER_THREAD + u]));
+    int32_t pool_val = -1;
+    if (!overflow) {
+      const int raw = __ldg(p.topk_in + idx);
+      if (raw >= 0) {
+        const int pool = p.token_mode != 0 ? (raw >> 2) : raw;
+        if (pool < max_pools) {
+          const int owner = pool >> POOLS_PER_THREAD_SHIFT;
+          const int rem_w = (pool >> 5) & WORD_IN_THREAD_MASK;
+          const int bit = pool & 31;
+          uint32_t rank = thread_offset[owner];
+          for (int u = 0; u < rem_w; ++u) {
+            rank += static_cast<uint32_t>(__popc(seen[owner * WORDS_PER_THREAD + u]));
+          }
+          const uint32_t mask_below = (1u << bit) - 1u;
+          rank += static_cast<uint32_t>(__popc(seen[owner * WORDS_PER_THREAD + rem_w] & mask_below));
+          pool_val = static_cast<int32_t>(rank);
+          out_val = p.token_mode != 0 ? static_cast<int32_t>((rank << 2) | (raw & 3)) : pool_val;
         }
-        const uint32_t mask_below = (1u << bit) - 1u;
-        rank += static_cast<uint32_t>(__popc(seen[owner * WORDS_PER_THREAD + rem_w] & mask_below));
-        out_val = p.token_mode != 0 ? static_cast<int32_t>((rank << 2) | (raw & 3)) : static_cast<int32_t>(rank);
       }
     }
     p.topk_out[idx] = out_val;
+    if (write_pools && (idx & (KPOOL - 1)) == 0) {
+      p.remapped_pools_out[idx >> 2] = pool_val;
+    }
   }
 }
 
 __global__ void __launch_bounds__(GATHER_THREADS) gather_compact_pools_kernel(const TierGatherParams p) {
+  const int unique_count = *p.unique_count;
+  if (is_compact_overflow(p, unique_count)) {
+    return;
+  }
   const int warp = threadIdx.x / WARP;
   const int lane = threadIdx.x % WARP;
   const int max_tok = p.max_blocks * BLOCK_TOKENS;
 
   if (blockIdx.x == 0) {
+    if (p.skip_tail != 0) {
+      return;
+    }
     const int actual_past = past_len(p.d_past, p.s_prev);
     const int tail_src_base = (actual_past / KPOOL) * KPOOL;
     const int tail_tokens = (actual_past & (KPOOL - 1)) + p.s;
-    const int base_pool = max(*p.unique_count, max(p.base_pool, COMPACT_MIN_BASE_POOL));
+    const int base_pool = max(unique_count, max(p.base_pool, COMPACT_MIN_BASE_POOL));
     const int tail_dst_base = base_pool * KPOOL;
     for (int j = warp; j < tail_tokens; j += GATHER_WARPS) {
       const int src_tok = tail_src_base + j;
@@ -507,7 +561,6 @@ __global__ void __launch_bounds__(GATHER_THREADS) gather_compact_pools_kernel(co
     return;
   }
 
-  const int unique_count = *p.unique_count;
   const int max_pools = p.max_blocks * POOLS_PER_BLOCK;
   const int pool_ctas = static_cast<int>(gridDim.x) - 1;
   for (int u = static_cast<int>(blockIdx.x) - 1; u < unique_count; u += pool_ctas) {
@@ -633,6 +686,38 @@ extern "C" int mistralrs_v100_glm5_mla_tier_finish_verify(const TierFinishParams
   return launch_status();
 }
 
+extern "C" int mistralrs_v100_glm5_mla_tier_dedup_remap(const TierGatherParams *params, int64_t stream) {
+  if (params == nullptr) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const TierGatherParams p = *params;
+  if (p.rows <= 0 || p.width <= 0 || p.s <= 0 || p.max_blocks <= 0 || p.compact_cap <= 0 || p.topk_in == nullptr ||
+      p.topk_out == nullptr || p.unique_pools == nullptr || p.unique_count == nullptr ||
+      (p.remapped_pools_out != nullptr && (p.token_mode == 0 || (p.width % KPOOL) != 0))) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  union_dedup_remap_kernel<<<1, DEDUP_THREADS, 0, s>>>(p);
+  return launch_status();
+}
+
+extern "C" int mistralrs_v100_glm5_mla_tier_gather_only(const TierGatherParams *params, int64_t stream) {
+  if (params == nullptr) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const TierGatherParams p = *params;
+  if (p.rows <= 0 || p.width <= 0 || p.s <= 0 || p.max_blocks <= 0 || p.compact_cap <= 0 ||
+      p.kv_block_ptrs == nullptr || p.scale_block_ptrs == nullptr || p.unique_pools == nullptr ||
+      p.unique_count == nullptr || p.compact_latent_i8 == nullptr) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  const int max_possible_pools = min(p.rows * TOPK_POOLS, min(p.max_blocks * POOLS_PER_BLOCK, MAX_TIER_POOLS));
+  const int pool_ctas = max(1, min(max_possible_pools, MAX_GATHER_POOL_CTAS));
+  gather_compact_pools_kernel<<<pool_ctas + 1, GATHER_THREADS, 0, s>>>(p);
+  return launch_status();
+}
+
 extern "C" int mistralrs_v100_glm5_mla_tier_gather_remap(const TierGatherParams *params, int64_t stream) {
   if (params == nullptr) {
     return static_cast<int>(cudaErrorInvalidValue);
@@ -640,7 +725,8 @@ extern "C" int mistralrs_v100_glm5_mla_tier_gather_remap(const TierGatherParams 
   const TierGatherParams p = *params;
   if (p.rows <= 0 || p.width <= 0 || p.s <= 0 || p.max_blocks <= 0 || p.compact_cap <= 0 ||
       p.kv_block_ptrs == nullptr || p.scale_block_ptrs == nullptr || p.topk_in == nullptr || p.topk_out == nullptr ||
-      p.unique_pools == nullptr || p.unique_count == nullptr || p.compact_latent_i8 == nullptr) {
+      p.unique_pools == nullptr || p.unique_count == nullptr || p.compact_latent_i8 == nullptr ||
+      (p.remapped_pools_out != nullptr && (p.token_mode == 0 || (p.width % KPOOL) != 0))) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
   const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);

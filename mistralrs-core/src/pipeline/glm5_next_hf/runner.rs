@@ -649,6 +649,16 @@ pub trait PassModel: 'static {
         self.forward_tapped(cache, input, path)
     }
 
+    fn forward_tapped_prefill_tail(
+        &self,
+        cache: &mut Self::Cache,
+        input: Glm5NextStageIn<'_>,
+        head_out: TapHeadOut,
+        _tap_tail: Option<usize>,
+    ) -> Result<(Glm5NextStageOut, Vec<Tensor>)> {
+        self.forward_tapped_opts(cache, input, TapPath::Prefill, head_out)
+    }
+
     fn forward_verify(
         &self,
         _cache: &mut Self::Cache,
@@ -1920,6 +1930,12 @@ impl<M: PassModel> Glm5NextRunner<M> {
         self.next_prefill_hint = hint;
     }
 
+    pub fn matches_next_prefill_hint(&self, seq_id: usize, len: usize, capacity: usize) -> bool {
+        self.next_prefill_hint
+            .as_ref()
+            .is_some_and(|h| h.seq_id == seq_id && h.tokens.len() == len && h.capacity == capacity)
+    }
+
     fn drop_warm_next(&mut self) {
         self.warm_next = None;
     }
@@ -3189,11 +3205,10 @@ impl<M: PassModel> Glm5NextRunner<M> {
             decoding,
             protected_ids,
         } = ctx;
-        // Subsequent chunks of the same verified prefill reuse chunk 0's KV and warm mempool slabs.
+        // Subsequent chunks reuse chunk 0's KV and warm mempool slabs as long as slot allocations stayed unchanged.
         if start > 0
             && slot.verified_chunk_rows >= initial_step
             && slot.verified_alloc_gen == self.slot_alloc_gen
-            && decoding == 0
             && self.model.device().is_cuda()
         {
             return Ok(initial_step);
@@ -3202,7 +3217,11 @@ impl<M: PassModel> Glm5NextRunner<M> {
         let mut cap_err = self
             .ensure_state_and_spec_capacity(&mut slot.state, &mut slot.spec, slot.capacity)
             .err();
-        let peak_step = initial_step.max(rem.min(self.cfg.pass_rows));
+        let peak_step = if decoding > 0 {
+            initial_step
+        } else {
+            initial_step.max(rem.min(self.cfg.pass_rows))
+        };
         let peak_need = self
             .model
             .pass_cost_bytes(peak_step)
@@ -3213,7 +3232,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
             slot.verified_alloc_gen = self.slot_alloc_gen;
             return Ok(initial_step);
         }
-        if start > 0 {
+        if start > 0 && peak_step > initial_step {
             let initial_need = self
                 .model
                 .pass_cost_bytes(initial_step)
@@ -3242,6 +3261,8 @@ impl<M: PassModel> Glm5NextRunner<M> {
             .err();
         let step1_ok = cap_err.is_none() && self.has_pass_headroom(initial_need);
         if self.vote_all_ok(step1_ok)? {
+            slot.verified_chunk_rows = initial_step;
+            slot.verified_alloc_gen = self.slot_alloc_gen;
             return Ok(initial_step);
         }
 
@@ -3260,6 +3281,8 @@ impl<M: PassModel> Glm5NextRunner<M> {
                     "GLM-5.3 lockstep preflight shrank prefill chunk rows"
                 );
             }
+            slot.verified_chunk_rows = agreed_step;
+            slot.verified_alloc_gen = self.slot_alloc_gen;
             return Ok(agreed_step);
         }
 
@@ -6676,6 +6699,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
                     let row_out = self.observe_seq_row_output(seq_id, &mut slot, exact_out, greedy);
                     self.states.put_back(seq_id, slot);
                     self.prefilling.remove(&seq_id);
+                    self.slot_alloc_gen = self.slot_alloc_gen.wrapping_add(1);
                     self.finish_zero_pass_step()?;
                     self.last_chunk_cached_tokens = tokens.len();
                     return Ok(ChunkOutcome::Done {
@@ -6890,6 +6914,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
         }
         self.lookahead.forget(&[seq_id]);
         self.prefilling.remove(&seq_id);
+        self.slot_alloc_gen = self.slot_alloc_gen.wrapping_add(1);
         slot.prompt_sample = None;
         self.finish_step()?;
         self.try_warm_next_prompt(max_new_remaining != 1);
@@ -7018,11 +7043,12 @@ impl<M: PassModel> Glm5NextRunner<M> {
             if step == 0 || step >= hint.tokens.len() || step > window_start {
                 return None;
             }
+            // Include reusable CUDA mempool slabs so warm_next fires after prior chunks warm the pool.
             let need = self
                 .model
                 .pass_cost_bytes(step)
-                .saturating_add(2 * PREFLIGHT_SAFETY_MARGIN_BYTES);
-            if !self.has_free_headroom(need) {
+                .saturating_add(PREFLIGHT_SAFETY_MARGIN_BYTES);
+            if !self.has_pass_headroom(need) {
                 return None;
             }
             Some((hint, step, state))
@@ -7126,13 +7152,12 @@ impl<M: PassModel> Glm5NextRunner<M> {
         let input = match &incoming {
             Some(streams) => Glm5NextStageIn::Streams(streams),
             None => {
+                let ids_dev = self.model.ids_device(true, rows);
+                ids = Tensor::from_slice(&tokens[cur..end], (1, rows), &ids_dev)?;
                 if let Some(vis) = slot.visuals.as_ref().filter(|v| v.overlaps(cur..end)) {
-                    let ids_dev = self.model.ids_device(true, rows);
-                    ids = Tensor::from_slice(&tokens[cur..end], (1, rows), &ids_dev)?;
                     embeds = self.model.embed_chunk_with_visuals(&ids, cur, &vis.spans)?;
                     Glm5NextStageIn::Embeds(&embeds)
                 } else {
-                    ids = Tensor::from_slice(&tokens[cur..end], (1, rows), self.model.device())?;
                     Glm5NextStageIn::Ids(&ids)
                 }
             }
@@ -7142,9 +7167,12 @@ impl<M: PassModel> Glm5NextRunner<M> {
         } else {
             TapHeadOut::None
         };
+        let ctx_start = cur.max(window_start);
+        let tail_len = end - ctx_start;
+        let tap_tail = (self.head && tail_len < rows).then_some(tail_len);
         let (out, own_taps) =
             self.model
-                .forward_tapped_opts(&mut slot.state, input, TapPath::Prefill, head_out)?;
+                .forward_tapped_prefill_tail(&mut slot.state, input, head_out, tap_tail)?;
         let raw_logits = if !self.head {
             let Glm5NextStageOut::Streams(streams) = out else {
                 bail!("first stage tapped prefill did not return streams");
@@ -7159,14 +7187,37 @@ impl<M: PassModel> Glm5NextRunner<M> {
             self.window.sent(0);
             None
         } else {
-            let ctx_start = cur.max(window_start);
+            let raw_offset = ctx_start - cur;
+            let own_trimmed = own_taps
+                .first()
+                .is_some_and(|t| t.dim(0).ok() == Some(tail_len) && tail_len < rows);
+            let trimmed_front: Vec<Tensor> = if own_trimmed && raw_offset > 0 {
+                front_taps
+                    .iter()
+                    .map(|t| t.narrow(0, raw_offset, tail_len))
+                    .collect::<candle_core::Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            let (front_ref, offset) = if own_trimmed {
+                (
+                    if trimmed_front.is_empty() {
+                        front_taps.as_slice()
+                    } else {
+                        trimmed_front.as_slice()
+                    },
+                    0,
+                )
+            } else {
+                (front_taps.as_slice(), raw_offset)
+            };
             self.model.append_drafter_context(
                 &mut slot.spec,
                 TapInput {
-                    front: &front_taps,
+                    front: front_ref,
                     own: &own_taps,
-                    offset: ctx_start - cur,
-                    len: end - ctx_start,
+                    offset,
+                    len: tail_len,
                     first_pos: ctx_start,
                 },
             )?;
@@ -7608,7 +7659,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
             .model
             .pass_cost_bytes(step)
             .saturating_add(PREFLIGHT_SAFETY_MARGIN_BYTES);
-        if !self.vote_all_ok(self.has_free_headroom(need))? {
+        if !self.vote_all_ok(self.has_pass_headroom(need))? {
             return Ok(());
         }
         self.lookahead.plan(candidate, step);

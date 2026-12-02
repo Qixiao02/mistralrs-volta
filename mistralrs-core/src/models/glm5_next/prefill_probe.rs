@@ -19,6 +19,8 @@ pub const PROBE_TARGET: &str = "glm5_next::prefill_probe";
 
 // Resolved passes kept for whoever drains them: 4 x 256K in 1024-row passes is 1024 of them.
 const READY_CAP: usize = 4096;
+#[cfg(feature = "v100")]
+const EVENT_POOL_CAP: usize = 2048;
 const TOKENS_PER_K: f64 = 1024.0;
 const US_PER_MS: f64 = 1000.0;
 const MS_PER_S: f64 = 1000.0;
@@ -100,11 +102,6 @@ impl Phase {
             self,
             Self::Embed | Self::MlaFinish | Self::MlaAttend | Self::MlaOutput | Self::Mix
         )
-    }
-
-    // The blocks whose buffers are the largest of a layer; the free memory is read where they end.
-    const fn ends_block(self) -> bool {
-        matches!(self, Self::Kda | Self::Mla | Self::Dense | Self::Moe)
     }
 }
 
@@ -356,12 +353,18 @@ mod device {
             }
         }
 
-        // A timed event at the end of what the calling thread has queued on its stream.
-        pub(super) fn event(&self) -> Result<CudaEvent, String> {
-            self.device
+        // Re-record a pooled event when available to avoid ~500 cuEventCreate/Destroy calls per chunk.
+        pub(super) fn event(&self, pool: &mut Vec<CudaEvent>) -> Result<CudaEvent, String> {
+            let stream = self
+                .device
                 .as_cuda_device()
                 .map_err(|error| error.to_string())?
-                .cuda_stream()
+                .cuda_stream();
+            if let Some(ev) = pool.pop() {
+                ev.record(&stream).map_err(|error| error.to_string())?;
+                return Ok(ev);
+            }
+            stream
                 .record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))
                 .map_err(|error| error.to_string())
         }
@@ -419,8 +422,25 @@ struct ProbeState {
     closed: VecDeque<OpenPass>,
     // The last stamp of the newest resolved pass, from which the next pass's lead is measured.
     tail: Option<Stamp>,
+    #[cfg(feature = "v100")]
+    event_pool: Vec<candle_core::cuda_backend::cudarc::driver::CudaEvent>,
     ready: VecDeque<PassSample>,
     error: Option<String>,
+    #[cfg(test)]
+    free_queries: u64,
+}
+
+impl ProbeState {
+    fn recycle_stamp(&mut self, stamp: Stamp) {
+        #[cfg(feature = "v100")]
+        if let Some(ev) = stamp.event {
+            if self.event_pool.len() < EVENT_POOL_CAP {
+                self.event_pool.push(ev);
+            }
+        }
+        #[cfg(not(feature = "v100"))]
+        let _ = stamp;
+    }
 }
 
 /// The probe of one rank's stage. `begin` opens a pass and closes the one before; marks outside a pass are ignored,
@@ -461,26 +481,32 @@ impl PassProbe {
         self.state.lock().expect("the probe lock is never poisoned")
     }
 
-    fn stamp(&self, error: &mut Option<String>) -> Stamp {
-        let _ = &error;
+    fn stamp(&self, state: &mut ProbeState) -> Stamp {
+        #[cfg(not(feature = "v100"))]
+        let _ = state;
         Stamp {
             host: Instant::now(),
             #[cfg(feature = "v100")]
             event: self.device.as_ref().and_then(|clock| {
                 clock
-                    .event()
-                    .map_err(|failure| error.get_or_insert(failure).clone())
+                    .event(&mut state.event_pool)
+                    .map_err(|failure| state.error.get_or_insert(failure).clone())
                     .ok()
             }),
         }
     }
 
-    fn free_mib(&self, error: &mut Option<String>) -> u32 {
-        let _ = &error;
+    fn free_mib(&self, state: &mut ProbeState) -> u32 {
+        #[cfg(test)]
+        {
+            state.free_queries += 1;
+        }
+        #[cfg(not(feature = "v100"))]
+        let _ = state;
         #[cfg(feature = "v100")]
         if let Some(clock) = &self.device {
             return clock.free_mib().unwrap_or_else(|failure| {
-                error.get_or_insert(failure);
+                state.error.get_or_insert(failure);
                 0
             });
         }
@@ -506,26 +532,34 @@ impl PassProbe {
     /// Ends the open pass at its last mark, so that marks made from here on belong to no pass.
     pub fn close(&self) {
         let mut state = self.state();
-        if let Some(open) = state.open.take() {
+        if let Some(mut open) = state.open.take() {
+            let end_free = self.free_mib(&mut state);
+            open.sample.free_min_mib = open.sample.free_min_mib.min(end_free);
             state.closed.push_back(open);
         }
     }
 
     /// Opens the next pass; the pass before it ends at its last mark.
     pub fn begin(&self, shape: PassShape) {
-        self.close();
         let mut state = self.state();
         let state = &mut *state;
+        // Share one cuMemGetInfo across consecutive pass end/begin boundaries instead of polling per block.
+        let free_now = self.free_mib(state);
+        if let Some(mut prev) = state.open.take() {
+            prev.sample.free_min_mib = prev.sample.free_min_mib.min(free_now);
+            state.closed.push_back(prev);
+        }
         let mut sample = PassSample::new(self.layers.clone(), self.rank, state.passes, shape);
         state.passes += 1;
         sample.unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as u64);
-        sample.free_begin_mib = self.free_mib(&mut state.error);
-        sample.free_min_mib = sample.free_begin_mib;
+        sample.free_begin_mib = free_now;
+        sample.free_min_mib = free_now;
+        let begin = self.stamp(state);
         state.open = Some(OpenPass {
             sample,
-            begin: self.stamp(&mut state.error),
+            begin,
             marks: Vec::new(),
         });
     }
@@ -534,7 +568,7 @@ impl PassProbe {
         let OpenPass {
             mut sample,
             begin,
-            marks,
+            mut marks,
         } = pass;
         if let Some(tail) = &state.tail {
             let (gpu_ms, host_ms) = self.elapsed(tail, &begin, &mut state.error);
@@ -552,12 +586,20 @@ impl PassProbe {
             })
             .collect();
         sample.fold(&offsets);
-        state.tail = Some(
-            marks
-                .into_iter()
-                .next_back()
-                .map_or(begin, |(_, stamp)| stamp),
-        );
+        if let Some(old_tail) = state.tail.take() {
+            state.recycle_stamp(old_tail);
+        }
+        let new_tail = match marks.pop() {
+            Some((_, last)) => {
+                state.recycle_stamp(begin);
+                for (_, stamp) in marks {
+                    state.recycle_stamp(stamp);
+                }
+                last
+            }
+            None => begin,
+        };
+        state.tail = Some(new_tail);
         if state.ready.len() == READY_CAP {
             state.ready.pop_front();
         }
@@ -588,7 +630,9 @@ impl PassProbe {
         while let Some(pass) = state.closed.pop_front() {
             self.resolve(pass, state);
         }
-        state.tail = None;
+        if let Some(tail) = state.tail.take() {
+            state.recycle_stamp(tail);
+        }
         let samples = state.ready.drain(..).collect();
         match state.error.take() {
             Some(error) => Err(error),
@@ -599,13 +643,12 @@ impl PassProbe {
     /// `phase` ended here in the open pass; without one the call does nothing.
     pub fn mark(&self, phase: Phase) {
         let mut state = self.state();
-        let ProbeState { open, error, .. } = &mut *state;
-        let Some(open) = open else {
+        if state.open.is_none() {
             return;
-        };
-        open.marks.push((phase, self.stamp(error)));
-        if phase.ends_block() {
-            open.sample.free_min_mib = open.sample.free_min_mib.min(self.free_mib(error));
+        }
+        let stamp = self.stamp(&mut state);
+        if let Some(open) = &mut state.open {
+            open.marks.push((phase, stamp));
         }
     }
 
@@ -1175,5 +1218,28 @@ mod tests {
             "PPSKEW S0 4x8192 layers=0..24 local_stragglers=3:2"
         );
         assert!(skew_lines("S0", &[]).is_empty());
+    }
+
+    #[test]
+    fn free_memory_is_queried_only_at_pass_boundaries_not_per_block_mark() {
+        let probe = PassProbe::on_host(STAGE0, 0);
+        probe.begin(shape(8192, 0));
+        assert_eq!(probe.state().free_queries, 1);
+        for _ in 0..45 {
+            probe.mark(Phase::Kda);
+            probe.mark(Phase::Mla);
+            probe.mark(Phase::Dense);
+            probe.mark(Phase::Moe);
+        }
+        assert_eq!(probe.state().free_queries, 1);
+        probe.begin(shape(8192, 8192));
+        assert_eq!(probe.state().free_queries, 2);
+        probe.mark(Phase::Moe);
+        assert_eq!(probe.state().free_queries, 2);
+        probe.close();
+        assert_eq!(probe.state().free_queries, 3);
+        let samples = probe.drain().unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(probe.state().free_queries, 3);
     }
 }

@@ -39,6 +39,7 @@ struct GraphKey {
     batch: usize,
     mla: DecodeBucket,
     head: Glm5NextHeadMode,
+    has_cold: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,6 +47,7 @@ struct RaggedGraphKey {
     batch: usize,
     mla: DecodeBucket,
     format: Glm5NextKvFormat,
+    kda_leapquant: bool,
     head: Glm5NextHeadMode,
 }
 
@@ -263,12 +265,24 @@ impl Glm5NextModel {
         cache.wait_pending_restore_events(self.device())?;
         for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
             layer.prepare_single_graph_cache(layer_cache, batch, self.device())?;
+            if layer.supports_ragged() {
+                if let super::layer::Glm5NextLayerCache::Mla(mla) = layer_cache {
+                    let _ = mla.latent_store(batch, 1, self.device())?;
+                }
+            }
+        }
+        let has_cold = cache.has_evicted_cold_blocks();
+        if has_cold && super::mla::cold_tier::cold_stage_dma_enabled() {
+            cache.graphs.graph = None;
+            cache.sync_past()?;
+            return self.forward_stage_head(self.stage_in(&input), cache, head);
         }
         self.bind_device_past(cache)?;
         let key = GraphKey {
             batch,
             mla: decode_graph_bucket(batch, cache.seqlen),
             head,
+            has_cold,
         };
         if let Some(graph) = cache.graphs.graph.clone().filter(|g| g.key == key) {
             cache.sync_past()?;
@@ -440,17 +454,29 @@ impl Glm5NextModel {
         if let [cache] = caches {
             return self.forward_stage_graph_head(self.stage_in(&input), cache, head);
         }
-        if !self.supports_ragged_decode() || caches.iter().any(|c| c.has_cold_tier()) {
+        if !self.supports_ragged_decode() {
             return self.forward_stage_ragged_fallback(self.stage_in(&input), caches, head);
         }
         for cache in caches.iter_mut() {
             cache.wait_pending_restore_events(self.device())?;
+            for layer_cache in &mut cache.layers {
+                if let super::layer::Glm5NextLayerCache::Mla(mla) = layer_cache {
+                    let _ = mla.latent_store(1, 1, self.device())?;
+                }
+            }
+        }
+        if caches.iter().any(|c| c.has_evicted_cold_blocks()) {
+            return self.forward_stage_ragged_fallback(self.stage_in(&input), caches, head);
         }
         let tables = self.build_ragged_tables(caches)?;
+        if caches.iter().any(|c| c.has_evicted_cold_blocks()) {
+            return self.forward_stage_ragged_fallback(self.stage_in(&input), caches, head);
+        }
         let key = RaggedGraphKey {
             batch,
             mla: decode_graph_bucket(batch, tables.max_past),
             format: tables.format,
+            kda_leapquant: tables.kda_leapquant,
             head,
         };
         let existing = self
@@ -466,12 +492,16 @@ impl Glm5NextModel {
             for cache in caches.iter() {
                 cache.check_advance(1)?;
             }
+            if caches.iter().any(|c| c.has_evicted_cold_blocks()) {
+                return self.forward_stage_ragged_fallback(self.stage_in(&input), caches, head);
+            }
             if head == Glm5NextHeadMode::GreedyHost {
                 self.arm_token_cell();
             }
             state.handle.launch()?;
             for cache in caches.iter_mut() {
                 cache.commit_advance(1);
+                cache.finish_decode_graph_step()?;
             }
             return clone_graph_out(&state.output);
         }
@@ -492,6 +522,7 @@ impl Glm5NextModel {
                     kda_table: &tables.kda_table,
                     max_past: tables.max_past,
                     format: tables.format,
+                    kda_leapquant: tables.kda_leapquant,
                     graph: true,
                     head,
                 },
@@ -518,6 +549,7 @@ impl Glm5NextModel {
             kda_table: tables.kda_table.clone(),
             max_past: tables.max_past,
             format: tables.format,
+            kda_leapquant: tables.kda_leapquant,
         };
         match self.capture_ragged_decode(key, compact_copy(&input)?, tables, caches) {
             Ok(RaggedCaptureOut::Cached(captured)) => {
@@ -554,6 +586,7 @@ impl Glm5NextModel {
                         kda_table: &fallback_tables.kda_table,
                         max_past: fallback_tables.max_past,
                         format: fallback_tables.format,
+                        kda_leapquant: fallback_tables.kda_leapquant,
                         graph: true,
                         head,
                     },
@@ -592,6 +625,7 @@ impl Glm5NextModel {
                 kda_table: &tables.kda_table,
                 max_past: tables.max_past,
                 format: tables.format,
+                kda_leapquant: tables.kda_leapquant,
                 graph: true,
                 head: key.head,
             },
@@ -623,6 +657,9 @@ impl Glm5NextModel {
                 self.arm_token_cell();
             }
             handle.launch()?;
+            for cache in caches.iter_mut() {
+                cache.finish_decode_graph_step()?;
+            }
             let out = clone_graph_out(&output)?;
             device.synchronize()?;
             return Ok(RaggedCaptureOut::Uncached(out));
@@ -631,6 +668,9 @@ impl Glm5NextModel {
             self.arm_token_cell();
         }
         handle.launch()?;
+        for cache in caches.iter_mut() {
+            cache.finish_decode_graph_step()?;
+        }
         Ok(RaggedCaptureOut::Cached(RaggedDecodeGraph {
             state: Mutex::new(RaggedGraphState {
                 handle,

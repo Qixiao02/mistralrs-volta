@@ -699,6 +699,7 @@ mod tests {
 
     #[test]
     fn staged_rows_are_bit_identical_to_mapped_rows() -> Result<()> {
+        const STAGED_TEST_MID_ROWS: usize = 256;
         let dev = gpu()?;
         let table =
             Tensor::randn(0f32, 1f32, (STAGED_VOCAB, STAGED_HIDDEN), &dev)?.to_dtype(DType::F16)?;
@@ -709,7 +710,7 @@ mod tests {
             (1, 1),
             (1, 7),
             (4, 63),
-            (1, STAGED_PARALLEL_MIN_ROWS),
+            (1, STAGED_TEST_MID_ROWS),
             (4, 256),
             (1, 2048),
             (4, 1024),

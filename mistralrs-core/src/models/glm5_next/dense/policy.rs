@@ -1,6 +1,10 @@
 //! Which dense projections of the GLM-5.3 decode path read 8-bit weights, and which kernel a pass of few rows takes.
 
-use crate::models::glm5_next::tuning::{DecodeRows, DenseW8, Glm5NextTuning};
+use crate::models::glm5_next::tuning::{
+    attn_island_tp4_enabled, env_not_disabled, env_opt_in, DecodeRows, DenseW8, Glm5NextTuning,
+};
+
+pub const ATTN_TP4_DROP_FP16_ENV: &str = "GLM5_ATTN_TP4_DROP_FP16";
 
 /// Most rows one pass of the dense decode kernels takes; longer passes are prefill and stay with the wrapped layer.
 pub const MAX_PASS_ROWS: usize = 64;
@@ -79,9 +83,48 @@ pub fn w8_rows(policy: DenseW8, role: DenseRole, n: usize, k: usize) -> usize {
     }
 }
 
+pub fn resolve_attn_tp4_drop_fp16(raw: Option<&str>, attn_island_tp4: bool) -> bool {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        Some(v) if v.eq_ignore_ascii_case("auto") => attn_island_tp4,
+        Some(_) if !env_not_disabled(trimmed) => false,
+        Some(_) if env_opt_in(trimmed) => true,
+        _ => attn_island_tp4,
+    }
+}
+
+pub fn attn_tp4_drop_fp16_enabled() -> bool {
+    resolve_attn_tp4_drop_fp16(
+        std::env::var(ATTN_TP4_DROP_FP16_ENV).ok().as_deref(),
+        attn_island_tp4_enabled(),
+    )
+}
+
 /// Whether an 8-bit wrapped projection drops its fp16 weight copy after quantization.
+pub fn drops_fp16_copy_for(
+    policy: DenseW8,
+    role: DenseRole,
+    n: usize,
+    k: usize,
+    drop_attn_fp16: bool,
+) -> bool {
+    if policy != DenseW8::All || n == 0 || w8_rows(policy, role, n, k) != n {
+        return false;
+    }
+    match role {
+        DenseRole::LmHead => true,
+        DenseRole::KdaIn | DenseRole::KdaOut | DenseRole::MlaOut => drop_attn_fp16,
+        DenseRole::KdaLowRank
+        | DenseRole::MlaIn { .. }
+        | DenseRole::MlaQuery { .. }
+        | DenseRole::Mlp
+        | DenseRole::SharedExpert => false,
+    }
+}
+
+/// Whether an 8-bit wrapped projection drops its fp16 weight copy under active process settings.
 pub fn drops_fp16_copy(policy: DenseW8, role: DenseRole, n: usize, k: usize) -> bool {
-    policy == DenseW8::All && role == DenseRole::LmHead && n > 0 && w8_rows(policy, role, n, k) == n
+    drops_fp16_copy_for(policy, role, n, k, attn_tp4_drop_fp16_enabled())
 }
 
 /// Device bytes of the 8-bit copy of `rows` rows of `k` columns: the values and one f16 scale per group.
@@ -457,5 +500,116 @@ mod tests {
         assert_eq!(stage0 / (6 * KV_BYTES_PER_TOKEN_LAYER), 268_851);
         assert_eq!(stage1 / (5 * KV_BYTES_PER_TOKEN_LAYER), 303_306);
         assert_eq!(head_only / (5 * KV_BYTES_PER_TOKEN_LAYER), 55_254);
+    }
+
+    #[test]
+    fn resolve_attn_tp4_drop_fp16_parses_overrides_and_defaults() {
+        assert!(!resolve_attn_tp4_drop_fp16(None, false));
+        assert!(resolve_attn_tp4_drop_fp16(None, true));
+        assert!(!resolve_attn_tp4_drop_fp16(Some(""), false));
+        assert!(resolve_attn_tp4_drop_fp16(Some("  "), true));
+        assert!(!resolve_attn_tp4_drop_fp16(Some("auto"), false));
+        assert!(resolve_attn_tp4_drop_fp16(Some("AUTO"), true));
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", " 0 "] {
+            assert!(!resolve_attn_tp4_drop_fp16(Some(off), true), "{off}");
+            assert!(!resolve_attn_tp4_drop_fp16(Some(off), false), "{off}");
+        }
+        for on in ["1", "on", "ON", "true", "TRUE", "yes", " 1 "] {
+            assert!(resolve_attn_tp4_drop_fp16(Some(on), false), "{on}");
+            assert!(resolve_attn_tp4_drop_fp16(Some(on), true), "{on}");
+        }
+    }
+
+    #[test]
+    fn drops_fp16_copy_for_reclaims_tp4_attention_weights() {
+        const KDA_LAYERS: usize = 34;
+        const MLA_LAYERS: usize = 11;
+
+        for (role, n, k) in [
+            (DenseRole::KdaIn, KDA_IN_ROWS, HIDDEN),
+            (DenseRole::KdaOut, HIDDEN, KDA_CONV),
+            (DenseRole::MlaOut, HIDDEN, HIDDEN),
+        ] {
+            assert!(
+                !drops_fp16_copy_for(DenseW8::All, role, n, k, false),
+                "{role:?}"
+            );
+            assert!(
+                drops_fp16_copy_for(DenseW8::All, role, n, k, true),
+                "{role:?}"
+            );
+            assert!(
+                !drops_fp16_copy_for(DenseW8::Head, role, n, k, true),
+                "{role:?}"
+            );
+            assert!(
+                !drops_fp16_copy_for(DenseW8::Off, role, n, k, true),
+                "{role:?}"
+            );
+            assert!(
+                !drops_fp16_copy_for(DenseW8::All, role, n, k + 1, true),
+                "{role:?}"
+            );
+            assert!(
+                !drops_fp16_copy_for(DenseW8::All, role, 0, k, true),
+                "{role:?}"
+            );
+        }
+
+        // Roles read directly as f16 by decode kernels or keeping f16 index rows stay resident.
+        for (role, n, k) in [
+            (DenseRole::KdaLowRank, KDA_CONV, 128),
+            (
+                DenseRole::MlaIn {
+                    index_rows: MLA_IN_INDEX_ROWS,
+                },
+                MLA_IN_ROWS,
+                HIDDEN,
+            ),
+            (
+                DenseRole::MlaQuery {
+                    index_rows: MLA_QUERY_INDEX_ROWS,
+                },
+                MLA_QUERY_ROWS,
+                Q_LORA,
+            ),
+            (DenseRole::Mlp, MLP_INTER, HIDDEN),
+            (DenseRole::SharedExpert, 512, HIDDEN),
+        ] {
+            assert!(
+                !drops_fp16_copy_for(DenseW8::All, role, n, k, true),
+                "{role:?}"
+            );
+            assert!(
+                !drops_fp16_copy_for(DenseW8::All, role, n, k, false),
+                "{role:?}"
+            );
+        }
+
+        // LmHead drops under DenseW8::All regardless of the attention toggle.
+        assert!(drops_fp16_copy_for(
+            DenseW8::All,
+            DenseRole::LmHead,
+            VOCAB_SHARD,
+            HIDDEN,
+            false
+        ));
+        assert!(drops_fp16_copy_for(
+            DenseW8::All,
+            DenseRole::LmHead,
+            VOCAB_SHARD,
+            HIDDEN,
+            true
+        ));
+
+        let kda_in_fp16 = KDA_IN_ROWS * HIDDEN * F16_BYTES;
+        let kda_out_fp16 = HIDDEN * KDA_CONV * F16_BYTES;
+        let mla_out_fp16 = HIDDEN * HIDDEN * F16_BYTES;
+        let gross_saved = KDA_LAYERS * (kda_in_fp16 + kda_out_fp16) + MLA_LAYERS * mla_out_fp16;
+        assert_eq!(kda_in_fp16, 52_559_872);
+        assert_eq!(kda_out_fp16, 16_777_216);
+        assert_eq!(mla_out_fp16, 33_554_432);
+        assert_eq!(gross_saved, 2_726_559_744);
+        assert_eq!(gross_saved - kda_in_fp16, 2_673_999_872);
     }
 }

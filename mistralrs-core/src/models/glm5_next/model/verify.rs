@@ -425,7 +425,7 @@ impl Glm5NextModel {
                     mla.set_capacity(capacity);
                     if !mla.uses_latent_store() && mla.seqlen() == 0 {
                         #[cfg(feature = "v100")]
-                        let _ = mla.latent_store(1, 1, &self.device)?;
+                        mla.ensure_latent_store(&self.device)?;
                         #[cfg(not(feature = "v100"))]
                         let _ = mla.ragged_row(&self.device)?;
                     }
@@ -638,7 +638,19 @@ impl Glm5NextModel {
         let input = self.verify_input(input)?;
         let rows = input.dim(1)?;
         cache.wait_pending_restore_events(self.device())?;
-        if cache.has_cold_tier() {
+        #[cfg(feature = "v100")]
+        let fit_mla =
+            self.device().is_cuda() && latent_kernels_fit(&self.cfg, self.tp.local_attention_heads);
+        for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
+            layer.prepare_verify_graph_cache(layer_cache, self.device())?;
+            #[cfg(feature = "v100")]
+            if fit_mla {
+                if let super::Glm5NextLayerCache::Mla(mla) = layer_cache {
+                    let _ = mla.latent_store(1, rows, self.device())?;
+                }
+            }
+        }
+        if cache.has_evicted_cold_blocks() {
             self.sync_verify_past(cache, graphs)?;
             let (streams, taps) = self.run_tapped(
                 self.verify_in(&input),
@@ -648,9 +660,6 @@ impl Glm5NextModel {
             )?;
             graphs.taps = taps;
             return self.stage_out(streams, graphs.head);
-        }
-        for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
-            layer.prepare_verify_graph_cache(layer_cache, self.device())?;
         }
         self.bind_verify_past(cache, graphs)?;
         self.sync_verify_past(cache, graphs)?;

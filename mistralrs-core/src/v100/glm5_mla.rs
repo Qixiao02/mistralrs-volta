@@ -59,7 +59,6 @@ const MAX_TREE_ATTN_ENTRIES: usize = MAX_ATTN_ENTRIES + MAX_TREE_VERIFY_ROWS;
 const MLA_PREFILL_BQ_ENV: &str = "GLM5_MLA_PREFILL_BQ";
 const PREFILL_BQ_AUTO: i32 = 0;
 const PACKED_TOPK_U32: usize = TOPK_POOLS / 2;
-const MAX_U16_CAP_POOLS: usize = u16::MAX as usize - 1;
 
 fn prefill_bq_override() -> i32 {
     static BQ: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
@@ -193,6 +192,7 @@ mod ffi {
         pub past: i32,
         pub accepted: i32,
         pub cap: i32,
+        pub tier_max_blocks: i32,
     }
 
     #[repr(C)]
@@ -503,6 +503,8 @@ pub(crate) struct LatentCache {
     verify_rows: Tensor,
     past: Option<Tensor>,
     verify: bool,
+    tier_table: Option<super::glm5_mla_tier::TierBlockTable>,
+    evicted_cold_blocks: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
     fake_quant: Option<FakeQuant>,
 }
@@ -557,6 +559,8 @@ impl LatentCache {
             verify_rows: Tensor::zeros((MAX_TREE_VERIFY_ROWS, RING_ROW), DType::F16, device)?,
             past: None,
             verify: false,
+            tier_table: None,
+            evicted_cold_blocks: None,
             #[cfg(test)]
             fake_quant: None,
         })
@@ -577,6 +581,8 @@ impl LatentCache {
             verify_rows: Tensor::zeros((MAX_TREE_VERIFY_ROWS, RING_ROW), DType::F16, device)?,
             past: None,
             verify: false,
+            tier_table: None,
+            evicted_cold_blocks: None,
             #[cfg(test)]
             fake_quant: None,
         })
@@ -604,9 +610,27 @@ impl LatentCache {
             verify_rows,
             past,
             verify,
+            tier_table: None,
+            evicted_cold_blocks: None,
             #[cfg(test)]
             fake_quant: None,
         }
+    }
+
+    pub fn has_evicted_cold_blocks(&self) -> bool {
+        self.evicted_cold_blocks
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed) > 0)
+    }
+
+    pub(crate) fn with_tier_block_table(
+        mut self,
+        table: Option<super::glm5_mla_tier::TierBlockTable>,
+        evicted_cold_blocks: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Self {
+        self.tier_table = table;
+        self.evicted_cold_blocks = evicted_cold_blocks;
+        self
     }
 
     /// The caller keeps the i32 `[1]` past equal to the step's `past` before every single-token step.
@@ -660,8 +684,17 @@ impl LatentCache {
         self.format
     }
 
+    fn tier_max_blocks(&self) -> Result<i32> {
+        self.tier_table
+            .as_ref()
+            .map_or(Ok(0), |t| int(t.max_blocks))
+    }
+
     /// The latent buffer's address as (f16 plane, int8 plane); the plane the format does not use is 0.
     fn latent_ptrs(&self) -> Result<(u64, u64)> {
+        if let Some(table) = self.tier_table {
+            return Ok((table.kv_block_ptrs, table.scale_block_ptrs));
+        }
         let p = aligned_ptr("latent", &self.latent, VEC_ALIGN_BYTES)?;
         Ok(match self.format {
             LatentFormat::F16 => (p, 0),
@@ -774,7 +807,7 @@ impl LatentCache {
             past: int(past)?,
             cap: int(self.cap)?,
             lat_cap: int(self.lat_cap)?,
-            pad0: 0,
+            pad0: self.tier_max_blocks()?,
         })
     }
 }
@@ -823,7 +856,7 @@ impl RaggedLaunch<'_> {
     }
 }
 
-pub(super) fn ptr(t: &Tensor) -> Result<u64> {
+pub(crate) fn ptr(t: &Tensor) -> Result<u64> {
     mistralrs_quant::v100_retain_capture_tensors([t])?;
     let (storage, layout) = t.storage_and_layout();
     let Storage::Cuda(storage) = &*storage else {
@@ -1077,6 +1110,9 @@ pub(crate) fn commit_tree_verified(
             cache.cap
         );
     }
+    if cache.has_evicted_cold_blocks() {
+        candle_core::bail!("glm5 mla tree commit requires HBM-resident latent storage");
+    }
     expect("ape", ape, DType::F32, &[KPOOL, INDEX_DIM])?;
     expect("path", path, DType::I32, &[accepted])?;
     let (latent, latent_i8) = cache.latent_ptrs()?;
@@ -1091,6 +1127,7 @@ pub(crate) fn commit_tree_verified(
         past: int(past)?,
         accepted: int(accepted)?,
         cap: int(cache.cap)?,
+        tier_max_blocks: cache.tier_max_blocks()?,
     };
     status("verify tree commit", unsafe {
         ffi::mistralrs_v100_glm5_mla_commit_tree(&params, stream(cache.ring.device())?)
@@ -1160,7 +1197,7 @@ fn finish_launch_into(
         lat_cap: int(cache.lat_cap)?,
         dcp_size: int(cache.dcp_size)?,
         dcp_rank: int(cache.dcp_rank)?,
-        dcp_pad: 0,
+        dcp_pad: cache.tier_max_blocks()?,
     };
     Ok((w_idx, params))
 }
@@ -1856,8 +1893,8 @@ pub(crate) fn unfold_row_shares(
     Ok(out)
 }
 
-pub(crate) fn can_pack_row_shares_u16(cache: &LatentCache) -> bool {
-    cache.capacity() / KPOOL <= MAX_U16_CAP_POOLS
+pub(crate) fn can_pack_row_shares_u16(cache: &LatentCache, step: Step) -> bool {
+    super::glm5_mla_tier::can_pack_row_shares_u16_for_tokens(step.total(), cache.capacity())
 }
 
 pub(crate) fn pack_row_shares_u16(local: &Tensor) -> Result<Tensor> {
@@ -2088,11 +2125,11 @@ fn attn_params(
         cap: int(a.cache.cap)?,
         tiles_per_cta: plan.tiles_per_cta,
         chunks: plan.chunks,
-        i8: i32::from(latent_i8 != 0),
+        i8: i32::from(latent_i8 != 0 || a.cache.tier_table.is_some()),
         score_scale_log2: a.scale * std::f32::consts::LOG2_E,
         multi_slots: [ffi::MultiVerifyMlaSlot::EMPTY; MAX_MULTI_VERIFY_SLOTS],
         n_multi_slots: 0,
-        multi_pad: 0,
+        multi_pad: a.cache.tier_max_blocks()?,
         lse_out: lse_out.map_or(Ok(0), ptr)?,
         lat_cap: int(a.cache.lat_cap)?,
         dcp_size: int(a.cache.dcp_size)?,
@@ -2578,7 +2615,7 @@ fn build_multi_verify_slots(
             s_prev: int(sl.step.past)?,
             cap: int(sl.cache.cap)?,
             lat_cap: int(sl.cache.lat_cap)?,
-            pad0: 0,
+            pad0: sl.cache.tier_max_blocks()?,
         };
         cursor += sl.step.tokens;
         max_pools = max_pools.max(sl.step.tokens.div_ceil(KPOOL));
@@ -2661,9 +2698,12 @@ pub(crate) fn index_select_multi_verify(
     expect("w_idx", w_idx, DType::F32, &[total_rows, INDEX_HEADS])?;
     let (multi_slots, _, _, _) = build_multi_verify_slots(slots, total_rows)?;
     let mut max_stride = SCORE_STRIDE_ALIGN;
-    for sl in slots {
+    let mut slot_rows = [0usize; MAX_MULTI_VERIFY_SLOTS];
+    for (i, sl) in slots.iter().enumerate() {
         max_stride = max_stride.max(ScoreShape::of(sl.cache, sl.step).stride);
+        slot_rows[i] = sl.step.tokens;
     }
+    let group = super::glm5_mla_tier::multi_verify_index_group(&slot_rows[..slots.len()]);
     let device = qp.device();
     // Safety: score kernel writes visible pools + lengths; topk reads only `< lengths[row]`.
     let scores = unsafe { Tensor::empty((total_rows, max_stride), DType::F32, device)? };
@@ -2683,7 +2723,7 @@ pub(crate) fn index_select_multi_verify(
             s_prev: 0,
             cap_pools: 0,
             stride: int(max_stride)?,
-            group: 1,
+            group: int(group)?,
             tree_mode: 0,
             multi_slots,
             n_multi_slots: int(slots.len())?,

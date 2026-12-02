@@ -106,6 +106,7 @@ mod draft_sync_shm {
     const DRAFT_SYNC_NAME_BYTES: usize = 96;
     const DRAFT_SYNC_PAGE_BYTES: usize = 4096;
     const DRAFT_SYNC_SPIN_BEFORE_YIELD: u32 = 4_096;
+    const DRAFT_SYNC_PROBE_WORDS: usize = 4;
     const DRAFT_SYNC_SHM_PREFIX: &str = "/dev/shm/mistralrs_glm5_dsync";
 
     const _: () = assert!(
@@ -294,9 +295,11 @@ mod draft_sync_shm {
                 }
             }
 
+            // 16-byte (4 x f32) probe aligns to IslandAllReduce PACK_BYTES so startup never latches warn_fallback_once.
             let ready = if local_ptr.is_null() { 0.0f32 } else { 1.0f32 };
+            let probe = [ready; DRAFT_SYNC_PROBE_WORDS];
             let sum_res = SumAllReduce::new(comm)
-                .sum_all_reduce(&Tensor::new(&[ready], device)?.to_dtype(DType::F32)?)
+                .sum_all_reduce(&Tensor::new(probe.as_slice(), device)?.to_dtype(DType::F32)?)
                 .and_then(|t| t.to_vec1::<f32>());
             drop(unlink_guard);
             let all_ok = sum_res
@@ -538,7 +541,8 @@ impl Glm5NextStageModel {
 
     #[cfg(feature = "v100")]
     fn pld_enabled(&self) -> bool {
-        self.pld_mode.is_enabled(self.draft.is_some())
+        // Keep pld=auto off when DFlash2 is loaded so B=1 stays on the drafter CUDA Graph.
+        self.pld_mode.effective() == PldMode::On
     }
 
     pub fn inner(&self) -> &Glm5NextModel {
@@ -1185,6 +1189,33 @@ impl PassModel for Glm5NextStageModel {
         }
     }
 
+    fn forward_tapped_prefill_tail(
+        &self,
+        cache: &mut Glm5NextCache,
+        input: Glm5NextStageIn<'_>,
+        head_out: TapHeadOut,
+        tap_tail: Option<usize>,
+    ) -> Result<(Glm5NextStageOut, Vec<Tensor>)> {
+        #[cfg(feature = "v100")]
+        {
+            return Ok(self.model.forward_stage_taps_tail(
+                input,
+                cache,
+                crate::models::glm5_next::model::TapTailOpts {
+                    taps_of: &self.tap_layers,
+                    path: TapPath::Prefill,
+                    head_out,
+                    tap_tail,
+                },
+            )?);
+        }
+        #[cfg(not(feature = "v100"))]
+        {
+            let _ = (cache, input, head_out, tap_tail);
+            bail!("tapped forwards need the v100 build")
+        }
+    }
+
     fn forward_verify(
         &self,
         cache: &mut Glm5NextCache,
@@ -1376,7 +1407,7 @@ impl PassModel for Glm5NextStageModel {
     }
 
     fn supports_tree_spec_slot(&self, cache: &Glm5NextCache) -> bool {
-        self.supports_tree_spec_impl() && !cache.has_cold_tier()
+        self.supports_tree_spec_impl() && cache.can_stay_hot_for_tree()
     }
 
     fn supports_discardable_verify(&self, cache: &Glm5NextCache) -> bool {

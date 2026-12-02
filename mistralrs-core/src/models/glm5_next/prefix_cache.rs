@@ -40,7 +40,7 @@ pub const DEFAULT_STAGED_GPU_POOL_MIB: usize = 3_712;
 pub const DEFAULT_WHOLE_GPU_POOL_MIB: usize = 2_048;
 pub const DEFAULT_CPU_POOL_MIB: usize = 256;
 pub const DEFAULT_HOST_RAM_MIB: usize = 4_096;
-pub const AUTO_HOST_RAM_MAX_TOKENS: usize = 262_144;
+pub const AUTO_HOST_RAM_MAX_TOKENS: usize = 524_288;
 pub const AUTO_HOST_RAM_LARGE_MEM_GIB: u64 = 96;
 pub const LEGACY_RAM_CACHE_WARN_MAX_MIB: usize = 16_384;
 pub const LEGACY_RAM_CACHE_WARN_MIN_SEQ_LEN: usize = 65_536;
@@ -50,7 +50,8 @@ pub const RESTORE_STREAM_WINDOW_BLOCKS: usize = 8;
 const MIB: usize = 1 << 20;
 const MIB_U64: u64 = 1 << 20;
 const GIB_U64: u64 = 1 << 30;
-const AUTO_HOST_RAM_MEM_DIVISOR: u64 = 4;
+const AUTO_HOST_RAM_MEM_NUMERATOR: u64 = 55;
+const AUTO_HOST_RAM_MEM_DENOMINATOR: u64 = 100;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const LATENT_F16_TOKEN_BYTES: usize = 1088;
@@ -59,7 +60,6 @@ const LATENT_RING_BYTES: usize = 2048;
 const U32_BYTES: usize = 4;
 const HOST_RUN_MIN_BLOCKS: usize = 2;
 const HOST_RUN_MAX_BLOCKS: usize = RESTORE_STREAM_WINDOW_BLOCKS;
-const REPLICATED_PREFIX_MIN_HOST_MIB: usize = 16;
 
 const TRACE_TARGET: &str = "glm5_prefix";
 
@@ -212,11 +212,12 @@ pub fn auto_host_ram_mib(ctx: AutoHostRamCtx<'_>) -> usize {
     let Some(avail_bytes) = ctx.mem_available_bytes else {
         return DEFAULT_HOST_RAM_MIB;
     };
-    let total_ranks = (ctx.num_stages.max(1) * ctx.tp_size.max(1)) as u64;
-    let quarter_per_rank_mib =
-        ((avail_bytes / AUTO_HOST_RAM_MEM_DIVISOR) / total_ranks / MIB_U64) as usize;
+    let total_ranks = u128::from((ctx.num_stages.max(1) * ctx.tp_size.max(1)) as u64);
+    let budget_bytes = u128::from(avail_bytes) * u128::from(AUTO_HOST_RAM_MEM_NUMERATOR)
+        / u128::from(AUTO_HOST_RAM_MEM_DENOMINATOR);
+    let per_rank_mib = (budget_bytes / total_ranks / u128::from(MIB_U64)) as usize;
     if avail_bytes < AUTO_HOST_RAM_LARGE_MEM_GIB * GIB_U64 {
-        return quarter_per_rank_mib
+        return per_rank_mib
             .min(DEFAULT_HOST_RAM_MIB)
             .max(usize::from(avail_bytes > 0));
     }
@@ -230,7 +231,7 @@ pub fn auto_host_ram_mib(ctx: AutoHostRamCtx<'_>) -> usize {
     let tokens_cap_mib = profile
         .host_bytes_for_tokens(AUTO_HOST_RAM_MAX_TOKENS)
         .div_ceil(MIB);
-    tokens_cap_mib.min(quarter_per_rank_mib).max(1)
+    tokens_cap_mib.min(per_rank_mib).max(1)
 }
 
 pub fn should_advise_legacy_ram_cache(
@@ -281,7 +282,6 @@ impl Default for Glm5PrefixCacheConfig {
 struct MemoryProfile {
     staged: bool,
     latent_mode: bool,
-    replicated_cuda_prefix: bool,
     max_stage_mla_layers: usize,
     max_stage_kda_layers: usize,
     mla_token_bytes: usize,
@@ -339,12 +339,9 @@ impl MemoryProfile {
             && BLOCK_TOKENS.is_multiple_of(tp)
             && BLOCK_TOKENS.is_multiple_of(kpool)
             && (BLOCK_TOKENS / kpool).is_multiple_of(tp);
-        let replicated_cuda_prefix =
-            latent_mode && cache_cfg.host_ram_mib >= REPLICATED_PREFIX_MIN_HOST_MIB;
         Self {
             staged: split.staged,
             latent_mode,
-            replicated_cuda_prefix,
             max_stage_mla_layers: split.max_stage_mla_layers,
             max_stage_kda_layers: split.max_stage_kda_layers,
             mla_token_bytes,
@@ -380,8 +377,9 @@ impl MemoryProfile {
         self.mla_span_gpu_bytes(BLOCK_TOKENS)
     }
 
-    fn should_shard_latent(&self, for_hibernate: bool) -> bool {
-        self.tp_shard_blocks && (for_hibernate || !self.replicated_cuda_prefix)
+    fn should_shard_latent(&self, _for_hibernate: bool) -> bool {
+        // Shard full MLA latent blocks across TP ranks to avoid TP-fold duplicate host RAM and PCIe traffic.
+        self.tp_shard_blocks
     }
 
     fn prefix_mla_block_host_bytes(&self) -> usize {
@@ -6312,7 +6310,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_host_ram_scales_up_to_min_262k_tokens_and_quarter_mem_available() {
+    fn auto_host_ram_scales_up_to_min_512k_tokens_and_55pct_mem_available() {
         let cfg = full_scale_glm5_cfg();
         let spec_pp2 = 0..23;
         let base_ctx = AutoHostRamCtx {
@@ -6342,13 +6340,19 @@ mod tests {
             mem_available_bytes: Some(96 * GIB_U64),
             ..base_ctx
         };
-        assert_eq!(auto_host_ram_mib(mem_96g), 3_072);
+        assert_eq!(auto_host_ram_mib(mem_96g), 6_758);
+
+        let mem_156g = AutoHostRamCtx {
+            mem_available_bytes: Some(156 * GIB_U64),
+            ..base_ctx
+        };
+        assert_eq!(auto_host_ram_mib(mem_156g), 10_982);
 
         let mem_160g = AutoHostRamCtx {
             mem_available_bytes: Some(160 * GIB_U64),
             ..base_ctx
         };
-        assert_eq!(auto_host_ram_mib(mem_160g), 5_120);
+        assert_eq!(auto_host_ram_mib(mem_160g), 11_264);
 
         let mem_512g = AutoHostRamCtx {
             mem_available_bytes: Some(512 * GIB_U64),
@@ -6363,6 +6367,31 @@ mod tests {
                 ..base_ctx
             }),
             large_mib
+        );
+    }
+
+    #[test]
+    fn memory_profile_shards_tp8_prefix_blocks_instead_of_replicating() {
+        let cfg = full_scale_glm5_cfg();
+        let shared = Arc::new(BarrierGatherShared {
+            slots: StdMutex::new((0..8).map(|_| None).collect()),
+            ready: StdMutex::new(None),
+            barrier: Barrier::new(8),
+        });
+        let gather = Arc::new(BarrierGatherRank { rank: 0, shared });
+        let cache_cfg = Glm5PrefixCacheConfig {
+            host_ram_mib: 10_982,
+            kv_format: Glm5NextKvFormat::I8G64,
+            tp_size: 8,
+            gather: Some(gather),
+            ..Glm5PrefixCacheConfig::default()
+        };
+        let profile = MemoryProfile::new(&cfg, &(0..cfg.num_hidden_layers), &cache_cfg, true);
+        assert!(profile.should_shard_latent(false));
+        assert!(profile.should_shard_latent(true));
+        assert_eq!(
+            profile.prefix_mla_block_host_bytes(),
+            profile.mla_block_gpu_bytes() / 8
         );
     }
 

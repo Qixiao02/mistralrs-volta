@@ -87,11 +87,20 @@ constexpr int MHC_AR_SPLIT_PACKS_PER_ROW = SPLIT_D / 8;
 constexpr int MHC_AR_MAX_SPLIT_PACKS = BARRIER_MAX_TT * MHC_AR_SPLIT_PACKS_PER_ROW;
 constexpr int MHC_AR_MAX_CLIQUE = 4;
 constexpr int MHC_AR_NUM_ISLANDS = 2;
+constexpr int MHC_ZC_1CTA_THREADS = 512;
+constexpr int MHC_ZC_1CTA_MAX_ITERS = 4;
+constexpr int MHC_ZC_1CTA_MAX_SB_ITERS = 2;
+constexpr int MHC_ZC_8CTA_BLOCKS = 8;
+constexpr int MHC_ZC_8CTA_THREADS = 256;
+constexpr int MHC_ZC_8CTA_MAX_ITERS = 4;
 constexpr int MHC_ZC_SLOT_PACKS =
     MHC_AR_MAX_CTAS * ((MHC_AR_MAX_PACKS_PER_CTA * 2) / MHC_AR_MAX_CLIQUE);
 constexpr size_t MHC_ZC_SLOT_BYTES = static_cast<size_t>(MHC_ZC_SLOT_PACKS) * sizeof(uint2);
 static_assert(MHC_ZC_SLOT_PACKS == 16384, "zc proxy slot holds 64 CTAs x 256 half4 vectors");
-static_assert(MHC_AR_MAX_CTAS > 1 + 2 * MHC_AR_RING_SLOTS, "peer header pad stays positive");
+static_assert(MHC_AR_MAX_CLIQUE * MHC_ZC_8CTA_BLOCKS <= MHC_ZC_8CTA_THREADS,
+              "1-warp NVLink barrier requires K*8 <= threads");
+static_assert(MHC_AR_MAX_CTAS > 1 + 2 * MHC_AR_RING_SLOTS + MHC_AR_RING_SLOTS * MHC_ZC_8CTA_BLOCKS,
+              "peer header pad stays positive");
 
 constexpr int ROUTE_TOPK = 8;
 constexpr int ROUTE_MAX_EXPERTS = 384;
@@ -468,9 +477,11 @@ struct alignas(16) MhcPeerBuffer {
   uint32_t zc_global_seq;
   uint32_t zc_cta_done[MHC_AR_RING_SLOTS];
   uint32_t zc_rx_ready[MHC_AR_RING_SLOTS];
-  uint32_t pad[MHC_AR_MAX_CTAS - 1 - 2 * MHC_AR_RING_SLOTS];
+  uint32_t zc_stage_tag[MHC_AR_RING_SLOTS][MHC_ZC_8CTA_BLOCKS];
+  uint32_t pad[MHC_AR_MAX_CTAS - 1 - 2 * MHC_AR_RING_SLOTS - MHC_AR_RING_SLOTS * MHC_ZC_8CTA_BLOCKS];
   uint4 scatter_data[MHC_AR_RING_SLOTS][MHC_AR_MAX_CTAS][MHC_AR_MAX_PACKS_PER_CTA];
   uint4 gather_data[MHC_AR_RING_SLOTS][MHC_AR_MAX_CTAS][MHC_AR_MAX_PACKS_PER_CTA / 2];
+  uint4 zc_reduced_out[MHC_AR_MAX_CTAS * MHC_AR_MAX_PACKS_PER_CTA];
 };
 
 struct alignas(16) MhcHostBridge {
@@ -2286,6 +2297,628 @@ int32_t launch_single_mode(const HcArgs &a, cudaStream_t stream) {
   return cudaGetLastError();
 }
 
+template <typename S>
+__device__ __forceinline__ void mhc_combine_pack(const S *h, S *h_out, const float *cf, int row,
+                                                 int pack_col, uint4 red) {
+  using SI = Io<S>;
+  using AI = Io<__half>;
+  const size_t row_base = static_cast<size_t>(row) * HC_STREAMS * ROW_KERNEL_HIDDEN;
+  const uint2 sub_raw[2] = {make_uint2(red.x, red.y), make_uint2(red.z, red.w)};
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int c = pack_col * 8 + half * VEC;
+    float4 hv[HC_STREAMS];
+#pragma unroll
+    for (int s = 0; s < HC_STREAMS; ++s) {
+      hv[s] = SI::widen(SI::load(h + row_base + static_cast<size_t>(s) * ROW_KERNEL_HIDDEN + c));
+    }
+    float4 y[HC_STREAMS];
+    combine4(cf, hv, AI::widen(sub_raw[half]), y);
+#pragma unroll
+    for (int s = 0; s < HC_STREAMS; ++s) {
+      SI::store(h_out + row_base + static_cast<size_t>(s) * ROW_KERNEL_HIDDEN + c,
+                SI::narrow_stream(y[s]));
+    }
+  }
+}
+
+// 1-CTA ZC proxy all-reduce for M<=8 (coalesced PCIe WC burst, 0 atomics, optional fused combine4).
+template <bool USE_I8, bool FUSE_COMBINE, typename S>
+__global__ void __launch_bounds__(MHC_ZC_1CTA_THREADS)
+    mhc_ar_zc_1cta_kernel(const __half *__restrict__ sub, const S *__restrict__ h,
+                          const float *__restrict__ state, S *__restrict__ h_out, int32_t rows,
+                          MhcArDesc ar) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int k = ar.clique_size;
+  const int total_packs = rows * MHC_AR_MAX_PACKS_PER_CTA;
+  const int stripe_packs = total_packs / k;
+  const int base_pack = ar.lane_id * stripe_packs;
+  MhcPeerBuffer *own = static_cast<MhcPeerBuffer *>(ar.own);
+  MhcZcProxyBridge *zc = static_cast<MhcZcProxyBridge *>(ar.bridge);
+
+  __shared__ uint32_t s_seq;
+  __shared__ float s_coef[FUSE_COMBINE ? (SINGLE_MAX_ROWS * STATE_FLOATS) : 1];
+  if (tid == 0) {
+    const uint32_t next = mhc_ld_vol_u32(&own->zc_global_seq) + 1u;
+    const uint32_t seq_val = next == 0u ? static_cast<uint32_t>(MHC_AR_RING_SLOTS) : next;
+    mhc_st_vol_u32(&own->zc_global_seq, seq_val);
+    s_seq = seq_val;
+  }
+  if constexpr (FUSE_COMBINE) {
+    if (tid < rows * STATE_FLOATS) {
+      s_coef[tid] = state[tid];
+    }
+  }
+  __syncthreads();
+  const uint32_t seq = s_seq;
+  const int slot = static_cast<int>(seq & MHC_AR_RING_MASK);
+
+  const uint4 *sub4 = reinterpret_cast<const uint4 *>(sub);
+  uint4 *own_scat = &own->scatter_data[slot][0][0];
+  for (int i = tid; i < total_packs; i += MHC_ZC_1CTA_THREADS) {
+    mhc_st_vol_u4(own_scat + i, sub4[i]);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    __threadfence_system();
+    mhc_st_vol_u32(&own->scatter_tag[slot][0], seq);
+  }
+  if (tid < k) {
+    const MhcPeerBuffer *peer = mhc_select_peer(ar, tid);
+    while (mhc_ld_vol_u32(&peer->scatter_tag[slot][0]) != seq) {
+      mhc_spin_pause();
+    }
+    __threadfence_system();
+  }
+  __syncthreads();
+
+  uint4 *own_gath = &own->gather_data[slot][0][0];
+  uint4 *zc_tx4 = reinterpret_cast<uint4 *>(zc->tx_data[slot]);
+  const uint4 *zc_rx4 = reinterpret_cast<const uint4 *>(zc->rx_data[slot]);
+
+  if constexpr (USE_I8) {
+    const int n_sbs = (stripe_packs + MHC_I8_IN_PACKS - 1) / MHC_I8_IN_PACKS;
+    const int sbs_per_iter = MHC_ZC_1CTA_THREADS / MHC_I8_GROUPS;
+    const int sb_iters = (n_sbs + sbs_per_iter - 1) / sbs_per_iter;
+    const int g = tid & (MHC_I8_GROUPS - 1);
+    const int warp_base = (tid & 31) & ~(MHC_I8_GROUPS - 1);
+    uint4 loc0[MHC_ZC_1CTA_MAX_SB_ITERS];
+    uint4 loc1[MHC_ZC_1CTA_MAX_SB_ITERS];
+
+    for (int it = 0; it < sb_iters; ++it) {
+      const int sb = it * sbs_per_iter + (tid >> 3);
+      uint32_t s_bits = 0u;
+      if (sb < n_sbs) {
+        const int p0 = sb * MHC_I8_IN_PACKS + g;
+        const int p1 = p0 + MHC_I8_GROUPS;
+        float4 sum0_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 sum0_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 sum1_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 sum1_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (p0 < stripe_packs) {
+          const int gp0 = base_pack + p0;
+          for (int p = 0; p < k; ++p) {
+            const int sp = (ar.lane_id + p) % k;
+            const uint4 raw = mhc_ld_vol_u4(&mhc_select_peer(ar, sp)->scatter_data[slot][0][0] + gp0);
+            sum0_lo = mhc_add_f4(sum0_lo, mhc_h4_to_f4(make_uint2(raw.x, raw.y)));
+            sum0_hi = mhc_add_f4(sum0_hi, mhc_h4_to_f4(make_uint2(raw.z, raw.w)));
+          }
+        }
+        if (p1 < stripe_packs) {
+          const int gp1 = base_pack + p1;
+          for (int p = 0; p < k; ++p) {
+            const int sp = (ar.lane_id + p) % k;
+            const uint4 raw = mhc_ld_vol_u4(&mhc_select_peer(ar, sp)->scatter_data[slot][0][0] + gp1);
+            sum1_lo = mhc_add_f4(sum1_lo, mhc_h4_to_f4(make_uint2(raw.x, raw.y)));
+            sum1_hi = mhc_add_f4(sum1_hi, mhc_h4_to_f4(make_uint2(raw.z, raw.w)));
+          }
+        }
+        const uint2 a0 = mhc_f4_to_h4(sum0_lo);
+        const uint2 a1 = mhc_f4_to_h4(sum0_hi);
+        const uint2 b0 = mhc_f4_to_h4(sum1_lo);
+        const uint2 b1 = mhc_f4_to_h4(sum1_hi);
+        loc0[it] = make_uint4(a0.x, a0.y, a1.x, a1.y);
+        loc1[it] = make_uint4(b0.x, b0.y, b1.x, b1.y);
+
+        float max_abs = mhc_max_abs_f4(0.0f, sum0_lo);
+        max_abs = mhc_max_abs_f4(max_abs, sum0_hi);
+        max_abs = mhc_max_abs_f4(max_abs, sum1_lo);
+        max_abs = mhc_max_abs_f4(max_abs, sum1_hi);
+        const __half scale_h = __float2half(max_abs * (1.0f / 127.0f));
+        const float scale_f = __half2float(scale_h);
+        const float inv_scale = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
+        mhc_st_wt_u4(zc_tx4 + sb * MHC_I8_GROUPS + g,
+                     make_uint4(mhc_quant_f4_i8(sum0_lo, inv_scale), mhc_quant_f4_i8(sum0_hi, inv_scale),
+                                mhc_quant_f4_i8(sum1_lo, inv_scale), mhc_quant_f4_i8(sum1_hi, inv_scale)));
+        s_bits = static_cast<uint32_t>(__half_as_ushort(scale_h));
+      }
+      uint32_t packed_scales[4];
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        const uint32_t lo = __shfl_sync(FULL_MASK, s_bits, warp_base + w * 2);
+        const uint32_t hi = __shfl_sync(FULL_MASK, s_bits, warp_base + w * 2 + 1);
+        packed_scales[w] = lo | (hi << 16);
+      }
+      if (sb < n_sbs && g == 0) {
+        mhc_st_wt_u4(zc_tx4 + n_sbs * MHC_I8_GROUPS + sb,
+                     make_uint4(packed_scales[0], packed_scales[1], packed_scales[2], packed_scales[3]));
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      mhc_st_wt_u32(&zc->tx_bytes[slot],
+                    static_cast<uint32_t>(n_sbs * MHC_I8_OUT_PACKS) * static_cast<uint32_t>(sizeof(uint4)));
+      __threadfence_system();
+      mhc_st_wt_u32(&zc->tx_seq[slot], seq);
+      while (mhc_ld_cv_u32(&zc->rx_seq[slot]) != seq) {
+        mhc_spin_pause();
+      }
+      __threadfence_system();
+    }
+    __syncthreads();
+    for (int it = 0; it < sb_iters; ++it) {
+      const int sb = it * sbs_per_iter + (tid >> 3);
+      const uint4 scales_u4 = (sb < n_sbs && g == 0) ? mhc_ld_cv_u4(zc_rx4 + n_sbs * MHC_I8_GROUPS + sb)
+                                                     : make_uint4(0u, 0u, 0u, 0u);
+      const uint32_t sx = __shfl_sync(FULL_MASK, scales_u4.x, warp_base);
+      const uint32_t sy = __shfl_sync(FULL_MASK, scales_u4.y, warp_base);
+      const uint32_t sz = __shfl_sync(FULL_MASK, scales_u4.z, warp_base);
+      const uint32_t sw = __shfl_sync(FULL_MASK, scales_u4.w, warp_base);
+      if (sb < n_sbs) {
+        const uint32_t sword = (g < 4) ? ((g < 2) ? sx : sy) : ((g < 6) ? sz : sw);
+        const unsigned short s_h16 =
+            static_cast<unsigned short>((g & 1) ? (sword >> 16) : (sword & 0xffffu));
+        const float scale = __half2float(__ushort_as_half(s_h16));
+        const uint4 rem_q = mhc_ld_cv_u4(zc_rx4 + sb * MHC_I8_GROUPS + g);
+        const int p0 = sb * MHC_I8_IN_PACKS + g;
+        const int p1 = p0 + MHC_I8_GROUPS;
+        if (p0 < stripe_packs) {
+          const uint4 loc = loc0[it];
+          const float4 loc_lo = mhc_h4_to_f4(make_uint2(loc.x, loc.y));
+          const float4 loc_hi = mhc_h4_to_f4(make_uint2(loc.z, loc.w));
+          const float4 rem_lo = mhc_dequant_i8_f4(rem_q.x, scale);
+          const float4 rem_hi = mhc_dequant_i8_f4(rem_q.y, scale);
+          const float4 tot_lo = (ar.island == 0) ? mhc_add_f4(loc_lo, rem_lo) : mhc_add_f4(rem_lo, loc_lo);
+          const float4 tot_hi = (ar.island == 0) ? mhc_add_f4(loc_hi, rem_hi) : mhc_add_f4(rem_hi, loc_hi);
+          const uint2 h0 = mhc_f4_to_h4(tot_lo);
+          const uint2 h1 = mhc_f4_to_h4(tot_hi);
+          mhc_st_vol_u4(own_gath + p0, make_uint4(h0.x, h0.y, h1.x, h1.y));
+        }
+        if (p1 < stripe_packs) {
+          const uint4 loc = loc1[it];
+          const float4 loc_lo = mhc_h4_to_f4(make_uint2(loc.x, loc.y));
+          const float4 loc_hi = mhc_h4_to_f4(make_uint2(loc.z, loc.w));
+          const float4 rem_lo = mhc_dequant_i8_f4(rem_q.z, scale);
+          const float4 rem_hi = mhc_dequant_i8_f4(rem_q.w, scale);
+          const float4 tot_lo = (ar.island == 0) ? mhc_add_f4(loc_lo, rem_lo) : mhc_add_f4(rem_lo, loc_lo);
+          const float4 tot_hi = (ar.island == 0) ? mhc_add_f4(loc_hi, rem_hi) : mhc_add_f4(rem_hi, loc_hi);
+          const uint2 h0 = mhc_f4_to_h4(tot_lo);
+          const uint2 h1 = mhc_f4_to_h4(tot_hi);
+          mhc_st_vol_u4(own_gath + p1, make_uint4(h0.x, h0.y, h1.x, h1.y));
+        }
+      }
+    }
+  } else {
+    uint4 loc_pack[MHC_ZC_1CTA_MAX_ITERS];
+    int it = 0;
+    for (int idx = tid; idx < stripe_packs; idx += MHC_ZC_1CTA_THREADS, ++it) {
+      const int gp = base_pack + idx;
+      float4 s_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 s_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (int p = 0; p < k; ++p) {
+        const int sp = (ar.lane_id + p) % k;
+        const uint4 raw = mhc_ld_vol_u4(&mhc_select_peer(ar, sp)->scatter_data[slot][0][0] + gp);
+        s_lo = mhc_add_f4(s_lo, mhc_h4_to_f4(make_uint2(raw.x, raw.y)));
+        s_hi = mhc_add_f4(s_hi, mhc_h4_to_f4(make_uint2(raw.z, raw.w)));
+      }
+      const uint2 h0 = mhc_f4_to_h4(s_lo);
+      const uint2 h1 = mhc_f4_to_h4(s_hi);
+      const uint4 lp = make_uint4(h0.x, h0.y, h1.x, h1.y);
+      loc_pack[it] = lp;
+      mhc_st_wt_u4(zc_tx4 + idx, lp);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      mhc_st_wt_u32(&zc->tx_bytes[slot],
+                    static_cast<uint32_t>(stripe_packs) * static_cast<uint32_t>(sizeof(uint4)));
+      __threadfence_system();
+      mhc_st_wt_u32(&zc->tx_seq[slot], seq);
+      while (mhc_ld_cv_u32(&zc->rx_seq[slot]) != seq) {
+        mhc_spin_pause();
+      }
+      __threadfence_system();
+    }
+    __syncthreads();
+    it = 0;
+    for (int idx = tid; idx < stripe_packs; idx += MHC_ZC_1CTA_THREADS, ++it) {
+      const uint4 loc = loc_pack[it];
+      const uint4 rem = mhc_ld_cv_u4(zc_rx4 + idx);
+      const float4 loc_lo = mhc_h4_to_f4(make_uint2(loc.x, loc.y));
+      const float4 loc_hi = mhc_h4_to_f4(make_uint2(loc.z, loc.w));
+      const float4 rem_lo = mhc_h4_to_f4(make_uint2(rem.x, rem.y));
+      const float4 rem_hi = mhc_h4_to_f4(make_uint2(rem.z, rem.w));
+      const float4 tot_lo = (ar.island == 0) ? mhc_add_f4(loc_lo, rem_lo) : mhc_add_f4(rem_lo, loc_lo);
+      const float4 tot_hi = (ar.island == 0) ? mhc_add_f4(loc_hi, rem_hi) : mhc_add_f4(rem_hi, loc_hi);
+      const uint2 h0 = mhc_f4_to_h4(tot_lo);
+      const uint2 h1 = mhc_f4_to_h4(tot_hi);
+      mhc_st_vol_u4(own_gath + idx, make_uint4(h0.x, h0.y, h1.x, h1.y));
+    }
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    __threadfence_system();
+    mhc_st_vol_u32(&own->gather_tag[slot][0], seq);
+  }
+  if (tid < k) {
+    const MhcPeerBuffer *peer = mhc_select_peer(ar, tid);
+    while (mhc_ld_vol_u32(&peer->gather_tag[slot][0]) != seq) {
+      mhc_spin_pause();
+    }
+    __threadfence_system();
+  }
+  __syncthreads();
+
+  for (int i = tid; i < total_packs; i += MHC_ZC_1CTA_THREADS) {
+    const int src_lane = i / stripe_packs;
+    const int src_idx = i % stripe_packs;
+    const uint4 red =
+        mhc_ld_vol_u4(&mhc_select_peer(ar, src_lane)->gather_data[slot][0][0] + src_idx);
+    if constexpr (FUSE_COMBINE) {
+      const int row = i / MHC_AR_MAX_PACKS_PER_CTA;
+      const int pack_col = i % MHC_AR_MAX_PACKS_PER_CTA;
+      mhc_combine_pack<S>(h, h_out, s_coef + row * STATE_FLOATS, row, pack_col, red);
+    } else {
+      own->zc_reduced_out[i] = red;
+    }
+  }
+}
+
+// 8-CTA ZC proxy all-reduce for M=9..64 (1-warp NVLink barriers, zero atomicAdd, coalesced SoA PCIe WC).
+template <bool USE_I8, bool FUSE_COMBINE, typename S>
+__global__ void __launch_bounds__(MHC_ZC_8CTA_THREADS)
+    mhc_ar_zc_8cta_kernel(const __half *__restrict__ sub, const S *__restrict__ h,
+                          const float *__restrict__ state, S *__restrict__ h_out, int32_t rows,
+                          MhcArDesc ar) {
+  constexpr int G = MHC_ZC_8CTA_BLOCKS;
+  const int b = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int k = ar.clique_size;
+  const int total_packs = rows * MHC_AR_MAX_PACKS_PER_CTA;
+  const int stripe_packs = total_packs / k;
+  const int base_pack = ar.lane_id * stripe_packs;
+  MhcPeerBuffer *own = static_cast<MhcPeerBuffer *>(ar.own);
+  MhcZcProxyBridge *zc = static_cast<MhcZcProxyBridge *>(ar.bridge);
+
+  __shared__ uint32_t s_seq;
+  __shared__ float s_coef[FUSE_COMBINE ? (ROW_KERNEL_MAX_ROWS * STATE_FLOATS) : 1];
+  if (tid == 0) {
+    const uint32_t next = mhc_ld_vol_u32(&own->zc_global_seq) + 1u;
+    s_seq = next == 0u ? static_cast<uint32_t>(MHC_AR_RING_SLOTS) : next;
+  }
+  if constexpr (FUSE_COMBINE) {
+    for (int ci = tid; ci < rows * STATE_FLOATS; ci += MHC_ZC_8CTA_THREADS) {
+      s_coef[ci] = state[ci];
+    }
+  }
+  __syncthreads();
+  const uint32_t seq = s_seq;
+  const int slot = static_cast<int>(seq & MHC_AR_RING_MASK);
+
+  const uint4 *sub4 = reinterpret_cast<const uint4 *>(sub);
+  uint4 *own_scat = &own->scatter_data[slot][0][0];
+  const int sc_per_cta = (total_packs + G - 1) / G;
+  const int sc_start = b * sc_per_cta;
+  const int sc_end = min(total_packs, sc_start + sc_per_cta);
+  for (int i = sc_start + tid; i < sc_end; i += MHC_ZC_8CTA_THREADS) {
+    mhc_st_vol_u4(own_scat + i, sub4[i]);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    __threadfence_system();
+    mhc_st_vol_u32(&own->scatter_tag[slot][b], seq);
+  }
+  if (tid < k * G) {
+    const int p = tid / G;
+    const int g_idx = tid % G;
+    const MhcPeerBuffer *peer = mhc_select_peer(ar, p);
+    while (mhc_ld_vol_u32(&peer->scatter_tag[slot][g_idx]) != seq) {
+      mhc_spin_pause();
+    }
+    __threadfence_system();
+  }
+  __syncthreads();
+
+  uint4 *own_gath = &own->gather_data[slot][0][0];
+  uint4 *zc_tx4 = reinterpret_cast<uint4 *>(zc->tx_data[slot]);
+  const uint4 *zc_rx4 = reinterpret_cast<const uint4 *>(zc->rx_data[slot]);
+
+  if constexpr (USE_I8) {
+    const int n_sbs = (stripe_packs + MHC_I8_IN_PACKS - 1) / MHC_I8_IN_PACKS;
+    const uint32_t tx_bytes =
+        static_cast<uint32_t>(n_sbs * MHC_I8_OUT_PACKS) * static_cast<uint32_t>(sizeof(uint4));
+    const int g = tid & (MHC_I8_GROUPS - 1);
+    const int warp_base = (tid & 31) & ~(MHC_I8_GROUPS - 1);
+    const int sbs_per_cta = MHC_ZC_8CTA_THREADS / MHC_I8_GROUPS;
+    const int sb_stride = G * sbs_per_cta;
+    const int sb_iters = (n_sbs + sb_stride - 1) / sb_stride;
+    uint4 loc0[MHC_ZC_8CTA_MAX_ITERS];
+    uint4 loc1[MHC_ZC_8CTA_MAX_ITERS];
+
+    for (int it = 0; it < sb_iters; ++it) {
+      const int sb = b * sbs_per_cta + (tid >> 3) + it * sb_stride;
+      uint32_t s_bits = 0u;
+      if (sb < n_sbs) {
+        const int p0 = sb * MHC_I8_IN_PACKS + g;
+        const int p1 = p0 + MHC_I8_GROUPS;
+        float4 sum0_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 sum0_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 sum1_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 sum1_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (p0 < stripe_packs) {
+          const int gp0 = base_pack + p0;
+          for (int p = 0; p < k; ++p) {
+            const int sp = (ar.lane_id + p) % k;
+            const uint4 raw = mhc_ld_vol_u4(&mhc_select_peer(ar, sp)->scatter_data[slot][0][0] + gp0);
+            sum0_lo = mhc_add_f4(sum0_lo, mhc_h4_to_f4(make_uint2(raw.x, raw.y)));
+            sum0_hi = mhc_add_f4(sum0_hi, mhc_h4_to_f4(make_uint2(raw.z, raw.w)));
+          }
+        }
+        if (p1 < stripe_packs) {
+          const int gp1 = base_pack + p1;
+          for (int p = 0; p < k; ++p) {
+            const int sp = (ar.lane_id + p) % k;
+            const uint4 raw = mhc_ld_vol_u4(&mhc_select_peer(ar, sp)->scatter_data[slot][0][0] + gp1);
+            sum1_lo = mhc_add_f4(sum1_lo, mhc_h4_to_f4(make_uint2(raw.x, raw.y)));
+            sum1_hi = mhc_add_f4(sum1_hi, mhc_h4_to_f4(make_uint2(raw.z, raw.w)));
+          }
+        }
+        const uint2 a0 = mhc_f4_to_h4(sum0_lo);
+        const uint2 a1 = mhc_f4_to_h4(sum0_hi);
+        const uint2 b0 = mhc_f4_to_h4(sum1_lo);
+        const uint2 b1 = mhc_f4_to_h4(sum1_hi);
+        loc0[it] = make_uint4(a0.x, a0.y, a1.x, a1.y);
+        loc1[it] = make_uint4(b0.x, b0.y, b1.x, b1.y);
+
+        float max_abs = mhc_max_abs_f4(0.0f, sum0_lo);
+        max_abs = mhc_max_abs_f4(max_abs, sum0_hi);
+        max_abs = mhc_max_abs_f4(max_abs, sum1_lo);
+        max_abs = mhc_max_abs_f4(max_abs, sum1_hi);
+        const __half scale_h = __float2half(max_abs * (1.0f / 127.0f));
+        const float scale_f = __half2float(scale_h);
+        const float inv_scale = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
+        mhc_st_wt_u4(zc_tx4 + sb * MHC_I8_GROUPS + g,
+                     make_uint4(mhc_quant_f4_i8(sum0_lo, inv_scale), mhc_quant_f4_i8(sum0_hi, inv_scale),
+                                mhc_quant_f4_i8(sum1_lo, inv_scale), mhc_quant_f4_i8(sum1_hi, inv_scale)));
+        s_bits = static_cast<uint32_t>(__half_as_ushort(scale_h));
+      }
+      uint32_t packed_scales[4];
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        const uint32_t lo = __shfl_sync(FULL_MASK, s_bits, warp_base + w * 2);
+        const uint32_t hi = __shfl_sync(FULL_MASK, s_bits, warp_base + w * 2 + 1);
+        packed_scales[w] = lo | (hi << 16);
+      }
+      if (sb < n_sbs && g == 0) {
+        mhc_st_wt_u4(zc_tx4 + n_sbs * MHC_I8_GROUPS + sb,
+                     make_uint4(packed_scales[0], packed_scales[1], packed_scales[2], packed_scales[3]));
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      __threadfence_system();
+      mhc_st_vol_u32(&own->zc_stage_tag[slot][b], seq);
+    }
+    if (b == 0) {
+      if (tid < G) {
+        while (mhc_ld_vol_u32(&own->zc_stage_tag[slot][tid]) != seq) {
+          mhc_spin_pause();
+        }
+      }
+      __syncthreads();
+      if (tid == 0) {
+        mhc_st_vol_u32(&own->zc_global_seq, seq);
+        mhc_st_wt_u32(&zc->tx_bytes[slot], tx_bytes);
+        __threadfence_system();
+        mhc_st_wt_u32(&zc->tx_seq[slot], seq);
+        while (mhc_ld_cv_u32(&zc->rx_seq[slot]) != seq) {
+          mhc_spin_pause();
+        }
+        __threadfence_system();
+        mhc_st_vol_u32(&own->zc_rx_ready[slot], seq);
+      }
+    } else if (tid == 0) {
+      while (mhc_ld_vol_u32(&own->zc_rx_ready[slot]) != seq) {
+        mhc_spin_pause();
+      }
+      __threadfence_system();
+    }
+    __syncthreads();
+    for (int it = 0; it < sb_iters; ++it) {
+      const int sb = b * sbs_per_cta + (tid >> 3) + it * sb_stride;
+      const uint4 scales_u4 = (sb < n_sbs && g == 0) ? mhc_ld_cv_u4(zc_rx4 + n_sbs * MHC_I8_GROUPS + sb)
+                                                     : make_uint4(0u, 0u, 0u, 0u);
+      const uint32_t sx = __shfl_sync(FULL_MASK, scales_u4.x, warp_base);
+      const uint32_t sy = __shfl_sync(FULL_MASK, scales_u4.y, warp_base);
+      const uint32_t sz = __shfl_sync(FULL_MASK, scales_u4.z, warp_base);
+      const uint32_t sw = __shfl_sync(FULL_MASK, scales_u4.w, warp_base);
+      if (sb < n_sbs) {
+        const uint32_t sword = (g < 4) ? ((g < 2) ? sx : sy) : ((g < 6) ? sz : sw);
+        const unsigned short s_h16 =
+            static_cast<unsigned short>((g & 1) ? (sword >> 16) : (sword & 0xffffu));
+        const float scale = __half2float(__ushort_as_half(s_h16));
+        const uint4 rem_q = mhc_ld_cv_u4(zc_rx4 + sb * MHC_I8_GROUPS + g);
+        const int p0 = sb * MHC_I8_IN_PACKS + g;
+        const int p1 = p0 + MHC_I8_GROUPS;
+        if (p0 < stripe_packs) {
+          const uint4 loc = loc0[it];
+          const float4 loc_lo = mhc_h4_to_f4(make_uint2(loc.x, loc.y));
+          const float4 loc_hi = mhc_h4_to_f4(make_uint2(loc.z, loc.w));
+          const float4 rem_lo = mhc_dequant_i8_f4(rem_q.x, scale);
+          const float4 rem_hi = mhc_dequant_i8_f4(rem_q.y, scale);
+          const float4 tot_lo = (ar.island == 0) ? mhc_add_f4(loc_lo, rem_lo) : mhc_add_f4(rem_lo, loc_lo);
+          const float4 tot_hi = (ar.island == 0) ? mhc_add_f4(loc_hi, rem_hi) : mhc_add_f4(rem_hi, loc_hi);
+          const uint2 h0 = mhc_f4_to_h4(tot_lo);
+          const uint2 h1 = mhc_f4_to_h4(tot_hi);
+          mhc_st_vol_u4(own_gath + p0, make_uint4(h0.x, h0.y, h1.x, h1.y));
+        }
+        if (p1 < stripe_packs) {
+          const uint4 loc = loc1[it];
+          const float4 loc_lo = mhc_h4_to_f4(make_uint2(loc.x, loc.y));
+          const float4 loc_hi = mhc_h4_to_f4(make_uint2(loc.z, loc.w));
+          const float4 rem_lo = mhc_dequant_i8_f4(rem_q.z, scale);
+          const float4 rem_hi = mhc_dequant_i8_f4(rem_q.w, scale);
+          const float4 tot_lo = (ar.island == 0) ? mhc_add_f4(loc_lo, rem_lo) : mhc_add_f4(rem_lo, loc_lo);
+          const float4 tot_hi = (ar.island == 0) ? mhc_add_f4(loc_hi, rem_hi) : mhc_add_f4(rem_hi, loc_hi);
+          const uint2 h0 = mhc_f4_to_h4(tot_lo);
+          const uint2 h1 = mhc_f4_to_h4(tot_hi);
+          mhc_st_vol_u4(own_gath + p1, make_uint4(h0.x, h0.y, h1.x, h1.y));
+        }
+      }
+    }
+  } else {
+    const uint32_t tx_bytes =
+        static_cast<uint32_t>(stripe_packs) * static_cast<uint32_t>(sizeof(uint4));
+    const int st_per_cta = (stripe_packs + G - 1) / G;
+    const int st_start = b * st_per_cta;
+    const int st_end = min(stripe_packs, st_start + st_per_cta);
+    uint4 loc_pack[MHC_ZC_8CTA_MAX_ITERS];
+    int it = 0;
+    for (int idx = st_start + tid; idx < st_end; idx += MHC_ZC_8CTA_THREADS, ++it) {
+      const int gp = base_pack + idx;
+      float4 s_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 s_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (int p = 0; p < k; ++p) {
+        const int sp = (ar.lane_id + p) % k;
+        const uint4 raw = mhc_ld_vol_u4(&mhc_select_peer(ar, sp)->scatter_data[slot][0][0] + gp);
+        s_lo = mhc_add_f4(s_lo, mhc_h4_to_f4(make_uint2(raw.x, raw.y)));
+        s_hi = mhc_add_f4(s_hi, mhc_h4_to_f4(make_uint2(raw.z, raw.w)));
+      }
+      const uint2 h0 = mhc_f4_to_h4(s_lo);
+      const uint2 h1 = mhc_f4_to_h4(s_hi);
+      const uint4 lp = make_uint4(h0.x, h0.y, h1.x, h1.y);
+      loc_pack[it] = lp;
+      mhc_st_wt_u4(zc_tx4 + idx, lp);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      __threadfence_system();
+      mhc_st_vol_u32(&own->zc_stage_tag[slot][b], seq);
+    }
+    if (b == 0) {
+      if (tid < G) {
+        while (mhc_ld_vol_u32(&own->zc_stage_tag[slot][tid]) != seq) {
+          mhc_spin_pause();
+        }
+      }
+      __syncthreads();
+      if (tid == 0) {
+        mhc_st_vol_u32(&own->zc_global_seq, seq);
+        mhc_st_wt_u32(&zc->tx_bytes[slot], tx_bytes);
+        __threadfence_system();
+        mhc_st_wt_u32(&zc->tx_seq[slot], seq);
+        while (mhc_ld_cv_u32(&zc->rx_seq[slot]) != seq) {
+          mhc_spin_pause();
+        }
+        __threadfence_system();
+        mhc_st_vol_u32(&own->zc_rx_ready[slot], seq);
+      }
+    } else if (tid == 0) {
+      while (mhc_ld_vol_u32(&own->zc_rx_ready[slot]) != seq) {
+        mhc_spin_pause();
+      }
+      __threadfence_system();
+    }
+    __syncthreads();
+    it = 0;
+    for (int idx = st_start + tid; idx < st_end; idx += MHC_ZC_8CTA_THREADS, ++it) {
+      const uint4 loc = loc_pack[it];
+      const uint4 rem = mhc_ld_cv_u4(zc_rx4 + idx);
+      const float4 loc_lo = mhc_h4_to_f4(make_uint2(loc.x, loc.y));
+      const float4 loc_hi = mhc_h4_to_f4(make_uint2(loc.z, loc.w));
+      const float4 rem_lo = mhc_h4_to_f4(make_uint2(rem.x, rem.y));
+      const float4 rem_hi = mhc_h4_to_f4(make_uint2(rem.z, rem.w));
+      const float4 tot_lo = (ar.island == 0) ? mhc_add_f4(loc_lo, rem_lo) : mhc_add_f4(rem_lo, loc_lo);
+      const float4 tot_hi = (ar.island == 0) ? mhc_add_f4(loc_hi, rem_hi) : mhc_add_f4(rem_hi, loc_hi);
+      const uint2 h0 = mhc_f4_to_h4(tot_lo);
+      const uint2 h1 = mhc_f4_to_h4(tot_hi);
+      mhc_st_vol_u4(own_gath + idx, make_uint4(h0.x, h0.y, h1.x, h1.y));
+    }
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    __threadfence_system();
+    mhc_st_vol_u32(&own->gather_tag[slot][b], seq);
+  }
+  if (tid < k * G) {
+    const int p = tid / G;
+    const int g_idx = tid % G;
+    const MhcPeerBuffer *peer = mhc_select_peer(ar, p);
+    while (mhc_ld_vol_u32(&peer->gather_tag[slot][g_idx]) != seq) {
+      mhc_spin_pause();
+    }
+    __threadfence_system();
+  }
+  __syncthreads();
+
+  for (int i = sc_start + tid; i < sc_end; i += MHC_ZC_8CTA_THREADS) {
+    const int src_lane = i / stripe_packs;
+    const int src_idx = i % stripe_packs;
+    const uint4 red =
+        mhc_ld_vol_u4(&mhc_select_peer(ar, src_lane)->gather_data[slot][0][0] + src_idx);
+    if constexpr (FUSE_COMBINE) {
+      const int row = i / MHC_AR_MAX_PACKS_PER_CTA;
+      const int pack_col = i % MHC_AR_MAX_PACKS_PER_CTA;
+      mhc_combine_pack<S>(h, h_out, s_coef + row * STATE_FLOATS, row, pack_col, red);
+    } else {
+      own->zc_reduced_out[i] = red;
+    }
+  }
+}
+
+template <typename S, bool FUSE_COMBINE>
+int32_t launch_mhc_ar_zc(const void *sub, const void *h, const float *state, void *h_out,
+                         int32_t rows, const MhcArDesc &ar, cudaStream_t stream) {
+  if (rows < 1 || rows > ROW_KERNEL_MAX_ROWS || (ar.clique_size != 2 && ar.clique_size != 4)) {
+    return cudaErrorInvalidValue;
+  }
+  const bool use_i8 = ar.mode == MHC_AR_ISLAND_ZC_I8;
+  const int stripe_packs = (rows * MHC_AR_MAX_PACKS_PER_CTA) / ar.clique_size;
+  const size_t tx_bytes =
+      use_i8
+          ? static_cast<size_t>(((stripe_packs + MHC_I8_IN_PACKS - 1) / MHC_I8_IN_PACKS) *
+                                MHC_I8_OUT_PACKS) *
+                sizeof(uint4)
+          : static_cast<size_t>(stripe_packs) * sizeof(uint4);
+  if (tx_bytes > MHC_ZC_SLOT_BYTES) {
+    return cudaErrorInvalidValue;
+  }
+  const __half *sub_h = static_cast<const __half *>(sub);
+  const S *h_s = static_cast<const S *>(h);
+  S *out_s = static_cast<S *>(h_out);
+  if (rows <= SINGLE_MAX_ROWS) {
+    if (use_i8) {
+      mhc_ar_zc_1cta_kernel<true, FUSE_COMBINE, S><<<1, MHC_ZC_1CTA_THREADS, 0, stream>>>(
+          sub_h, h_s, state, out_s, rows, ar);
+    } else {
+      mhc_ar_zc_1cta_kernel<false, FUSE_COMBINE, S><<<1, MHC_ZC_1CTA_THREADS, 0, stream>>>(
+          sub_h, h_s, state, out_s, rows, ar);
+    }
+  } else {
+    if (use_i8) {
+      mhc_ar_zc_8cta_kernel<true, FUSE_COMBINE, S>
+          <<<MHC_ZC_8CTA_BLOCKS, MHC_ZC_8CTA_THREADS, 0, stream>>>(sub_h, h_s, state, out_s, rows,
+                                                                   ar);
+    } else {
+      mhc_ar_zc_8cta_kernel<false, FUSE_COMBINE, S>
+          <<<MHC_ZC_8CTA_BLOCKS, MHC_ZC_8CTA_THREADS, 0, stream>>>(sub_h, h_s, state, out_s, rows,
+                                                                   ar);
+    }
+  }
+  return cudaGetLastError();
+}
+
 template <typename S, typename A, bool UPDATE>
 int32_t launch_single(const HcArgs &a, cudaStream_t stream) {
   if constexpr (UPDATE && IsHalf<A>::value) {
@@ -2295,9 +2928,17 @@ int32_t launch_single(const HcArgs &a, cudaStream_t stream) {
       case MHC_AR_ISLAND:
         return launch_single_mode<S, A, UPDATE, MHC_AR_ISLAND>(a, stream);
       case MHC_AR_ISLAND_ZC:
-        return launch_single_mode<S, A, UPDATE, MHC_AR_ISLAND_ZC>(a, stream);
-      case MHC_AR_ISLAND_ZC_I8:
-        return launch_single_mode<S, A, UPDATE, MHC_AR_ISLAND_ZC_I8>(a, stream);
+      case MHC_AR_ISLAND_ZC_I8: {
+        const int32_t st = launch_mhc_ar_zc<__half, false>(a.sub_out, nullptr, nullptr, nullptr,
+                                                           a.rows, a.ar, stream);
+        if (st != cudaSuccess) {
+          return st;
+        }
+        HcArgs a_red = a;
+        a_red.sub_out = static_cast<MhcPeerBuffer *>(a.ar.own)->zc_reduced_out;
+        a_red.ar.mode = MHC_AR_NONE;
+        return launch_single_mode<S, A, UPDATE, MHC_AR_NONE>(a_red, stream);
+      }
       default:
         break;
     }
@@ -2340,9 +2981,17 @@ int32_t launch_two(const HcArgs &a, cudaStream_t stream) {
       case MHC_AR_ISLAND:
         return launch_two_mode<S, A, UPDATE, MHC_AR_ISLAND>(a, stream);
       case MHC_AR_ISLAND_ZC:
-        return launch_two_mode<S, A, UPDATE, MHC_AR_ISLAND_ZC>(a, stream);
-      case MHC_AR_ISLAND_ZC_I8:
-        return launch_two_mode<S, A, UPDATE, MHC_AR_ISLAND_ZC_I8>(a, stream);
+      case MHC_AR_ISLAND_ZC_I8: {
+        const int32_t st = launch_mhc_ar_zc<__half, false>(a.sub_out, nullptr, nullptr, nullptr,
+                                                           a.rows, a.ar, stream);
+        if (st != cudaSuccess) {
+          return st;
+        }
+        HcArgs a_red = a;
+        a_red.sub_out = static_cast<MhcPeerBuffer *>(a.ar.own)->zc_reduced_out;
+        a_red.ar.mode = MHC_AR_NONE;
+        return launch_two_mode<S, A, UPDATE, MHC_AR_NONE>(a_red, stream);
+      }
       default:
         break;
     }
@@ -2366,11 +3015,18 @@ int32_t launch_row(const HcArgs &a, cudaStream_t stream) {
         hc_row_kernel<S, A, UPDATE, MHC_AR_ISLAND><<<a.rows, ROW_THREADS, 0, stream>>>(a);
         return cudaGetLastError();
       case MHC_AR_ISLAND_ZC:
-        hc_row_kernel<S, A, UPDATE, MHC_AR_ISLAND_ZC><<<a.rows, ROW_THREADS, 0, stream>>>(a);
+      case MHC_AR_ISLAND_ZC_I8: {
+        const int32_t st = launch_mhc_ar_zc<__half, false>(a.sub_out, nullptr, nullptr, nullptr,
+                                                           a.rows, a.ar, stream);
+        if (st != cudaSuccess) {
+          return st;
+        }
+        HcArgs a_red = a;
+        a_red.sub_out = static_cast<MhcPeerBuffer *>(a.ar.own)->zc_reduced_out;
+        a_red.ar.mode = MHC_AR_NONE;
+        hc_row_kernel<S, A, UPDATE, MHC_AR_NONE><<<a_red.rows, ROW_THREADS, 0, stream>>>(a_red);
         return cudaGetLastError();
-      case MHC_AR_ISLAND_ZC_I8:
-        hc_row_kernel<S, A, UPDATE, MHC_AR_ISLAND_ZC_I8><<<a.rows, ROW_THREADS, 0, stream>>>(a);
-        return cudaGetLastError();
+      }
       default:
         break;
     }
@@ -2528,9 +3184,8 @@ int32_t launch_combine_ar(const void *h, const void *sub, const float *state, vo
     case MHC_AR_ISLAND:
       return launch_combine_ar_mode<S, MHC_AR_ISLAND>(h, sub, state, h_out, rows, ar, stream);
     case MHC_AR_ISLAND_ZC:
-      return launch_combine_ar_mode<S, MHC_AR_ISLAND_ZC>(h, sub, state, h_out, rows, ar, stream);
     case MHC_AR_ISLAND_ZC_I8:
-      return launch_combine_ar_mode<S, MHC_AR_ISLAND_ZC_I8>(h, sub, state, h_out, rows, ar, stream);
+      return launch_mhc_ar_zc<S, true>(sub, h, state, h_out, rows, ar, stream);
     default:
       return cudaErrorInvalidValue;
   }

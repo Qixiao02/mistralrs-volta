@@ -6,6 +6,20 @@ pub const LEAPQUANT_RANK: usize = 4;
 pub const LEAPQUANT_FLUSH_WIN: usize = 16;
 pub const LEAPQUANT_RING_CAP: usize = 32;
 pub const LEAPQUANT_MAX_VERIFY_ROWS: usize = 16;
+pub const LEAPQUANT_MAX_DECODE_BATCH: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaggedLeapQuantKdaRow {
+    pub conv_state: [u64; 3],
+    pub state: u64,
+    pub k_buf: u64,
+    pub u_buf: u64,
+    pub g_buf: u64,
+    pub hcnt_dev: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<RaggedLeapQuantKdaRow>() == 64);
 
 pub const LEAPQUANT_SQ_OFFSET: usize = 0;
 pub const LEAPQUANT_SQ_BYTES: usize = LEAPQUANT_DIM * LEAPQUANT_DIM;
@@ -351,8 +365,9 @@ mod cuda_impl {
     use core::ffi::c_void;
 
     use super::{
-        LEAPQUANT_DIM, LEAPQUANT_FLUSH_WIN, LEAPQUANT_HEAD_BYTES, LEAPQUANT_HEAD_F32_WORDS,
-        LEAPQUANT_MAX_VERIFY_ROWS, LEAPQUANT_RING_CAP,
+        RaggedLeapQuantKdaRow, LEAPQUANT_DIM, LEAPQUANT_FLUSH_WIN, LEAPQUANT_HEAD_BYTES,
+        LEAPQUANT_HEAD_F32_WORDS, LEAPQUANT_MAX_DECODE_BATCH, LEAPQUANT_MAX_VERIFY_ROWS,
+        LEAPQUANT_RING_CAP,
     };
     use crate::{
         cuda::qwen4_exp::dev_ptr,
@@ -545,6 +560,26 @@ mod cuda_impl {
         heads: i32,
     }
 
+    #[repr(C)]
+    struct LeapQuantRaggedArgs {
+        proj: *const c_void,
+        conv_w: [*const f32; QKV],
+        f_b: *const c_void,
+        g_b: *const c_void,
+        dt_bias: *const f32,
+        exp_a: *const f32,
+        norm_w: *const f32,
+        ragged: *const RaggedLeapQuantKdaRow,
+        scratch: *mut f32,
+        counters: *mut i32,
+        out: *mut c_void,
+        batch: i32,
+        heads: i32,
+        proj_ld: i32,
+        lower_bound: f32,
+        rms_eps: f32,
+    }
+
     extern "C" {
         fn mistralrs_glm5_kda_leapquant_verify(a: *const LeapQuantKdaArgs, stream: CUstream)
             -> i32;
@@ -585,6 +620,30 @@ mod cuda_impl {
             heads: i32,
             stream: CUstream,
         ) -> i32;
+        fn mistralrs_glm5_kda_leapquant_decode_batched(
+            a: *const LeapQuantKdaArgs,
+            batch: i32,
+            stream: CUstream,
+        ) -> i32;
+        fn mistralrs_glm5_kda_leapquant_decode_ragged(
+            a: *const LeapQuantRaggedArgs,
+            stream: CUstream,
+        ) -> i32;
+        fn mistralrs_glm5_kda_leapquant_flush_batched(
+            a: *const LeapQuantKdaArgs,
+            batch: i32,
+            stream: CUstream,
+        ) -> i32;
+        fn mistralrs_glm5_kda_leapquant_quantize_from_f32_batched(
+            a: *const LeapQuantKdaArgs,
+            batch: i32,
+            stream: CUstream,
+        ) -> i32;
+        fn mistralrs_glm5_kda_leapquant_dequantize_to_f32_batched(
+            a: *const LeapQuantKdaArgs,
+            batch: i32,
+            stream: CUstream,
+        ) -> i32;
     }
 
     fn cu_stream(device: &Device) -> Result<CUstream> {
@@ -614,38 +673,63 @@ mod cuda_impl {
         scratch: Tensor,
         hcnt_dev: Tensor,
         hcnt_host: Arc<AtomicUsize>,
+        batch: usize,
         heads: usize,
     }
 
     impl LeapQuantKdaWindow {
         pub fn new(heads: usize, device: &Device) -> Result<Self> {
+            Self::new_batched(1, heads, device)
+        }
+
+        pub fn new_batched(batch: usize, heads: usize, device: &Device) -> Result<Self> {
+            if !(1..=LEAPQUANT_MAX_DECODE_BATCH).contains(&batch) {
+                candle_core::bail!(
+                    "glm5 kda leapquant window batch {batch} outside 1..={LEAPQUANT_MAX_DECODE_BATCH}"
+                );
+            }
             let lc = heads * LEAPQUANT_DIM;
-            // Sized for both verify o/z buffers and non-aliasing packed-state staging across all heads.
-            let scratch_f32 = (SCRATCH_PARTS * LEAPQUANT_MAX_VERIFY_ROWS * lc)
-                .max(heads * LEAPQUANT_HEAD_F32_WORDS);
+            let scratch_rows = if batch == 1 {
+                LEAPQUANT_MAX_VERIFY_ROWS
+            } else {
+                batch
+            };
+            // Sized for both decode/verify o/z buffers and non-aliasing packed-state staging across all heads.
+            let scratch_f32 =
+                (SCRATCH_PARTS * scratch_rows * lc).max(batch * heads * LEAPQUANT_HEAD_F32_WORDS);
+            let x_log_dims = if batch == 1 {
+                (LEAPQUANT_MAX_VERIFY_ROWS, QKV, lc)
+            } else {
+                (1, QKV, 1)
+            };
             Ok(Self {
                 k_buf: Tensor::zeros(
-                    (heads, LEAPQUANT_RING_CAP, LEAPQUANT_DIM),
+                    (batch, heads, LEAPQUANT_RING_CAP, LEAPQUANT_DIM),
                     DType::F32,
                     device,
                 )?,
                 u_buf: Tensor::zeros(
-                    (heads, LEAPQUANT_RING_CAP, LEAPQUANT_DIM),
+                    (batch, heads, LEAPQUANT_RING_CAP, LEAPQUANT_DIM),
                     DType::F32,
                     device,
                 )?,
                 g_buf: Tensor::zeros(
-                    (heads, LEAPQUANT_RING_CAP, LEAPQUANT_DIM),
+                    (batch, heads, LEAPQUANT_RING_CAP, LEAPQUANT_DIM),
                     DType::F32,
                     device,
                 )?,
-                x_log: Tensor::zeros((LEAPQUANT_MAX_VERIFY_ROWS, QKV, lc), DType::F16, device)?,
+                x_log: Tensor::zeros(x_log_dims, DType::F16, device)?,
                 scratch: Tensor::zeros(scratch_f32, DType::F32, device)?,
                 // U32 matches Candle's preloaded fill_u32 PTX symbol for zero_set while keeping a 4-byte device word.
                 hcnt_dev: Tensor::zeros(1, DType::U32, device)?,
                 hcnt_host: Arc::new(AtomicUsize::new(0)),
+                batch,
                 heads,
             })
+        }
+
+        pub fn batch(&self) -> usize {
+            self.batch
         }
 
         pub fn heads(&self) -> usize {
@@ -717,20 +801,27 @@ mod cuda_impl {
         }
 
         pub fn quantize_from_f32(&self, state: &KdaState) -> Result<()> {
-            if state.recurrent.dims() != [1, self.heads, HEAD_DIM, HEAD_DIM] {
+            if state.recurrent.dims() != [self.batch, self.heads, HEAD_DIM, HEAD_DIM] {
                 candle_core::bail!(
-                    "glm5 kda leapquant quantize_from_f32 expects [1, {}, 128, 128], got {:?}",
+                    "glm5 kda leapquant quantize_from_f32 expects [{}, {}, 128, 128], got {:?}",
+                    self.batch,
                     self.heads,
                     state.recurrent.dims()
                 );
             }
             let mut args = LeapQuantKdaArgs::empty();
             self.fill_window_args(state, &mut args)?;
+            let stream = cu_stream(state.recurrent.device())?;
             let status = unsafe {
-                mistralrs_glm5_kda_leapquant_quantize_from_f32(
-                    &args,
-                    cu_stream(state.recurrent.device())?,
-                )
+                if self.batch == 1 {
+                    mistralrs_glm5_kda_leapquant_quantize_from_f32(&args, stream)
+                } else {
+                    mistralrs_glm5_kda_leapquant_quantize_from_f32_batched(
+                        &args,
+                        self.batch as i32,
+                        stream,
+                    )
+                }
             };
             check_status(status, "quantize_from_f32")?;
             self.hcnt_host.store(0, Ordering::Relaxed);
@@ -738,20 +829,27 @@ mod cuda_impl {
         }
 
         pub fn dequantize_to_f32(&self, state: &KdaState) -> Result<()> {
-            if state.recurrent.dims() != [1, self.heads, HEAD_DIM, HEAD_DIM] {
+            if state.recurrent.dims() != [self.batch, self.heads, HEAD_DIM, HEAD_DIM] {
                 candle_core::bail!(
-                    "glm5 kda leapquant dequantize_to_f32 expects [1, {}, 128, 128], got {:?}",
+                    "glm5 kda leapquant dequantize_to_f32 expects [{}, {}, 128, 128], got {:?}",
+                    self.batch,
                     self.heads,
                     state.recurrent.dims()
                 );
             }
             let mut args = LeapQuantKdaArgs::empty();
             self.fill_window_args(state, &mut args)?;
+            let stream = cu_stream(state.recurrent.device())?;
             let status = unsafe {
-                mistralrs_glm5_kda_leapquant_dequantize_to_f32(
-                    &args,
-                    cu_stream(state.recurrent.device())?,
-                )
+                if self.batch == 1 {
+                    mistralrs_glm5_kda_leapquant_dequantize_to_f32(&args, stream)
+                } else {
+                    mistralrs_glm5_kda_leapquant_dequantize_to_f32_batched(
+                        &args,
+                        self.batch as i32,
+                        stream,
+                    )
+                }
             };
             check_status(status, "dequantize_to_f32")?;
             self.hcnt_host.store(0, Ordering::Relaxed);
@@ -772,12 +870,40 @@ mod cuda_impl {
             args.use_host_hcnt = if zero_dev { 0 } else { 1 };
             args.new_hcnt_arg = h_new as i32;
             args.rows = 0;
+            let stream = cu_stream(state.recurrent.device())?;
             let status = unsafe {
-                mistralrs_glm5_kda_leapquant_flush(&args, cu_stream(state.recurrent.device())?)
+                if self.batch == 1 {
+                    mistralrs_glm5_kda_leapquant_flush(&args, stream)
+                } else {
+                    mistralrs_glm5_kda_leapquant_flush_batched(&args, self.batch as i32, stream)
+                }
             };
             check_status(status, "flush")?;
             self.hcnt_host.store(0, Ordering::Relaxed);
             Ok(())
+        }
+
+        pub fn ragged_row(&self, state: &KdaState) -> Result<RaggedLeapQuantKdaRow> {
+            if self.batch != 1 || state.recurrent.dims() != [1, self.heads, HEAD_DIM, HEAD_DIM] {
+                candle_core::bail!(
+                    "glm5 kda leapquant ragged_row expects batch=1 state [1, {}, 128, 128], got batch={} {:?}",
+                    self.heads,
+                    self.batch,
+                    state.recurrent.dims()
+                );
+            }
+            Ok(RaggedLeapQuantKdaRow {
+                conv_state: [
+                    dev_ptr(&state.conv[0])?,
+                    dev_ptr(&state.conv[1])?,
+                    dev_ptr(&state.conv[2])?,
+                ],
+                state: dev_ptr(&state.recurrent)?,
+                k_buf: dev_ptr(&self.k_buf)?,
+                u_buf: dev_ptr(&self.u_buf)?,
+                g_buf: dev_ptr(&self.g_buf)?,
+                hcnt_dev: dev_ptr(&self.hcnt_dev)?,
+            })
         }
 
         pub fn decode_step(
@@ -788,20 +914,21 @@ mod cuda_impl {
             stream_capturing: bool,
         ) -> Result<Tensor> {
             let layout = w.layout();
-            if proj.dims() != [1, layout.width()]
+            if proj.dims() != [self.batch, layout.width()]
                 || proj.dtype() != DType::F16
                 || !proj.is_contiguous()
-                || state.recurrent.dims() != [1, self.heads, HEAD_DIM, HEAD_DIM]
+                || state.recurrent.dims() != [self.batch, self.heads, HEAD_DIM, HEAD_DIM]
             {
                 candle_core::bail!(
-                    "glm5 kda leapquant decode_step expects contiguous f16 [1, {}], got {:?} {:?}",
+                    "glm5 kda leapquant decode_step expects contiguous f16 [{}, {}], got {:?} {:?}",
+                    self.batch,
                     layout.width(),
                     proj.dims(),
                     proj.dtype()
                 );
             }
             let lc = layout.conv_dim();
-            let out = unsafe { Tensor::empty((1, lc), DType::F16, proj.device())? };
+            let out = unsafe { Tensor::empty((self.batch, lc), DType::F16, proj.device())? };
             mistralrs_quant::v100_retain_capture_tensors([
                 proj,
                 &state.conv[0],
@@ -823,8 +950,14 @@ mod cuda_impl {
             args.rows = 1;
             args.commit_inline = 1;
             args.use_host_hcnt = 0;
-            let status =
-                unsafe { mistralrs_glm5_kda_leapquant_verify(&args, cu_stream(proj.device())?) };
+            let stream = cu_stream(proj.device())?;
+            let status = unsafe {
+                if self.batch == 1 {
+                    mistralrs_glm5_kda_leapquant_verify(&args, stream)
+                } else {
+                    mistralrs_glm5_kda_leapquant_decode_batched(&args, self.batch as i32, stream)
+                }
+            };
             check_status(status, "decode_step")?;
             if !stream_capturing {
                 self.finish_decode_step(state)?;
@@ -861,6 +994,7 @@ mod cuda_impl {
                 || out.dims() != [rows, lc]
                 || out.dtype() != DType::F16
                 || !out.is_contiguous()
+                || self.batch != 1
                 || self.heads != layout.heads
                 || launch.state.recurrent.dims() != [1, self.heads, HEAD_DIM, HEAD_DIM]
             {
@@ -1176,6 +1310,7 @@ mod cuda_impl {
         for (i, sl) in slots.iter().enumerate() {
             if !(1..=LEAPQUANT_MAX_VERIFY_ROWS).contains(&sl.rows)
                 || sl.row_offset.saturating_add(sl.rows) > total_rows
+                || sl.win.batch != 1
                 || sl.win.heads != layout.heads
                 || sl.state.recurrent.dims() != [1, layout.heads, HEAD_DIM, HEAD_DIM]
             {
@@ -1263,6 +1398,80 @@ mod cuda_impl {
         Ok(())
     }
 
+    pub fn decode_ragged(
+        w: &KdaKernelWeights,
+        proj: &Tensor,
+        table: &Tensor,
+        byte_offset: usize,
+    ) -> Result<Tensor> {
+        let batch = proj.dim(0)?;
+        let layout = w.layout();
+        if batch == 0
+            || proj.dims() != [batch, layout.width()]
+            || proj.dtype() != DType::F16
+            || !proj.is_contiguous()
+        {
+            candle_core::bail!(
+                "glm5 kda leapquant decode_ragged expects contiguous f16 [B, {}], got {:?} {:?}",
+                layout.width(),
+                proj.dims(),
+                proj.dtype()
+            );
+        }
+        let need_bytes = batch * std::mem::size_of::<RaggedLeapQuantKdaRow>();
+        if table.dtype() != DType::U8
+            || !table.is_contiguous()
+            || !table.device().is_cuda()
+            || byte_offset + need_bytes > table.elem_count()
+        {
+            candle_core::bail!(
+                "glm5 kda leapquant ragged table {:?} {:?} cannot cover {need_bytes} bytes at {byte_offset}",
+                table.dtype(),
+                table.dims()
+            );
+        }
+        let ragged_ptr = dev_ptr(table)? + byte_offset as u64;
+        if !ragged_ptr.is_multiple_of(std::mem::align_of::<RaggedLeapQuantKdaRow>() as u64) {
+            candle_core::bail!("glm5 kda leapquant ragged table pointer is unaligned");
+        }
+        let lc = layout.conv_dim();
+        let (scratch, out) = unsafe {
+            (
+                Tensor::empty(SCRATCH_PARTS * batch * lc, DType::F32, proj.device())?,
+                Tensor::empty((batch, lc), DType::F16, proj.device())?,
+            )
+        };
+        mistralrs_quant::v100_retain_capture_tensors([proj, table, &scratch, &out])?;
+        let ptr = |t: &Tensor| dev_ptr(t).map(|p| p as *const c_void);
+        let ptr_f32 = |t: &Tensor| dev_ptr(t).map(|p| p as *const f32);
+        let args = LeapQuantRaggedArgs {
+            proj: ptr(proj)?,
+            conv_w: [
+                ptr_f32(&w.conv[0])?,
+                ptr_f32(&w.conv[1])?,
+                ptr_f32(&w.conv[2])?,
+            ],
+            f_b: ptr(&w.f_b)?,
+            g_b: ptr(&w.g_b)?,
+            dt_bias: ptr_f32(&w.dt_bias)?,
+            exp_a: ptr_f32(&w.exp_a)?,
+            norm_w: ptr_f32(&w.norm)?,
+            ragged: ragged_ptr as *const RaggedLeapQuantKdaRow,
+            scratch: dev_ptr(&scratch)? as *mut f32,
+            counters: dev_ptr(&w.counters)? as *mut i32,
+            out: dev_ptr(&out)? as *mut c_void,
+            batch: batch as i32,
+            heads: layout.heads as i32,
+            proj_ld: layout.width() as i32,
+            lower_bound: w.lower_bound,
+            rms_eps: w.rms_eps,
+        };
+        let status =
+            unsafe { mistralrs_glm5_kda_leapquant_decode_ragged(&args, cu_stream(proj.device())?) };
+        check_status(status, "decode_ragged")?;
+        Ok(out)
+    }
+
     pub fn flush_batch(items: &[LeapQuantFlushItem], heads: usize, device: &Device) -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -1284,9 +1493,9 @@ mod cuda_impl {
 
 #[cfg(feature = "v100")]
 pub use cuda_impl::{
-    commit_conv_batch, flush_batch, pack_ckpt_cuda, pack_ckpt_raw_cuda, unpack_ckpt_cuda_into,
-    unpack_ckpt_raw_cuda, verify_multi_into, LeapQuantKdaWindow, LeapQuantMultiSlot,
-    LeapQuantVerifyLaunch,
+    commit_conv_batch, decode_ragged, flush_batch, pack_ckpt_cuda, pack_ckpt_raw_cuda,
+    unpack_ckpt_cuda_into, unpack_ckpt_raw_cuda, verify_multi_into, LeapQuantKdaWindow,
+    LeapQuantMultiSlot, LeapQuantVerifyLaunch,
 };
 
 #[cfg(test)]
@@ -1897,6 +2106,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_leapquant_batched_and_ragged_layout_and_multi_seq_flushes() {
+        assert_eq!(std::mem::size_of::<RaggedLeapQuantKdaRow>(), 64);
+        assert_eq!(std::mem::align_of::<RaggedLeapQuantKdaRow>(), 8);
+        assert!(LEAPQUANT_MAX_DECODE_BATCH >= 8);
+
+        let mut rng = XorShift64::new(0xB47C_4ED8_2026_0503);
+        let init_hcnts = [0usize, 3, 7, 11, 14, 15, 2, 9];
+        let mut sims = vec![CpuLeapQuantSim::new(); init_hcnts.len()];
+        let mut oracles = vec![Fp64KdaOracle::new(); init_hcnts.len()];
+
+        for (seq, &warm) in init_hcnts.iter().enumerate() {
+            for _ in 0..warm {
+                let st = make_synthetic_step(&mut rng);
+                let _ = sims[seq].verify(std::slice::from_ref(&st), None);
+                sims[seq].commit(1);
+                let _ = oracles[seq].step(&st);
+            }
+            assert_eq!(sims[seq].hcnt, warm);
+        }
+
+        let mut sim_all = Vec::new();
+        let mut ref_all = Vec::new();
+        for _ in 0..24 {
+            for seq in 0..init_hcnts.len() {
+                let st = make_synthetic_step(&mut rng);
+                let out = sims[seq].verify(std::slice::from_ref(&st), None);
+                sims[seq].commit(1);
+                assert!(sims[seq].hcnt < LEAPQUANT_FLUSH_WIN);
+                sim_all.extend(out[0].iter().map(|&x| x as f64));
+                ref_all.extend(oracles[seq].step(&st));
+            }
+        }
+        let cos = cosine_similarity_f64(&sim_all, &ref_all);
+        assert!(cos > 0.9997, "B=8 staggered multi-flush cosine_sim: {cos}");
+    }
+
     #[cfg(feature = "v100")]
     mod cuda_tests {
         use candle_core::{DType, Device, Result, Tensor};
@@ -2031,6 +2277,160 @@ mod tests {
                     let s64: Vec<f64> = s_vec.iter().map(|&x| x as f64).collect();
                     let r64: Vec<f64> = r_vec.iter().map(|&x| x as f64).collect();
                     assert!(cosine_similarity_f64(&s64, &r64) > 0.999);
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn cuda_leapquant_batched_decode_b2_to_b8_matches_f32_and_b1() -> Result<()> {
+            let Some(dev) = cuda_device() else {
+                return Ok(());
+            };
+            dev.set_seed(0x6c6d_3533_6b64_6132)?;
+            let kda_lq = kda_layer(&dev, TP4_HEADS)?.with_state_codec(KdaStateCodec::Leapquant);
+            let kda_f32 = kda_lq.clone_with_state_codec(KdaStateCodec::F32);
+
+            for batch in [2usize, 4, 8] {
+                let mut cache_lq = Glm5NextKdaCache::default();
+                let mut cache_f32 = Glm5NextKdaCache::default();
+                let mut per_seq_lq: Vec<Glm5NextKdaCache> =
+                    (0..batch).map(|_| Glm5NextKdaCache::default()).collect();
+
+                let prefill_x = input(&dev, batch, 9)?;
+                let _ = kda_lq.forward(&prefill_x, &mut cache_lq)?;
+                let _ = kda_f32.forward(&prefill_x, &mut cache_f32)?;
+                for (i, c) in per_seq_lq.iter_mut().enumerate() {
+                    let _ = kda_lq.forward(&prefill_x.narrow(0, i, 1)?.contiguous()?, c)?;
+                }
+
+                // 20 decode steps cross the 16-step LeapQuant flush boundary.
+                for step in 0..20usize {
+                    let x = input(&dev, batch, 1)?;
+                    let out_lq = kda_lq.forward(&x, &mut cache_lq)?;
+                    let out_f32 = kda_f32.forward(&x, &mut cache_f32)?;
+                    let mut seq_outs = Vec::with_capacity(batch);
+                    for (i, c) in per_seq_lq.iter_mut().enumerate() {
+                        seq_outs.push(kda_lq.forward(&x.narrow(0, i, 1)?.contiguous()?, c)?);
+                    }
+                    let out_seq = Tensor::cat(&seq_outs, 0)?;
+
+                    let lq_vec = out_lq
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let seq_vec = out_seq
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let f32_vec = out_f32
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let max_diff = lq_vec
+                        .iter()
+                        .zip(seq_vec.iter())
+                        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                    assert!(
+                        max_diff <= 2e-3,
+                        "batched B={batch} step={step} drifted from B=1 LeapQuant: {max_diff}"
+                    );
+                    let lq64: Vec<f64> = lq_vec.iter().map(|&x| x as f64).collect();
+                    let r64: Vec<f64> = f32_vec.iter().map(|&x| x as f64).collect();
+                    assert!(
+                        cosine_similarity_f64(&lq64, &r64) > 0.999,
+                        "batched B={batch} step={step} drifted from F32"
+                    );
+                }
+
+                // Transition back to prefill (dequantize_to_f32_batched) and back to LeapQuant decode.
+                let mid_prefill = input(&dev, batch, 5)?;
+                let p_lq = kda_lq.forward(&mid_prefill, &mut cache_lq)?;
+                let p_f32 = kda_f32.forward(&mid_prefill, &mut cache_f32)?;
+                let p_lq64: Vec<f64> = p_lq
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .into_iter()
+                    .map(|x| x as f64)
+                    .collect();
+                let p_r64: Vec<f64> = p_f32
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .into_iter()
+                    .map(|x| x as f64)
+                    .collect();
+                assert!(cosine_similarity_f64(&p_lq64, &p_r64) > 0.999);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn cuda_leapquant_ragged_decode_b4_and_b8_matches_sequential() -> Result<()> {
+            let Some(dev) = cuda_device() else {
+                return Ok(());
+            };
+            dev.set_seed(0x6c6d_3533_6b64_6133)?;
+            let kda_lq = kda_layer(&dev, TP4_HEADS)?.with_state_codec(KdaStateCodec::Leapquant);
+            let row_bytes = std::mem::size_of::<RaggedLeapQuantKdaRow>();
+            let byte_offset = 2 * row_bytes;
+
+            for pasts in [vec![0usize, 3, 17, 129], vec![0, 1, 5, 13, 21, 37, 64, 99]] {
+                let batch = pasts.len();
+                let mut ragged: Vec<Glm5NextKdaCache> =
+                    (0..batch).map(|_| Glm5NextKdaCache::default()).collect();
+                let mut seq: Vec<Glm5NextKdaCache> =
+                    (0..batch).map(|_| Glm5NextKdaCache::default()).collect();
+
+                for (i, &tokens) in pasts.iter().enumerate() {
+                    if tokens > 0 {
+                        let x = input(&dev, 1, tokens)?;
+                        let _ = kda_lq.forward(&x, &mut ragged[i])?;
+                        let _ = kda_lq.forward(&x, &mut seq[i])?;
+                    }
+                    // Stagger initial hcnt values so sequences flush on different steps.
+                    for _ in 0..(i * 3) % LEAPQUANT_FLUSH_WIN {
+                        let step_x = input(&dev, 1, 1)?;
+                        let _ = kda_lq.forward(&step_x, &mut ragged[i])?;
+                        let _ = kda_lq.forward(&step_x, &mut seq[i])?;
+                    }
+                }
+
+                let mut bytes = vec![0u8; byte_offset];
+                for c in &mut ragged {
+                    let row = kda_lq.ragged_leapquant_row(c, &dev)?;
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(
+                            (&row as *const RaggedLeapQuantKdaRow).cast::<u8>(),
+                            row_bytes,
+                        )
+                    };
+                    bytes.extend_from_slice(raw);
+                }
+                let table = Tensor::from_slice(&bytes, bytes.len(), &dev)?;
+
+                for step in 0..20usize {
+                    let x = input(&dev, batch, 1)?;
+                    let got = kda_lq.forward_ragged_leapquant(&x, &table, byte_offset)?;
+                    for c in &mut ragged {
+                        c.finish_decode_graph_step()?;
+                    }
+                    let mut rows = Vec::with_capacity(batch);
+                    for (i, c) in seq.iter_mut().enumerate() {
+                        rows.push(kda_lq.forward(&x.narrow(0, i, 1)?.contiguous()?, c)?);
+                    }
+                    let want = Tensor::cat(&rows, 0)?;
+                    let g_vec = got.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                    let w_vec = want.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                    let max_diff = g_vec
+                        .iter()
+                        .zip(w_vec.iter())
+                        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                    assert!(
+                        max_diff <= 2e-3,
+                        "ragged LeapQuant B={batch} step={step} drifted from sequential: {max_diff}"
+                    );
                 }
             }
             Ok(())

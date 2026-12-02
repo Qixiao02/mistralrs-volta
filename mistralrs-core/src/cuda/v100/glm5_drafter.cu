@@ -628,39 +628,95 @@ template <bool W8, int MT> __global__ void __launch_bounds__(LIN_THREADS) linear
     }
   }
 
-  constexpr int UNR = MT > 4 ? 1 : LIN_UNROLL;
-  for (int base = first + warp; base < last; base += LIN_WARPS * UNR) {
-    uint4 wv[UNR];
-    uint2 qv[UNR];
-    __half sc[UNR];
-    uint2 xv[UNR][MT];
+  if constexpr (MT <= 4) {
+    for (int base = first + warp; base < last; base += LIN_WARPS * LIN_UNROLL) {
+      uint4 wv[LIN_UNROLL];
+      uint2 qv[LIN_UNROLL];
+      __half sc[LIN_UNROLL];
+      uint2 xv[LIN_UNROLL][MT];
 #pragma unroll
-    for (int u = 0; u < UNR; ++u) {
-      const int st = base + u * LIN_WARPS;
-      if (st < last) {
-        const size_t w_off = (size_t)(n0 + w_row) * a.k + st * LIN_K + w_col;
-        if (W8) {
-          qv[u] = *reinterpret_cast<const uint2 *>(static_cast<const int8_t *>(a.w) + w_off);
-          sc[u] = a.scales[(size_t)(n0 + w_row) * scale_cols + (st >> 2)];
-        } else {
-          wv[u] = *reinterpret_cast<const uint4 *>(static_cast<const __half *>(a.w) + w_off);
+      for (int u = 0; u < LIN_UNROLL; ++u) {
+        const int st = base + u * LIN_WARPS;
+        if (st < last) {
+          const size_t w_off = (size_t)(n0 + w_row) * a.k + st * LIN_K + w_col;
+          if (W8) {
+            qv[u] = *reinterpret_cast<const uint2 *>(static_cast<const int8_t *>(a.w) + w_off);
+            sc[u] = a.scales[(size_t)(n0 + w_row) * scale_cols + (st >> 2)];
+          } else {
+            wv[u] = *reinterpret_cast<const uint4 *>(static_cast<const __half *>(a.w) + w_off);
+          }
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            xv[u][mt] = load_x_vec(a.x, a.x_dt, a.m, a.k, mt * LIN_M_TILE, st, lane);
+          }
         }
+      }
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-          xv[u][mt] = load_x_vec(a.x, a.x_dt, a.m, a.k, mt * LIN_M_TILE, st, lane);
+      for (int u = 0; u < LIN_UNROLL; ++u) {
+        if (base + u * LIN_WARPS < last) {
+          const uint4 wd = W8 ? dequant_w8_vec(qv[u], sc[u]) : wv[u];
+          *reinterpret_cast<uint4 *>(ws + w_row * LIN_STAGE_LD + w_col) = wd;
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            *reinterpret_cast<uint2 *>(xs + (mt * LIN_M_TILE + x_row) * LIN_STAGE_LD + x_col) = xv[u][mt];
+          }
+          __syncwarp();
+          const uint4 av =
+              *reinterpret_cast<const uint4 *>(ws + (n_sub * LIN_M_TILE + slot) * LIN_STAGE_LD + k_sub * VEC_HALVES);
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            const uint4 bv =
+                *reinterpret_cast<const uint4 *>(xs + (mt * LIN_M_TILE + slot) * LIN_STAGE_LD + k_sub * VEC_HALVES);
+            mma_m8n8k4(acc[mt], av.x, av.y, bv.x, bv.y);
+            mma_m8n8k4(acc[mt], av.z, av.w, bv.z, bv.w);
+          }
+          __syncwarp();
         }
       }
     }
+  } else {
+    // Software-pipeline 1 step ahead for MT=5..8 to hide LDG latency without doubling xv registers.
+    int st = first + warp;
+    if (st < last) {
+      uint4 wv = {};
+      uint2 qv = {};
+      __half sc = __float2half_rn(0.0f);
+      uint2 xv[MT];
+      {
+        const size_t w_off = (size_t)(n0 + w_row) * a.k + st * LIN_K + w_col;
+        if (W8) {
+          qv = *reinterpret_cast<const uint2 *>(static_cast<const int8_t *>(a.w) + w_off);
+          sc = a.scales[(size_t)(n0 + w_row) * scale_cols + (st >> 2)];
+        } else {
+          wv = *reinterpret_cast<const uint4 *>(static_cast<const __half *>(a.w) + w_off);
+        }
 #pragma unroll
-    for (int u = 0; u < UNR; ++u) {
-      if (base + u * LIN_WARPS < last) {
-        const uint4 wd = W8 ? dequant_w8_vec(qv[u], sc[u]) : wv[u];
+        for (int mt = 0; mt < MT; ++mt) {
+          xv[mt] = load_x_vec(a.x, a.x_dt, a.m, a.k, mt * LIN_M_TILE, st, lane);
+        }
+      }
+      for (; st < last; st += LIN_WARPS) {
+        const uint4 wd = W8 ? dequant_w8_vec(qv, sc) : wv;
         *reinterpret_cast<uint4 *>(ws + w_row * LIN_STAGE_LD + w_col) = wd;
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
-          *reinterpret_cast<uint2 *>(xs + (mt * LIN_M_TILE + x_row) * LIN_STAGE_LD + x_col) = xv[u][mt];
+          *reinterpret_cast<uint2 *>(xs + (mt * LIN_M_TILE + x_row) * LIN_STAGE_LD + x_col) = xv[mt];
         }
         __syncwarp();
+        const int next_st = st + LIN_WARPS;
+        if (next_st < last) {
+          const size_t w_off = (size_t)(n0 + w_row) * a.k + next_st * LIN_K + w_col;
+          if (W8) {
+            qv = *reinterpret_cast<const uint2 *>(static_cast<const int8_t *>(a.w) + w_off);
+            sc = a.scales[(size_t)(n0 + w_row) * scale_cols + (next_st >> 2)];
+          } else {
+            wv = *reinterpret_cast<const uint4 *>(static_cast<const __half *>(a.w) + w_off);
+          }
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            xv[mt] = load_x_vec(a.x, a.x_dt, a.m, a.k, mt * LIN_M_TILE, next_st, lane);
+          }
+        }
         const uint4 av =
             *reinterpret_cast<const uint4 *>(ws + (n_sub * LIN_M_TILE + slot) * LIN_STAGE_LD + k_sub * VEC_HALVES);
 #pragma unroll

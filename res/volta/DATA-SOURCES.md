@@ -14,7 +14,17 @@
 | --- | --- | --- |
 | `banner.svg` | `v0.1.3`、2M 分层 KV（8×256K）、4 卡 TP4+MTP4、8 卡 HTP8/PP2、三旗舰主力 | GLM-5.3-Flash 首推 8 卡 `HTP8 + 2M ColdLatentTier + DFlash2`（另支持 `PP2×TP4 BOUNDARY=25/23`）；Qwen3.8-Flash-Next 支持 4 卡 `TP4+MTP4` 与 8 卡 `HTP8+MTP5`；DeepSeek-V4.1-Flash MXFP4 支持 8 卡 `HTP8` Wave 3C |
 
-## 1A. `v0.1.3` 三旗舰统一 HTP8 实测口径（8 × V100-SXM2-32GB）
+## 1A. `v0.1.4` GLM-5.3-Flash Wave 4 + Wave 5 双模式与 2.1M 极限并发实测口径（8 × V100-SXM2-32GB）
+
+所有 `v0.1.4` 实测均在双岛 8 × V100-SXM2-32GB（2×4 NVLink2 岛、岛间单条共享 PCIe Gen3 x16、开启严格 VT-d IOMMU）上以真实多样源码语料（`cached=0`、每路独立无前缀复用、贪婪 `T=0.0`）测得，全线 **`DMAR_DELTA=0`、`XID_DELTA=0`、bit-exact `PARITY=f83659b79a46`**：
+
+| 模型与配置 | 关键实测指标 | 测量条件 |
+| --- | --- | --- |
+| **GLM-5.3-Flash `v0.1.4` HTP8 + `INT4G16` + 弹性 2M ColdTier** | `16K` 暖态 **`6,456.4 tok/s`**、`48K` **`6,134.5 tok/s`**（`3.33×` vs `v0.1.3` 同语料 `1,844.3`）、`128K`（136.6K）**`5,886.1–5,906.8 tok/s`**、`MIXED_B4` **`5,117–5,121 tok/s`**；短文解码 **`200.3–202.5 tok/s`**（后半段 **`208.7–210.3`**）、`48K` 解码 **`147.0–153.6`**（后半段 **`172.8`**）、`128K` 解码 **`142.1–148.3`**（后半段 **`161.4`**，`4.62×` vs Wave 4 `32.1`）；`B=8` 解码 `285.9 decwin`（开启 `GLM5_MHC_FUSED_ZC_PROXY=1` 达 **`292.7 decwin / 282.3 wall`**） | `TOPOLOGY=tp8`, `GLM5_HIERARCHICAL_TP8=1`, `MISTRALRS_V100_ISLAND_AR_PREFILL_BITS=4`, `GLM5_ACTIVE_HOT_KV_TOKENS=32768`, `GLM5_ACTIVE_COLD_RAM_MIB=16384`, 编译内置默认 `GLM5_NVFP4_FAST_PACK=1`, `GLM5_KDA_PREPARE_PTX=1`, `GLM5_MOE_FUSE_ROUTER_SHARED=1`, `GLM5_INDEX_DECODE_ISLAND_TP4=1`, `GLM5_MOE_DEFER_TAIL=1` |
+| **GLM-5.3-Flash `v0.1.4` `PP2×TP4` (`BOUNDARY=23 + ADAPTIVE_CHUNK=1 + leapquant`)** | `16K` 暖态 **`5,747.4 tok/s`**、`48K` **`6,438.7 tok/s`**、`128K`（136.5K）**`6,673.2 tok/s`**（20.45s）、`MIXED_B4` **`5,015.8 tok/s`**（`+26.6%` vs Wave 4 B23 `3,963.0`）；批量 `kda_state=leapquant` `B=8` 暖态 **`251.9 decwin / 244.2 wall`**（`+13.8%`）且多省 `+1.0–1.1 GiB/GPU` 显存 | `TOPOLOGY=pp2`, `BOUNDARY=23`, `GLM5_PP_ADAPTIVE_CHUNK=1`, `GLM5_PP_PREFILL_BURST_TOKENS=8192`, `kda_state=leapquant` / `f32`, `DMAR_DELTA=0, XID_DELTA=0` |
+| **4 并发超长多子代理压测（`4×125K = 544K` & `4×500K = 2.10M`）** | `4×125K`（`544,272 tok`）：`HTP8 2M` `110.9s` (`4,942 tok/s`, 尾路解码 `166.5 tok/s`, 最低剩显存 `3,208 MiB`)、`PP2 纯 HBM` `122.5s` (`2,320 MiB`)、`PP2 + 2M ColdTier` `122.0s` (尾路 `147.0 tok/s`, `3,140 MiB`)；`4×500K`（`2,100,470 tok`）：`HTP8 2M` `1,045.3s` (`2,332 MiB`)、`PP2 纯 HBM` `528.2s` (`5,762 tok/s`, `1,406 MiB`, 显存准入限流 + 休眠)、**`PP2 + 2M ColdTier` `662.3s` (`3,218 tok/s`, `2,438 MiB`, `0 ERROR / 0 WARN`)** | 0 错峰同时 4 并发、`max_tokens=128`、`MAX_MODEL_LEN=550000`、每路 50% 深度唯一 Needle；全部 **`24/24` 通过、`24/24` Needle 命中、`DMAR=0 / Xid=0`、8/8 进程存活且压测后健康校验全过** |
+
+## 1B. `v0.1.3` 三旗舰统一 HTP8 实测口径（8 × V100-SXM2-32GB）
 
 | 模型与配置 | 关键实测指标 | 测量条件 |
 | --- | --- | --- |

@@ -2,9 +2,13 @@
 //! over mistralrs-quant's lane-major expert stacks, and the elementwise pieces of the grouped prefill path.
 
 use core::ffi::c_void;
+use std::{
+    collections::HashSet,
+    sync::{OnceLock, RwLock},
+};
 
 use candle_core::{
-    cuda_backend::cudarc::driver::DevicePtr, DType, Device, Result, Storage, Tensor,
+    cuda_backend::cudarc::driver::DevicePtr, DType, Device, Result, Storage, Tensor, TensorId,
 };
 use mistralrs_quant::QuantMethod;
 
@@ -13,6 +17,41 @@ pub const DECODE_MAX_ROUTES: usize = 512;
 // The kernels read activation rows as 16-byte vectors.
 const X_ALIGN_HALVES: usize = 8;
 const DECODE_TILE_BYTES: usize = 32;
+const NVFP4_WORD_BYTES: usize = 4;
+pub(crate) const GLM5_ROUTE_TOPK: usize = 8;
+pub(crate) const MAX_ROUTE_EXPERTS: usize = 384;
+
+static FAST_PACKED_WEIGHTS: OnceLock<RwLock<HashSet<TensorId>>> = OnceLock::new();
+
+fn fast_packed_registry() -> &'static RwLock<HashSet<TensorId>> {
+    FAST_PACKED_WEIGHTS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+pub(crate) fn register_fast_packed(weight: &Tensor) {
+    fast_packed_registry()
+        .write()
+        .expect("nvfp4 fast-pack registry write lock")
+        .insert(weight.id());
+}
+
+pub(crate) fn unregister_fast_packed(weight: &Tensor) {
+    if let Some(reg) = FAST_PACKED_WEIGHTS.get() {
+        if let Ok(mut guard) = reg.write() {
+            guard.remove(&weight.id());
+        }
+    }
+}
+
+pub(crate) fn is_fast_packed(layer: &dyn QuantMethod) -> bool {
+    let Some((weight, _, _)) = layer.v100_nvfp4_experts() else {
+        return false;
+    };
+    FAST_PACKED_WEIGHTS.get().is_some_and(|reg| {
+        reg.read()
+            .expect("nvfp4 fast-pack registry read lock")
+            .contains(&weight.id())
+    })
+}
 
 mod ffi {
     use core::ffi::c_void;
@@ -39,6 +78,8 @@ mod ffi {
         pub(super) inter: i32,
         pub(super) swiglu_limit: f32,
         pub(super) expert_base: i32,
+        pub(super) expert_stride: i32,
+        pub(super) fast_pack: i32,
     }
 
     #[repr(C)]
@@ -79,6 +120,8 @@ mod ffi {
         pub(super) swiglu_limit: f32,
         pub(super) expert_base: i32,
         pub(super) local_experts: i32,
+        pub(super) expert_stride: i32,
+        pub(super) fast_pack: i32,
     }
 
     extern "C" {
@@ -114,6 +157,38 @@ mod ffi {
             tokens: i32,
             topk: i32,
             cols: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_glm5_nvfp4_fast_pack_inplace(
+            words: *mut u32,
+            count: usize,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_glm5_nvfp4_fast_unpack_inplace(
+            words: *mut u32,
+            count: usize,
+            stream: i64,
+        ) -> i32;
+        #[cfg(test)]
+        pub(super) fn mistralrs_v100_glm5_nvfp4_fast_decode_parity(
+            words: *const u32,
+            scales: *const u8,
+            ref_out: *mut u32,
+            fast_out: *mut u32,
+            count: usize,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_glm5_fused_route_swiglu_f16(
+            fused: *const c_void,
+            bias: *const f32,
+            ids: *mut u32,
+            weights: *mut f32,
+            shared_act: *mut c_void,
+            tokens: i32,
+            experts: i32,
+            shared_inter: i32,
+            route_scale: f32,
+            swiglu_limit: f32,
             stream: i64,
         ) -> i32;
     }
@@ -201,6 +276,7 @@ struct Routed<'a> {
     stacks: [Stack<'a>; 3],
     experts: usize,
     inter: usize,
+    fast_pack: bool,
 }
 
 impl<'a> Routed<'a> {
@@ -210,27 +286,32 @@ impl<'a> Routed<'a> {
         down: &'a dyn QuantMethod,
         hidden: usize,
     ) -> Result<Option<Self>> {
-        let (Some(gate), Some(up), Some(down)) = (stack(gate), stack(up), stack(down)) else {
+        let (Some(gate_s), Some(up_s), Some(down_s)) = (stack(gate), stack(up), stack(down)) else {
             return Ok(None);
         };
-        let (experts, inter, gate_k) = gate.weight.dims3()?;
-        let (down_experts, down_n, down_k) = down.weight.dims3()?;
+        let fp_g = is_fast_packed(gate);
+        if fp_g != is_fast_packed(up) || fp_g != is_fast_packed(down) {
+            return Ok(None);
+        }
+        let (experts, inter, gate_k) = gate_s.weight.dims3()?;
+        let (down_experts, down_n, down_k) = down_s.weight.dims3()?;
         if gate_k * 2 != hidden
-            || up.weight.dims() != gate.weight.dims()
+            || up_s.weight.dims() != gate_s.weight.dims()
             || down_experts != experts
             || down_n != hidden
             || down_k * 2 != inter
         {
             candle_core::bail!(
                 "GLM-5.3 NVFP4 experts gate {:?} / down {:?} do not fit hidden {hidden}",
-                gate.weight.dims(),
-                down.weight.dims()
+                gate_s.weight.dims(),
+                down_s.weight.dims()
             );
         }
         Ok(Some(Self {
-            stacks: [gate, up, down],
+            stacks: [gate_s, up_s, down_s],
             experts,
             inter,
+            fast_pack: fp_g,
         }))
     }
 
@@ -297,6 +378,7 @@ pub struct Glm5Nvfp4Moe<'a> {
     pub shared: &'a Tensor,
     pub swiglu_limit: f32,
     pub expert_base: usize,
+    pub expert_stride: usize,
 }
 
 /// `sum_k weights[t, k] * down(swiglu(gate(x_t), up(x_t))) + shared[t]` in two launches as `[tokens, hidden]` f16;
@@ -359,6 +441,8 @@ pub fn moe_decode(m: &Glm5Nvfp4Moe<'_>) -> Result<Option<Tensor>> {
         inter: inter as i32,
         swiglu_limit: m.swiglu_limit,
         expert_base: m.expert_base as i32,
+        expert_stride: m.expert_stride as i32,
+        fast_pack: i32::from(routed.fast_pack),
     };
     check(
         unsafe { ffi::mistralrs_v100_glm5_nvfp4_moe_decode(&args, stream(dev)?) },
@@ -407,6 +491,7 @@ pub struct Glm5Nvfp4Block<'a> {
     pub route_scale: f32,
     pub swiglu_limit: f32,
     pub expert_base: usize,
+    pub expert_stride: usize,
 }
 
 /// The block as `(out [tokens, hidden] f16, weights f32, ids u32 [tokens, topk])`; `None` past [`DECODE_MAX_ROUTES`] or
@@ -528,6 +613,8 @@ pub fn moe_block_decode(b: &Glm5Nvfp4Block<'_>) -> Result<Option<(Tensor, Tensor
         swiglu_limit: b.swiglu_limit,
         expert_base: b.expert_base as i32,
         local_experts: routed.experts as i32,
+        expert_stride: b.expert_stride as i32,
+        fast_pack: i32::from(routed.fast_pack),
     };
     let status = match b.plan {
         Glm5Nvfp4BlockPlan::Fused => unsafe {
@@ -583,4 +670,123 @@ pub fn route_sum(ys: &Tensor, weights: &Tensor, shared: &Tensor) -> Result<Optio
         "route sum",
     )?;
     Ok(Some(out))
+}
+
+/// In-place SM70 nibble repacking of a contiguous lane-major NVFP4 `U8` weight tensor.
+pub(crate) fn fast_pack_weight_inplace(weight: &Tensor) -> Result<bool> {
+    if !fast_path(weight.device())
+        || weight.dtype() != DType::U8
+        || !weight.is_contiguous()
+        || !weight.elem_count().is_multiple_of(NVFP4_WORD_BYTES)
+    {
+        return Ok(false);
+    }
+    let ptr = dev_ptr(weight)?;
+    if !ptr.is_multiple_of(NVFP4_WORD_BYTES as u64) {
+        return Ok(false);
+    }
+    let count = weight.elem_count() / NVFP4_WORD_BYTES;
+    check(
+        unsafe {
+            ffi::mistralrs_v100_glm5_nvfp4_fast_pack_inplace(
+                ptr as *mut u32,
+                count,
+                stream(weight.device())?,
+            )
+        },
+        "nvfp4 fast pack",
+    )?;
+    Ok(true)
+}
+
+/// Exact in-place inverse of [`fast_pack_weight_inplace`].
+pub(crate) fn fast_unpack_weight_inplace(weight: &Tensor) -> Result<()> {
+    let ptr = dev_ptr(weight)?;
+    let count = weight.elem_count() / NVFP4_WORD_BYTES;
+    check(
+        unsafe {
+            ffi::mistralrs_v100_glm5_nvfp4_fast_unpack_inplace(
+                ptr as *mut u32,
+                count,
+                stream(weight.device())?,
+            )
+        },
+        "nvfp4 fast unpack",
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn fast_decode_parity_gpu(words: &Tensor, scales: &Tensor) -> Result<(Tensor, Tensor)> {
+    let count = words.elem_count();
+    let dev = words.device();
+    let ref_out = unsafe { Tensor::empty((count, 4), DType::U32, dev)? };
+    let fast_out = unsafe { Tensor::empty((count, 4), DType::U32, dev)? };
+    check(
+        unsafe {
+            ffi::mistralrs_v100_glm5_nvfp4_fast_decode_parity(
+                dev_ptr(words)? as *const u32,
+                dev_ptr(scales)? as *const u8,
+                dev_ptr(&ref_out)? as *mut u32,
+                dev_ptr(&fast_out)? as *mut u32,
+                count,
+                stream(dev)?,
+            )
+        },
+        "nvfp4 fast decode parity",
+    )?;
+    Ok((ref_out, fast_out))
+}
+
+/// Fused top-8 routing + clamped SwiGLU on `[tokens, experts + 2 * shared_inter]` f16 output of the merged
+/// `[router; shared_gate; shared_up]` GEMM, returning `(weights [tokens, 8] f32, ids [tokens, 8] u32, shared_act [tokens, shared_inter] f16)`.
+pub(crate) fn fused_route_swiglu_f16(
+    fused: &Tensor,
+    bias: &Tensor,
+    experts: usize,
+    shared_inter: usize,
+    route_scale: f32,
+    swiglu_limit: f32,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    let (tokens, width) = fused.dims2()?;
+    if !fast_path(fused.device())
+        || fused.dtype() != DType::F16
+        || bias.dtype() != DType::F32
+        || bias.dims() != [experts]
+        || experts < GLM5_ROUTE_TOPK
+        || experts > MAX_ROUTE_EXPERTS
+        || shared_inter == 0
+        || width != experts + 2 * shared_inter
+    {
+        return Ok(None);
+    }
+    let dev = fused.device();
+    let fused = fused.contiguous()?;
+    let bias = bias.contiguous()?;
+    // Safety: the kernel writes every route slot and shared activation element.
+    let (ids, weights, shared_act) = unsafe {
+        (
+            Tensor::empty((tokens, GLM5_ROUTE_TOPK), DType::U32, dev)?,
+            Tensor::empty((tokens, GLM5_ROUTE_TOPK), DType::F32, dev)?,
+            Tensor::empty((tokens, shared_inter), DType::F16, dev)?,
+        )
+    };
+    check(
+        unsafe {
+            ffi::mistralrs_v100_glm5_fused_route_swiglu_f16(
+                call_ptr(&fused)? as *const c_void,
+                dev_ptr(&bias)? as *const f32,
+                call_ptr(&ids)? as *mut u32,
+                call_ptr(&weights)? as *mut f32,
+                call_ptr(&shared_act)? as *mut c_void,
+                tokens as i32,
+                experts as i32,
+                shared_inter as i32,
+                route_scale,
+                swiglu_limit,
+                stream(dev)?,
+            )
+        },
+        "fused route+swiglu",
+    )?;
+    Ok(Some((weights, ids, shared_act)))
 }

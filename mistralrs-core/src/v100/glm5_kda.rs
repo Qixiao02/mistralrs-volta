@@ -89,6 +89,12 @@ mod ffi {
         pub(super) fn mistralrs_glm5_kda_decode_counters(heads: i32) -> i32;
         pub(super) fn mistralrs_glm5_kda_decode(a: *const KdaArgs, stream: CUstream) -> i32;
         pub(super) fn mistralrs_glm5_kda_prefill(a: *const KdaArgs, stream: CUstream) -> i32;
+        #[cfg(test)]
+        pub(super) fn mistralrs_glm5_kda_prefill_prepare_mode(
+            a: *const KdaArgs,
+            use_ptx: i32,
+            stream: CUstream,
+        ) -> i32;
     }
 }
 
@@ -464,6 +470,55 @@ pub fn prefill(
 }
 
 #[cfg(test)]
+pub(crate) fn prefill_with_prepare_mode(
+    w: &KdaKernelWeights,
+    proj: &Tensor,
+    low_rank: KdaLowRank<'_>,
+    state: &KdaState,
+    seqlen: usize,
+    use_ptx: bool,
+) -> Result<Tensor> {
+    let rows = proj.dim(0)?;
+    if seqlen == 0 || !rows.is_multiple_of(seqlen) {
+        candle_core::bail!(
+            "glm5 kda prefill of {rows} rows does not split into sequences of {seqlen}"
+        );
+    }
+    let batch = rows / seqlen;
+    let lc = w.layout.conv_dim();
+    w.check_rows(proj, rows, w.layout.width(), "projection")?;
+    w.check_rows(low_rank.f_b_out, rows, lc, "f_b output")?;
+    w.check_rows(low_rank.g_b_out, rows, lc, "g_b output")?;
+    w.check_state(state, batch)?;
+    let device = proj.device();
+    let scratch_floats = unsafe {
+        ffi::mistralrs_glm5_kda_prefill_scratch_floats(
+            batch as i32,
+            seqlen as i32,
+            w.layout.heads as i32,
+        )
+    };
+    let scratch = prefill_scratch(device, scratch_floats)?;
+    let out = unsafe { Tensor::empty((rows, lc), DType::F16, device)? };
+    let args = w.args(&Launch {
+        proj,
+        low_rank: Some((low_rank.f_b_out, low_rank.g_b_out)),
+        state: LaunchState::Uniform(state),
+        scratch: &scratch,
+        out: &out,
+        batch,
+        seqlen,
+    })?;
+    let status = unsafe {
+        ffi::mistralrs_glm5_kda_prefill_prepare_mode(&args, i32::from(use_ptx), stream(device)?)
+    };
+    if status != 0 {
+        candle_core::bail!("glm5 kda prefill (use_ptx={use_ptx}) failed with CUDA status {status}");
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use std::{collections::HashMap, sync::Arc, time::Instant};
 
@@ -688,6 +743,38 @@ pub(crate) mod tests {
                     "prefill heads={heads} batch={batch} T={tokens}: out max abs {abs:.3e} rel {rel:.3e}, state max abs {s_abs:.3e} rel {s_rel:.3e}"
                 );
                 assert!(rel < OUT_TOL && s_rel < STATE_TOL);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_kda_v100_prepare_ptx_matches_legacy_and_reference() -> Result<()> {
+        let dev = device()?;
+        let cases: &[(usize, usize, &[usize])] = &[
+            (TP4_HEADS, 1, &[1, 7, 31, 32, 33, 63, 64, 65, 300]),
+            (TP4_HEADS, 2, &[37, 129]),
+            (TP8_HEADS, 1, &[7, 64, 300]),
+            (TP1_HEADS, 1, &[64]),
+        ];
+        for &(heads, batch, lens) in cases {
+            let kda = kda_layer(&dev, heads)?;
+            for &tokens in lens {
+                let x = input(&dev, batch, tokens)?;
+                let mut c_ptx = Glm5NextKdaCache::default();
+                let mut c_leg = Glm5NextKdaCache::default();
+                let mut c_ref = Glm5NextKdaCache::default();
+                let out_ptx = kda.prefill_with_prepare_mode(&x, &mut c_ptx, true)?;
+                let out_leg = kda.prefill_with_prepare_mode(&x, &mut c_leg, false)?;
+                let out_ref = kda.forward_reference(&x, &mut c_ref)?;
+                let (_, rel_pl) = rel_err(&out_ptx, &out_leg)?;
+                let (_, st_pl) = state_err(&c_ptx, &c_leg)?;
+                let (_, rel_pr) = rel_err(&out_ptx, &out_ref)?;
+                let (_, st_pr) = state_err(&c_ptx, &c_ref)?;
+                assert!(
+                    rel_pl < OUT_TOL && st_pl < STATE_TOL && rel_pr < OUT_TOL && st_pr < STATE_TOL,
+                    "heads={heads} B={batch} T={tokens}: ptx vs legacy ({rel_pl:.3e}, {st_pl:.3e}), ptx vs ref ({rel_pr:.3e}, {st_pr:.3e})"
+                );
             }
         }
         Ok(())
