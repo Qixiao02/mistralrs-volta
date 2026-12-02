@@ -18,7 +18,7 @@
 
 <img src="res/volta/stats.svg" alt="v0.1.5 核心性能对比：GLM-5.3 4x500K 冷层解码 7.66x 至 104.2 tok/s、HTP8 48.4 tok/s (3.7x)；Qwen3.8 4 卡 TP4 8M (16x512K) Host-KV + INT8 索引仅占 3,537 MB/卡 (-46.9% HBM)、482K 捞针精确命中 @ 63.0 tok/s、16x16K 251.5 (+23%)、16x64K 209.4 tok/s (2.62x)；PP2 共享前缀跨冷层 4/4 全过零 vote_min 零 DMAR" width="100%">
 
-<sub>注：卡片内均为同机实测前后对比；`v0.1.5` 双旗舰 Host-KV `16×512K` 与 Issue #1 回归、`v0.1.4` Wave 4+5、`v0.1.3` HTP8 / DSv4.1f Wave 3C 数据完整出处与口径见 <a href="res/volta/DATA-SOURCES.md">数据来源清单</a>。</sub>
+<sub>注：卡片内均为同机实测前后对比；`v0.1.5` 双旗舰 Host-KV `16×512K` 与 PP2 并发回归、`v0.1.4` Wave 4+5、`v0.1.3` HTP8 / DSv4.1f Wave 3C 数据完整出处与口径见 <a href="res/volta/DATA-SOURCES.md">数据来源清单</a>。</sub>
 
 <br/><br/>
 
@@ -60,7 +60,7 @@
 - **方式 A：下载 GitHub Releases 预编译 `.tar.gz` 便携包（推荐，免编译）**
 
 在 [Releases `v0.1.5`](https://github.com/Qixiao02/mistralrs-volta/releases/tag/v0.1.5) 提供两个归档与校验文件（包内脚本全部规范为 LF 换行）：
-- `mistralrs-v100-0.1.5-linux-x86_64.tar.gz`（~72 MB）：便携版 `bin/mistralrs`（SM70 专属 + `x86-64-v3` 兼容，含 `v0.1.5` Host-KV `16×512K` 双旗舰全栈与 Issue #1 根治修复）及全套 V100 启动/运维脚本（`start.sh`、`start-dsv41-mxfp4.sh`、`glm5-serve/` 等）；
+- `mistralrs-v100-0.1.5-linux-x86_64.tar.gz`（~72 MB）：便携版 `bin/mistralrs`（SM70 专属 + `x86-64-v3` 兼容，含 `v0.1.5` Host-KV `16×512K` 双旗舰全栈与 PP2 跨段死锁修复）及全套 V100 启动/运维脚本（`start.sh`、`start-dsv41-mxfp4.sh`、`glm5-serve/` 等）；
 - `mistralrs-v100-0.1.5-cuda12-libs.tar.gz`（~935 MB，可选）：内置未修改的 NVIDIA CUDA 12.8 运行库（`cudart` / `cuBLAS` / `cuBLASLt` / `cuRAND`）与 NCCL 2.27.5；若宿主机已装 CUDA 12.x + NCCL 2.x 或已保留 `v0.1.3/v0.1.4` 同名 `lib/` 目录可直接复用，若缺库或系统为 CUDA 11/13 则解压叠加到同一目录即可（不修改系统库）。
 
 ```bash
@@ -246,13 +246,13 @@ LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
 
 ## ✨ v0.1.5 Host-KV 16×512K 全栈与 SM70 核心技术特性
 
-从 `v0.0.8` 演进至 `v0.1.4 -> v0.1.5`，我们在 Wave 4+5 SM70 全栈重铸基础上，于 **`v0.1.5`** 彻底打通 **双旗舰超长上下文 Host-KV `16×512K` 全栈架构**：GLM-5.3 改用 `2,112 B` 池级异步冷层 DMA + `192 MiB` LRU + 跨层预取 + `/dev/shm` 去重，将 `4×500K` 冷层解码提速 **`7.66×`**；Qwen3.8 在 4 卡 V100 上首次通过 `ColdQsaTier` + `INT8 136 B` `block_keys`（省 `46.9%` HBM）+ 自适应 GPU Pool LRU 原生解锁 **`8M`（`16×512K`）+ `MTP4`** 并修复 256K 截断；同时根治 GitHub Issue #1 报告的 PP2 跨段 `vote_min` 死锁与 `.env`/CRLF 运维坑：
+从 `v0.0.8` 演进至 `v0.1.4 -> v0.1.5`，我们在 Wave 4+5 SM70 全栈重铸基础上，于 **`v0.1.5`** 彻底打通 **双旗舰超长上下文 Host-KV `16×512K` 全栈架构**：GLM-5.3 改用 `2,112 B` 池级异步冷层 DMA + `192 MiB` LRU + 跨层预取 + `/dev/shm` 去重，将 `4×500K` 冷层解码提速 **`7.66×`**；Qwen3.8 在 4 卡 V100 上首次通过 `ColdQsaTier` + `INT8 136 B` `block_keys`（省 `46.9%` HBM）+ 自适应 GPU Pool LRU 原生解锁 **`8M`（`16×512K`）+ `MTP4`** 并修复 256K 截断；同时修复 PP2 跨段 `vote_min` 死锁、显存账本误判与 `.env`/CRLF 运维脚本问题：
 
 ### v0.0.8 -> v0.1.5 核心工程演进
 
 | 里程碑与模块 | 核心工程落地内容 | 实测收益 `[M]` |
 | --- | --- | --- |
-| **`v0.1.5` Host-KV `16×512K` 全栈（GLM-5.3 + Qwen3.8）与 Issue #1 根治** | **GLM-5.3 池级冷存与 `B=16`**：淘汰 540 KiB 整块同步 DMA 与串行 `B=1` 冷层回退，落地 `2,112 B`（4-token 池）异步 `copy_stream` gather + `192 MiB` 池 LRU + 跨 3 层 KDA+MoE 层前预取 + `/dev/shm` 同岛去重（`GLM5_COLD_SHM_DEDUP=1`）+ 4 路岛内分片 `kpool` + `B=16 (8+8)` 投机；**Qwen3.8 4 卡 `8M` Host-KV**：全新 `ColdQsaTier`（`MISTRALRS_V100_QSA_HOST_KV=1`、`2-head` `/dev/shm` 去重、TP4 NVLink 组播、`MISTRALRS_V100_QSA_HOST_CACHE_MIB=auto` 自适应 LRU + `128` 行单趟 + 16 路去重预取 + 持久 scratch、可选 `CPU_ATTN=1`）、**`INT8` 136B `block_keys`**（`MISTRALRS_V100_QSA_INDEX_I8=1`）+ 共享前缀去重 + 512K `qsa_grouped`/`qsa_indexer`/`qsa_topk_long` 零截断 + `B=16` MTP/MoE/GDN 放顶；**Issue #1 根治**：消除 PP2 `build_prefetched_multi_mb0`/`supports_tree_spec_slot` 跨段未投票 `has_evicted_cold_blocks()` 死锁、补齐 `Glm5NextStageModel::available_pass_bytes()`、暴露 `MISTRALRS_VOTE_MIN_TIMEOUT_S`，修复 `glm5-serve.sh` `.env` 覆盖顺序与 `.gitattributes` 全脚本 LF | **GLM-5.3 `4×500K`（`2.10M`）**：PP2 冷层解码 **`13.6 -> 104.2 tok/s`**（**`7.66×`**）、总墙钟 `662.3 -> 532.9 s`（`-19.5%`）、`/dev/shm` 峰值仅 **`2,944 MiB`**；HTP8 冷层 **`13.1 -> 48.4 tok/s`**（**`3.7×`**）；`4/4` 捞针、`PARITY=f83659b79a46`、`B=16` 全过；**Qwen3.8 4 卡 TP4 `8M` + `MTP4`**：`INDEX_I8=1` 仅占 **`3,537 MB/卡`**（省 **`46.9%`**）、**482K 75% 深度（~362K）大海捞针 `1/1` 精确命中 @ `63.0 tok/s`**、`1K` `B=8->16` **`226.4 -> 272.9` (`+20.5%`)**、`16K` **`204.5 -> 251.5` (`+23.0%`)**、`64K` **`188.8 -> 209.4 tok/s`**（`+10.9%`，消除振荡提速 **`2.62×`**）；**PP2 共享前缀跨冷层回归 `4/4 HIT`、`0 vote_min / 0 exit 70 / 0 DMAR`** |
+| **`v0.1.5` Host-KV `16×512K` 全栈（GLM-5.3 + Qwen3.8）与 PP2 稳定性修复** | **GLM-5.3 池级冷存与 `B=16`**：淘汰 540 KiB 整块同步 DMA 与串行 `B=1` 冷层回退，落地 `2,112 B`（4-token 池）异步 `copy_stream` gather + `192 MiB` 池 LRU + 跨 3 层 KDA+MoE 层前预取 + `/dev/shm` 同岛去重（`GLM5_COLD_SHM_DEDUP=1`）+ 4 路岛内分片 `kpool` + `B=16 (8+8)` 投机；**Qwen3.8 4 卡 `8M` Host-KV**：全新 `ColdQsaTier`（`MISTRALRS_V100_QSA_HOST_KV=1`、`2-head` `/dev/shm` 去重、TP4 NVLink 组播、`MISTRALRS_V100_QSA_HOST_CACHE_MIB=auto` 自适应 LRU + `128` 行单趟 + 16 路去重预取 + 持久 scratch、可选 `CPU_ATTN=1`）、**`INT8` 136B `block_keys`**（`MISTRALRS_V100_QSA_INDEX_I8=1`）+ 共享前缀去重 + 512K `qsa_grouped`/`qsa_indexer`/`qsa_topk_long` 零截断 + `B=16` MTP/MoE/GDN 放顶；**PP2 稳定性与脚本修复**：消除 PP2 `build_prefetched_multi_mb0`/`supports_tree_spec_slot` 跨段未投票 `has_evicted_cold_blocks()` 死锁、补齐 `Glm5NextStageModel::available_pass_bytes()`、暴露 `MISTRALRS_VOTE_MIN_TIMEOUT_S`，修复 `glm5-serve.sh` `.env` 覆盖顺序与 `.gitattributes` 全脚本 LF | **GLM-5.3 `4×500K`（`2.10M`）**：PP2 冷层解码 **`13.6 -> 104.2 tok/s`**（**`7.66×`**）、总墙钟 `662.3 -> 532.9 s`（`-19.5%`）、`/dev/shm` 峰值仅 **`2,944 MiB`**；HTP8 冷层 **`13.1 -> 48.4 tok/s`**（**`3.7×`**）；`4/4` 捞针、`PARITY=f83659b79a46`、`B=16` 全过；**Qwen3.8 4 卡 TP4 `8M` + `MTP4`**：`INDEX_I8=1` 仅占 **`3,537 MB/卡`**（省 **`46.9%`**）、**482K 75% 深度（~362K）大海捞针 `1/1` 精确命中 @ `63.0 tok/s`**、`1K` `B=8->16` **`226.4 -> 272.9` (`+20.5%`)**、`16K` **`204.5 -> 251.5` (`+23.0%`)**、`64K` **`188.8 -> 209.4 tok/s`**（`+10.9%`，消除振荡提速 **`2.62×`**）；**PP2 共享前缀跨冷层回归 `4/4 HIT`、`0 vote_min / 0 exit 70 / 0 DMAR`** |
 | **`v0.1.4` GLM-5.3 Wave 4 + Wave 5 全栈重铸与 2.1M 并发验证** | **SM70 共享算子**：NVFP4 加载期原位双射重排（`GLM5_NVFP4_FAST_PACK=1`，`-40%` INT32 解码指令、零额外显存）、`[router; shared_gate; shared_up]` 单 GEMM 融合 + 直写 `shared_down`、`kda_chunk_prepare_ptx_kernel` 全 PTX `mma.m8n8k4`（`<=48 KiB` SMEM, 2 CTAs/SM）、批量/ragged `kda_state=leapquant` (`B=1..64`)；**长文解码断崖根治**：修复 `ColdLatentTier` 弹性热池上限（单流 ~277K 零冷块驱逐 + `VerifyGraph` 激活）、切换剩余 `has_cold_tier()` 门控、tiered `compact_tree_kernel`、MLA 块基址外提、`SingleVerifyKsAdapter` 与 `GLM5_INDEX_DECODE_ISLAND_TP4=1`；**通信与 PP2 流水**：`INT4G16` 跨岛预填压缩（`-16.7%` PCIe 流量，100% bit-exact）、纯前向 DAG `add_stream + ev_add_done` 尾段重叠、共享代理线程 1/8-CTA mHC ZC Proxy、`PP2 BOUNDARY=23` + `GLM5_PP_ADAPTIVE_CHUNK=1` + 连续预填流水 | **双岛无跨岛 NVLink 8×V100 真实代码库语料**：HTP8 `48K` 预填 **`6,135 tok/s`**（**`3.33×`** vs `v0.1.3`）、`128K` **`5,886–5,907 tok/s`**、短文 **`200–210 tok/s`**、`48K/128K` 解码 **`147–173 / 142–161 tok/s`**（**`4.6×`**）、`B=8` **`292.7 tok/s`**；PP2 `128K` 预填 **`6,673 tok/s`**、`MIXED_B4` **`5,016 tok/s`**（`+26.6%`）；**`4×125K`（`544K`）与 `4×500K`（`2.10M`）三套配置 `24/24` 通过、`24/24` 捞针全中、`0 DMAR / 0 Xid`** |
 | **`v0.1.3` 三旗舰统一 HTP8、2M KV 池与 DSv4.1f Wave 3C** | **GLM-5.3 HTP8**：INT5/INT6 压缩跨岛 `IslandAR`、无原子 `W2`、`dense_w8=all`、DFlash2 跨岛 `/dev/shm` 同步 + **共享 `ColdLatentTier` 2M KV 池**；**DSv4.1f Wave 3A–3C**：HF `MXFP4` + `FP8 Engram`、**64 GiB 跨进程 `/dev/shm` 共享 Engram 缓存**、`PairHandoff` 预填去重、`ScaleMmap mlock`、4-band 无原子 `W2`、`F16 P2P Attn AR`、`B=2..8` 批解码注意力与前缀感知 CED；**Qwen3.8**：`MTP5 + EMA`、`WARPS=6` QSA 与 `TP4/TP8/HTP8` 一键选档；**基础层**：4 层显存崩溃守护、通用 8 卡拓扑发现与真实 `cached_tokens`/纳秒步进指标 | **GLM HTP8**：冷预填 **`7,064 tok/s`**、`B=1` **`189–282`**、`B=8` **`411–421 tok/s`**、**`2,097,152` KV（8×256K）**；**DSv4.1f 真实代码语料**：`16K–32K` 冷预填 **`4,517–5,125 tok/s`**（最高 `5.54×`）、`B=8` 解码 **`154–162 tok/s`**（`+59.5%`）、**`256K×8` `8/8 PASS`**（峰值 `29.7 GiB`）；全线 **`0 DMAR / 0 Xid`** |
 | **`v0.1.2` 全链路稳定性与抗挂死加固** | 加固引擎调度/抢占与客户端断连清理、GLM-5.3/PP2 runner IPC 报错传递、PagedAttention L1+L2 LRU 与 QSA/GDN 生命周期校验、`glm5_embed::supports_head_norm` 越界保护、`MISTRALRS_V100=0` LeapQuant 状态解包门控、`/v1/messages/count_tokens`、`top_logprobs` 边界校验与后台 `/v1/responses` 取消 | CPU `2,492 + 166` 全过；V100 CUDA **`53/53`** (`V100=1`) + **`5/5`** (`V100=0`) + **`18/18`** 3× TP4 复测全过；8 卡 6 波混沌压测 **`14.541 s` `ok: true`**（`0` panic / `exit 70` / `CUDA_ERROR` / 新增 `Xid`） |
@@ -327,7 +327,7 @@ LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
 
 硬件：8 × V100-SXM2-32GB（双 4 卡 NVLink 岛，岛间 PCIe）· 架构：45 层（34 KDA + 11 DSA MLA，前 3 层稠密，288 专家 top-8）· 默认 KV：`I8G64`。
 
-#### 🔹 `v0.1.5` 双旗舰 Host-KV `16×512K` 与 Issue #1 回归实测（8×V100 GLM-5.3 + 4×V100 Qwen3.8）
+#### 🔹 `v0.1.5` 双旗舰 Host-KV `16×512K` 与 PP2 并发回归实测（8×V100 GLM-5.3 + 4×V100 Qwen3.8）
 
 <p align="center"><img src="res/volta/v015-host-kv.svg" alt="v0.1.5 Host-KV 16x512K 双旗舰实测：GLM-5.3 4x500K 冷层解码 PP2 104.2 tok/s (7.66x)、HTP8 48.4 tok/s (3.7x)；Qwen3.8 4 卡 TP4 8M 池 INT8 索引 3,537 MB/卡 (-46.9%)、482K 捞针 63.0 tok/s、16x16K 251.5 (+23%)、16x64K 209.4 tok/s (2.62x)" width="100%"></p>
 
@@ -335,7 +335,7 @@ LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
 | --- | ---: | ---: | --- |
 | **GLM-5.3 PP2 (`B23+leapquant+2M`) `4×500K` 冷层解码 / 墙钟** | `13.6 tok/s` / `662.3 s` | **`104.2 tok/s`** / **`532.9 s`** | **`7.66×` 解码** / `-19.5%` 墙钟 · SHM 峰值 `2,944 MiB` · `4/4 HIT` |
 | **GLM-5.3 HTP8 (`+2M ColdTier`) `4×500K` 冷层解码** | `13.1 tok/s` | **`48.4` / `43.4 tok/s`** | **`3.3–3.7×` 解码** · SHM 峰值 `5,632 MiB` · `4/4 HIT` · `B=16 OK` |
-| **GLM-5.3 PP2 Issue #1 回归（`4×50.7K` 共享前缀跨冷窗）** | *(v0.1.4 `vote_min` 30s)* | **`4/4 OK` · `58.04 s` (`54.7 tok/s`)** | **`4/4 HIT`** · `PARITY=f83659b79a46` · **`0 vote_min / 0 exit 70`** |
+| **GLM-5.3 PP2 共享前缀跨冷窗回归（`4×50.7K`）** | *(v0.1.4 `vote_min` 30s)* | **`4/4 OK` · `58.04 s` (`54.7 tok/s`)** | **`4/4 HIT`** · `PARITY=f83659b79a46` · **`0 vote_min / 0 exit 70`** |
 | **Qwen3.8 4 卡 TP4 `8M` (`16×512K`) + `MTP4` HBM 预算** | `6,657 MB` *(FP16 超限)* | **`3,537 MB/卡`** (`INDEX_I8=1`) | **`-46.9%` HBM**（`-3.12 GB/卡`），原生解锁 4 卡 `8M` 池 |
 | **Qwen3.8 4 卡 `482K` 75% 深度（~362K）大海捞针** | *(旧版 256K 截断)* | **`1/1` 精确命中 · `63.0 tok/s`** | Host-KV 512K 零截断 · `max_shm 6,820 MiB` (`14.1 GiB/1M`) |
 | **Qwen3.8 4 卡 Host-KV `B=8 -> B=16` (`1K` / `16K` / `64K`)** | `64K B=16` `79.9` *(振荡)* | **`272.9` (`+20.5%`) / `251.5` (`+23.0%`) / `209.4` (`+10.9%`)** | `auto 2368 MiB` LRU + 128 行单趟：`16×64K` 暴涨 **`2.62×`**、`16/16 HIT` |
@@ -627,7 +627,7 @@ V100 没有硬件 FP8，常规 `FP16` KV 会在长对话并发时迅速吃光 32
 
 ## 📦 版本演进
 
-<p align="center"><img src="res/volta/versions.svg" alt="版本演进线：v0.0.1-v0.0.6 双旗舰基线 -> v0.0.7-v0.0.9 DFlash2 与 LeapQuant -> v0.1.0-v0.1.2 Waves 与抗挂死加固 -> v0.1.3 三旗舰统一 8 卡 HTP8 -> v0.1.4 Wave 4+5 全栈重铸 -> v0.1.5 当前：Host-KV 16x512K 双旗舰全栈 (GLM 500K 冷层 7.66x、Qwen 4 卡 8M 池 482K 捞针 63 tok/s、Issue #1 跨段死锁根治)" width="100%"></p>
+<p align="center"><img src="res/volta/versions.svg" alt="版本演进线：v0.0.1-v0.0.6 双旗舰基线 -> v0.0.7-v0.0.9 DFlash2 与 LeapQuant -> v0.1.0-v0.1.2 Waves 与抗挂死加固 -> v0.1.3 三旗舰统一 8 卡 HTP8 -> v0.1.4 Wave 4+5 全栈重铸 -> v0.1.5 当前：Host-KV 16x512K 双旗舰全栈 (GLM 500K 冷层 7.66x、Qwen 4 卡 8M 池 482K 捞针 63 tok/s、PP2 跨段死锁修复)" width="100%"></p>
 
 > 发布版本号按语义化版本 `v0.x.y` 维护；底层 Rust CLI crate 沿用上游 `0.9.4`。
 
