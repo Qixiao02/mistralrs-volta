@@ -15,16 +15,40 @@ use super::{
     shard_reader::Cut,
     tuning::{glm5_next_tuning, KdaCkptCodec, KdaStateCodec},
 };
-#[cfg(feature = "v100")]
-use crate::v100::glm5_kda_leapquant::LEAPQUANT_HEAD_BYTES;
+#[cfg(any(feature = "v100", test))]
+use crate::v100::glm5_kda_leapquant::LEAPQUANT_MAX_DECODE_BATCH;
 use crate::v100::glm5_kda_leapquant::{pack_ckpt_cpu, unpack_ckpt_cpu, LEAPQUANT_DIM};
+#[cfg(feature = "v100")]
+use crate::v100::glm5_kda_leapquant::{RaggedLeapQuantKdaRow, LEAPQUANT_HEAD_BYTES};
 
 const KDA_L2_NORM_EPS: f64 = 1e-6;
 // Prefill spans bound the scratch of the V100 kernels (about 4 x span x LC floats after fused F16 prep).
-#[cfg(feature = "v100")]
+#[cfg(any(feature = "v100", test))]
 const PREFILL_SPAN_TOKENS: usize = 8192;
+#[cfg(any(all(feature = "v100", feature = "nccl"), test))]
+const ISLAND_RS_WORLD: usize = 4;
 const IN_PROJ_PARTS: usize = 6;
 const QKV_PARTS: usize = 3;
+
+#[cfg(any(all(feature = "v100", feature = "nccl"), test))]
+pub(super) fn island_rs_matches_range(
+    comm_world: usize,
+    comm_rank: usize,
+    b: usize,
+    s: usize,
+    range: super::model::MhcRowRange,
+) -> bool {
+    let total = b.saturating_mul(s);
+    comm_world == ISLAND_RS_WORLD
+        && comm_world == range.world
+        && comm_rank == range.rank
+        && s > 1
+        && s <= PREFILL_SPAN_TOKENS
+        && total == range.total_rows
+        && range.len == range.per_rank
+        && range.per_rank.checked_mul(range.world) == Some(range.total_rows)
+        && range.start == range.rank * range.per_rank
+}
 
 pub(crate) fn even_shard(dim: usize, comm: &Arc<Comm>) -> Shard {
     Glm5NextTpRank::of(comm).shard(dim)
@@ -275,7 +299,7 @@ impl Glm5NextKdaCache {
                     }
                     .map_err(candle_core::Error::wrap)?;
                     let win = match &mut self.leapquant {
-                        Some(w) if w.heads() == heads => w,
+                        Some(w) if w.batch() == 1 && w.heads() == heads => w,
                         slot => slot.insert(LeapQuantKdaWindow::new(heads, dev)?),
                     };
                     win.reset_zero()?;
@@ -314,7 +338,7 @@ impl Glm5NextKdaCache {
                 if self
                     .leapquant
                     .as_ref()
-                    .is_none_or(|w| w.heads() != snap.heads)
+                    .is_none_or(|w| w.batch() != 1 || w.heads() != snap.heads)
                 {
                     self.leapquant = Some(LeapQuantKdaWindow::new(snap.heads, dev)?);
                 }
@@ -360,7 +384,7 @@ impl Glm5NextKdaCache {
     }
 
     #[cfg(feature = "v100")]
-    pub(super) fn finish_decode_graph_step(&mut self) -> Result<()> {
+    pub(crate) fn finish_decode_graph_step(&mut self) -> Result<()> {
         if self.leapquant_active {
             if let (Some(win), Some(live)) = (&self.leapquant, self.live_state()) {
                 win.finish_decode_step(&live)?;
@@ -485,6 +509,12 @@ pub struct Glm5NextKda {
     g_b_proj: Arc<dyn QuantMethod>,
     norm_weight: Tensor,
     pub(super) all_reduce: SumAllReduce,
+    #[cfg(all(feature = "v100", feature = "nccl"))]
+    row_scatter: Option<mistralrs_quant::distributed::SumReduceScatter>,
+    #[cfg(all(feature = "v100", feature = "nccl"))]
+    comm_world: usize,
+    #[cfg(all(feature = "v100", feature = "nccl"))]
+    comm_rank: usize,
     pub(super) local_heads: usize,
     head_dim: usize,
     pub(super) local_conv_dim: usize,
@@ -593,6 +623,13 @@ impl Glm5NextKda {
             g_b_proj,
             norm_weight,
             all_reduce: SumAllReduce::new(comm),
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            row_scatter: (comm.world_size() == ISLAND_RS_WORLD && matches!(&**comm, Comm::Nccl(_)))
+                .then(|| mistralrs_quant::distributed::SumReduceScatter::new(comm)),
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            comm_world: comm.world_size(),
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            comm_rank: comm.rank(),
             local_heads,
             head_dim,
             local_conv_dim,
@@ -677,6 +714,12 @@ impl Glm5NextKda {
             g_b_proj: self.g_b_proj.clone(),
             norm_weight: self.norm_weight.clone(),
             all_reduce: self.all_reduce.clone(),
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            row_scatter: self.row_scatter.clone(),
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            comm_world: self.comm_world,
+            #[cfg(all(feature = "v100", feature = "nccl"))]
+            comm_rank: self.comm_rank,
             local_heads: self.local_heads,
             head_dim: self.head_dim,
             local_conv_dim: self.local_conv_dim,
@@ -700,6 +743,50 @@ impl Glm5NextKda {
     #[cfg(all(test, feature = "v100"))]
     pub(crate) fn o_proj(&self) -> &Arc<dyn QuantMethod> {
         &self.o_proj
+    }
+
+    #[cfg(all(test, feature = "v100"))]
+    pub(crate) fn prefill_with_prepare_mode(
+        &self,
+        x: &Tensor,
+        cache: &mut Glm5NextKdaCache,
+        use_ptx: bool,
+    ) -> Result<Tensor> {
+        use crate::v100::glm5_kda::{self as k, KdaLowRank};
+        let Some(kernels) = self.v100.as_ref().filter(|_| x.dtype() == DType::F16) else {
+            candle_core::bail!("GLM5 KDA prepare mode test requires V100 kernels and f16 input");
+        };
+        let (b, s, _) = x.dims3()?;
+        let state = self.v100_state(cache, b, x.device())?;
+        self.ensure_f32_state(cache, &state)?;
+        let width = kernels.layout().width();
+        let proj = self.project(x)?.reshape((b * s, width))?.contiguous()?;
+        let f_b_out = crate::v100::comm_overlap::gemm_strided_col_slice_f16(
+            &proj,
+            self.f_a_offset(),
+            self.head_dim,
+            &*self.f_b_proj,
+        )?;
+        let g_b_out = crate::v100::comm_overlap::gemm_strided_col_slice_f16(
+            &proj,
+            self.g_a_offset(),
+            self.head_dim,
+            &*self.g_b_proj,
+        )?;
+        let gated = k::prefill_with_prepare_mode(
+            kernels,
+            &proj,
+            KdaLowRank {
+                f_b_out: &f_b_out,
+                g_b_out: &g_b_out,
+            },
+            &state,
+            s,
+            use_ptx,
+        )?
+        .reshape((b, s, self.local_conv_dim))?;
+        let out = self.o_proj.forward(&gated)?;
+        self.all_reduce.sum_all_reduce(&out)
     }
 
     fn f_a_offset(&self) -> usize {
@@ -746,9 +833,24 @@ impl Glm5NextKda {
     pub fn forward(&self, x: &Tensor, cache: &mut Glm5NextKdaCache) -> Result<Tensor> {
         #[cfg(feature = "v100")]
         if let Some(kernels) = self.v100.as_ref().filter(|_| x.dtype() == DType::F16) {
-            return self.forward_v100(kernels, x, cache);
+            return self
+                .forward_v100(kernels, x, cache, None)
+                .map(|(out, _)| out);
         }
         self.forward_reference(x, cache)
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn forward_sharded(
+        &self,
+        x: &Tensor,
+        cache: &mut Glm5NextKdaCache,
+        range: super::model::MhcRowRange,
+    ) -> Result<(Tensor, bool)> {
+        if let Some(kernels) = self.v100.as_ref().filter(|_| x.dtype() == DType::F16) {
+            return self.forward_v100(kernels, x, cache, Some(range));
+        }
+        Ok((self.forward_reference(x, cache)?, false))
     }
 
     #[cfg(feature = "v100")]
@@ -759,23 +861,35 @@ impl Glm5NextKda {
         device: &candle_core::Device,
     ) -> Result<crate::v100::glm5_kda::KdaState> {
         let conv_dims = [batch, self.local_conv_dim, self.conv_kernel - 1];
+        let rec_dims = [batch, self.local_heads, self.head_dim, self.head_dim];
+        // A freshly allocated zero f32 recurrent buffer must not be misread as packed LeapQuant.
+        if cache
+            .recurrent_state
+            .as_ref()
+            .is_none_or(|t| t.dims() != rec_dims || t.dtype() != DType::F32)
+        {
+            cache.leapquant_active = false;
+            if cache
+                .leapquant
+                .as_ref()
+                .is_some_and(|w| w.batch() != batch || w.heads() != self.local_heads)
+            {
+                cache.leapquant = None;
+            }
+        }
         Ok(crate::v100::glm5_kda::KdaState {
             conv: [
                 persistent_state(&mut cache.conv_q, &conv_dims, device)?,
                 persistent_state(&mut cache.conv_k, &conv_dims, device)?,
                 persistent_state(&mut cache.conv_v, &conv_dims, device)?,
             ],
-            recurrent: persistent_state(
-                &mut cache.recurrent_state,
-                &[batch, self.local_heads, self.head_dim, self.head_dim],
-                device,
-            )?,
+            recurrent: persistent_state(&mut cache.recurrent_state, &rec_dims, device)?,
         })
     }
 
-    #[cfg(feature = "v100")]
-    fn leapquant_supported(&self, batch: usize) -> bool {
-        batch == 1 && self.head_dim == LEAPQUANT_DIM
+    #[cfg(any(feature = "v100", test))]
+    pub(super) fn leapquant_supported(&self, batch: usize) -> bool {
+        (1..=LEAPQUANT_MAX_DECODE_BATCH).contains(&batch) && self.head_dim == LEAPQUANT_DIM
     }
 
     #[cfg(feature = "v100")]
@@ -786,11 +900,13 @@ impl Glm5NextKda {
     ) -> Result<crate::v100::glm5_kda_leapquant::LeapQuantKdaWindow> {
         use crate::v100::glm5_kda_leapquant::LeapQuantKdaWindow;
         let dev = state.recurrent.device();
+        let batch = state.recurrent.dim(0)?;
         let win = match &cache.leapquant {
-            Some(w) if w.heads() == self.local_heads => w.clone(),
+            Some(w) if w.batch() == batch && w.heads() == self.local_heads => w.clone(),
             _ => {
-                let w = LeapQuantKdaWindow::new(self.local_heads, dev)?;
+                let w = LeapQuantKdaWindow::new_batched(batch, self.local_heads, dev)?;
                 cache.leapquant = Some(w.clone());
+                cache.leapquant_active = false;
                 w
             }
         };
@@ -812,10 +928,11 @@ impl Glm5NextKda {
         }
         use crate::v100::glm5_kda_leapquant::LeapQuantKdaWindow;
         let dev = state.recurrent.device();
+        let batch = state.recurrent.dim(0)?;
         let win = match &cache.leapquant {
-            Some(w) if w.heads() == self.local_heads => w.clone(),
+            Some(w) if w.batch() == batch && w.heads() == self.local_heads => w.clone(),
             _ => {
-                let w = LeapQuantKdaWindow::new(self.local_heads, dev)?;
+                let w = LeapQuantKdaWindow::new_batched(batch, self.local_heads, dev)?;
                 cache.leapquant = Some(w.clone());
                 w
             }
@@ -838,8 +955,11 @@ impl Glm5NextKda {
         kernels: &crate::v100::glm5_kda::KdaKernelWeights,
         x: &Tensor,
         cache: &mut Glm5NextKdaCache,
-    ) -> Result<Tensor> {
+        rs_range: Option<super::model::MhcRowRange>,
+    ) -> Result<(Tensor, bool)> {
         use crate::v100::glm5_kda::{self as k, KdaLowRank};
+        #[cfg(not(feature = "nccl"))]
+        let _ = rs_range;
         let mid_req = cache.mid_checkpoint_req.take();
         cache.mid_checkpoint = None;
         let (b, s, _) = x.dims3()?;
@@ -867,7 +987,7 @@ impl Glm5NextKda {
                 }
             };
             let out = self.o_proj.forward(&gated.reshape((b, 1, lc))?)?;
-            return self.all_reduce.sum_all_reduce(&out);
+            return self.all_reduce.sum_all_reduce(&out).map(|t| (t, false));
         }
         self.ensure_f32_state(cache, &state)?;
         if b == 1 && s <= PREFILL_SPAN_TOKENS {
@@ -952,7 +1072,7 @@ impl Glm5NextKda {
                         }
                     },
                 )? {
-                    return Ok(out);
+                    return Ok((out, false));
                 }
             }
         }
@@ -1015,6 +1135,51 @@ impl Glm5NextKda {
                     }
                     gated
                 };
+            #[cfg(feature = "nccl")]
+            if let (Some(range), Some(rs)) = (
+                rs_range
+                    .filter(|&r| island_rs_matches_range(self.comm_world, self.comm_rank, b, s, r)),
+                self.row_scatter.as_ref(),
+            ) {
+                let hid = x.dim(2)?;
+                let total_bytes = range.total_rows * hid * DType::F16.size_in_bytes();
+                if let Some(scatter_ptr) = rs.p2p_scatter_ptr(total_bytes) {
+                    unsafe {
+                        crate::v100::comm_overlap::gemm_linear_f16_into_ptr(
+                            &gated,
+                            &*self.o_proj,
+                            scatter_ptr,
+                            range.total_rows,
+                            hid,
+                            x.device(),
+                        )?;
+                    }
+                    if let Some(scattered) = unsafe {
+                        rs.reduce_scatter_from_scatter_f16(range.total_rows, hid, x.device())?
+                    } {
+                        return Ok((
+                            scattered
+                                .reshape((1, range.len, hid))?
+                                .to_dtype(x.dtype())?,
+                            true,
+                        ));
+                    }
+                }
+                let partial = self
+                    .o_proj
+                    .forward(&gated)?
+                    .reshape((range.total_rows, hid))?
+                    .contiguous()?;
+                let scattered = rs.reduce_scatter(&partial)?;
+                return Ok((
+                    scattered
+                        .reshape((1, range.len, hid))?
+                        .to_dtype(x.dtype())?,
+                    true,
+                ));
+            }
+            #[cfg(not(feature = "nccl"))]
+            let _ = rs_range;
             let overlapped = match &self.comm_overlap {
                 Some(ov) => ov.overlap_linear_allreduce_2band(&gated, &*self.o_proj)?,
                 None => None,
@@ -1028,9 +1193,9 @@ impl Glm5NextKda {
             outs.push(span);
         }
         if outs.len() == 1 {
-            Ok(outs.remove(0))
+            Ok((outs.remove(0), false))
         } else {
-            Tensor::cat(&outs, 1)
+            Ok((Tensor::cat(&outs, 1)?, false))
         }
     }
 
@@ -1165,7 +1330,7 @@ impl Glm5NextKda {
                 && cache
                     .leapquant
                     .as_ref()
-                    .is_none_or(|w| w.heads() != self.local_heads)
+                    .is_none_or(|w| w.batch() != 1 || w.heads() != self.local_heads)
             {
                 cache.leapquant = Some(crate::v100::glm5_kda_leapquant::LeapQuantKdaWindow::new(
                     self.local_heads,
@@ -1182,15 +1347,76 @@ impl Glm5NextKda {
         batch: usize,
         device: &candle_core::Device,
     ) -> Result<()> {
+        let needs_prep = !cache.leapquant_active
+            || cache
+                .leapquant
+                .as_ref()
+                .is_none_or(|w| w.batch() != batch || w.heads() != self.local_heads);
         if self.v100.is_some()
             && self.state_codec == KdaStateCodec::Leapquant
             && self.leapquant_supported(batch)
-            && !cache.leapquant_active
+            && needs_prep
         {
             let state = self.v100_state(cache, batch, device)?;
             let _ = self.ensure_leapquant_state(cache, &state)?;
         }
         Ok(())
+    }
+
+    pub(super) fn uses_leapquant_ragged(&self, batch: usize) -> bool {
+        self.v100.is_some()
+            && self.state_codec == KdaStateCodec::Leapquant
+            && self.leapquant_supported(batch)
+    }
+
+    pub(crate) fn ragged_leapquant_row(
+        &self,
+        cache: &mut Glm5NextKdaCache,
+        device: &candle_core::Device,
+    ) -> Result<RaggedLeapQuantKdaRow> {
+        if self.v100.is_none() {
+            candle_core::bail!("GLM5 KDA leapquant ragged decode needs the V100 kernels");
+        }
+        let state = self.v100_state(cache, 1, device)?;
+        let win = self.ensure_leapquant_state(cache, &state)?;
+        win.ragged_row(&state)
+    }
+
+    pub(crate) fn forward_ragged_leapquant_partial(
+        &self,
+        x: &Tensor,
+        table: &Tensor,
+        byte_offset: usize,
+    ) -> Result<Tensor> {
+        let kernels = self.v100.as_ref().ok_or_else(|| {
+            candle_core::Error::Msg(
+                "GLM5 KDA leapquant ragged decode needs the V100 kernels".into(),
+            )
+        })?;
+        let (b, s, _) = x.dims3()?;
+        if s != 1 || x.dtype() != DType::F16 {
+            candle_core::bail!(
+                "GLM5 KDA leapquant ragged decode takes f16 [B, 1, hidden], got {:?} {:?}",
+                x.dtype(),
+                x.dims()
+            );
+        }
+        let width = kernels.layout().width();
+        let proj = self.project(x)?.reshape((b, width))?.contiguous()?;
+        let gated =
+            crate::v100::glm5_kda_leapquant::decode_ragged(kernels, &proj, table, byte_offset)?;
+        self.o_proj
+            .forward(&gated.reshape((b, 1, self.local_conv_dim))?)
+    }
+
+    pub(crate) fn forward_ragged_leapquant(
+        &self,
+        x: &Tensor,
+        table: &Tensor,
+        byte_offset: usize,
+    ) -> Result<Tensor> {
+        let out = self.forward_ragged_leapquant_partial(x, table, byte_offset)?;
+        self.all_reduce.sum_all_reduce(&out)
     }
 
     pub(crate) fn prepare_verify_graph_cache(
@@ -1559,6 +1785,385 @@ mod tests {
             )? < 1e-5
         );
         Ok(())
+    }
+
+    #[test]
+    fn kda_leapquant_supported_batches_and_head_dim() -> Result<()> {
+        let dev = Device::Cpu;
+        let (_, mut kda) = tiny_kda_layer(&dev)?;
+        // tiny_kda_layer uses head_dim=4, so LeapQuant declines until head_dim == 128.
+        assert!(!kda.leapquant_supported(1));
+        assert!(!kda.leapquant_supported(8));
+        kda.head_dim = LEAPQUANT_DIM;
+        assert!(!kda.leapquant_supported(0));
+        for b in [1usize, 2, 4, 8, LEAPQUANT_MAX_DECODE_BATCH] {
+            assert!(kda.leapquant_supported(b), "batch {b} should be supported");
+        }
+        assert!(!kda.leapquant_supported(LEAPQUANT_MAX_DECODE_BATCH + 1));
+        Ok(())
+    }
+
+    #[test]
+    fn kda_ptx_prepare_block_algorithm_matches_dense_fp64() {
+        const CHUNK: usize = 64;
+        const HEAD_DIM: usize = 128;
+        const BAND: usize = 8;
+        const SOLVE: usize = 16;
+        const SUB_BLOCKS: usize = CHUNK / SOLVE;
+        const DIAG_REF_ROW: usize = 3;
+
+        let tri_idx = |bi: usize, bj: usize| bi * (bi + 1) / 2 + bj;
+        let off_idx = |bi: usize, bj: usize| bi * (bi - 1) / 2 + bj;
+        let round_f16 = |x: f32| half::f16::from_f32(x).to_f32();
+
+        let mut seed = 0x51a7_9021_cdef_1234u64;
+        let mut next_f32 = || -> f32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        };
+
+        for live_len in [64usize, 37usize] {
+            let mut q = vec![[0.0f32; HEAD_DIM]; CHUNK];
+            let mut k = vec![[0.0f32; HEAD_DIM]; CHUNK];
+            let mut g_raw = vec![[0.0f32; HEAD_DIM]; CHUNK];
+            let mut beta = [0.0f32; CHUNK];
+            for r in 0..live_len {
+                let mut qn2 = 0.0f32;
+                let mut kn2 = 0.0f32;
+                for d in 0..HEAD_DIM {
+                    q[r][d] = next_f32();
+                    k[r][d] = next_f32();
+                    qn2 += q[r][d] * q[r][d];
+                    kn2 += k[r][d] * k[r][d];
+                    let u = (next_f32() + 1.0) * 0.5;
+                    g_raw[r][d] = -5.0 * (0.01 + 0.3 * u * u);
+                }
+                let qm = (qn2 + 1e-6).sqrt().recip() * (HEAD_DIM as f32).sqrt().recip();
+                let km = (kn2 + 1e-6).sqrt().recip();
+                for d in 0..HEAD_DIM {
+                    q[r][d] = round_f16(q[r][d] * qm);
+                    k[r][d] = round_f16(k[r][d] * km);
+                }
+                beta[r] = 0.1 + 0.8 * ((next_f32() + 1.0) * 0.5);
+            }
+
+            // Blocked 8-row-per-warp cumsum matching kda_chunk_prepare_ptx_kernel Phase 1.
+            let mut g_blk = [[0.0f32; HEAD_DIM]; CHUNK / BAND];
+            let mut g_ptx = vec![[0.0f32; HEAD_DIM]; CHUNK];
+            for w in 0..(CHUNK / BAND) {
+                for d in 0..HEAD_DIM {
+                    let mut run = 0.0f32;
+                    for n in 0..BAND {
+                        run += g_raw[w * BAND + n][d];
+                        g_ptx[w * BAND + n][d] = run;
+                    }
+                    g_blk[w][d] = run;
+                }
+            }
+            let mut s_ref = [[0.0f32; HEAD_DIM]; SUB_BLOCKS - 1];
+            let mut diag_sep = [[0.0f32; HEAD_DIM]; SUB_BLOCKS];
+            for d in 0..HEAD_DIM {
+                let mut run = 0.0f32;
+                for w in 0..(CHUNK / BAND) {
+                    let prefix = run;
+                    for n in 0..BAND {
+                        g_ptx[w * BAND + n][d] += prefix;
+                    }
+                    run += g_blk[w][d];
+                    if w == 1 || w == 3 || w == 5 {
+                        s_ref[w >> 1][d] = run;
+                    }
+                    if (w & 1) == 0 {
+                        diag_sep[w >> 1][d] = g_ptx[w * BAND + BAND - 1][d];
+                    }
+                }
+            }
+
+            // Compute A (compact 10 blocks) and P using exact PTX separator + mid-band diag math.
+            let mut as_tri = vec![[[0.0f32; SOLVE]; SOLVE]; SUB_BLOCKS * (SUB_BLOCKS + 1) / 2];
+            let mut p_ptx = vec![[0.0f32; CHUNK]; CHUNK];
+
+            for bj in 0..(SUB_BLOCKS - 1) {
+                for bi in (bj + 1)..SUB_BLOCKS {
+                    let t_id = tri_idx(bi, bj);
+                    for lr in 0..SOLVE {
+                        let r = bi * SOLVE + lr;
+                        for lc in 0..SOLVE {
+                            let c = bj * SOLVE + lc;
+                            let mut a_acc = 0.0f32;
+                            let mut p_acc = 0.0f32;
+                            for d in 0..HEAD_DIM {
+                                let rf = round_f16(k[c][d] * (s_ref[bj][d] - g_ptx[c][d]).exp());
+                                let lf = round_f16(k[r][d] * (g_ptx[r][d] - s_ref[bj][d]).exp());
+                                let qlf = round_f16(q[r][d] * (g_ptx[r][d] - s_ref[bj][d]).exp());
+                                a_acc += lf * rf;
+                                p_acc += qlf * rf;
+                            }
+                            as_tri[t_id][lr][lc] = beta[r] * a_acc;
+                            p_ptx[r][c] = round_f16(p_acc);
+                        }
+                    }
+                }
+            }
+
+            for b_sub in 0..SUB_BLOCKS {
+                let t_id = tri_idx(b_sub, b_sub);
+                for lr in 0..BAND {
+                    let r = b_sub * SOLVE + BAND + lr;
+                    for lc in 0..BAND {
+                        let c = b_sub * SOLVE + lc;
+                        let mut a_acc = 0.0f32;
+                        let mut p_acc = 0.0f32;
+                        for d in 0..HEAD_DIM {
+                            let rf = round_f16(k[c][d] * (diag_sep[b_sub][d] - g_ptx[c][d]).exp());
+                            let lf = round_f16(k[r][d] * (g_ptx[r][d] - diag_sep[b_sub][d]).exp());
+                            let qlf = round_f16(q[r][d] * (g_ptx[r][d] - diag_sep[b_sub][d]).exp());
+                            a_acc += lf * rf;
+                            p_acc += qlf * rf;
+                        }
+                        as_tri[t_id][BAND + lr][lc] = beta[r] * a_acc;
+                        p_ptx[r][c] = round_f16(p_acc);
+                    }
+                }
+            }
+
+            // Diagonal 8x8 triangles using exact mid-band ref=gr[3] and branchless decode formulas.
+            for w in 0..(CHUNK / BAND) {
+                let b_sub = w >> 1;
+                let r_half = w & 1;
+                let band_r0 = w * BAND;
+                let t_id = tri_idx(b_sub, b_sub);
+                for lane in 0..15usize {
+                    let i0 = (lane >= 1) as usize
+                        + (lane >= 3) as usize
+                        + (lane >= 6) as usize
+                        + (lane >= 10) as usize;
+                    let j0 = lane - ((i0 * (i0 + 1)) >> 1);
+                    let ia = i0 + 1;
+                    let mut a_acc = 0.0f32;
+                    let mut p_acc = 0.0f32;
+                    for d in 0..HEAD_DIM {
+                        let rf_a = k[band_r0 + j0][d]
+                            * (g_ptx[band_r0 + DIAG_REF_ROW][d] - g_ptx[band_r0 + j0][d]).exp();
+                        let lf_a = k[band_r0 + ia][d]
+                            * (g_ptx[band_r0 + ia][d] - g_ptx[band_r0 + DIAG_REF_ROW][d]).exp();
+                        a_acc += lf_a * rf_a;
+                        if j0 < i0 {
+                            let qlf = q[band_r0 + i0][d]
+                                * (g_ptx[band_r0 + i0][d] - g_ptx[band_r0 + DIAG_REF_ROW][d]).exp();
+                            p_acc += qlf * rf_a;
+                        } else {
+                            p_acc += q[band_r0 + i0][d] * k[band_r0 + i0][d];
+                        }
+                    }
+                    as_tri[t_id][r_half * BAND + ia][r_half * BAND + j0] =
+                        beta[band_r0 + ia] * a_acc;
+                    p_ptx[band_r0 + i0][band_r0 + j0] = round_f16(p_acc);
+                }
+                for lane in 0..13usize {
+                    let hi = (lane >= 6) as usize;
+                    let ia = 6 + hi;
+                    let ip = 5 + hi;
+                    let j = lane - hi * 6;
+                    let mut a_acc = 0.0f32;
+                    let mut p_acc = 0.0f32;
+                    for d in 0..HEAD_DIM {
+                        let rf = k[band_r0 + j][d]
+                            * (g_ptx[band_r0 + DIAG_REF_ROW][d] - g_ptx[band_r0 + j][d]).exp();
+                        let lf = k[band_r0 + ia][d]
+                            * (g_ptx[band_r0 + ia][d] - g_ptx[band_r0 + DIAG_REF_ROW][d]).exp();
+                        a_acc += lf * rf;
+                        if j < ip {
+                            let qlf = q[band_r0 + ip][d]
+                                * (g_ptx[band_r0 + ip][d] - g_ptx[band_r0 + DIAG_REF_ROW][d]).exp();
+                            p_acc += qlf * rf;
+                        } else {
+                            p_acc += q[band_r0 + ip][d] * k[band_r0 + ip][d];
+                        }
+                    }
+                    as_tri[t_id][r_half * BAND + ia][r_half * BAND + j] =
+                        beta[band_r0 + ia] * a_acc;
+                    p_ptx[band_r0 + ip][band_r0 + j] = round_f16(p_acc);
+                }
+                for j in 0..BAND {
+                    let mut p_acc = 0.0f32;
+                    for d in 0..HEAD_DIM {
+                        if j < 7 {
+                            let rf = k[band_r0 + j][d]
+                                * (g_ptx[band_r0 + DIAG_REF_ROW][d] - g_ptx[band_r0 + j][d]).exp();
+                            let qlf = q[band_r0 + 7][d]
+                                * (g_ptx[band_r0 + 7][d] - g_ptx[band_r0 + DIAG_REF_ROW][d]).exp();
+                            p_acc += qlf * rf;
+                        } else {
+                            p_acc += q[band_r0 + 7][d] * k[band_r0 + 7][d];
+                        }
+                    }
+                    p_ptx[band_r0 + 7][band_r0 + j] = round_f16(p_acc);
+                }
+            }
+
+            // Parallel solve_unit_lower_ptx: 8x8 diag -> Schur 16x16 -> Level 1/2/3.
+            for b in 0..SUB_BLOCKS {
+                let t_id = tri_idx(b, b);
+                for h8 in 0..2 {
+                    let o = h8 * BAND;
+                    let mut inv = [[0.0f32; BAND]; BAND];
+                    for j in 0..BAND {
+                        for i in 0..BAND {
+                            let mut acc = if j < i {
+                                as_tri[t_id][o + i][o + j]
+                            } else {
+                                0.0
+                            };
+                            for m in (j + 1)..i {
+                                acc = as_tri[t_id][o + i][o + m].mul_add(inv[m][j], acc);
+                            }
+                            inv[i][j] = if j < i {
+                                -acc
+                            } else if j == i {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+                    for i in 0..BAND {
+                        for j in 0..BAND {
+                            as_tri[t_id][o + i][o + j] = inv[i][j];
+                        }
+                    }
+                }
+                let mut x = [[0.0f32; BAND]; BAND];
+                for r in 0..BAND {
+                    for c in 0..BAND {
+                        let mut acc = 0.0f32;
+                        for q in c..BAND {
+                            acc = as_tri[t_id][BAND + r][q].mul_add(as_tri[t_id][q][c], acc);
+                        }
+                        x[r][c] = acc;
+                    }
+                }
+                for r in 0..BAND {
+                    for c in 0..BAND {
+                        let mut y = 0.0f32;
+                        for q in 0..=r {
+                            y = as_tri[t_id][BAND + r][BAND + q].mul_add(x[q][c], y);
+                        }
+                        as_tri[t_id][BAND + r][c] = -y;
+                    }
+                }
+            }
+
+            let mut t_off = vec![[[0.0f32; SOLVE]; SOLVE]; SUB_BLOCKS * (SUB_BLOCKS - 1) / 2];
+            for d_lvl in 1..SUB_BLOCKS {
+                for bj in 0..(SUB_BLOCKS - d_lvl) {
+                    let bi = bj + d_lvl;
+                    let mut x = [[0.0f32; SOLVE]; SOLVE];
+                    for r in 0..SOLVE {
+                        for c in 0..SOLVE {
+                            let mut acc = 0.0f32;
+                            for q in c..SOLVE {
+                                acc = as_tri[tri_idx(bi, bj)][r][q]
+                                    .mul_add(as_tri[tri_idx(bj, bj)][q][c], acc);
+                            }
+                            for mb in (bj + 1)..bi {
+                                for q in 0..SOLVE {
+                                    acc = as_tri[tri_idx(bi, mb)][r][q]
+                                        .mul_add(t_off[off_idx(mb, bj)][q][c], acc);
+                                }
+                            }
+                            x[r][c] = acc;
+                        }
+                    }
+                    let o_id = off_idx(bi, bj);
+                    for r in 0..SOLVE {
+                        for c in 0..SOLVE {
+                            let mut y = 0.0f32;
+                            for q in 0..=r {
+                                y = as_tri[tri_idx(bi, bi)][r][q].mul_add(x[q][c], y);
+                            }
+                            t_off[o_id][r][c] = -y;
+                        }
+                    }
+                }
+            }
+
+            let mut t_ptx = vec![[0.0f32; CHUNK]; CHUNK];
+            for bi in 0..SUB_BLOCKS {
+                for bj in 0..=bi {
+                    for r in 0..SOLVE {
+                        for c in 0..SOLVE {
+                            t_ptx[bi * SOLVE + r][bj * SOLVE + c] = if bi == bj {
+                                if c <= r {
+                                    as_tri[tri_idx(bi, bi)][r][c]
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                t_off[off_idx(bi, bj)][r][c]
+                            };
+                        }
+                    }
+                }
+            }
+
+            // Direct FP64 reference for G, A, P, and T = (I + A)^-1.
+            let mut g_ref = vec![[0.0f64; HEAD_DIM]; CHUNK];
+            for d in 0..HEAD_DIM {
+                let mut acc = 0.0f64;
+                for r in 0..CHUNK {
+                    acc += g_raw[r][d] as f64;
+                    g_ref[r][d] = acc;
+                }
+            }
+            let mut a_ref = vec![[0.0f64; CHUNK]; CHUNK];
+            let mut p_ref = vec![[0.0f64; CHUNK]; CHUNK];
+            for r in 0..CHUNK {
+                for c in 0..=r {
+                    let mut a_dot = 0.0f64;
+                    let mut p_dot = 0.0f64;
+                    for d in 0..HEAD_DIM {
+                        let decay = (g_ref[r][d] - g_ref[c][d]).exp();
+                        a_dot += (k[r][d] as f64) * (k[c][d] as f64) * decay;
+                        p_dot += (q[r][d] as f64) * (k[c][d] as f64) * decay;
+                    }
+                    if c < r {
+                        a_ref[r][c] = (beta[r] as f64) * a_dot;
+                    }
+                    p_ref[r][c] = p_dot;
+                }
+            }
+            let mut t_ref = vec![[0.0f64; CHUNK]; CHUNK];
+            for j in 0..CHUNK {
+                t_ref[j][j] = 1.0;
+                for i in (j + 1)..CHUNK {
+                    let mut acc = a_ref[i][j];
+                    for m in (j + 1)..i {
+                        acc += a_ref[i][m] * t_ref[m][j];
+                    }
+                    t_ref[i][j] = -acc;
+                }
+            }
+
+            let mut max_p_err = 0.0f64;
+            let mut max_t_err = 0.0f64;
+            for r in 0..CHUNK {
+                for c in 0..CHUNK {
+                    max_p_err = max_p_err.max((p_ptx[r][c] as f64 - p_ref[r][c]).abs());
+                    max_t_err = max_t_err.max((t_ptx[r][c] as f64 - t_ref[r][c]).abs());
+                }
+            }
+            assert!(
+                max_p_err < 2e-3,
+                "live_len={live_len} P err too high: {max_p_err}"
+            );
+            assert!(
+                max_t_err < 2e-3,
+                "live_len={live_len} T err too high: {max_t_err}"
+            );
+        }
     }
 }
 
@@ -1995,5 +2600,28 @@ mod verify_tests {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod island_rs_host_tests {
+    use super::*;
+    use crate::models::glm5_next::model::compute_row_range;
+
+    #[test]
+    fn island_rs_layout_matches_mhc_shard_only_on_exact_world4_divisible_spans() {
+        for rows in [256usize, 512, 2048, 4096, 8192] {
+            for rank in 0..4 {
+                let range = compute_row_range(rows, rank, 4).expect("valid world=4 range");
+                assert!(island_rs_matches_range(4, rank, 1, rows, range));
+                assert!(!island_rs_matches_range(8, rank, 1, rows, range));
+                assert!(!island_rs_matches_range(4, (rank + 1) % 4, 1, rows, range));
+            }
+        }
+        // Non-divisible row counts pad rank 3 in MhcIslandShard, so direct RS must decline.
+        let uneven = compute_row_range(8191, 0, 4).expect("valid uneven range");
+        assert!(!island_rs_matches_range(4, 0, 1, 8191, uneven));
+        let over_span = compute_row_range(16_384, 0, 4).expect("valid multi-span range");
+        assert!(!island_rs_matches_range(4, 0, 1, 16_384, over_span));
     }
 }

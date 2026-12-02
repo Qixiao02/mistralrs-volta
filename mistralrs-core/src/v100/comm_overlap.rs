@@ -39,6 +39,7 @@ pub const MOE_2HALF_MIN_ROWS: usize = 4096;
 pub const MOE_2HALF_ENV: &str = "GLM5_MOE_2HALF";
 pub const MOE_2HALF_MIN_ROWS_ENV: &str = "GLM5_MOE_2HALF_MIN_ROWS";
 pub const MOE_2HALF_MIN_ROWS_FLOOR: usize = 1024;
+pub const MOE_DEFER_TAIL_ENV: &str = "GLM5_MOE_DEFER_TAIL";
 
 const F16_BYTES: usize = 2;
 #[cfg(all(feature = "v100", feature = "nccl"))]
@@ -56,6 +57,8 @@ const OVERRIDE_OFF: u8 = 3;
 
 #[cfg(feature = "v100")]
 const VEC_ALIGN_HALVES: usize = 8;
+#[cfg(all(feature = "v100", feature = "nccl"))]
+const PACK_BYTES: usize = VEC_ALIGN_HALVES * F16_BYTES;
 #[cfg(all(feature = "v100", feature = "nccl"))]
 const SPLIT_UNIT_SCALE: f32 = 1.0;
 #[cfg(all(feature = "v100", feature = "nccl"))]
@@ -76,6 +79,7 @@ static MODE_OVERRIDE: AtomicU8 = AtomicU8::new(OVERRIDE_NONE);
 static ENV_MODE: OnceLock<CommOverlapMode> = OnceLock::new();
 static ENV_MOE_2HALF: OnceLock<bool> = OnceLock::new();
 static ENV_MOE_2HALF_MIN_ROWS: OnceLock<usize> = OnceLock::new();
+static ENV_MOE_DEFER_TAIL: OnceLock<bool> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CommOverlapMode {
@@ -185,6 +189,22 @@ pub fn parse_moe_2half_min_rows(raw: Option<&str>) -> usize {
 pub fn moe_2half_min_rows() -> usize {
     *ENV_MOE_2HALF_MIN_ROWS.get_or_init(|| {
         parse_moe_2half_min_rows(std::env::var(MOE_2HALF_MIN_ROWS_ENV).ok().as_deref())
+    })
+}
+
+pub fn parse_moe_defer_tail_enabled(raw: Option<&str>) -> bool {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no"))
+}
+
+pub fn moe_defer_tail_enabled() -> bool {
+    *ENV_MOE_DEFER_TAIL.get_or_init(|| {
+        parse_moe_defer_tail_enabled(std::env::var(MOE_DEFER_TAIL_ENV).ok().as_deref())
     })
 }
 
@@ -669,6 +689,20 @@ pub unsafe fn gemm_linear_f16_into_ptr(
             return Ok(());
         }
     }
+    if let Some(dense) = crate::models::glm5_next::dense::lookup_v100_dense(linear) {
+        if dense.supports_w8_dequant_gemm_no_bias()
+            && dense.out_features() == dst_cols
+            && dense.in_features() == k
+            && dense.dtype_and_device().1.same_device(device)
+            && x.device().same_device(device)
+            && k.is_multiple_of(VEC_ALIGN_HALVES)
+        {
+            let x2d = aligned_f16(&x.reshape((rows, k))?)?;
+            if dense.w8_dequant_gemm_into_ptr(&x2d, dst_ptr, dst_cols)? {
+                return Ok(());
+            }
+        }
+    }
     let out = aligned_f16(&linear.forward(x)?.reshape((rows, dst_cols))?)?;
     let cuda = device.as_cuda_device()?;
     let stream = cuda.cuda_stream().cu_stream();
@@ -786,6 +820,7 @@ pub struct Moe2HalfCtx<'a> {
     pub x2d: &'a Tensor,
     pub swiglu_limit: f32,
     pub expert_base: usize,
+    pub expert_stride: usize,
     pub out_shape: (usize, usize, usize),
 }
 
@@ -809,6 +844,14 @@ mod nccl_engine {
 
     const GLM5_OVERLAP_PIN_SLOT: usize = 4;
 
+    #[derive(Clone, Copy)]
+    struct FlexScatterJob {
+        dst_ptr: u64,
+        band_cols: usize,
+        full_cols: usize,
+        col_off: usize,
+    }
+
     enum Glm5DmaKind {
         Band(i32),
         FourBand(i32),
@@ -816,6 +859,8 @@ mod nccl_engine {
             slot: usize,
             stripe_off: usize,
             q_off: usize,
+            scatter: Option<FlexScatterJob>,
+            record_add_done: bool,
         },
     }
 
@@ -829,9 +874,12 @@ mod nccl_engine {
     struct Glm5CeWorker {
         ar: Arc<mistralrs_quant::DualIslandStreamComm>,
         stage1_stream: cuda_sys::CUstream,
+        add_stream: cuda_sys::CUstream,
         ev_band_done: [cuda_sys::CUevent; OVERLAP_4BAND_COUNT],
         ev_ready: [cuda_sys::CUevent; OVERLAP_4BAND_COUNT],
         ev_done: [cuda_sys::CUevent; OVERLAP_4BAND_COUNT],
+        ev_add_done: cuda_sys::CUevent,
+        add_recorded: std::sync::atomic::AtomicBool,
         job_tx: Option<std::sync::mpsc::SyncSender<Glm5DmaJob>>,
         worker: Option<std::thread::JoinHandle<()>>,
         context: Arc<CudaContext>,
@@ -850,11 +898,18 @@ mod nccl_engine {
                     let _ = cuda_result::stream::destroy(self.stage1_stream);
                 }
             }
+            if !self.add_stream.is_null() {
+                unsafe {
+                    let _ = cuda_result::stream::synchronize(self.add_stream);
+                    let _ = cuda_result::stream::destroy(self.add_stream);
+                }
+            }
             for ev in self
                 .ev_band_done
                 .iter()
                 .chain(self.ev_ready.iter())
                 .chain(self.ev_done.iter())
+                .chain(std::iter::once(&self.ev_add_done))
             {
                 if !ev.is_null() {
                     unsafe {
@@ -872,6 +927,7 @@ mod nccl_engine {
         ) -> Result<Self> {
             context.bind_to_thread().map_err(candle_core::Error::wrap)?;
             let stage1_stream = create_high_priority_stream()?;
+            let add_stream = create_high_priority_stream()?;
             let ev_band_done = [
                 create_event_untracked()?,
                 create_event_untracked()?,
@@ -890,10 +946,13 @@ mod nccl_engine {
                 create_event_untracked()?,
                 create_event_untracked()?,
             ];
+            let ev_add_done = create_event_untracked()?;
             let (job_tx, job_rx) =
                 std::sync::mpsc::sync_channel::<Glm5DmaJob>(OVERLAP_4BAND_COUNT * 2);
             let ready_u = ev_ready.map(|e| e as usize);
             let done_u = ev_done.map(|e| e as usize);
+            let add_st_u = add_stream as usize;
+            let add_ev_u = ev_add_done as usize;
             let worker_ar = Arc::clone(&ar);
             let worker_ctx = Arc::clone(&context);
             let rank = ar.rank();
@@ -911,6 +970,9 @@ mod nccl_engine {
                     }
                     let rev = ready_u.map(|u| u as cuda_sys::CUevent);
                     let dev = done_u.map(|u| u as cuda_sys::CUevent);
+                    let add_st = add_st_u as cuda_sys::CUstream;
+                    let add_ev = add_ev_u as cuda_sys::CUevent;
+                    let mut flex_pass_failed = false;
                     while let Ok(job) = job_rx.recv() {
                         let res = match job.kind {
                             Glm5DmaKind::Band(slot) => unsafe {
@@ -935,16 +997,49 @@ mod nccl_engine {
                                 slot,
                                 stripe_off,
                                 q_off,
-                            } => unsafe {
-                                worker_ar.exchange_flex_dma_raw(
-                                    job.bytes,
-                                    stripe_off,
-                                    q_off,
-                                    job.use_int8,
-                                    rev[slot],
-                                    dev[slot],
-                                )
-                            },
+                                scatter,
+                                record_add_done,
+                            } => {
+                                if slot == 0 {
+                                    flex_pass_failed = false;
+                                }
+                                let mut r = unsafe {
+                                    worker_ar.exchange_flex_dma_raw(
+                                        job.bytes,
+                                        stripe_off,
+                                        q_off,
+                                        job.use_int8,
+                                        rev[slot],
+                                        dev[slot],
+                                    )
+                                };
+                                if let Some(sc) = scatter {
+                                    if matches!(r, Ok(true)) && !flex_pass_failed {
+                                        r = wait_event(add_st, dev[slot]).and_then(|()| unsafe {
+                                            worker_ar.add_flex_scatter_f16_raw(
+                                                sc.dst_ptr,
+                                                job.bytes,
+                                                stripe_off,
+                                                (sc.band_cols, sc.full_cols, sc.col_off),
+                                                job.use_int8,
+                                                add_st,
+                                            )
+                                        });
+                                    }
+                                    if !matches!(r, Ok(true)) {
+                                        flex_pass_failed = true;
+                                    }
+                                    if record_add_done {
+                                        let rec = record_event(add_ev, add_st);
+                                        if matches!(r, Ok(true)) {
+                                            if let Err(e) = rec {
+                                                r = Err(e);
+                                            }
+                                        }
+                                    }
+                                }
+                                r
+                            }
                         };
                         let _ = job.reply.send(res);
                     }
@@ -953,13 +1048,25 @@ mod nccl_engine {
             Ok(Self {
                 ar,
                 stage1_stream,
+                add_stream,
                 ev_band_done,
                 ev_ready,
                 ev_done,
+                ev_add_done,
+                add_recorded: std::sync::atomic::AtomicBool::new(false),
                 job_tx: Some(job_tx),
                 worker: Some(worker),
                 context,
             })
+        }
+
+        fn sync_add_done(&self) {
+            if self.add_recorded.load(Ordering::Acquire) {
+                let _ = self.context.bind_to_thread();
+                unsafe {
+                    let _ = cuda_result::event::synchronize(self.ev_add_done);
+                }
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1162,6 +1269,20 @@ mod nccl_engine {
             else {
                 return Ok(false);
             };
+            let dst_ptr = f16_ptr(dst)?;
+            let mut band_col_offs = [0usize; OVERLAP_4BAND_COUNT];
+            let mut full_cols = 0usize;
+            for (b, &cols) in band_cols.iter().enumerate() {
+                band_col_offs[b] = full_cols;
+                full_cols += cols;
+            }
+            let fuse_local_rs = rs
+                .is_some_and(|s| self.ar.is_local_rs_slice(rows, s.row_start, s.row_len))
+                && band_cols
+                    .iter()
+                    .all(|&c| c > 0 && c.is_multiple_of(VEC_ALIGN_HALVES))
+                && dst_ptr.is_multiple_of(PACK_BYTES as u64);
+            let async_add = fuse_local_rs && moe_defer_tail_enabled();
             let tx = self.job_tx.as_ref().expect("glm5 overlap worker active");
             let mut replies: Vec<(usize, usize, bool, std::sync::mpsc::Receiver<Result<bool>>)> =
                 Vec::with_capacity(OVERLAP_4BAND_COUNT);
@@ -1174,6 +1295,11 @@ mod nccl_engine {
                 for (b, _, _, rx) in replies.drain(..) {
                     let _ = rx.recv();
                     let _ = wait_event(compute_stream, self.ev_done[b]);
+                }
+                if async_add {
+                    unsafe {
+                        let _ = cuda_result::stream::synchronize(self.add_stream);
+                    }
                 }
             };
             let mut col_base = 0usize;
@@ -1219,6 +1345,13 @@ mod nccl_engine {
                     return Err(e);
                 }
                 let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+                let scatter = async_add.then_some(FlexScatterJob {
+                    dst_ptr,
+                    band_cols: cols,
+                    full_cols,
+                    col_off: band_col_offs[b],
+                });
+                let record_add_done = async_add && b + 1 == OVERLAP_4BAND_COUNT;
                 if tx
                     .send(Glm5DmaJob {
                         bytes,
@@ -1226,6 +1359,8 @@ mod nccl_engine {
                             slot: b,
                             stripe_off: stripe_offs[b],
                             q_off: q_offs[b],
+                            scatter,
+                            record_add_done,
                         },
                         use_int8,
                         reply: rtx,
@@ -1236,6 +1371,40 @@ mod nccl_engine {
                     candle_core::bail!("GLM-5.3 4col flex overlap worker send failed");
                 }
                 replies.push((b, bytes, use_int8, rrx));
+            }
+            if async_add {
+                let mut all_ok = true;
+                let mut iter = replies.into_iter();
+                while let Some((_, _, _, rx)) = iter.next() {
+                    let ok = match rx.recv() {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(e)) => {
+                            for (_, _, _, rem_rx) in iter {
+                                let _ = rem_rx.recv();
+                            }
+                            unsafe {
+                                let _ = cuda_result::stream::synchronize(self.add_stream);
+                            }
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            for (_, _, _, rem_rx) in iter {
+                                let _ = rem_rx.recv();
+                            }
+                            unsafe {
+                                let _ = cuda_result::stream::synchronize(self.add_stream);
+                            }
+                            candle_core::bail!("GLM-5.3 4col flex overlap worker dropped");
+                        }
+                    };
+                    if !ok {
+                        all_ok = false;
+                    }
+                }
+                self.add_recorded.store(true, Ordering::Release);
+                // Pure forward DAG: add_stream recorded ev_add_done before rx.recv() returned.
+                wait_event(compute_stream, self.ev_add_done)?;
+                return Ok(all_ok);
             }
             let mut all_ok = true;
             let mut iter = replies.into_iter();
@@ -1258,19 +1427,35 @@ mod nccl_engine {
                     }
                 };
                 wait_event(compute_stream, self.ev_done[b])?;
-                if !ok
-                    || !unsafe {
+                let added = if !ok {
+                    false
+                } else if fuse_local_rs {
+                    unsafe {
+                        self.ar.add_flex_scatter_f16_raw(
+                            dst_ptr,
+                            bytes,
+                            stripe_offs[b],
+                            (band_cols[b], full_cols, band_col_offs[b]),
+                            use_int8,
+                            compute_stream,
+                        )?
+                    }
+                } else {
+                    unsafe {
                         self.ar
                             .add_flex_f16_raw(bytes, stripe_offs[b], use_int8, compute_stream)?
                     }
-                {
+                };
+                if !added {
                     all_ok = false;
                 }
             }
             if !all_ok {
                 return Ok(false);
             }
-            let dst_ptr = f16_ptr(dst)?;
+            if fuse_local_rs {
+                return Ok(true);
+            }
             let repacked = match rs {
                 Some(slice) => unsafe {
                     self.ar.repack_4band_col_flex_rs_f16_raw(
@@ -1373,6 +1558,8 @@ mod nccl_engine {
                             slot: b,
                             stripe_off: stripe_offs[b],
                             q_off: q_offs[b],
+                            scatter: None,
+                            record_add_done: false,
                         },
                         use_int8,
                         reply: rtx,
@@ -1962,17 +2149,13 @@ mod nccl_engine {
             self.has_ce_worker
         }
 
-        // Uses sec_comm on comm_stream without touching self.state so it can overlap inside 4-row-band MLA.
+        // Uses sec_comm on comm_stream without touching self.state, covering both TP8 and Island-TP4 world=4.
         pub fn start_all_gather_u32(
             &self,
             send: &Tensor,
             world: usize,
         ) -> Result<Option<AsyncAllGatherU32<'_>>> {
-            if !self.has_ce_worker
-                || world != self.world_size
-                || send.dtype() != DType::U32
-                || !send.is_contiguous()
-            {
+            if world != self.world_size || send.dtype() != DType::U32 || !send.is_contiguous() {
                 return Ok(None);
             }
             let (rows, cols) = send.dims2()?;
@@ -2101,6 +2284,9 @@ mod nccl_engine {
                 return Ok(None);
             };
             let out_rows = rs.map_or(rows, |s| s.row_len);
+            if rs.is_some() && *rs_out_cap_rows < out_rows {
+                ce.sync_add_done();
+            }
             let dst = if rs.is_some() {
                 ensure_row_buf(rs_out, rs_out_cap_rows, out_rows, OVERLAP_MAX_ROWS, device)?
             } else {
@@ -2171,6 +2357,10 @@ mod nccl_engine {
             let Some(ce) = ce_worker.as_ref() else {
                 return Ok(None);
             };
+            let out_rows_2h = rs.map_or(rows, |s| s.row_len);
+            if rs.is_some() && *rs_out_cap_rows < out_rows_2h {
+                ce.sync_add_done();
+            }
             let Some((scatter_offs, stripe_offs, q_offs)) = ce.ar.plan_flex_4band(band_bytes)
             else {
                 return Ok(None);
@@ -2238,6 +2428,8 @@ mod nccl_engine {
                             slot: b,
                             stripe_off: stripe_offs[b],
                             q_off: q_offs[b],
+                            scatter: None,
+                            record_add_done: false,
                         },
                         use_int8,
                         reply: rtx,
@@ -2275,6 +2467,7 @@ mod nccl_engine {
                 shared: &sh0,
                 swiglu_limit: ctx.swiglu_limit,
                 expert_base: ctx.expert_base,
+                expert_stride: ctx.expert_stride,
             };
             {
                 let lease0 = WorkspaceLease::checkout(dev, &shape0)?;
@@ -2347,6 +2540,7 @@ mod nccl_engine {
                 shared: &sh1,
                 swiglu_limit: ctx.swiglu_limit,
                 expert_base: ctx.expert_base,
+                expert_stride: ctx.expert_stride,
             };
             {
                 let lease1 = match WorkspaceLease::checkout(dev, &shape1) {
@@ -2541,6 +2735,9 @@ mod nccl_engine {
                     pass.gate_up_into(&act)?;
                     dispatched = true;
                     let out_rows = rs.map_or(rows, |s| s.row_len);
+                    if rs.is_some() && *rs_out_cap_rows < out_rows {
+                        ce.sync_add_done();
+                    }
                     let dst = if rs.is_some() {
                         ensure_row_buf(
                             rs_out,
@@ -2634,7 +2831,9 @@ mod nccl_engine {
                 m.x.device(),
             )?;
 
-            split_2band_f16(Some(m.shared), &b0, &b1, SPLIT_UNIT_SCALE)?;
+            if !pass.has_direct_shared_down() {
+                split_2band_f16(Some(m.shared), &b0, &b1, SPLIT_UNIT_SCALE)?;
+            }
             if !dispatched {
                 pass.dispatch()?;
                 pass.gate_up_into(&act)?;
@@ -2705,19 +2904,36 @@ mod nccl_engine {
             {
                 return Ok(None);
             }
-            let Some((weight, None)) = linear.unquant_weight_bias() else {
+            enum BandWeight {
+                F16(Tensor),
+                W8(Arc<crate::models::glm5_next::dense::Glm5NextDense>),
+            }
+
+            let cuda = x.device().as_cuda_device()?;
+            if cuda.cuda_stream().context().ordinal() != self.ordinal || is_capturing(cuda)? {
+                return Ok(None);
+            }
+            let band_weight = if let Some((weight, None)) = linear.unquant_weight_bias() {
+                if weight.dtype() != DType::F16
+                    || weight.dims() != [OVERLAP_HIDDEN_COLS, k]
+                    || !weight.device().same_device(x.device())
+                {
+                    return Ok(None);
+                }
+                BandWeight::F16(aligned_f16(&weight)?)
+            } else if let Some(dense) = crate::models::glm5_next::dense::lookup_v100_dense(linear) {
+                if !dense.supports_w8_dequant_gemm_no_bias()
+                    || dense.out_features() != OVERLAP_HIDDEN_COLS
+                    || dense.in_features() != k
+                    || !dense.dtype_and_device().1.same_device(x.device())
+                    || crate::v100::glm5_dense::dequant_tile_rows(OVERLAP_4BAND_SPLIT_COLS, k) == 0
+                {
+                    return Ok(None);
+                }
+                BandWeight::W8(dense)
+            } else {
                 return Ok(None);
             };
-            if weight.dtype() != DType::F16 || weight.dims() != [OVERLAP_HIDDEN_COLS, k] {
-                return Ok(None);
-            }
-            let cuda = x.device().as_cuda_device()?;
-            if cuda.cuda_stream().context().ordinal() != self.ordinal
-                || !weight.device().same_device(x.device())
-                || is_capturing(cuda)?
-            {
-                return Ok(None);
-            }
             cuda.cuda_stream()
                 .context()
                 .bind_to_thread()
@@ -2725,10 +2941,36 @@ mod nccl_engine {
             let compute_stream = cuda.cuda_stream().cu_stream();
 
             let x2d = aligned_f16(&x.reshape((rows, k))?)?;
-            let weight = aligned_f16(&weight)?;
+            let compute_band = |col_base: usize, cols: usize, out_band: &Tensor| -> Result<()> {
+                match &band_weight {
+                    BandWeight::F16(weight) => {
+                        let w_sub = weight.narrow(0, col_base, cols)?;
+                        launch_band_gemm(&BandGemm {
+                            cuda,
+                            x2d: &x2d,
+                            w_band: &w_sub,
+                            out_band,
+                            rows,
+                            k,
+                        })
+                    }
+                    BandWeight::W8(dense) => {
+                        let dst_ptr = f16_ptr(out_band)?;
+                        let ok = unsafe {
+                            dense.w8_dequant_gemm_cols_into_ptr(
+                                &x2d, col_base, cols, dst_ptr, cols,
+                            )?
+                        };
+                        if !ok {
+                            candle_core::bail!(
+                                "w8_dequant_gemm_cols_into_ptr rejected col_base={col_base} cols={cols}"
+                            );
+                        }
+                        Ok(())
+                    }
+                }
+            };
             let bands = two_bands();
-            let w0 = weight.narrow(0, bands[0].col_base, bands[0].cols)?;
-            let w1 = weight.narrow(0, bands[1].col_base, bands[1].cols)?;
             let elems = rows * OVERLAP_BAND_COLS;
             let rs = rs_scope::match_active(rows);
 
@@ -2744,7 +2986,11 @@ mod nccl_engine {
                     rs_out_cap_rows,
                     ..
                 } = &mut *state;
+                let out_rows = rs.map_or(rows, |s| s.row_len);
                 if let (Some(ce), Some(band4)) = (ce_worker.as_ref(), band4.as_ref()) {
+                    if rs.is_some() && *rs_out_cap_rows < out_rows {
+                        ce.sync_add_done();
+                    }
                     if let Some(stitched) = ce.run_4band_full(
                         rows,
                         band4,
@@ -2763,17 +3009,7 @@ mod nccl_engine {
                         rs,
                         x.device(),
                         compute_stream,
-                        |col_base, cols, b_slice| {
-                            let w_sub = weight.narrow(0, col_base, cols)?;
-                            launch_band_gemm(&BandGemm {
-                                cuda,
-                                x2d: &x2d,
-                                w_band: &w_sub,
-                                out_band: b_slice,
-                                rows,
-                                k,
-                            })
-                        },
+                        |col_base, cols, b_slice| compute_band(col_base, cols, b_slice),
                     )? {
                         drop(state);
                         if let Some(rs_slice) = rs {
@@ -2800,14 +3036,7 @@ mod nccl_engine {
                 x.device(),
             )?;
 
-            launch_band_gemm(&BandGemm {
-                cuda,
-                x2d: &x2d,
-                w_band: &w0,
-                out_band: &b0,
-                rows,
-                k,
-            })?;
+            compute_band(bands[0].col_base, bands[0].cols, &b0)?;
             let handles = self.handles.lock().expect("comm_overlap handles poisoned");
             record_event(handles.ev_b0_ready, compute_stream)?;
 
@@ -2821,14 +3050,7 @@ mod nccl_engine {
                 handles.comm_stream,
             )?;
 
-            launch_band_gemm(&BandGemm {
-                cuda,
-                x2d: &x2d,
-                w_band: &w1,
-                out_band: &b1,
-                rows,
-                k,
-            })?;
+            compute_band(bands[1].col_base, bands[1].cols, &b1)?;
             record_event(handles.ev_b1_ready, compute_stream)?;
 
             wait_event(handles.comm_stream, handles.ev_b1_ready)?;
@@ -3331,5 +3553,24 @@ mod tests {
         assert_eq!(parse_moe_2half_min_rows(Some("1024")), 1024);
         assert_eq!(parse_moe_2half_min_rows(Some(" 2048 ")), 2048);
         assert_eq!(parse_moe_2half_min_rows(Some("6144")), 6144);
+    }
+
+    #[test]
+    fn four_col_flex_bands_are_pack_aligned_for_fused_scatter() {
+        let mut off = 0usize;
+        for cols in OVERLAP_4COL_FLEX_BANDS {
+            assert!(cols > 0);
+            assert_eq!((cols * F16_BYTES) % 16, 0);
+            off += cols;
+        }
+        assert_eq!(off, OVERLAP_HIDDEN_COLS);
+        assert!(parse_moe_defer_tail_enabled(None));
+        assert!(parse_moe_defer_tail_enabled(Some("")));
+        assert!(parse_moe_defer_tail_enabled(Some("1")));
+        assert!(parse_moe_defer_tail_enabled(Some("on")));
+        assert!(!parse_moe_defer_tail_enabled(Some("0")));
+        assert!(!parse_moe_defer_tail_enabled(Some("off")));
+        assert!(!parse_moe_defer_tail_enabled(Some("FALSE")));
+        assert!(!parse_moe_defer_tail_enabled(Some("no")));
     }
 }

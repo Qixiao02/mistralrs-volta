@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include <cuda_fp16.h>
@@ -314,15 +315,21 @@ __global__ void __launch_bounds__(KS_THREADS, KS_MIN_BLOCKS) key_stationary_scor
   }
 }
 
+constexpr int KS_MAX_DEVICES = 16;
+
 template <class KernelPtr>
 inline void ks_configure_smem_carveout(KernelPtr kernel, cudaStream_t stream) {
-  static bool done = false;
-  if (!done) {
+  static std::atomic<bool> done[KS_MAX_DEVICES];
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= KS_MAX_DEVICES) {
+    return;
+  }
+  if (!done[device].load(std::memory_order_acquire)) {
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
       cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                            cudaSharedmemCarveoutMaxShared);
-      done = true;
+      done[device].store(true, std::memory_order_release);
     }
   }
 }

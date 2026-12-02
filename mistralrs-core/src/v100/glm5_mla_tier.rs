@@ -38,8 +38,10 @@ pub const BLOCK_SCALE_BYTES: usize = BLOCK_TOKENS * LATENT_SCALE_BYTES;
 pub const BLOCK_TOTAL_BYTES: usize = BLOCK_KV_BYTES + BLOCK_SCALE_BYTES;
 
 pub const MAX_TIER_TOKENS: usize = 1 << 20;
+pub const MAX_TIER_BLOCKS: usize = MAX_TIER_TOKENS / BLOCK_TOKENS;
 pub const MAX_TIER_POOLS: usize = MAX_TIER_TOKENS / KPOOL;
 pub const WORD_BITS: usize = 32;
+pub const BLOCK_MASK_WORDS: usize = MAX_TIER_BLOCKS / WORD_BITS;
 pub const BITSET_WORDS: usize = MAX_TIER_POOLS / WORD_BITS;
 pub const BITSET_BYTES: usize = BITSET_WORDS * std::mem::size_of::<u32>();
 pub const DEDUP_THREADS: usize = 1024;
@@ -48,6 +50,8 @@ pub const WORDS_PER_THREAD: usize = BITSET_WORDS / DEDUP_THREADS;
 pub const POOLS_PER_THREAD_SHIFT: usize = 8;
 #[allow(dead_code)]
 pub const WORD_IN_THREAD_MASK: usize = WORDS_PER_THREAD - 1;
+pub const MAX_U16_CAP_POOLS: usize = u16::MAX as usize - 1;
+pub const MULTI_VERIFY_INDEX_MAX_GROUP: usize = 8;
 
 pub const COMPACT_MIN_BASE_POOL: usize = TOPK_POOLS + 1;
 pub const SPARSE_GATHER_MIN_PAST: usize = COMPACT_MIN_BASE_POOL * KPOOL;
@@ -58,6 +62,22 @@ const VEC_ALIGN_BYTES: u64 = 16;
 
 const _: () = assert!(BITSET_BYTES == 32_768);
 const _: () = assert!(DEDUP_THREADS * WORDS_PER_THREAD == BITSET_WORDS);
+const _: () = assert!(DEDUP_THREADS == MAX_TIER_BLOCKS);
+const _: () = assert!(WORDS_PER_THREAD * WORD_BITS == POOLS_PER_BLOCK);
+
+pub const fn can_pack_row_shares_u16_for_tokens(active_tokens: usize, capacity: usize) -> bool {
+    let eff = if active_tokens < capacity {
+        active_tokens
+    } else {
+        capacity
+    };
+    eff / KPOOL <= MAX_U16_CAP_POOLS
+}
+
+pub fn multi_verify_index_group(slot_rows: &[usize]) -> usize {
+    let max_rows = slot_rows.iter().copied().max().unwrap_or(1);
+    max_rows.clamp(1, MULTI_VERIFY_INDEX_MAX_GROUP)
+}
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,10 +119,66 @@ pub fn compact_step_layout(
 }
 
 #[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundedCompactStepLayout {
+    pub layout: CompactStepLayout,
+    pub worst_pools: usize,
+    pub may_overflow: bool,
+}
+
+pub fn compact_step_layout_bounded(
+    rows: usize,
+    max_pools: usize,
+    true_past: usize,
+    s: usize,
+    compact_cap: usize,
+    device_past: bool,
+) -> Option<BoundedCompactStepLayout> {
+    let rem = true_past & (KPOOL - 1);
+    let tail_src_base = (true_past / KPOOL) * KPOOL;
+    let tail_tokens = rem + s;
+    if compact_cap < tail_tokens {
+        return None;
+    }
+    let cap_pools = (compact_cap - tail_tokens) / KPOOL;
+    if cap_pools < COMPACT_MIN_BASE_POOL {
+        return None;
+    }
+    let pool_space = if device_past {
+        max_pools.min(MAX_TIER_POOLS)
+    } else {
+        // Host-past steps only select complete pools before true_past + s.
+        (true_past.saturating_add(s) / KPOOL)
+            .min(max_pools)
+            .min(MAX_TIER_POOLS)
+    };
+    let worst_pools = rows.saturating_mul(TOPK_POOLS).min(pool_space);
+    let may_overflow = worst_pools > cap_pools;
+    if device_past && may_overflow {
+        return None;
+    }
+    let base_pool = worst_pools.min(cap_pools).max(COMPACT_MIN_BASE_POOL);
+    let tail_dst_base = base_pool * KPOOL;
+    Some(BoundedCompactStepLayout {
+        layout: CompactStepLayout {
+            base_pool,
+            compact_s_prev: tail_dst_base + rem,
+            tail_src_base,
+            tail_dst_base,
+            tail_tokens,
+            required_cap: tail_dst_base + tail_tokens,
+        },
+        worst_pools,
+        may_overflow,
+    })
+}
+
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnionRemapOutput {
     pub unique_pools: Vec<i32>,
     pub remapped: Vec<i32>,
+    pub remapped_pools: Option<Vec<i32>>,
 }
 
 /// CPU mirror of the SM70 32 KB shared-memory bitmask + 1024-group prefix-sum kernel.
@@ -135,6 +211,20 @@ impl BitsetUnionEngine {
 
     pub fn seen_words(&self) -> &[u32; BITSET_WORDS] {
         &self.seen
+    }
+
+    pub fn used_block_mask(&self) -> [u32; BLOCK_MASK_WORDS] {
+        let mut mask = [0u32; BLOCK_MASK_WORDS];
+        for blk in 0..MAX_TIER_BLOCKS {
+            let base_w = blk * WORDS_PER_THREAD;
+            if self.seen[base_w..base_w + WORDS_PER_THREAD]
+                .iter()
+                .any(|&w| w != 0)
+            {
+                mask[blk / WORD_BITS] |= 1u32 << (blk % WORD_BITS);
+            }
+        }
+        mask
     }
 
     pub fn dedup_and_remap_pools(
@@ -205,7 +295,13 @@ impl BitsetUnionEngine {
         debug_assert_eq!(unique_pools.len(), running as usize);
 
         let mut remapped = vec![-1i32; total];
-        for (dst, &raw) in remapped.iter_mut().zip(topk_in.iter()) {
+        let mut remapped_pools = if token_mode && width.is_multiple_of(KPOOL) {
+            Some(vec![-1i32; total / KPOOL])
+        } else {
+            None
+        };
+        for (idx, (dst, &raw)) in remapped.iter_mut().zip(topk_in.iter()).enumerate() {
+            let mut pool_val = -1i32;
             if raw >= 0 {
                 let raw_u = raw as usize;
                 let pool = if token_mode { raw_u >> 2 } else { raw_u };
@@ -220,11 +316,17 @@ impl BitsetUnionEngine {
                     }
                     let mask_below = (1u32 << bit) - 1;
                     rank += (self.seen[owner_base + rem_w] & mask_below).count_ones();
+                    pool_val = rank as i32;
                     *dst = if token_mode {
                         ((rank as usize) << 2 | (raw_u & 3)) as i32
                     } else {
-                        rank as i32
+                        pool_val
                     };
+                }
+            }
+            if let Some(pools_out) = remapped_pools.as_mut() {
+                if (idx & (KPOOL - 1)) == 0 {
+                    pools_out[idx >> 2] = pool_val;
                 }
             }
         }
@@ -232,6 +334,7 @@ impl BitsetUnionEngine {
         UnionRemapOutput {
             unique_pools,
             remapped,
+            remapped_pools,
         }
     }
 }
@@ -336,11 +439,13 @@ mod ffi {
         pub scale_block_ptrs: u64,
         pub topk_in: u64,
         pub topk_out: u64,
+        pub remapped_pools_out: u64,
         pub unique_pools: u64,
         pub unique_count: u64,
         pub compact_past: u64,
         pub compact_latent_i8: u64,
         pub d_past: u64,
+        pub used_block_mask: u64,
         pub rows: i32,
         pub width: i32,
         pub token_mode: i32,
@@ -349,6 +454,8 @@ mod ffi {
         pub max_blocks: i32,
         pub base_pool: i32,
         pub compact_cap: i32,
+        pub skip_tail: i32,
+        pub gather_pad: i32,
     }
 
     #[repr(C)]
@@ -374,6 +481,14 @@ mod ffi {
         ) -> i32;
         pub(super) fn mistralrs_v100_glm5_mla_tier_finish_verify(
             params: *const TierFinishParams,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_glm5_mla_tier_dedup_remap(
+            params: *const TierGatherParams,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_glm5_mla_tier_gather_only(
+            params: *const TierGatherParams,
             stream: i64,
         ) -> i32;
         pub(super) fn mistralrs_v100_glm5_mla_tier_gather_remap(
@@ -437,7 +552,7 @@ pub(crate) fn update_block_dir(
 }
 
 #[cfg(feature = "v100")]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct TierBlockTable {
     pub kv_block_ptrs: u64,
     pub scale_block_ptrs: u64,
@@ -542,11 +657,91 @@ pub(crate) fn finish_verify_tiered(
 #[cfg(feature = "v100")]
 pub(crate) struct TierGatherScratch<'a> {
     pub remapped_topk: &'a Tensor,
+    pub remapped_pools_out: Option<&'a Tensor>,
     pub unique_pools: &'a Tensor,
     pub unique_count: &'a Tensor,
     pub compact_past: &'a Tensor,
     pub compact_latent_i8: &'a Tensor,
+    pub used_block_mask: Option<&'a Tensor>,
     pub compact_cap: usize,
+}
+
+#[cfg(feature = "v100")]
+fn build_gather_params(
+    table: TierBlockTable,
+    topk_in: &Tensor,
+    token_mode: bool,
+    step: Step,
+    d_past_ptr: u64,
+    scratch: &TierGatherScratch<'_>,
+    skip_tail: bool,
+) -> Result<(ffi::TierGatherParams, BoundedCompactStepLayout)> {
+    let rows = step.rows();
+    let width = if token_mode { TOPK_TOKENS } else { TOPK_POOLS };
+    expect("topk_in", topk_in, DType::I32, &[rows, width])?;
+    expect(
+        "remapped_topk",
+        scratch.remapped_topk,
+        DType::I32,
+        &[rows, width],
+    )?;
+    expect("unique_count", scratch.unique_count, DType::I32, &[1])?;
+    let remapped_pools_out = match scratch.remapped_pools_out {
+        Some(pools) => {
+            if !token_mode {
+                candle_core::bail!("glm5 mla tier remapped_pools_out requires token_mode");
+            }
+            expect("remapped_pools_out", pools, DType::I32, &[rows, TOPK_POOLS])?;
+            ptr(pools)?
+        }
+        None => 0,
+    };
+    let used_block_mask = match scratch.used_block_mask {
+        Some(mask) => {
+            expect("used_block_mask", mask, DType::U32, &[BLOCK_MASK_WORDS])?;
+            ptr(mask)?
+        }
+        None => 0,
+    };
+    let max_pools = table.max_blocks * POOLS_PER_BLOCK;
+    let bounded = compact_step_layout_bounded(
+        rows,
+        max_pools,
+        step.past,
+        step.tokens,
+        scratch.compact_cap,
+        d_past_ptr != 0,
+    )
+    .ok_or_else(|| {
+        candle_core::Error::Msg(format!(
+            "glm5 mla tier compact capacity {} cannot hold step {step:?}",
+            scratch.compact_cap
+        ))
+    })?;
+    let params = ffi::TierGatherParams {
+        kv_block_ptrs: table.kv_block_ptrs,
+        scale_block_ptrs: table.scale_block_ptrs,
+        topk_in: ptr(topk_in)?,
+        topk_out: ptr(scratch.remapped_topk)?,
+        remapped_pools_out,
+        unique_pools: ptr(scratch.unique_pools)?,
+        unique_count: ptr(scratch.unique_count)?,
+        compact_past: ptr(scratch.compact_past)?,
+        compact_latent_i8: aligned_u8_ptr("compact_latent_i8", scratch.compact_latent_i8)?,
+        d_past: d_past_ptr,
+        used_block_mask,
+        rows: int(rows)?,
+        width: int(width)?,
+        token_mode: i32::from(token_mode),
+        s: int(step.tokens)?,
+        s_prev: int(step.past)?,
+        max_blocks: int(table.max_blocks)?,
+        base_pool: int(bounded.layout.base_pool)?,
+        compact_cap: int(scratch.compact_cap)?,
+        skip_tail: i32::from(skip_tail),
+        gather_pad: 0,
+    };
+    Ok((params, bounded))
 }
 
 #[cfg(feature = "v100")]
@@ -558,42 +753,50 @@ pub(crate) fn union_gather_remap(
     d_past_ptr: u64,
     scratch: &TierGatherScratch<'_>,
     device: &Device,
-) -> Result<CompactStepLayout> {
-    let rows = step.rows();
-    let width = if token_mode { TOPK_TOKENS } else { TOPK_POOLS };
-    expect("topk_in", topk_in, DType::I32, &[rows, width])?;
-    let max_pools = table.max_blocks * POOLS_PER_BLOCK;
-    let layout = compact_step_layout(rows, max_pools, None, step.past, step.tokens);
-    if layout.required_cap > scratch.compact_cap {
-        candle_core::bail!(
-            "glm5 mla tier compact capacity {} cannot hold required {} tokens",
-            scratch.compact_cap,
-            layout.required_cap
-        );
-    }
-    let params = ffi::TierGatherParams {
-        kv_block_ptrs: table.kv_block_ptrs,
-        scale_block_ptrs: table.scale_block_ptrs,
-        topk_in: ptr(topk_in)?,
-        topk_out: ptr(scratch.remapped_topk)?,
-        unique_pools: ptr(scratch.unique_pools)?,
-        unique_count: ptr(scratch.unique_count)?,
-        compact_past: ptr(scratch.compact_past)?,
-        compact_latent_i8: aligned_u8_ptr("compact_latent_i8", scratch.compact_latent_i8)?,
-        d_past: d_past_ptr,
-        rows: int(rows)?,
-        width: int(width)?,
-        token_mode: i32::from(token_mode),
-        s: int(step.tokens)?,
-        s_prev: int(step.past)?,
-        max_blocks: int(table.max_blocks)?,
-        base_pool: int(layout.base_pool)?,
-        compact_cap: int(scratch.compact_cap)?,
-    };
+) -> Result<BoundedCompactStepLayout> {
+    let (params, bounded) =
+        build_gather_params(table, topk_in, token_mode, step, d_past_ptr, scratch, false)?;
     status("tier gather remap", unsafe {
         ffi::mistralrs_v100_glm5_mla_tier_gather_remap(&params, stream(device)?)
     })?;
-    Ok(layout)
+    Ok(bounded)
+}
+
+#[cfg(feature = "v100")]
+pub(crate) fn dedup_remap_only(
+    table: TierBlockTable,
+    topk_in: &Tensor,
+    token_mode: bool,
+    step: Step,
+    d_past_ptr: u64,
+    scratch: &TierGatherScratch<'_>,
+    device: &Device,
+) -> Result<BoundedCompactStepLayout> {
+    let (params, bounded) =
+        build_gather_params(table, topk_in, token_mode, step, d_past_ptr, scratch, false)?;
+    status("tier dedup remap", unsafe {
+        ffi::mistralrs_v100_glm5_mla_tier_dedup_remap(&params, stream(device)?)
+    })?;
+    Ok(bounded)
+}
+
+#[cfg(feature = "v100")]
+pub(crate) fn gather_compact_only(
+    table: TierBlockTable,
+    topk_in: &Tensor,
+    token_mode: bool,
+    step: Step,
+    d_past_ptr: u64,
+    scratch: &TierGatherScratch<'_>,
+    skip_tail: bool,
+    device: &Device,
+) -> Result<()> {
+    let (params, _) = build_gather_params(
+        table, topk_in, token_mode, step, d_past_ptr, scratch, skip_tail,
+    )?;
+    status("tier gather only", unsafe {
+        ffi::mistralrs_v100_glm5_mla_tier_gather_only(&params, stream(device)?)
+    })
 }
 
 #[cfg(feature = "v100")]
@@ -627,17 +830,18 @@ pub(crate) fn gather_dense_prefix(
 }
 
 #[cfg(feature = "v100")]
-pub(crate) fn pack_span(
+pub(crate) fn pack_span_into(
     table: TierBlockTable,
     start: usize,
     len: usize,
+    out: &Tensor,
     device: &Device,
-) -> Result<Tensor> {
-    let out = unsafe { Tensor::empty((1, len, LATENT_I8_ROW_BYTES), DType::U8, device)? };
+) -> Result<()> {
+    expect("span out", out, DType::U8, &[1, len, LATENT_I8_ROW_BYTES])?;
     let params = ffi::TierSpanParams {
         kv_block_ptrs: table.kv_block_ptrs,
         scale_block_ptrs: table.scale_block_ptrs,
-        flat_latent_i8: aligned_u8_ptr("span out", &out)?,
+        flat_latent_i8: aligned_u8_ptr("span out", out)?,
         d_past: 0,
         start: int(start)?,
         len: int(len)?,
@@ -646,7 +850,18 @@ pub(crate) fn pack_span(
     };
     status("tier pack span", unsafe {
         ffi::mistralrs_v100_glm5_mla_tier_pack_span(&params, stream(device)?)
-    })?;
+    })
+}
+
+#[cfg(feature = "v100")]
+pub(crate) fn pack_span(
+    table: TierBlockTable,
+    start: usize,
+    len: usize,
+    device: &Device,
+) -> Result<Tensor> {
+    let out = unsafe { Tensor::empty((1, len, LATENT_I8_ROW_BYTES), DType::U8, device)? };
+    pack_span_into(table, start, len, &out, device)?;
     Ok(out)
 }
 
@@ -795,7 +1010,63 @@ mod tests {
                     assert_eq!(res.unique_pools[compact_pool] as usize, orig_u >> 2);
                 }
             }
+
+            let pools_out = res
+                .remapped_pools
+                .as_ref()
+                .expect("token mode emits direct remapped pools");
+            assert_eq!(pools_out.len(), rows * TOPK_POOLS);
+            for r in 0..rows {
+                for p_slot in 0..TOPK_POOLS {
+                    let first_tok = res.remapped[r * TOPK_TOKENS + p_slot * KPOOL];
+                    let expected = if first_tok < 0 { -1 } else { first_tok >> 2 };
+                    let legacy_floor = ((first_tok as f32) * 0.25).floor() as i32;
+                    assert_eq!(pools_out[r * TOPK_POOLS + p_slot], expected);
+                    assert_eq!(pools_out[r * TOPK_POOLS + p_slot], legacy_floor);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn bounded_compact_layout_caps_base_pool_and_flags_overflow() {
+        let cap_pools = 46_080usize;
+        let compact_cap = cap_pools * KPOOL + 3 + 256;
+
+        // 256 rows at 128K context: visible pools (32,832) <= cap_pools, so no overflow possible.
+        let mid =
+            compact_step_layout_bounded(256, MAX_TIER_POOLS, 131_072, 256, compact_cap, false)
+                .expect("128K context fits cleanly");
+        assert!(!mid.may_overflow);
+        assert_eq!(mid.worst_pools, (131_072 + 256) / KPOOL);
+        assert_eq!(mid.layout.base_pool, mid.worst_pools);
+        assert!(mid.layout.required_cap <= compact_cap);
+
+        // 256 rows at 512K context: worst pools (128,064) > cap_pools, so base_pool clamps and flags overflow.
+        let long =
+            compact_step_layout_bounded(256, MAX_TIER_POOLS, 512_000, 256, compact_cap, false)
+                .expect("512K context clamps base_pool to workspace capacity");
+        assert!(long.may_overflow);
+        assert_eq!(long.layout.base_pool, cap_pools);
+        assert!(long.layout.required_cap <= compact_cap);
+
+        // 64-row fallback subtile at 1M context never overflows.
+        let fallback =
+            compact_step_layout_bounded(64, MAX_TIER_POOLS, 1_000_000, 64, compact_cap, false)
+                .expect("64-row fallback fits without overflow");
+        assert!(!fallback.may_overflow);
+        assert_eq!(fallback.layout.base_pool, 64 * TOPK_POOLS);
+        assert!(fallback.layout.required_cap <= compact_cap);
+
+        // Device-past decode/verify rejects any step that could overflow.
+        assert!(
+            compact_step_layout_bounded(16, MAX_TIER_POOLS, 512_000, 16, compact_cap, true)
+                .is_some()
+        );
+        assert!(
+            compact_step_layout_bounded(256, MAX_TIER_POOLS, 512_000, 256, compact_cap, true)
+                .is_none()
+        );
     }
 
     #[test]
@@ -893,6 +1164,45 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn u16_row_shares_uses_active_tokens_on_large_capacity() {
+        for &cap in &[524_288usize, 1_048_576usize] {
+            assert!(can_pack_row_shares_u16_for_tokens(32_768, cap));
+            assert!(can_pack_row_shares_u16_for_tokens(262_136, cap));
+            assert!(can_pack_row_shares_u16_for_tokens(262_139, cap));
+            assert!(!can_pack_row_shares_u16_for_tokens(262_140, cap));
+            assert!(!can_pack_row_shares_u16_for_tokens(524_288, cap));
+        }
+        assert!(can_pack_row_shares_u16_for_tokens(500_000, 262_136));
+    }
+
+    #[test]
+    fn multi_verify_index_group_clamps_and_used_block_mask_tracks_blocks() {
+        assert_eq!(multi_verify_index_group(&[]), 1);
+        assert_eq!(multi_verify_index_group(&[1; 8]), 1);
+        assert_eq!(multi_verify_index_group(&[8; 8]), 8);
+        assert_eq!(multi_verify_index_group(&[1, 5, 3]), 5);
+        assert_eq!(
+            multi_verify_index_group(&[16, 4]),
+            MULTI_VERIFY_INDEX_MAX_GROUP
+        );
+
+        let mut engine = BitsetUnionEngine::new();
+        let mut sel = vec![-1i32; 2 * TOPK_POOLS];
+        // Touch block 0 (pool 0), block 3 (pool 3*256 + 17), and block 35 (pool 35*256 + 255).
+        sel[0] = 0;
+        sel[1] = (3 * POOLS_PER_BLOCK + 17) as i32;
+        sel[TOPK_POOLS] = (35 * POOLS_PER_BLOCK + 255) as i32;
+        let out = engine.dedup_and_remap_pools(&sel, 2, TOPK_POOLS, 64 * POOLS_PER_BLOCK);
+        assert_eq!(out.unique_pools.len(), 3);
+        let mask = engine.used_block_mask();
+        assert_eq!(mask[0], (1u32 << 0) | (1u32 << 3));
+        assert_eq!(mask[1], 1u32 << (35 - 32));
+        for &w in &mask[2..] {
+            assert_eq!(w, 0);
         }
     }
 }

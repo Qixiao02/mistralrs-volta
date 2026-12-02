@@ -6,6 +6,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -79,6 +80,13 @@ constexpr uint32_t W8_FP16_EXP = 0x64006400u;
 constexpr unsigned short W8_FP16_BIAS_HALF = 0x6480u;
 constexpr uint32_t W8_PERM_LO = 0x5150u;
 constexpr uint32_t W8_PERM_HI = 0x5352u;
+constexpr unsigned int FAST_PACK_A_MASK = 0x8e8e8e8eu;
+constexpr unsigned int FAST_PACK_B_MAG_MASK = 0x0e0e0e0eu;
+constexpr unsigned int FAST_PACK_B_SIGN_MASK = 0x80808080u;
+constexpr unsigned int FAST_PACK_PRMT_EVEN = 0x2404u;
+constexpr unsigned int FAST_PACK_PRMT_ODD = 0x3414u;
+constexpr int FAST_PACK_THREADS = 256;
+constexpr size_t FAST_PACK_MAX_BLOCKS = 4096;
 
 __device__ __forceinline__ uint4 dequant_w8_half8(uint32_t lo, uint32_t hi, __half2 sc2) {
   const uint32_t u_lo = lo ^ W8_SIGN_FLIP;
@@ -106,9 +114,67 @@ __device__ __forceinline__ __half2 group_scale(unsigned int code) {
   return __halves2half2(s, s);
 }
 
+__host__ __device__ __forceinline__ uint32_t nvfp4_pack_byte(uint32_t a, uint32_t b) {
+  return ((a & 0x8u) << 4) | ((b & 0x7u) << 4) | ((a & 0x7u) << 1) | ((b >> 3) & 0x1u);
+}
+
+__host__ __device__ __forceinline__ void nvfp4_unpack_byte(uint32_t byte, uint32_t &a, uint32_t &b) {
+  a = ((byte >> 4) & 0x8u) | ((byte >> 1) & 0x7u);
+  b = ((byte & 0x1u) << 3) | ((byte >> 4) & 0x7u);
+}
+
+// Load-time bijection of 8 lane-major E2M1 nibbles per u32 into 4 fast-decode bytes (9 INT32 ops/u32 vs 15).
+__host__ __device__ __forceinline__ uint32_t nvfp4_fast_pack_u32(uint32_t w) {
+  const uint32_t b0 = nvfp4_pack_byte(w & 0xfu, (w >> 8) & 0xfu);
+  const uint32_t b1 = nvfp4_pack_byte((w >> 4) & 0xfu, (w >> 12) & 0xfu);
+  const uint32_t b2 = nvfp4_pack_byte((w >> 16) & 0xfu, (w >> 24) & 0xfu);
+  const uint32_t b3 = nvfp4_pack_byte((w >> 20) & 0xfu, (w >> 28) & 0xfu);
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__host__ __device__ __forceinline__ uint32_t nvfp4_fast_unpack_u32(uint32_t p) {
+  uint32_t n0, n1, n2, n3, n4, n5, n6, n7;
+  nvfp4_unpack_byte(p & 0xffu, n0, n2);
+  nvfp4_unpack_byte((p >> 8) & 0xffu, n1, n3);
+  nvfp4_unpack_byte((p >> 16) & 0xffu, n4, n6);
+  nvfp4_unpack_byte((p >> 24) & 0xffu, n5, n7);
+  return n0 | (n1 << 4) | (n2 << 8) | (n3 << 12) | (n4 << 16) | (n5 << 20) | (n6 << 24) | (n7 << 28);
+}
+
+__device__ __forceinline__ unsigned int lop3_or_and(unsigned int a, unsigned int b, unsigned int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  unsigned int out;
+  asm("lop3.b32 %0, %1, %2, %3, 0xf8;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
+  return out;
+#else
+  return a | (b & c);
+#endif
+}
+
 // 8 lane-major e2m1 values as 4 f16 pairs in k order, times `scale`. e2m1 bits at f16 bits 11..9 read as the
 // value times 2^-14.
+template <bool FAST_PACK = false>
 __device__ __forceinline__ void decode8(unsigned int w, __half2 scale, __half2 *out) {
+  if constexpr (FAST_PACK) {
+    const unsigned int a = w & FAST_PACK_A_MASK;
+    const unsigned int v0 = __byte_perm(a, 0u, FAST_PACK_PRMT_EVEN);
+    const unsigned int v1 = __byte_perm(a, 0u, FAST_PACK_PRMT_ODD);
+    const unsigned int bm = (w >> 3) & FAST_PACK_B_MAG_MASK;
+    const unsigned int bs = w << 7;
+    const unsigned int b = lop3_or_and(bm, bs, FAST_PACK_B_SIGN_MASK);
+    const unsigned int v2 = __byte_perm(b, 0u, FAST_PACK_PRMT_EVEN);
+    const unsigned int v3 = __byte_perm(b, 0u, FAST_PACK_PRMT_ODD);
+    __half2 h0, h1, h2, h3;
+    memcpy(&h0, &v0, sizeof(h0));
+    memcpy(&h1, &v1, sizeof(h1));
+    memcpy(&h2, &v2, sizeof(h2));
+    memcpy(&h3, &v3, sizeof(h3));
+    out[0] = __hmul2(h0, scale);
+    out[1] = __hmul2(h1, scale);
+    out[2] = __hmul2(h2, scale);
+    out[3] = __hmul2(h3, scale);
+    return;
+  }
   constexpr unsigned int SIGN = 0x80008000u;
   constexpr unsigned int EXP_MANT = 0x0e000e00u;
   const unsigned int v[4] = {
@@ -119,7 +185,9 @@ __device__ __forceinline__ void decode8(unsigned int w, __half2 scale, __half2 *
   };
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    out[i] = __hmul2(*reinterpret_cast<const __half2 *>(&v[i]), scale);
+    __half2 raw;
+    memcpy(&raw, &v[i], sizeof(raw));
+    out[i] = __hmul2(raw, scale);
   }
 }
 
@@ -144,12 +212,13 @@ __device__ __forceinline__ void decode8(unsigned int w, __half2 scale, __half2 *
 #endif
 
 // One group: this lane's tile row times the A row; every lane carries the activation row and only row 0 is read.
+template <bool FAST_PACK = false>
 __device__ __forceinline__ void mma_group(float c[8], const uint2 &w, unsigned int code, const uint4 &a01,
                                           const uint4 &a23) {
   __half2 d[8];
   const __half2 scale = group_scale(code);
-  decode8(w.x, scale, d);
-  decode8(w.y, scale, d + 4);
+  decode8<FAST_PACK>(w.x, scale, d);
+  decode8<FAST_PACK>(w.y, scale, d + 4);
   const unsigned int *b = reinterpret_cast<const unsigned int *>(d);
   GLM5_MMA_M8N8K4(c, a01.x, a01.y, b[0], b[1]);
   GLM5_MMA_M8N8K4(c, a01.z, a01.w, b[2], b[3]);
@@ -209,9 +278,32 @@ struct Nvfp4Experts {
   const float *global_scales;
 };
 
+__device__ __forceinline__ int map_local_expert(int global_e, int expert_base, int expert_stride, int experts) {
+  const int rel = global_e - expert_base;
+  if (rel < 0) {
+    return -1;
+  }
+  int local_e;
+  if (expert_stride <= 1) {
+    local_e = rel;
+  } else if (expert_stride == 2) {
+    if ((rel & 1) != 0) {
+      return -1;
+    }
+    local_e = rel >> 1;
+  } else {
+    if (rel % expert_stride != 0) {
+      return -1;
+    }
+    local_e = rel / expert_stride;
+  }
+  return local_e < experts ? local_e : -1;
+}
+
 // Offset of `lane`'s group 0 in the tile of rows [row0, row0 + 32): uint2 units for weights, bytes for scales.
 __device__ __forceinline__ size_t tile_offset(size_t row0, int groups, int lane) { return row0 * groups + lane; }
 
+template <bool FAST_PACK = false>
 __device__ __forceinline__ void m1_groups(float c[8], const Nvfp4Experts &w, size_t off, const __half *x, int g0,
                                           int g1) {
   const uint2 *wp = reinterpret_cast<const uint2 *>(w.weight) + off;
@@ -222,7 +314,7 @@ __device__ __forceinline__ void m1_groups(float c[8], const Nvfp4Experts &w, siz
     const unsigned int sc = __ldg(sp + g * WARP);
     uint4 a01, a23;
     load_a(x, g, a01, a23);
-    mma_group(c, p, sc, a01, a23);
+    mma_group<FAST_PACK>(c, p, sc, a01, a23);
   }
 }
 
@@ -369,20 +461,21 @@ __device__ __forceinline__ void shared_down_tc_warp(const __half *w, const signe
   }
 }
 
-// The shared expert's down projection, run as extra rows of the routed gate/up grid.
+// The shared expert's down projection, run as leading rows (`blockIdx.y < grid_rows`) of the routed gate/up grid.
 struct SharedDown {
   const __half *w;
   const signed char *w_q;
   const __half *w_s;
   const __half *a;
   __half *out;
-  int routes;
+  int grid_rows;
   int tokens;
   int rows;
   int inner;
   int tc;
 };
 
+template <bool FAST_PACK = false>
 __device__ __forceinline__ void gate_up_group(float cg[8], float cu[8], const uint2 *gw, const uint2 *uw,
                                               const uint8_t *gs, const uint8_t *us, const __half *xr, int g) {
   const uint2 pg = __ldcs(gw + g * WARP);
@@ -391,33 +484,34 @@ __device__ __forceinline__ void gate_up_group(float cg[8], float cu[8], const ui
   const unsigned int su = __ldg(us + g * WARP);
   uint4 a01, a23;
   load_a(xr, g, a01, a23);
-  mma_group(cg, pg, sg, a01, a23);
-  mma_group(cu, pu, su, a01, a23);
+  mma_group<FAST_PACK>(cg, pg, sg, a01, a23);
+  mma_group<FAST_PACK>(cu, pu, su, a01, a23);
 }
 
-template <bool UNROLLED>
+template <bool UNROLLED, bool FAST_PACK = false>
 __device__ __forceinline__ void gate_up_slice(float cg[8], float cu[8], const uint2 *gw, const uint2 *uw,
                                               const uint8_t *gs, const uint8_t *us, const __half *xr, int g0,
                                               int g1) {
   if (UNROLLED && g1 - g0 == M1_GROUPS_PER_WARP) {
 #pragma unroll
     for (int i = 0; i < M1_GROUPS_PER_WARP; ++i) {
-      gate_up_group(cg, cu, gw, uw, gs, us, xr, g0 + i);
+      gate_up_group<FAST_PACK>(cg, cu, gw, uw, gs, us, xr, g0 + i);
     }
     return;
   }
 #pragma unroll M1_GROUPS_PER_WARP
   for (int g = g0; g < g1; ++g) {
-    gate_up_group(cg, cu, gw, uw, gs, us, xr, g);
+    gate_up_group<FAST_PACK>(cg, cu, gw, uw, gs, us, xr, g);
   }
 }
 
+template <bool FAST_PACK = false>
 __device__ __forceinline__ void grouped_gate_up_slice(float cg[8], float cu[8], const uint2 *gw, const uint2 *uw,
                                                       const uint8_t *gs, const uint8_t *us, const __half *xr, int g0,
                                                       int g1) {
 #pragma unroll GROUPED_SLICE_UNROLL
   for (int g = g0; g < g1; ++g) {
-    gate_up_group(cg, cu, gw, uw, gs, us, xr, g);
+    gate_up_group<FAST_PACK>(cg, cu, gw, uw, gs, us, xr, g);
   }
 }
 
@@ -426,32 +520,34 @@ constexpr int gate_up_min_blocks(int threads, bool shared) {
   return (shared && base == 4) ? 3 : base;
 }
 
-// grid: (inter / 32, routes [+ extra rows]), block: SPLIT / SLICES warps, each walking SLICES of the SPLIT k slices. With
-// SHARED, grid rows from `sd.routes` on run the shared down projection.
-template <int SPLIT, int SLICES, bool SHARED>
+// grid: (inter / 32, [sd.grid_rows +] routes), block: SPLIT / SLICES warps. With SHARED, leading grid rows run the
+// shared down projection first so long shared-down warps do not lag behind routed tiles.
+template <int SPLIT, int SLICES, bool SHARED, bool FAST_PACK = false>
 __global__ void __launch_bounds__(SPLIT / SLICES * WARP, gate_up_min_blocks(SPLIT / SLICES * WARP, SHARED))
     glm5_nvfp4_gate_up_kernel(const __half *__restrict__ x, Nvfp4Experts gate, Nvfp4Experts up,
                               const uint32_t *__restrict__ ids, __half *__restrict__ out, int topk, int n, int k,
-                              float limit, int expert_base, int local_experts, SharedDown sd) {
+                              float limit, int expert_base, int expert_stride, int local_experts, SharedDown sd) {
   constexpr int WARPS = SPLIT / SLICES;
   __shared__ float part[2][SPLIT][TILE_ROWS];
   const int lane = threadIdx.x % WARP;
   const int warp = threadIdx.x / WARP;
-  if (SHARED && (int)blockIdx.y >= sd.routes) {
-    const int warp_id = ((blockIdx.y - sd.routes) * gridDim.x + blockIdx.x) * WARPS + warp;
-    if (sd.tc != 0) {
-      const int row0 = warp_id * TC_FRONT_ROWS;
-      if (row0 < sd.rows) {
-        shared_down_tc_warp(sd.w, sd.w_q, sd.w_s, sd.a, sd.out, sd.tokens, sd.rows, sd.inner, row0, lane);
+  if constexpr (SHARED) {
+    if ((int)blockIdx.y < sd.grid_rows) {
+      const int warp_id = (blockIdx.y * gridDim.x + blockIdx.x) * WARPS + warp;
+      if (sd.tc != 0) {
+        const int row0 = warp_id * TC_FRONT_ROWS;
+        if (row0 < sd.rows) {
+          shared_down_tc_warp(sd.w, sd.w_q, sd.w_s, sd.a, sd.out, sd.tokens, sd.rows, sd.inner, row0, lane);
+        }
+      } else if (warp_id < sd.rows) {
+        dense_row_warp(sd.w, sd.a, sd.out, sd.tokens, sd.rows, sd.inner, warp_id, lane);
       }
-    } else if (warp_id < sd.rows) {
-      dense_row_warp(sd.w, sd.a, sd.out, sd.tokens, sd.rows, sd.inner, warp_id, lane);
+      return;
     }
-    return;
   }
-  const int route = blockIdx.y;
-  const int local_e = static_cast<int>(ids[route]) - expert_base;
-  if (local_e < 0 || local_e >= local_experts) {
+  const int route = SHARED ? ((int)blockIdx.y - sd.grid_rows) : (int)blockIdx.y;
+  const int local_e = map_local_expert(static_cast<int>(ids[route]), expert_base, expert_stride, local_experts);
+  if (local_e < 0) {
     return;
   }
   const size_t row0 = static_cast<size_t>(local_e) * n + blockIdx.x * TILE_ROWS;
@@ -468,7 +564,7 @@ __global__ void __launch_bounds__(SPLIT / SLICES * WARP, gate_up_min_blocks(SPLI
     const int slice = s * WARPS + warp;
     float cg[8] = {};
     float cu[8] = {};
-    gate_up_slice<(SLICES > 1)>(cg, cu, gw, uw, gs, us, xr, slice * per, min(groups, (slice + 1) * per));
+    gate_up_slice<(SLICES > 1), FAST_PACK>(cg, cu, gw, uw, gs, us, xr, slice * per, min(groups, (slice + 1) * per));
     store_row0(part[0][slice], cg, lane);
     store_row0(part[1][slice], cu, lane);
   }
@@ -493,7 +589,7 @@ __global__ void __launch_bounds__(SPLIT / SLICES * WARP, gate_up_min_blocks(SPLI
   }
 }
 
-template <int SPLIT, bool SHARED>
+template <int SPLIT, bool SHARED, bool FAST_PACK = false>
 __global__ void __launch_bounds__(SPLIT *WARP, gate_up_min_blocks(SPLIT *WARP, SHARED))
     glm5_nvfp4_grouped_gate_up_kernel(const __half *__restrict__ x, Nvfp4Experts gate, Nvfp4Experts up,
                                       const MoeDecodeTile *__restrict__ tiles, const int32_t *__restrict__ num_tiles,
@@ -501,22 +597,25 @@ __global__ void __launch_bounds__(SPLIT *WARP, gate_up_min_blocks(SPLIT *WARP, S
   __shared__ float part[2][SPLIT][4][TILE_ROWS];
   const int lane = threadIdx.x % WARP;
   const int warp = threadIdx.x / WARP;
-  if (SHARED && (int)blockIdx.y >= sd.routes) {
-    const int warp_id = ((blockIdx.y - sd.routes) * gridDim.x + blockIdx.x) * SPLIT + warp;
-    if (sd.tc != 0) {
-      const int row0 = warp_id * TC_FRONT_ROWS;
-      if (row0 < sd.rows) {
-        shared_down_tc_warp(sd.w, sd.w_q, sd.w_s, sd.a, sd.out, sd.tokens, sd.rows, sd.inner, row0, lane);
+  if constexpr (SHARED) {
+    if ((int)blockIdx.y < sd.grid_rows) {
+      const int warp_id = (blockIdx.y * gridDim.x + blockIdx.x) * SPLIT + warp;
+      if (sd.tc != 0) {
+        const int row0 = warp_id * TC_FRONT_ROWS;
+        if (row0 < sd.rows) {
+          shared_down_tc_warp(sd.w, sd.w_q, sd.w_s, sd.a, sd.out, sd.tokens, sd.rows, sd.inner, row0, lane);
+        }
+      } else if (warp_id < sd.rows) {
+        dense_row_warp(sd.w, sd.a, sd.out, sd.tokens, sd.rows, sd.inner, warp_id, lane);
       }
-    } else if (warp_id < sd.rows) {
-      dense_row_warp(sd.w, sd.a, sd.out, sd.tokens, sd.rows, sd.inner, warp_id, lane);
+      return;
     }
+  }
+  const int tile_y = SHARED ? ((int)blockIdx.y - sd.grid_rows) : (int)blockIdx.y;
+  if (tile_y >= __ldg(num_tiles)) {
     return;
   }
-  if ((int)blockIdx.y >= __ldg(num_tiles)) {
-    return;
-  }
-  const MoeDecodeTile *tp = tiles + blockIdx.y;
+  const MoeDecodeTile *tp = tiles + tile_y;
   const int td_expert = __ldg(&tp->expert);
   const int td_count = __ldg(&tp->count);
   const size_t row0 = (size_t)td_expert * n + blockIdx.x * TILE_ROWS;
@@ -533,9 +632,9 @@ __global__ void __launch_bounds__(SPLIT *WARP, gate_up_min_blocks(SPLIT *WARP, S
   float cg[8] = {};
   float cu[8] = {};
   if constexpr (SPLIT <= GROUPED_WIDE_MAX_SPLIT) {
-    grouped_gate_up_slice(cg, cu, gw, uw, gs, us, xr, warp * per, min(groups, (warp + 1) * per));
+    grouped_gate_up_slice<FAST_PACK>(cg, cu, gw, uw, gs, us, xr, warp * per, min(groups, (warp + 1) * per));
   } else {
-    gate_up_slice<false>(cg, cu, gw, uw, gs, us, xr, warp * per, min(groups, (warp + 1) * per));
+    gate_up_slice<false, FAST_PACK>(cg, cu, gw, uw, gs, us, xr, warp * per, min(groups, (warp + 1) * per));
   }
   store_half4(part[0][warp], cg, lane, false);
   store_half4(part[1][warp], cu, lane, false);
@@ -603,12 +702,12 @@ __device__ __forceinline__ void take_row0(float row[4], float c[8]) {
 
 // grid: (hidden / 32, tokens), block: TOPK warps; warp w owns route slot w over both k halves. Route outputs are
 // rounded to f16 like the unfused gather, summed weighted in slot order, then the shared expert output is added.
-template <int TOPK>
+template <int TOPK, bool FAST_PACK = false>
 __global__ void __launch_bounds__(TOPK *WARP, DOWN_MIN_BLOCKS)
     glm5_nvfp4_down_reduce_kernel(const __half *__restrict__ act, Nvfp4Experts down,
                                   const uint32_t *__restrict__ ids, const float *__restrict__ topk_weights,
                                   const __half *__restrict__ shared_out, __half *__restrict__ out, int n, int k,
-                                  int expert_base, int local_experts) {
+                                  int expert_base, int expert_stride, int local_experts) {
   __shared__ float part[TOPK][TILE_ROWS];
   const int lane = threadIdx.x % WARP;
   const int slot = threadIdx.x / WARP;
@@ -619,8 +718,8 @@ __global__ void __launch_bounds__(TOPK *WARP, DOWN_MIN_BLOCKS)
   if (slot == 0 && shared_out != nullptr) {
     shared = __half2float(shared_out[(size_t)token * n + col]);
   }
-  const int local_e = static_cast<int>(ids[route]) - expert_base;
-  if (local_e < 0 || local_e >= local_experts) {
+  const int local_e = map_local_expert(static_cast<int>(ids[route]), expert_base, expert_stride, local_experts);
+  if (local_e < 0) {
     part[slot][lane] = 0.0f;
   } else {
     const size_t row0 = static_cast<size_t>(local_e) * n + blockIdx.x * TILE_ROWS;
@@ -641,9 +740,9 @@ __global__ void __launch_bounds__(TOPK *WARP, DOWN_MIN_BLOCKS)
     float c[8] = {};
     float lo[4];
     float hi[4];
-    m1_groups(c, down, off, xr, 0, per);
+    m1_groups<FAST_PACK>(c, down, off, xr, 0, per);
     take_row0(lo, c);
-    m1_groups(c, down, off, xr, per, groups);
+    m1_groups<FAST_PACK>(c, down, off, xr, per, groups);
     take_row0(hi, c);
     if (writer) {
       const float scale[4] = {scale_lo.x, scale_lo.y, scale_hi.x, scale_hi.y};
@@ -669,6 +768,7 @@ __global__ void __launch_bounds__(TOPK *WARP, DOWN_MIN_BLOCKS)
   out[(size_t)token * n + col] = __float2half_rn(total);
 }
 
+template <bool FAST_PACK = false>
 __global__ void __launch_bounds__(DOWN_GROUPED_WARPS *WARP, DOWN_GROUPED_MIN_BLOCKS)
     glm5_nvfp4_grouped_down_kernel(const __half *__restrict__ act, Nvfp4Experts down,
                                    const MoeDecodeTile *__restrict__ tiles, const int32_t *__restrict__ num_tiles,
@@ -697,7 +797,7 @@ __global__ void __launch_bounds__(DOWN_GROUPED_WARPS *WARP, DOWN_GROUPED_MIN_BLO
     const int route_in = (int)__ldg(&tp->routes[r_in < td_count ? r_in : 0]);
     const __half *xr = act + (size_t)route_in * k;
     float c[8] = {};
-    m1_groups(c, down, off, xr, g0, g1);
+    m1_groups<FAST_PACK>(c, down, off, xr, g0, g1);
     const int r_hi = (lane & 16) ? 4 : 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -719,7 +819,8 @@ __global__ void __launch_bounds__(DOWN_GROUPED_WARPS *WARP, DOWN_GROUPED_MIN_BLO
 __global__ void __launch_bounds__(ROUTE_SUM_THREADS)
     glm5_decode_route_sum_kernel(const __half2 *__restrict__ ys, const uint32_t *__restrict__ ids,
                                  const float *__restrict__ weights, const __half2 *__restrict__ shared,
-                                 __half2 *__restrict__ out, int topk, int cols2, int expert_base, int local_experts) {
+                                 __half2 *__restrict__ out, int topk, int cols2, int expert_base, int expert_stride,
+                                 int local_experts) {
   const int t = blockIdx.y;
   const int c = blockIdx.x * ROUTE_SUM_THREADS + threadIdx.x;
   if (c >= cols2) {
@@ -728,8 +829,8 @@ __global__ void __launch_bounds__(ROUTE_SUM_THREADS)
   float2 acc = make_float2(0.0f, 0.0f);
   for (int k = 0; k < topk; ++k) {
     const size_t route = (size_t)t * topk + k;
-    const int local_e = static_cast<int>(ids[route]) - expert_base;
-    if (local_e >= 0 && local_e < local_experts) {
+    const int local_e = map_local_expert(static_cast<int>(ids[route]), expert_base, expert_stride, local_experts);
+    if (local_e >= 0) {
       const float w = weights[route];
       const float2 v = __half22float2(ys[route * cols2 + c]);
       acc.x = __fadd_rn(acc.x, __fmul_rn(w, v.x));
@@ -829,6 +930,124 @@ __device__ __forceinline__ void route_topk_warp(const float *logits_row, const f
   }
 }
 
+__device__ __forceinline__ void route_topk_warp_f16(const __half *__restrict__ logits_row,
+                                                    const float *__restrict__ bias, uint32_t *ids_row,
+                                                    float *weights_row, int experts, float route_scale, int lane) {
+  unsigned long long key[ROUTE_SLOTS];
+#pragma unroll
+  for (int i = 0; i < ROUTE_SLOTS; ++i) {
+    const int e = lane + WARP * i;
+    key[i] = 0ull;
+    if (e < experts) {
+      const float sv = 1.0f / (1.0f + __expf(-__half2float(__ldg(logits_row + e))));
+      key[i] = route_key(sv + __ldg(bias + e), e);
+    }
+  }
+  float top_s = 0.0f;
+  int top_e = 0;
+  float sum = 0.0f;
+#pragma unroll
+  for (int k = 0; k < GLM5_TOPK; ++k) {
+    unsigned long long best = 0ull;
+#pragma unroll
+    for (int i = 0; i < ROUTE_SLOTS; ++i) {
+      best = key[i] > best ? key[i] : best;
+    }
+#pragma unroll
+    for (int offset = WARP / 2; offset > 0; offset /= 2) {
+      const unsigned long long other = __shfl_xor_sync(FULL_MASK, best, offset);
+      best = other > best ? other : best;
+    }
+    const int e = (int)~(unsigned int)best;
+    const int slot = e / WARP;
+    if (lane == e % WARP) {
+#pragma unroll
+      for (int i = 0; i < ROUTE_SLOTS; ++i) {
+        if (i == slot) {
+          key[i] = 0ull;
+        }
+      }
+    }
+    float picked = 0.0f;
+    if (lane == 0) {
+      picked = 1.0f / (1.0f + __expf(-__half2float(__ldg(logits_row + e))));
+    }
+    picked = __shfl_sync(FULL_MASK, picked, 0);
+    sum += picked;
+    if (lane == k) {
+      top_s = picked;
+      top_e = e;
+    }
+  }
+  if (lane < GLM5_TOPK) {
+    ids_row[lane] = (uint32_t)top_e;
+    weights_row[lane] = top_s * (route_scale / (sum + ROUTE_NORM_EPS));
+  }
+}
+
+// One warp per token: top-8 routing over cols [0, experts) and clamped SwiGLU over [experts, experts + 2*shared_inter).
+__global__ void __launch_bounds__(ROUTE_WARPS *WARP)
+    glm5_fused_route_swiglu_f16_kernel(const __half *__restrict__ fused, const float *__restrict__ bias,
+                                       uint32_t *__restrict__ ids, float *__restrict__ weights,
+                                       __half *__restrict__ shared_act, int tokens, int experts, int shared_inter,
+                                       float route_scale, float swiglu_limit) {
+  const int token = blockIdx.x * ROUTE_WARPS + threadIdx.x / WARP;
+  if (token >= tokens) {
+    return;
+  }
+  const int lane = threadIdx.x % WARP;
+  const size_t stride = static_cast<size_t>(experts + 2 * shared_inter);
+  const __half *row = fused + static_cast<size_t>(token) * stride;
+  route_topk_warp_f16(row, bias, ids + static_cast<size_t>(token) * GLM5_TOPK,
+                      weights + static_cast<size_t>(token) * GLM5_TOPK, experts, route_scale, lane);
+  const __half *gate = row + experts;
+  const __half *up = gate + shared_inter;
+  __half *dst = shared_act + static_cast<size_t>(token) * shared_inter;
+  for (int c = lane; c < shared_inter; c += WARP) {
+    dst[c] = __float2half_rn(clamped_swiglu_f(__ldg(gate + c), __ldg(up + c), swiglu_limit));
+  }
+}
+
+__global__ void __launch_bounds__(FAST_PACK_THREADS)
+    glm5_nvfp4_fast_pack_inplace_kernel(uint32_t *__restrict__ words, size_t count) {
+  const size_t stride = static_cast<size_t>(gridDim.x) * FAST_PACK_THREADS;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * FAST_PACK_THREADS + threadIdx.x; i < count; i += stride) {
+    words[i] = nvfp4_fast_pack_u32(words[i]);
+  }
+}
+
+__global__ void __launch_bounds__(FAST_PACK_THREADS)
+    glm5_nvfp4_fast_unpack_inplace_kernel(uint32_t *__restrict__ words, size_t count) {
+  const size_t stride = static_cast<size_t>(gridDim.x) * FAST_PACK_THREADS;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * FAST_PACK_THREADS + threadIdx.x; i < count; i += stride) {
+    words[i] = nvfp4_fast_unpack_u32(words[i]);
+  }
+}
+
+__global__ void __launch_bounds__(FAST_PACK_THREADS)
+    glm5_nvfp4_fast_decode_parity_kernel(const uint32_t *__restrict__ words, const uint8_t *__restrict__ scales,
+                                         uint32_t *__restrict__ ref_out, uint32_t *__restrict__ fast_out,
+                                         size_t count) {
+  const size_t stride = static_cast<size_t>(gridDim.x) * FAST_PACK_THREADS;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * FAST_PACK_THREADS + threadIdx.x; i < count; i += stride) {
+    const uint32_t w = words[i];
+    const __half2 sc = group_scale(static_cast<unsigned int>(scales[i]));
+    __half2 r[4];
+    __half2 f[4];
+    decode8<false>(w, sc, r);
+    decode8<true>(nvfp4_fast_pack_u32(w), sc, f);
+    uint32_t rb[4];
+    uint32_t fb[4];
+    memcpy(rb, r, sizeof(rb));
+    memcpy(fb, f, sizeof(fb));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      ref_out[i * 4 + j] = rb[j];
+      fast_out[i * 4 + j] = fb[j];
+    }
+  }
+}
+
 // grid: ceil(tokens / ROUTE_WARPS), one warp per token.
 __global__ void __launch_bounds__(ROUTE_WARPS *WARP)
     glm5_route_topk_kernel(const float *__restrict__ logits, const float *__restrict__ bias,
@@ -843,23 +1062,25 @@ __global__ void __launch_bounds__(ROUTE_WARPS *WARP)
 
 struct BinSmem {
   uint32_t counts[MAX_ROUTE_EXPERTS];
+  uint32_t offsets[MAX_ROUTE_EXPERTS];
   uint16_t ids[MAX_DECODE_ROUTES];
+  uint16_t sorted[MAX_DECODE_ROUTES];
   uint16_t active_exp[MAX_ROUTE_EXPERTS];
   uint16_t active_tile[MAX_ROUTE_EXPERTS];
   int32_t num_active;
 };
 
-// Deterministic expert-major route binning into up to 8 routes per mma.m8n8k4 tile.
+// Parallel O(routes) expert-major route binning into up to 8 routes per mma.m8n8k4 tile in SMEM.
 __device__ __forceinline__ void bin_decode_routes(const uint32_t *ids, int routes, int experts, int expert_base,
-                                                  MoeDecodeTile *tiles, int32_t *num_tiles_out, BinSmem &s) {
+                                                  int expert_stride, MoeDecodeTile *tiles, int32_t *num_tiles_out,
+                                                  BinSmem &s) {
   const int tid = threadIdx.x;
   for (int e = tid; e < experts; e += FRONT_WARPS * WARP) {
     s.counts[e] = 0u;
   }
   for (int r = tid; r < routes; r += FRONT_WARPS * WARP) {
-    const int le = static_cast<int>(ids[r]) - expert_base;
-    const bool in_island = (le >= 0 && le < experts);
-    s.ids[r] = in_island ? static_cast<uint16_t>(le) : static_cast<uint16_t>(0xffffu);
+    const int le = map_local_expert(static_cast<int>(ids[r]), expert_base, expert_stride, experts);
+    s.ids[r] = le >= 0 ? static_cast<uint16_t>(le) : static_cast<uint16_t>(0xffffu);
   }
   __syncthreads();
   for (int r = tid; r < routes; r += FRONT_WARPS * WARP) {
@@ -872,6 +1093,7 @@ __device__ __forceinline__ void bin_decode_routes(const uint32_t *ids, int route
   if (tid < WARP) {
     int occ_base = 0;
     int tile_base = 0;
+    int row_base = 0;
     for (int base = 0; base < experts; base += WARP) {
       const int e = base + tid;
       const uint32_t cnt = e < experts ? s.counts[e] : 0u;
@@ -879,14 +1101,20 @@ __device__ __forceinline__ void bin_decode_routes(const uint32_t *ids, int route
       const int ntiles = static_cast<int>((cnt + GLM5_TOPK - 1u) / GLM5_TOPK);
       int occ_inc = occ;
       int tile_inc = ntiles;
+      int row_inc = static_cast<int>(cnt);
 #pragma unroll
       for (int offset = 1; offset < WARP; offset *= 2) {
         const int o = __shfl_up_sync(FULL_MASK, occ_inc, offset);
         const int t = __shfl_up_sync(FULL_MASK, tile_inc, offset);
+        const int rw = __shfl_up_sync(FULL_MASK, row_inc, offset);
         if (tid >= offset) {
           occ_inc += o;
           tile_inc += t;
+          row_inc += rw;
         }
+      }
+      if (e < experts) {
+        s.offsets[e] = static_cast<uint32_t>(row_base + row_inc - static_cast<int>(cnt));
       }
       if (occ) {
         const int idx = occ_base + occ_inc - 1;
@@ -895,6 +1123,7 @@ __device__ __forceinline__ void bin_decode_routes(const uint32_t *ids, int route
       }
       occ_base += __shfl_sync(FULL_MASK, occ_inc, WARP - 1);
       tile_base += __shfl_sync(FULL_MASK, tile_inc, WARP - 1);
+      row_base += __shfl_sync(FULL_MASK, row_inc, WARP - 1);
     }
     if (tid == 0) {
       s.num_active = occ_base;
@@ -902,45 +1131,46 @@ __device__ __forceinline__ void bin_decode_routes(const uint32_t *ids, int route
     }
   }
   __syncthreads();
+  for (int r = tid; r < routes; r += FRONT_WARPS * WARP) {
+    const uint16_t le = s.ids[r];
+    if (le < static_cast<uint16_t>(experts)) {
+      const uint32_t pos = atomicAdd(&s.offsets[le], 1u);
+      s.sorted[pos] = static_cast<uint16_t>(r);
+    }
+  }
+  __syncthreads();
   for (int a = tid; a < s.num_active; a += FRONT_WARPS * WARP) {
     const uint16_t e = s.active_exp[a];
+    const int total_cnt = static_cast<int>(s.counts[e]);
+    const int start = static_cast<int>(s.offsets[e]) - total_cnt;
     int t_idx = s.active_tile[a];
-    int cnt = 0;
-    uint32_t r0 = 0u;
-    uint32_t r1 = 0u;
-    uint32_t r2 = 0u;
-    uint32_t r3 = 0u;
-    for (int r = 0; r < routes; ++r) {
-      if (s.ids[r] == e) {
-        const uint32_t v = static_cast<uint32_t>(r) << ((cnt & 1) * 16);
-        const int p = cnt >> 1;
+    for (int off = 0; off < total_cnt; off += GLM5_TOPK) {
+      const int cnt = min(GLM5_TOPK, total_cnt - off);
+      uint32_t r0 = 0u;
+      uint32_t r1 = 0u;
+      uint32_t r2 = 0u;
+      uint32_t r3 = 0u;
+      for (int j = 0; j < cnt; ++j) {
+        const uint32_t v = static_cast<uint32_t>(s.sorted[start + off + j]) << ((j & 1) * 16);
+        const int p = j >> 1;
         r0 = p == 0 ? (r0 | v) : r0;
         r1 = p == 1 ? (r1 | v) : r1;
         r2 = p == 2 ? (r2 | v) : r2;
         r3 = p == 3 ? (r3 | v) : r3;
-        if (++cnt == GLM5_TOPK) {
-          uint4 *dst = reinterpret_cast<uint4 *>(tiles + t_idx);
-          dst[0] = make_uint4(static_cast<uint32_t>(e), static_cast<uint32_t>(GLM5_TOPK), r0, r1);
-          dst[1] = make_uint4(r2, r3, 0u, 0u);
-          ++t_idx;
-          cnt = 0;
-          r0 = r1 = r2 = r3 = 0u;
-        }
       }
-    }
-    if (cnt > 0) {
       uint4 *dst = reinterpret_cast<uint4 *>(tiles + t_idx);
       dst[0] = make_uint4(static_cast<uint32_t>(e), static_cast<uint32_t>(cnt), r0, r1);
       dst[1] = make_uint4(r2, r3, 0u, 0u);
+      ++t_idx;
     }
   }
 }
 
 __global__ void __launch_bounds__(FRONT_WARPS *WARP)
     glm5_bin_routes_kernel(const uint32_t *__restrict__ ids, int routes, int experts, int expert_base,
-                           MoeDecodeTile *__restrict__ tiles, int32_t *__restrict__ num_tiles) {
+                           int expert_stride, MoeDecodeTile *__restrict__ tiles, int32_t *__restrict__ num_tiles) {
   __shared__ BinSmem s;
-  bin_decode_routes(ids, routes, experts, expert_base, tiles, num_tiles, s);
+  bin_decode_routes(ids, routes, experts, expert_base, expert_stride, tiles, num_tiles, s);
 }
 
 // What the router blocks of the front kernel need to pick the routes themselves: the last of them to finish (by `counter`,
@@ -954,6 +1184,7 @@ struct RouteFold {
   int32_t *num_tiles;
   float scale;
   int expert_base;
+  int expert_stride;
   int local_experts;
 };
 
@@ -1145,8 +1376,8 @@ __global__ void __launch_bounds__(FRONT_WARPS *WARP, FRONT_MIN_BLOCKS_MULTI)
   }
   if (tokens > 1 && route.tiles != nullptr && route.num_tiles != nullptr) {
     __syncthreads();
-    bin_decode_routes(route.ids, tokens * GLM5_TOPK, route.local_experts, route.expert_base, route.tiles,
-                      route.num_tiles, sh.bin);
+    bin_decode_routes(route.ids, tokens * GLM5_TOPK, route.local_experts, route.expert_base, route.expert_stride,
+                      route.tiles, route.num_tiles, sh.bin);
   }
 }
 
@@ -1337,8 +1568,8 @@ __global__ void __launch_bounds__(FRONT_WARPS *WARP, TC_FRONT_MIN_BLOCKS)
   }
   if (tokens > 1 && route.tiles != nullptr && route.num_tiles != nullptr) {
     __syncthreads();
-    bin_decode_routes(route.ids, tokens * GLM5_TOPK, route.local_experts, route.expert_base, route.tiles,
-                      route.num_tiles, sh.bin);
+    bin_decode_routes(route.ids, tokens * GLM5_TOPK, route.local_experts, route.expert_base, route.expert_stride,
+                      route.tiles, route.num_tiles, sh.bin);
   }
 }
 
@@ -1529,8 +1760,8 @@ __global__ void __launch_bounds__(FRONT_WARPS *WARP, TC_FRONT_TC8_MIN_BLOCKS)
   }
   if (tokens > 1 && route.tiles != nullptr && route.num_tiles != nullptr) {
     __syncthreads();
-    bin_decode_routes(route.ids, tokens * GLM5_TOPK, route.local_experts, route.expert_base, route.tiles,
-                      route.num_tiles, sh.bin);
+    bin_decode_routes(route.ids, tokens * GLM5_TOPK, route.local_experts, route.expert_base, route.expert_stride,
+                      route.tiles, route.num_tiles, sh.bin);
   }
 }
 
@@ -1629,6 +1860,8 @@ struct Glm5Nvfp4DecodeArgs {
   int32_t inter;
   float swiglu_limit;
   int32_t expert_base;
+  int32_t expert_stride;
+  int32_t fast_pack;
 };
 
 static bool use_grouped_decode(const Glm5Nvfp4DecodeArgs &a) {
@@ -1636,7 +1869,7 @@ static bool use_grouped_decode(const Glm5Nvfp4DecodeArgs &a) {
          a.tiles != nullptr && a.num_tiles != nullptr && a.ys != nullptr;
 }
 
-template <int SPLIT, int SLICES>
+template <int SPLIT, int SLICES, bool FAST_PACK>
 static cudaError_t launch_gate_up_kernel(dim3 grid, const Glm5Nvfp4DecodeArgs &a, const SharedDown *sd,
                                          cudaStream_t stream) {
   constexpr int WARPS = SPLIT / SLICES;
@@ -1645,18 +1878,23 @@ static cudaError_t launch_gate_up_kernel(dim3 grid, const Glm5Nvfp4DecodeArgs &a
   const __half *x = static_cast<const __half *>(a.x);
   __half *act = static_cast<__half *>(a.act);
   if (sd == nullptr) {
-    glm5_nvfp4_gate_up_kernel<SPLIT, SLICES, false><<<grid, WARPS * WARP, 0, stream>>>(
-        x, gate, up, a.ids, act, a.topk, a.inter, a.hidden, a.swiglu_limit, a.expert_base, a.experts, SharedDown{});
+    glm5_nvfp4_gate_up_kernel<SPLIT, SLICES, false, FAST_PACK><<<grid, WARPS * WARP, 0, stream>>>(
+        x, gate, up, a.ids, act, a.topk, a.inter, a.hidden, a.swiglu_limit, a.expert_base, a.expert_stride, a.experts,
+        SharedDown{});
   } else {
-    const int sd_warps = sd->tc != 0 ? (sd->rows + TC_FRONT_ROWS - 1) / TC_FRONT_ROWS : sd->rows;
-    grid.y += ((sd_warps + WARPS - 1) / WARPS + grid.x - 1) / grid.x;
-    glm5_nvfp4_gate_up_kernel<SPLIT, SLICES, true><<<grid, WARPS * WARP, 0, stream>>>(
-        x, gate, up, a.ids, act, a.topk, a.inter, a.hidden, a.swiglu_limit, a.expert_base, a.experts, *sd);
+    SharedDown sd_local = *sd;
+    const int sd_warps = sd_local.tc != 0 ? (sd_local.rows + TC_FRONT_ROWS - 1) / TC_FRONT_ROWS : sd_local.rows;
+    const int sd_rows = ((sd_warps + WARPS - 1) / WARPS + grid.x - 1) / grid.x;
+    sd_local.grid_rows = sd_rows;
+    grid.y += sd_rows;
+    glm5_nvfp4_gate_up_kernel<SPLIT, SLICES, true, FAST_PACK><<<grid, WARPS * WARP, 0, stream>>>(
+        x, gate, up, a.ids, act, a.topk, a.inter, a.hidden, a.swiglu_limit, a.expert_base, a.expert_stride, a.experts,
+        sd_local);
   }
   return cudaGetLastError();
 }
 
-template <int SPLIT>
+template <int SPLIT, bool FAST_PACK>
 static cudaError_t launch_grouped_gate_up_kernel(dim3 grid, const Glm5Nvfp4DecodeArgs &a, const SharedDown *sd,
                                                  cudaStream_t stream) {
   const Nvfp4Experts gate = {a.weight[0], a.scales[0], a.global_scales[0]};
@@ -1667,28 +1905,30 @@ static cudaError_t launch_grouped_gate_up_kernel(dim3 grid, const Glm5Nvfp4Decod
   const int routed_y = max_decode_tiles(a.tokens * a.topk, a.experts);
   grid.y = routed_y;
   if (sd == nullptr) {
-    glm5_nvfp4_grouped_gate_up_kernel<SPLIT, false><<<grid, SPLIT * WARP, 0, stream>>>(
+    glm5_nvfp4_grouped_gate_up_kernel<SPLIT, false, FAST_PACK><<<grid, SPLIT * WARP, 0, stream>>>(
         x, gate, up, tiles, a.num_tiles, act, a.topk, a.inter, a.hidden, a.swiglu_limit, SharedDown{});
   } else {
     SharedDown sd_local = *sd;
-    sd_local.routes = routed_y;
     const int sd_warps = sd_local.tc != 0 ? (sd_local.rows + TC_FRONT_ROWS - 1) / TC_FRONT_ROWS : sd_local.rows;
-    grid.y += ((sd_warps + SPLIT - 1) / SPLIT + grid.x - 1) / grid.x;
-    glm5_nvfp4_grouped_gate_up_kernel<SPLIT, true><<<grid, SPLIT * WARP, 0, stream>>>(
+    const int sd_rows = ((sd_warps + SPLIT - 1) / SPLIT + grid.x - 1) / grid.x;
+    sd_local.grid_rows = sd_rows;
+    grid.y = routed_y + sd_rows;
+    glm5_nvfp4_grouped_gate_up_kernel<SPLIT, true, FAST_PACK><<<grid, SPLIT * WARP, 0, stream>>>(
         x, gate, up, tiles, a.num_tiles, act, a.topk, a.inter, a.hidden, a.swiglu_limit, sd_local);
   }
   return cudaGetLastError();
 }
 
-// The routed gate/up, plus the shared down projection as trailing grid rows when `sd` is given.
-static cudaError_t launch_gate_up(const Glm5Nvfp4DecodeArgs &a, const SharedDown *sd, cudaStream_t stream) {
+// The routed gate/up, plus the shared down projection as leading grid rows when `sd` is given.
+template <bool FAST_PACK>
+static cudaError_t launch_gate_up_impl(const Glm5Nvfp4DecodeArgs &a, const SharedDown *sd, cudaStream_t stream) {
   const dim3 grid(a.inter / TILE_ROWS, a.tokens * a.topk);
   if (use_grouped_decode(a)) {
     const int gsplit = grouped_m1_split(a.hidden / NVFP4_GROUP, a.tokens * a.topk);
     switch (gsplit) {
 #define GLM5_GROUPED_GATE_UP_CASE(S) \
   case S:                            \
-    return launch_grouped_gate_up_kernel<S>(grid, a, sd, stream);
+    return launch_grouped_gate_up_kernel<S, FAST_PACK>(grid, a, sd, stream);
       GLM5_M1_SPLITS(GLM5_GROUPED_GATE_UP_CASE)
 #undef GLM5_GROUPED_GATE_UP_CASE
       default:
@@ -1697,12 +1937,12 @@ static cudaError_t launch_gate_up(const Glm5Nvfp4DecodeArgs &a, const SharedDown
   }
   const int split = m1_split(a.hidden / NVFP4_GROUP);
   if (split == M1_MAX_SPLIT && gate_up_pairs(grid.x * grid.y, V100_SMS)) {
-    return launch_gate_up_kernel<M1_MAX_SPLIT, GATE_UP_PAIR_SLICES>(grid, a, sd, stream);
+    return launch_gate_up_kernel<M1_MAX_SPLIT, GATE_UP_PAIR_SLICES, FAST_PACK>(grid, a, sd, stream);
   }
   switch (split) {
 #define GLM5_GATE_UP_CASE(S) \
   case S:                    \
-    return launch_gate_up_kernel<S, 1>(grid, a, sd, stream);
+    return launch_gate_up_kernel<S, 1, FAST_PACK>(grid, a, sd, stream);
     GLM5_M1_SPLITS(GLM5_GATE_UP_CASE)
 #undef GLM5_GATE_UP_CASE
     default:
@@ -1710,17 +1950,22 @@ static cudaError_t launch_gate_up(const Glm5Nvfp4DecodeArgs &a, const SharedDown
   }
 }
 
+static cudaError_t launch_gate_up(const Glm5Nvfp4DecodeArgs &a, const SharedDown *sd, cudaStream_t stream) {
+  return a.fast_pack != 0 ? launch_gate_up_impl<true>(a, sd, stream) : launch_gate_up_impl<false>(a, sd, stream);
+}
+
 extern "C" bool mistralrs_v100_glm5_nvfp4_decode_supported(int32_t topk, int32_t hidden, int32_t inter) {
   return topk == GLM5_TOPK && hidden > 0 && inter > 0 && hidden % TILE_ROWS == 0 && inter % TILE_ROWS == 0;
 }
 
-static cudaError_t launch_down_reduce(const Glm5Nvfp4DecodeArgs &d, cudaStream_t stream) {
+template <bool FAST_PACK>
+static cudaError_t launch_down_reduce_impl(const Glm5Nvfp4DecodeArgs &d, cudaStream_t stream) {
   const Nvfp4Experts down = {d.weight[2], d.scales[2], d.global_scales[2]};
   if (use_grouped_decode(d)) {
     const int col_tiles = d.hidden / TILE_ROWS;
     const int routed_y = max_decode_tiles(d.tokens * d.topk, d.experts);
     const dim3 down_grid((col_tiles + DOWN_GROUPED_TILE_PAIRS - 1) / DOWN_GROUPED_TILE_PAIRS, routed_y);
-    glm5_nvfp4_grouped_down_kernel<<<down_grid, DOWN_GROUPED_WARPS * WARP, 0, stream>>>(
+    glm5_nvfp4_grouped_down_kernel<FAST_PACK><<<down_grid, DOWN_GROUPED_WARPS * WARP, 0, stream>>>(
         static_cast<const __half *>(d.act), down, static_cast<const MoeDecodeTile *>(d.tiles), d.num_tiles,
         static_cast<__half *>(d.ys), d.hidden, d.inter);
     const cudaError_t err = cudaGetLastError();
@@ -1731,13 +1976,18 @@ static cudaError_t launch_down_reduce(const Glm5Nvfp4DecodeArgs &d, cudaStream_t
     const dim3 sum_grid((cols2 + ROUTE_SUM_THREADS - 1) / ROUTE_SUM_THREADS, d.tokens);
     glm5_decode_route_sum_kernel<<<sum_grid, ROUTE_SUM_THREADS, 0, stream>>>(
         static_cast<const __half2 *>(d.ys), d.ids, d.topk_weights, static_cast<const __half2 *>(d.shared_out),
-        static_cast<__half2 *>(d.out), d.topk, cols2, d.expert_base, d.experts);
+        static_cast<__half2 *>(d.out), d.topk, cols2, d.expert_base, d.expert_stride, d.experts);
     return cudaGetLastError();
   }
-  glm5_nvfp4_down_reduce_kernel<GLM5_TOPK><<<dim3(d.hidden / TILE_ROWS, d.tokens), GLM5_TOPK * WARP, 0, stream>>>(
-      static_cast<const __half *>(d.act), down, d.ids, d.topk_weights, static_cast<const __half *>(d.shared_out),
-      static_cast<__half *>(d.out), d.hidden, d.inter, d.expert_base, d.experts);
+  glm5_nvfp4_down_reduce_kernel<GLM5_TOPK, FAST_PACK>
+      <<<dim3(d.hidden / TILE_ROWS, d.tokens), GLM5_TOPK * WARP, 0, stream>>>(
+          static_cast<const __half *>(d.act), down, d.ids, d.topk_weights, static_cast<const __half *>(d.shared_out),
+          static_cast<__half *>(d.out), d.hidden, d.inter, d.expert_base, d.expert_stride, d.experts);
   return cudaGetLastError();
+}
+
+static cudaError_t launch_down_reduce(const Glm5Nvfp4DecodeArgs &d, cudaStream_t stream) {
+  return d.fast_pack != 0 ? launch_down_reduce_impl<true>(d, stream) : launch_down_reduce_impl<false>(d, stream);
 }
 
 // Routed experts for a few decode tokens: optional expert route binning, gate/up with clamped SwiGLU into act, then down.
@@ -1748,8 +1998,9 @@ extern "C" int32_t mistralrs_v100_glm5_nvfp4_moe_decode(const Glm5Nvfp4DecodeArg
     return cudaErrorInvalidValue;
   }
   if (use_grouped_decode(a)) {
-    glm5_bin_routes_kernel<<<1, FRONT_WARPS * WARP, 0, stream>>>(
-        a.ids, a.tokens * a.topk, a.experts, a.expert_base, static_cast<MoeDecodeTile *>(a.tiles), a.num_tiles);
+    glm5_bin_routes_kernel<<<1, FRONT_WARPS * WARP, 0, stream>>>(a.ids, a.tokens * a.topk, a.experts, a.expert_base,
+                                                                 a.expert_stride, static_cast<MoeDecodeTile *>(a.tiles),
+                                                                 a.num_tiles);
   }
   const cudaError_t err = launch_gate_up(a, nullptr, stream);
   if (err != cudaSuccess) {
@@ -1801,6 +2052,8 @@ struct Glm5Nvfp4BlockArgs {
   float swiglu_limit;
   int32_t expert_base;
   int32_t local_experts;
+  int32_t expert_stride;
+  int32_t fast_pack;
 };
 
 extern "C" bool mistralrs_v100_glm5_nvfp4_block_supported(int32_t experts, int32_t topk, int32_t hidden,
@@ -1832,6 +2085,8 @@ static Glm5Nvfp4DecodeArgs routed_args(const Glm5Nvfp4BlockArgs &a) {
   d.inter = a.inter;
   d.swiglu_limit = a.swiglu_limit;
   d.expert_base = a.expert_base;
+  d.expert_stride = a.expert_stride;
+  d.fast_pack = a.fast_pack;
   return d;
 }
 
@@ -1891,6 +2146,7 @@ extern "C" int32_t mistralrs_v100_glm5_nvfp4_moe_block(const Glm5Nvfp4BlockArgs 
                           a.num_tiles,
                           a.route_scale,
                           a.expert_base,
+                          a.expert_stride,
                           local_experts};
   launch_decode_front<true>(a, fold, tc_front, stream);
   const Glm5Nvfp4DecodeArgs d = routed_args(a);
@@ -1900,7 +2156,7 @@ extern "C" int32_t mistralrs_v100_glm5_nvfp4_moe_block(const Glm5Nvfp4BlockArgs 
                                   sd_w8 ? a.shared_down_s : nullptr,
                                   static_cast<const __half *>(a.shared_act),
                                   static_cast<__half *>(a.shared_out),
-                                  a.tokens * a.topk,
+                                  0,
                                   a.tokens,
                                   a.hidden,
                                   a.shared_inter,
@@ -1926,8 +2182,9 @@ extern "C" int32_t mistralrs_v100_glm5_nvfp4_moe_block_chain(const Glm5Nvfp4Bloc
       a.logits, a.router_bias, a.ids, a.topk_weights, a.tokens, a.experts, a.route_scale);
   const Glm5Nvfp4DecodeArgs d = routed_args(a);
   if (use_grouped_decode(d)) {
-    glm5_bin_routes_kernel<<<1, FRONT_WARPS * WARP, 0, stream>>>(
-        a.ids, a.tokens * a.topk, d.experts, d.expert_base, static_cast<MoeDecodeTile *>(a.tiles), a.num_tiles);
+    glm5_bin_routes_kernel<<<1, FRONT_WARPS * WARP, 0, stream>>>(a.ids, a.tokens * a.topk, d.experts, d.expert_base,
+                                                                 d.expert_stride, static_cast<MoeDecodeTile *>(a.tiles),
+                                                                 a.num_tiles);
   }
   const cudaError_t err = launch_gate_up(d, nullptr, stream);
   if (err != cudaSuccess) {
@@ -1991,5 +2248,60 @@ extern "C" int32_t mistralrs_v100_glm5_route_sum(const void *ys, const float *we
   glm5_route_sum_kernel<<<tokens, ROUTE_SUM_THREADS, 0, reinterpret_cast<cudaStream_t>(stream_raw)>>>(
       static_cast<const __half2 *>(ys), weights, static_cast<const __half2 *>(shared), static_cast<__half2 *>(out),
       topk, cols / 2);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t mistralrs_v100_glm5_nvfp4_fast_pack_inplace(uint32_t *words, size_t count, int64_t stream_raw) {
+  if (count == 0) {
+    return cudaSuccess;
+  }
+  const size_t needed = (count + FAST_PACK_THREADS - 1) / FAST_PACK_THREADS;
+  const unsigned int blocks =
+      static_cast<unsigned int>(needed < FAST_PACK_MAX_BLOCKS ? needed : FAST_PACK_MAX_BLOCKS);
+  glm5_nvfp4_fast_pack_inplace_kernel<<<blocks, FAST_PACK_THREADS, 0, reinterpret_cast<cudaStream_t>(stream_raw)>>>(
+      words, count);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t mistralrs_v100_glm5_nvfp4_fast_unpack_inplace(uint32_t *words, size_t count, int64_t stream_raw) {
+  if (count == 0) {
+    return cudaSuccess;
+  }
+  const size_t needed = (count + FAST_PACK_THREADS - 1) / FAST_PACK_THREADS;
+  const unsigned int blocks =
+      static_cast<unsigned int>(needed < FAST_PACK_MAX_BLOCKS ? needed : FAST_PACK_MAX_BLOCKS);
+  glm5_nvfp4_fast_unpack_inplace_kernel<<<blocks, FAST_PACK_THREADS, 0, reinterpret_cast<cudaStream_t>(stream_raw)>>>(
+      words, count);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t mistralrs_v100_glm5_nvfp4_fast_decode_parity(const uint32_t *words, const uint8_t *scales,
+                                                                uint32_t *ref_out, uint32_t *fast_out, size_t count,
+                                                                int64_t stream_raw) {
+  if (count == 0) {
+    return cudaSuccess;
+  }
+  const size_t needed = (count + FAST_PACK_THREADS - 1) / FAST_PACK_THREADS;
+  const unsigned int blocks =
+      static_cast<unsigned int>(needed < FAST_PACK_MAX_BLOCKS ? needed : FAST_PACK_MAX_BLOCKS);
+  glm5_nvfp4_fast_decode_parity_kernel<<<blocks, FAST_PACK_THREADS, 0, reinterpret_cast<cudaStream_t>(stream_raw)>>>(
+      words, scales, ref_out, fast_out, count);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t mistralrs_v100_glm5_fused_route_swiglu_f16(const void *fused, const float *bias, uint32_t *ids,
+                                                              float *weights, void *shared_act, int32_t tokens,
+                                                              int32_t experts, int32_t shared_inter, float route_scale,
+                                                              float swiglu_limit, int64_t stream_raw) {
+  if (experts < GLM5_TOPK || experts > MAX_ROUTE_EXPERTS || shared_inter <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (tokens == 0) {
+    return cudaSuccess;
+  }
+  const int blocks = (tokens + ROUTE_WARPS - 1) / ROUTE_WARPS;
+  glm5_fused_route_swiglu_f16_kernel<<<blocks, ROUTE_WARPS * WARP, 0, reinterpret_cast<cudaStream_t>(stream_raw)>>>(
+      static_cast<const __half *>(fused), bias, ids, weights, static_cast<__half *>(shared_act), tokens, experts,
+      shared_inter, route_scale, swiglu_limit);
   return cudaGetLastError();
 }

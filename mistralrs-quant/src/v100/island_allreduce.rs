@@ -31,8 +31,21 @@ const MAX_BYTES: usize = 512 * 1024;
 const QUAD_SMALL_MAX_BYTES: usize = 128 * 1024;
 #[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
 const LARGE_MAX_BYTES: usize = 128 * 1024 * 1024;
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
-const DMA_SLOT_BYTES: usize = 256 * 1024;
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
+const DMA_SLOT_BYTES: usize = 512 * 1024;
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
+const DMA_TAIL_SLICE_BYTES: usize = 256 * 1024;
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
+const DMA_LARGE_SLICE_MIN_BYTES: usize = 1536 * 1024;
 #[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
 const DMA_RING_SLOTS: usize = 16;
 #[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
@@ -55,34 +68,77 @@ const LARGE_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 const LARGE_SCATTER_PACKS: usize = LARGE_CHUNK_BYTES / PACK_BYTES;
 #[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
 const LARGE_STRIPE_PACKS: usize = LARGE_SCATTER_PACKS / 2;
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
+const LARGE_HALF_STRIPE_PACKS: usize = LARGE_STRIPE_PACKS / 2;
 #[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
 const LARGE_HALF_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 #[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
 const LARGE_HALF_SCATTER_PACKS: usize = LARGE_SCATTER_PACKS / 2;
 #[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
 const LARGE_QUARTER_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const _: () = assert!(LARGE_QUARTER_CHUNK_BYTES == LARGE_HALF_STRIPE_PACKS * PACK_BYTES);
 #[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
 const LARGE_QUARTER_SCATTER_PACKS: usize = LARGE_SCATTER_PACKS / 4;
 #[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
 const P2P_LARGE_AG_MIN_BYTES: usize = 16 * 1024;
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
 const INT8_SB_IN_PACKS: usize = 16;
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
 const INT8_SB_OUT_PACKS: usize = 9;
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
 const INT8_SB_OUT_BYTES: usize = INT8_SB_OUT_PACKS * PACK_BYTES;
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
 const INT6_SB_OUT_BYTES: usize = 7 * PACK_BYTES;
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
 const INT5_SB_OUT_BYTES: usize = 6 * PACK_BYTES;
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
+const INT4_SB_OUT_BYTES: usize = 5 * PACK_BYTES;
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
 const COMPRESS_NONE: i32 = 0;
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
 const COMPRESS_INT8: i32 = 1;
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
 const COMPRESS_INT6: i32 = 2;
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
 const COMPRESS_INT5: i32 = 3;
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
+const COMPRESS_INT4: i32 = 4;
 #[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
 const LARGE_STRIPE_Q_PACKS: usize =
     LARGE_STRIPE_PACKS.div_ceil(INT8_SB_IN_PACKS) * INT8_SB_OUT_PACKS;
@@ -423,9 +479,13 @@ pub(crate) fn island_compress_enabled() -> bool {
     *ENABLED.get_or_init(|| env_opt_in_enabled(std::env::var(COMPRESS_ENV).ok().as_deref()))
 }
 
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
 pub(crate) fn parse_prefill_compress_mode(val: Option<&str>) -> i32 {
     match val.map(str::trim) {
+        Some("4") => COMPRESS_INT4,
         Some("5") => COMPRESS_INT5,
         Some("6") => COMPRESS_INT6,
         Some("8") => COMPRESS_INT8,
@@ -445,9 +505,13 @@ pub(crate) fn island_prefill_compress_mode() -> i32 {
     })
 }
 
-#[cfg_attr(not(all(feature = "v100", feature = "nccl")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
 pub(crate) const fn compress_comm_bytes(stripe_packs: usize, mode: i32) -> usize {
     match mode {
+        COMPRESS_INT4 => stripe_packs.div_ceil(INT8_SB_IN_PACKS) * INT4_SB_OUT_BYTES,
         COMPRESS_INT5 => stripe_packs.div_ceil(INT8_SB_IN_PACKS) * INT5_SB_OUT_BYTES,
         COMPRESS_INT6 => stripe_packs.div_ceil(INT8_SB_IN_PACKS) * INT6_SB_OUT_BYTES,
         COMPRESS_INT8 => stripe_packs.div_ceil(INT8_SB_IN_PACKS) * INT8_SB_OUT_BYTES,
@@ -514,6 +578,19 @@ pub(crate) fn host_iommu_allows_shm_devicemap() -> bool {
     })
 }
 
+// 512 KiB slices halve driver DMA submissions on main bands while 256 KiB preserves low tail latency.
+#[cfg_attr(
+    not(any(test, all(feature = "v100", feature = "nccl"))),
+    allow(dead_code)
+)]
+pub(crate) const fn dma_slice_bytes(total_bytes: usize) -> usize {
+    if total_bytes >= DMA_LARGE_SLICE_MIN_BYTES {
+        DMA_SLOT_BYTES
+    } else {
+        DMA_TAIL_SLICE_BYTES
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const fn next_nonzero_seq(prev: u32) -> u32 {
     let next = prev.wrapping_add(1);
@@ -529,7 +606,7 @@ mod gpu {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, Weak};
     use std::time::Duration;
 
@@ -539,14 +616,15 @@ mod gpu {
     use half::f16;
 
     use super::{
-        bridge_half_ranges, compress_comm_bytes, host_iommu_allows_shm_devicemap,
+        bridge_half_ranges, compress_comm_bytes, dma_slice_bytes, host_iommu_allows_shm_devicemap,
         island_compress_enabled, island_env_enabled, island_prefill_compress_mode,
         next_nonzero_seq, parse_linux_cpulist, select_numa_core_for_rank, IslandElement,
         IslandTopology, COMPRESS_MIN_BYTES, COMPRESS_NONE, CTA_PACKS, DMA_FLAG_BYTES,
-        DMA_FLAG_STRIDE, DMA_RING_MASK, DMA_RING_SLOTS, DMA_SLOT_BYTES, INT8_SB_IN_PACKS,
-        INT8_SB_OUT_PACKS, LARGE_CHUNK_BYTES, LARGE_HALF_CHUNK_BYTES, LARGE_HALF_SCATTER_PACKS,
-        LARGE_MAX_BYTES, LARGE_QUARTER_CHUNK_BYTES, LARGE_QUARTER_SCATTER_PACKS,
-        LARGE_SCATTER_PACKS, LARGE_STRIPE_PACKS, LARGE_STRIPE_Q_PACKS, MAX_CLIQUE, MAX_DMA_RANKS,
+        DMA_FLAG_STRIDE, DMA_RING_MASK, DMA_RING_SLOTS, DMA_SLOT_BYTES, DMA_TAIL_SLICE_BYTES,
+        INT8_SB_IN_PACKS, INT8_SB_OUT_PACKS, LARGE_CHUNK_BYTES, LARGE_HALF_CHUNK_BYTES,
+        LARGE_HALF_SCATTER_PACKS, LARGE_HALF_STRIPE_PACKS, LARGE_MAX_BYTES,
+        LARGE_QUARTER_CHUNK_BYTES, LARGE_QUARTER_SCATTER_PACKS, LARGE_SCATTER_PACKS,
+        LARGE_STRIPE_PACKS, LARGE_STRIPE_Q_PACKS, MAX_CLIQUE, MAX_DMA_RANKS,
         P2P_LARGE_AG_MIN_BYTES, PACK_BYTES, QUAD_SMALL_MAX_BYTES, RING_MASK, RING_SLOTS,
         SPIN_BEFORE_YIELD, ZC_PROXY_IDLE_SLEEP_US, ZC_PROXY_IDLE_SPINS, ZC_PROXY_PIN_SLOT,
         ZC_PROXY_SLOT_BYTES, ZC_PROXY_WARM_ITERS, ZC_PROXY_WARM_SLEEP_US,
@@ -912,15 +990,6 @@ mod gpu {
                 clique_size: i32,
                 stream: CUstream,
             ) -> i32;
-            pub(super) fn mistralrs_v100_p2p_ag_f16_launch(
-                in_stripe: *const c_void,
-                out_full: *mut c_void,
-                local_bytes: i64,
-                large_bases: *const u64,
-                lane: i32,
-                clique_size: i32,
-                stream: CUstream,
-            ) -> i32;
             pub(super) fn mistralrs_v100_island_ar_large_4band_ptrs(
                 own_large_buf: *mut c_void,
                 band_slot: i32,
@@ -1009,6 +1078,20 @@ mod gpu {
             pub(super) fn mistralrs_v100_island_ar_large_add_flex_launch(
                 bytes: i64,
                 stripe_off: i32,
+                use_int8: i32,
+                large_bases: *const u64,
+                island: i32,
+                lane: i32,
+                clique_size: i32,
+                stream: CUstream,
+            ) -> i32;
+            pub(super) fn mistralrs_v100_island_ar_large_add_flex_scatter_launch(
+                dst: *mut c_void,
+                bytes: i64,
+                stripe_off: i32,
+                band_row_packs: i32,
+                dst_row_packs: i32,
+                dst_col_off: i32,
                 use_int8: i32,
                 large_bases: *const u64,
                 island: i32,
@@ -1118,6 +1201,25 @@ mod gpu {
             pub(super) fn mistralrs_v100_p2p_ag_f16_in_place_launch(
                 out_full: *mut c_void,
                 local_bytes: i64,
+                large_bases: *const u64,
+                lane: i32,
+                clique_size: i32,
+                stream: CUstream,
+            ) -> i32;
+            pub(super) fn mistralrs_v100_p2p_ag_f16_in_place_slot_launch(
+                out_full: *mut c_void,
+                local_bytes: i64,
+                slot: i32,
+                large_bases: *const u64,
+                lane: i32,
+                clique_size: i32,
+                stream: CUstream,
+            ) -> i32;
+            pub(super) fn mistralrs_v100_p2p_ag_f16_slot_launch(
+                in_stripe: *const c_void,
+                out_full: *mut c_void,
+                local_bytes: i64,
+                slot: i32,
                 large_bases: *const u64,
                 lane: i32,
                 clique_size: i32,
@@ -1299,10 +1401,34 @@ mod gpu {
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
+    #[derive(Clone, Copy)]
+    struct AuxZcChannel {
+        tx_seq: usize,
+        tx_bytes: usize,
+        rx_seq: usize,
+        tx_data: usize,
+        rx_data: usize,
+        slot_stride: usize,
+        my_tags: [usize; RING_SLOTS],
+        rem_tags: [usize; RING_SLOTS],
+        my_payloads: [usize; RING_SLOTS],
+        rem_payloads: [usize; RING_SLOTS],
+        expected: u32,
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    struct AuxZcSlot {
+        epoch: AtomicU64,
+        ack_epoch: AtomicU64,
+        chan: Mutex<Option<AuxZcChannel>>,
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct ZcProxyRuntime {
         host_ptr: *mut c_void,
         dev_ptr: u64,
         stop: Arc<AtomicBool>,
+        aux: Arc<AuxZcSlot>,
         worker: Option<std::thread::JoinHandle<()>>,
         context: Arc<CudaContext>,
     }
@@ -1354,6 +1480,12 @@ mod gpu {
             }
             let stop = Arc::new(AtomicBool::new(false));
             let stop_w = Arc::clone(&stop);
+            let aux = Arc::new(AuxZcSlot {
+                epoch: AtomicU64::new(0),
+                ack_epoch: AtomicU64::new(0),
+                chan: Mutex::new(None),
+            });
+            let aux_w = Arc::clone(&aux);
             let zc_shm_u = zc_shm_base as usize;
             let tx_seq_u = tx_seq as usize;
             let tx_bytes_u = tx_bytes as usize;
@@ -1371,12 +1503,21 @@ mod gpu {
                     let tx_data_p = tx_data_u as *const u8;
                     let rx_data_p = rx_data_u as *mut u8;
                     let mut expected = next_nonzero_seq(0);
+                    let mut local_aux: Option<AuxZcChannel> = None;
+                    let mut local_aux_epoch = 0u64;
                     let mut idle_spins = 0u32;
                     while !stop_w.load(Ordering::Relaxed) {
+                        let cur_epoch = aux_w.epoch.load(Ordering::Acquire);
+                        if cur_epoch != local_aux_epoch {
+                            local_aux = *aux_w.chan.lock().expect("zc aux mutex poisoned");
+                            local_aux_epoch = cur_epoch;
+                            aux_w.ack_epoch.store(cur_epoch, Ordering::Release);
+                        }
+                        let mut did_work = false;
                         let slot = (expected & RING_MASK) as usize;
                         let seen = AtomicU32::from_ptr(tx_seq_p.add(slot)).load(Ordering::Acquire);
                         if seen == expected {
-                            idle_spins = 0;
+                            did_work = true;
                             let bytes = (AtomicU32::from_ptr(tx_bytes_p.add(slot))
                                 .load(Ordering::Relaxed)
                                 as usize)
@@ -1414,6 +1555,55 @@ mod gpu {
                             AtomicU32::from_ptr(rx_seq_p.add(slot))
                                 .store(expected, Ordering::Release);
                             expected = next_nonzero_seq(expected);
+                        }
+                        if let Some(ch) = local_aux.as_mut() {
+                            let aslot = (ch.expected & RING_MASK) as usize;
+                            let aseen = AtomicU32::from_ptr((ch.tx_seq as *mut u32).add(aslot))
+                                .load(Ordering::Acquire);
+                            if aseen == ch.expected {
+                                did_work = true;
+                                let bytes =
+                                    (AtomicU32::from_ptr((ch.tx_bytes as *mut u32).add(aslot))
+                                        .load(Ordering::Relaxed)
+                                        as usize)
+                                        .min(ch.slot_stride);
+                                std::ptr::copy_nonoverlapping(
+                                    (ch.tx_data as *const u8).add(aslot * ch.slot_stride),
+                                    ch.my_payloads[aslot] as *mut u8,
+                                    bytes,
+                                );
+                                AtomicU32::from_ptr(ch.my_tags[aslot] as *mut u32)
+                                    .store(ch.expected, Ordering::Release);
+                                let rem_tag = AtomicU32::from_ptr(ch.rem_tags[aslot] as *mut u32);
+                                let mut wait_spin = 0u32;
+                                while rem_tag.load(Ordering::Acquire) != ch.expected {
+                                    if stop_w.load(Ordering::Relaxed)
+                                        || aux_w.epoch.load(Ordering::Acquire) != local_aux_epoch
+                                    {
+                                        break;
+                                    }
+                                    wait_spin = wait_spin.wrapping_add(1);
+                                    if wait_spin >= SPIN_BEFORE_YIELD {
+                                        wait_spin = 0;
+                                        std::thread::yield_now();
+                                    } else {
+                                        std::hint::spin_loop();
+                                    }
+                                }
+                                if rem_tag.load(Ordering::Acquire) == ch.expected {
+                                    std::ptr::copy_nonoverlapping(
+                                        ch.rem_payloads[aslot] as *const u8,
+                                        (ch.rx_data as *mut u8).add(aslot * ch.slot_stride),
+                                        bytes,
+                                    );
+                                    AtomicU32::from_ptr((ch.rx_seq as *mut u32).add(aslot))
+                                        .store(ch.expected, Ordering::Release);
+                                    ch.expected = next_nonzero_seq(ch.expected);
+                                }
+                            }
+                        }
+                        if did_work {
+                            idle_spins = 0;
                         } else {
                             idle_spins = idle_spins.saturating_add(1);
                             if idle_spins < ZC_PROXY_IDLE_SPINS {
@@ -1436,9 +1626,41 @@ mod gpu {
                 host_ptr,
                 dev_ptr,
                 stop,
+                aux,
                 worker: Some(worker),
                 context: context.clone(),
             })
+        }
+
+        fn register_aux(&self, ch: AuxZcChannel) -> bool {
+            let mut guard = self.aux.chan.lock().expect("zc aux mutex poisoned");
+            if guard.is_some() || self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            *guard = Some(ch);
+            let target = self.aux.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            drop(guard);
+            while self.aux.ack_epoch.load(Ordering::Acquire) < target
+                && !self.stop.load(Ordering::Acquire)
+            {
+                std::thread::sleep(Duration::from_micros(ZC_PROXY_WARM_SLEEP_US));
+            }
+            !self.stop.load(Ordering::Acquire)
+        }
+
+        fn unregister_aux(&self) {
+            let mut guard = self.aux.chan.lock().expect("zc aux mutex poisoned");
+            if guard.is_none() {
+                return;
+            }
+            *guard = None;
+            let target = self.aux.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            drop(guard);
+            while self.aux.ack_epoch.load(Ordering::Acquire) < target
+                && !self.stop.load(Ordering::Acquire)
+            {
+                std::thread::sleep(Duration::from_micros(ZC_PROXY_WARM_SLEEP_US));
+            }
         }
     }
 
@@ -2080,7 +2302,8 @@ mod gpu {
             dst_dev: u64,
             total_bytes: usize,
         ) -> std::result::Result<(), i32> {
-            let n_slices = total_bytes.div_ceil(DMA_SLOT_BYTES);
+            let slice_bytes = dma_slice_bytes(total_bytes);
+            let n_slices = total_bytes.div_ceil(slice_bytes);
             let rem_island = 1 - self.island;
             let mut tx_queued = 0usize;
             let mut tx_pub = 0usize;
@@ -2099,8 +2322,8 @@ mod gpu {
                     if !self.try_reclaim_tx_slot(slot) {
                         break;
                     }
-                    let off = tx_queued * DMA_SLOT_BYTES;
-                    let len = (total_bytes - off).min(DMA_SLOT_BYTES);
+                    let off = tx_queued * slice_bytes;
+                    let len = (total_bytes - off).min(slice_bytes);
                     unsafe {
                         let tx_dst = dma_payload_ptr(
                             self.shm_base,
@@ -2160,8 +2383,8 @@ mod gpu {
                     if seen != next_r {
                         break;
                     }
-                    let off = rx_issued * DMA_SLOT_BYTES;
-                    let len = (total_bytes - off).min(DMA_SLOT_BYTES);
+                    let off = rx_issued * slice_bytes;
+                    let len = (total_bytes - off).min(slice_bytes);
                     unsafe {
                         let rx_src = dma_payload_ptr(
                             self.shm_base,
@@ -2231,15 +2454,20 @@ mod gpu {
                 if st != sys::CUresult::CUDA_SUCCESS {
                     return Err(st as i32);
                 }
+                let st = sys::cuStreamWaitEvent(self.st_h2d, self.ev_stage1, 0);
+                if st != sys::CUresult::CUDA_SUCCESS {
+                    return Err(st as i32);
+                }
             }
-            let n_slices = per_island_bytes.div_ceil(DMA_SLOT_BYTES);
+            let slice_bytes = dma_slice_bytes(per_island_bytes);
+            let n_slices = per_island_bytes.div_ceil(slice_bytes);
             for s in 0..n_slices {
                 self.seq = next_dma_seq(self.seq);
                 let seq = self.seq;
                 let slot = (seq & DMA_RING_MASK) as usize;
                 self.reclaim_direct_slot(slot)?;
-                let off = s * DMA_SLOT_BYTES;
-                let len = (per_island_bytes - off).min(DMA_SLOT_BYTES);
+                let off = s * slice_bytes;
+                let len = (per_island_bytes - off).min(slice_bytes);
                 if self.direct_shm {
                     unsafe {
                         let tx_dst = dma_payload_ptr(
@@ -2384,7 +2612,7 @@ mod gpu {
                 return Err(sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED as i32);
             }
             if self.direct_shm {
-                if total_bytes <= DMA_SLOT_BYTES {
+                if total_bytes <= DMA_TAIL_SLICE_BYTES {
                     return self.exchange_direct_single(
                         src_dev,
                         dst_dev,
@@ -2402,6 +2630,10 @@ mod gpu {
                     if st != sys::CUresult::CUDA_SUCCESS {
                         return Err(st as i32);
                     }
+                    let st = sys::cuStreamWaitEvent(self.st_h2d, self.ev_stage1, 0);
+                    if st != sys::CUresult::CUDA_SUCCESS {
+                        return Err(st as i32);
+                    }
                 }
                 self.exchange_direct_pipelined(src_dev, dst_dev, total_bytes)?;
                 unsafe {
@@ -2416,7 +2648,7 @@ mod gpu {
                 }
                 return Ok(());
             }
-            if total_bytes <= DMA_SLOT_BYTES {
+            if total_bytes <= DMA_TAIL_SLICE_BYTES {
                 if self.h2d_in_flight[0] {
                     wait_cuda_event(self.ev_h2d[0])?;
                     self.h2d_in_flight[0] = false;
@@ -2492,9 +2724,14 @@ mod gpu {
                 if st != sys::CUresult::CUDA_SUCCESS {
                     return Err(st as i32);
                 }
+                let st = sys::cuStreamWaitEvent(self.st_h2d, self.ev_stage1, 0);
+                if st != sys::CUresult::CUDA_SUCCESS {
+                    return Err(st as i32);
+                }
             }
-            let n_slices = total_bytes.div_ceil(DMA_SLOT_BYTES);
-            let len0 = total_bytes.min(DMA_SLOT_BYTES);
+            let slice_bytes = dma_slice_bytes(total_bytes);
+            let n_slices = total_bytes.div_ceil(slice_bytes);
+            let len0 = total_bytes.min(slice_bytes);
             unsafe {
                 let st = sys::cuMemcpyDtoHAsync_v2(self.tx_pinned[0], src_dev, len0, self.st_d2h);
                 if st != sys::CUresult::CUDA_SUCCESS {
@@ -2507,12 +2744,12 @@ mod gpu {
             }
             for s in 0..n_slices {
                 let cur = s & 1;
-                let cur_off = s * DMA_SLOT_BYTES;
-                let cur_len = (total_bytes - cur_off).min(DMA_SLOT_BYTES);
+                let cur_off = s * slice_bytes;
+                let cur_len = (total_bytes - cur_off).min(slice_bytes);
                 if s + 1 < n_slices {
                     let nxt = cur ^ 1;
-                    let nxt_off = (s + 1) * DMA_SLOT_BYTES;
-                    let nxt_len = (total_bytes - nxt_off).min(DMA_SLOT_BYTES);
+                    let nxt_off = (s + 1) * slice_bytes;
+                    let nxt_len = (total_bytes - nxt_off).min(slice_bytes);
                     unsafe {
                         let st = sys::cuMemcpyDtoHAsync_v2(
                             self.tx_pinned[nxt],
@@ -2625,6 +2862,11 @@ mod gpu {
                 if st != sys::CUresult::CUDA_SUCCESS {
                     return Err(st as i32);
                 }
+                // Guard stripe_remote H2D writes against deferred add_stream reads from the prior layer.
+                let st = sys::cuStreamWaitEvent(self.st_h2d, wait_ev, 0);
+                if st != sys::CUresult::CUDA_SUCCESS {
+                    return Err(st as i32);
+                }
             }
             if self.direct_shm {
                 self.exchange_direct_pipelined(src_dev, dst_dev, total_bytes)?;
@@ -2636,8 +2878,9 @@ mod gpu {
                 }
                 return Ok(());
             }
-            let n_slices = total_bytes.div_ceil(DMA_SLOT_BYTES);
-            let len0 = total_bytes.min(DMA_SLOT_BYTES);
+            let slice_bytes = dma_slice_bytes(total_bytes);
+            let n_slices = total_bytes.div_ceil(slice_bytes);
+            let len0 = total_bytes.min(slice_bytes);
             unsafe {
                 let st = sys::cuMemcpyDtoHAsync_v2(self.tx_pinned[0], src_dev, len0, self.st_d2h);
                 if st != sys::CUresult::CUDA_SUCCESS {
@@ -2650,12 +2893,12 @@ mod gpu {
             }
             for s in 0..n_slices {
                 let cur = s & 1;
-                let cur_off = s * DMA_SLOT_BYTES;
-                let cur_len = (total_bytes - cur_off).min(DMA_SLOT_BYTES);
+                let cur_off = s * slice_bytes;
+                let cur_len = (total_bytes - cur_off).min(slice_bytes);
                 if s + 1 < n_slices {
                     let nxt = cur ^ 1;
-                    let nxt_off = (s + 1) * DMA_SLOT_BYTES;
-                    let nxt_len = (total_bytes - nxt_off).min(DMA_SLOT_BYTES);
+                    let nxt_off = (s + 1) * slice_bytes;
+                    let nxt_len = (total_bytes - nxt_off).min(slice_bytes);
                     unsafe {
                         let st = sys::cuMemcpyDtoHAsync_v2(
                             self.tx_pinned[nxt],
@@ -2907,12 +3150,13 @@ mod gpu {
     #[cfg(unix)]
     mod ipc_unix {
         use std::ffi::{c_void, CString};
+        use std::sync::atomic::AtomicUsize;
         use std::sync::{Arc, Mutex};
 
         use candle_core::cuda::cudarc::driver::{sys, CudaContext};
 
         use super::super::{
-            island_ipc_env_enabled, COMPRESS_INT5, COMPRESS_INT6, COMPRESS_INT8,
+            island_ipc_env_enabled, COMPRESS_INT4, COMPRESS_INT5, COMPRESS_INT6, COMPRESS_INT8,
             QUAD_SMALL_MAX_BYTES,
         };
         use super::{
@@ -3561,6 +3805,7 @@ mod gpu {
                     max_bytes,
                     dma: None,
                     cross_stream: if collective_large { cross_stream } else { None },
+                    ag_slot: AtomicUsize::new(0),
                     context,
                     zc_proxy: None,
                     _backing: IslandBacking::Ipc {
@@ -3828,6 +4073,7 @@ mod gpu {
             let compress_int8 = island_compress_enabled() && large_q_local_ptr != 0;
             let prefill_bits = if compress_int8 {
                 match island_prefill_compress_mode() {
+                    COMPRESS_INT4 => 4,
                     COMPRESS_INT5 => 5,
                     COMPRESS_INT6 => 6,
                     COMPRESS_INT8 => 8,
@@ -3878,6 +4124,7 @@ mod gpu {
                 max_bytes,
                 dma: Some(Mutex::new(dma_rt)),
                 cross_stream: None,
+                ag_slot: AtomicUsize::new(0),
                 context,
                 zc_proxy,
                 _backing: IslandBacking::Ipc {
@@ -3957,6 +4204,7 @@ mod gpu {
         max_bytes: usize,
         dma: Option<Mutex<DmaRuntime>>,
         cross_stream: Option<Mutex<OwnedCuStream>>,
+        ag_slot: AtomicUsize,
         context: Arc<CudaContext>,
         #[cfg(unix)]
         zc_proxy: Option<ZcProxyRuntime>,
@@ -4313,6 +4561,7 @@ mod gpu {
                     max_bytes,
                     dma: None,
                     cross_stream,
+                    ag_slot: AtomicUsize::new(0),
                     context,
                     #[cfg(unix)]
                     zc_proxy: None,
@@ -4466,6 +4715,7 @@ mod gpu {
                 max_bytes,
                 dma: Some(Mutex::new(dma_rt)),
                 cross_stream: None,
+                ag_slot: AtomicUsize::new(0),
                 context,
                 #[cfg(unix)]
                 zc_proxy: None,
@@ -4970,6 +5220,13 @@ mod gpu {
             }))
         }
 
+        pub fn existing_for_comm(comm: &crate::Comm) -> Option<Self> {
+            let crate::Comm::Nccl(nccl) = comm else {
+                return None;
+            };
+            nccl.v100_island_ar().map(|inner| Self { inner })
+        }
+
         pub fn max_bytes(&self) -> usize {
             self.inner.max_bytes()
         }
@@ -4983,7 +5240,25 @@ mod gpu {
         }
 
         pub fn stripe_local_ptr(&self) -> u64 {
-            self.inner.large_local_ptr
+            if self.inner.large_local_ptr == 0 {
+                return 0;
+            }
+            let slot = self.inner.ag_slot.load(Ordering::Acquire) & 1;
+            self.inner.large_local_ptr + (slot * LARGE_HALF_STRIPE_PACKS * PACK_BYTES) as u64
+        }
+
+        pub fn is_local_rs_slice(
+            &self,
+            total_rows: usize,
+            row_start: usize,
+            row_len: usize,
+        ) -> bool {
+            let k = self.inner.topo.clique_size;
+            matches!(k, 2 | 4)
+                && total_rows > 0
+                && total_rows.is_multiple_of(k)
+                && row_len == total_rows / k
+                && row_start == self.inner.lane * row_len
         }
 
         pub fn scatter_data_ptr(&self, pack_offset: usize) -> Option<u64> {
@@ -5745,6 +6020,111 @@ mod gpu {
             Ok(true)
         }
 
+        /// Safety: `compute_stream` must have waited on `done_ev` and `dst_ptr` must hold the local RS slice.
+        pub unsafe fn add_flex_scatter_f16_raw(
+            &self,
+            dst_ptr: u64,
+            bytes: usize,
+            stripe_off: usize,
+            col_layout: (usize, usize, usize),
+            use_int8: bool,
+            compute_stream: sys::CUstream,
+        ) -> Result<bool> {
+            let (band_cols, dst_cols, dst_col_off) = col_layout;
+            let k = self.inner.topo.clique_size;
+            let band_bytes = band_cols * std::mem::size_of::<f16>();
+            let dst_row_bytes = dst_cols * std::mem::size_of::<f16>();
+            let col_off_bytes = dst_col_off * std::mem::size_of::<f16>();
+            if self.inner.large_bases[0] == 0
+                || !matches!(k, 2 | 4)
+                || bytes == 0
+                || bytes > LARGE_CHUNK_BYTES
+                || !bytes.is_multiple_of(PACK_BYTES)
+                || !dst_ptr.is_multiple_of(PACK_BYTES as u64)
+                || band_cols == 0
+                || band_cols > dst_cols
+                || dst_col_off > dst_cols - band_cols
+                || !band_bytes.is_multiple_of(PACK_BYTES)
+                || !dst_row_bytes.is_multiple_of(PACK_BYTES)
+                || !col_off_bytes.is_multiple_of(PACK_BYTES)
+            {
+                return Ok(false);
+            }
+            let band_row_packs = band_bytes / PACK_BYTES;
+            if !(bytes / PACK_BYTES).is_multiple_of(k * band_row_packs) {
+                return Ok(false);
+            }
+            let st = ffi::mistralrs_v100_island_ar_large_add_flex_scatter_launch(
+                dst_ptr as *mut c_void,
+                bytes as i64,
+                stripe_off as i32,
+                band_row_packs as i32,
+                (dst_row_bytes / PACK_BYTES) as i32,
+                (col_off_bytes / PACK_BYTES) as i32,
+                self.effective_compress_mode(use_int8),
+                self.inner.large_bases.as_ptr(),
+                self.inner.island as i32,
+                self.inner.lane as i32,
+                k as i32,
+                compute_stream,
+            );
+            if st != 0 {
+                candle_core::bail!("v100 island flex scatter add failed with CUDA status {st}");
+            }
+            Ok(true)
+        }
+
+        /// Safety: all bridge and SHM pointers must remain valid until `unregister_aux_zc_proxy` returns.
+        #[cfg(unix)]
+        #[allow(clippy::type_complexity)]
+        pub unsafe fn register_aux_zc_proxy(
+            &self,
+            bridge_ptrs: (*mut u32, *mut u32, *mut u32, *const u8, *mut u8, usize),
+            shm_slots: ([*mut u32; 4], [*const u32; 4], [*mut u8; 4], [*const u8; 4]),
+        ) -> bool {
+            let Some(zc) = self.inner.zc_proxy.as_ref() else {
+                return false;
+            };
+            let (tx_seq, tx_bytes, rx_seq, tx_data, rx_data, slot_stride) = bridge_ptrs;
+            if tx_seq.is_null()
+                || tx_bytes.is_null()
+                || rx_seq.is_null()
+                || tx_data.is_null()
+                || rx_data.is_null()
+                || slot_stride == 0
+            {
+                return false;
+            }
+            let (my_tags, rem_tags, my_payloads, rem_payloads) = shm_slots;
+            if my_tags.iter().any(|p| p.is_null())
+                || rem_tags.iter().any(|p| p.is_null())
+                || my_payloads.iter().any(|p| p.is_null())
+                || rem_payloads.iter().any(|p| p.is_null())
+            {
+                return false;
+            }
+            zc.register_aux(AuxZcChannel {
+                tx_seq: tx_seq as usize,
+                tx_bytes: tx_bytes as usize,
+                rx_seq: rx_seq as usize,
+                tx_data: tx_data as usize,
+                rx_data: rx_data as usize,
+                slot_stride,
+                my_tags: my_tags.map(|p| p as usize),
+                rem_tags: rem_tags.map(|p| p as usize),
+                my_payloads: my_payloads.map(|p| p as usize),
+                rem_payloads: rem_payloads.map(|p| p as usize),
+                expected: next_nonzero_seq(0),
+            })
+        }
+
+        #[cfg(unix)]
+        pub fn unregister_aux_zc_proxy(&self) {
+            if let Some(zc) = self.inner.zc_proxy.as_ref() {
+                zc.unregister_aux();
+            }
+        }
+
         /// Safety: `out_ptr` must address `row_slice.1 * sum(band_cols)` aligned `f16` elements on `compute_stream`.
         pub unsafe fn repack_4band_col_flex_rs_f16_raw(
             &self,
@@ -6142,26 +6522,21 @@ mod gpu {
             local_bytes: usize,
             compute_stream: sys::CUstream,
         ) -> Result<bool> {
-            let k = self.inner.topo.clique_size;
-            let chunk_cap = ffi::mistralrs_v100_island_ar_large_chunk_bytes() as usize;
-            if self.inner.large_bases[0] == 0
-                || k <= 1
-                || local_bytes < P2P_LARGE_AG_MIN_BYTES
-                || local_bytes > LARGE_QUARTER_CHUNK_BYTES
-                || local_bytes.saturating_mul(k) > chunk_cap
-                || !local_bytes.is_multiple_of(PACK_BYTES)
+            if !self.supports_p2p_ag_bytes(local_bytes)
                 || !in_ptr.is_multiple_of(PACK_BYTES as u64)
                 || !out_ptr.is_multiple_of(PACK_BYTES as u64)
             {
                 return Ok(false);
             }
-            let st = ffi::mistralrs_v100_p2p_ag_f16_launch(
+            let slot = (self.inner.ag_slot.fetch_xor(1, Ordering::AcqRel) & 1) as i32;
+            let st = ffi::mistralrs_v100_p2p_ag_f16_slot_launch(
                 in_ptr as *const c_void,
                 out_ptr as *mut c_void,
                 local_bytes as i64,
+                slot,
                 self.inner.large_bases.as_ptr(),
                 self.inner.lane as i32,
-                k as i32,
+                self.inner.topo.clique_size as i32,
                 compute_stream,
             );
             if st != 0 {
@@ -6182,9 +6557,11 @@ mod gpu {
             {
                 return Ok(false);
             }
-            let st = ffi::mistralrs_v100_p2p_ag_f16_in_place_launch(
+            let slot = (self.inner.ag_slot.fetch_xor(1, Ordering::AcqRel) & 1) as i32;
+            let st = ffi::mistralrs_v100_p2p_ag_f16_in_place_slot_launch(
                 out_ptr as *mut c_void,
                 local_bytes as i64,
+                slot,
                 self.inner.large_bases.as_ptr(),
                 self.inner.lane as i32,
                 self.inner.topo.clique_size as i32,
@@ -6287,6 +6664,119 @@ mod gpu {
             }
             Ok(true)
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_int4_scatter_gpu_roundtrip(
+        dev: &Device,
+        host_in: &[f16],
+        rows: usize,
+        band_cols: usize,
+        dst_cols: usize,
+        dst_col_off: usize,
+        q_bytes: usize,
+    ) -> Result<Vec<f16>> {
+        use candle_core::cuda::cudarc::driver::DevicePtr;
+        use candle_core::Storage;
+
+        let cuda_dev = dev.as_cuda_device()?;
+        let stream = cuda_dev.cuda_stream();
+        stream
+            .context()
+            .bind_to_thread()
+            .map_err(candle_core::Error::wrap)?;
+        let raw_stream = stream.cu_stream();
+
+        let mut own_buf: *mut c_void = std::ptr::null_mut();
+        let alloc_st = unsafe { ffi::mistralrs_v100_island_ar_large_alloc(&mut own_buf) };
+        if alloc_st != 0 || own_buf.is_null() {
+            candle_core::bail!("large_alloc failed with CUDA status {alloc_st}");
+        }
+        struct LargeBufGuard(*mut c_void);
+        impl Drop for LargeBufGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = ffi::mistralrs_v100_island_ar_free(self.0);
+                }
+            }
+        }
+        let _guard = LargeBufGuard(own_buf);
+
+        let mut local_ptr = 0u64;
+        let mut remote_ptr = 0u64;
+        let mut q_local_ptr = 0u64;
+        let mut scatter_ptr = 0u64;
+        unsafe {
+            ffi::mistralrs_v100_island_ar_large_ptrs(own_buf, &mut local_ptr, &mut remote_ptr);
+            ffi::mistralrs_v100_island_ar_large_q_ptrs(own_buf, &mut q_local_ptr);
+            ffi::mistralrs_v100_island_ar_large_scatter_ptr(own_buf, &mut scatter_ptr);
+        }
+
+        let total_bytes = host_in.len() * std::mem::size_of::<f16>();
+        let local_rows = rows / 2;
+        let dst = Tensor::zeros((local_rows, dst_cols), DType::F16, dev)?;
+        let dst_ptr = {
+            let (st, lay) = dst.storage_and_layout();
+            let Storage::Cuda(cs) = &*st else {
+                candle_core::bail!("expected CUDA storage");
+            };
+            let slice = cs.as_cuda_slice::<f16>()?;
+            let ptr = slice.slice(lay.start_offset()..).device_ptr(&stream).0;
+            ptr
+        };
+        let bases = [own_buf as u64, own_buf as u64];
+        unsafe {
+            let st_in = sys::cuMemcpyHtoDAsync_v2(
+                scatter_ptr,
+                host_in.as_ptr().cast(),
+                total_bytes,
+                raw_stream,
+            );
+            if st_in != sys::CUresult::CUDA_SUCCESS {
+                candle_core::bail!("cuMemcpyHtoDAsync_v2 failed: {st_in:?}");
+            }
+            let st1 = ffi::mistralrs_v100_island_ar_large_stage1_flex_launch(
+                scatter_ptr as *const c_void,
+                total_bytes as i64,
+                0,
+                0,
+                0,
+                super::COMPRESS_INT4,
+                bases.as_ptr(),
+                0,
+                2,
+                raw_stream,
+            );
+            if st1 != 0 {
+                candle_core::bail!("stage1_flex INT4 failed with CUDA status {st1}");
+            }
+            let st_cp = sys::cuMemcpyDtoDAsync_v2(remote_ptr, q_local_ptr, q_bytes, raw_stream);
+            if st_cp != sys::CUresult::CUDA_SUCCESS {
+                candle_core::bail!("cuMemcpyDtoDAsync_v2 failed: {st_cp:?}");
+            }
+            let st2 = ffi::mistralrs_v100_island_ar_large_add_flex_scatter_launch(
+                dst_ptr as *mut c_void,
+                total_bytes as i64,
+                0,
+                (band_cols / 8) as i32,
+                (dst_cols / 8) as i32,
+                (dst_col_off / 8) as i32,
+                super::COMPRESS_INT4,
+                bases.as_ptr(),
+                0,
+                0,
+                2,
+                raw_stream,
+            );
+            if st2 != 0 {
+                candle_core::bail!("add_flex_scatter INT4 failed with CUDA status {st2}");
+            }
+            let st_sync = sys::cuStreamSynchronize(raw_stream);
+            if st_sync != sys::CUresult::CUDA_SUCCESS {
+                candle_core::bail!("cuStreamSynchronize failed: {st_sync:?}");
+            }
+        }
+        dst.flatten_all()?.to_vec1::<f16>()
     }
 }
 
@@ -6979,5 +7469,240 @@ mod tests {
             LARGE_QUARTER_SCATTER_PACKS * PACK_BYTES,
             LARGE_QUARTER_CHUNK_BYTES
         );
+        assert_eq!(LARGE_HALF_STRIPE_PACKS * 2, LARGE_STRIPE_PACKS);
+        assert_eq!(
+            LARGE_HALF_STRIPE_PACKS * PACK_BYTES,
+            LARGE_QUARTER_CHUNK_BYTES
+        );
+    }
+
+    #[test]
+    fn adaptive_dma_slice_sizing_uses_512k_main_and_256k_tail() {
+        assert_eq!(dma_slice_bytes(0), DMA_TAIL_SLICE_BYTES);
+        assert_eq!(dma_slice_bytes(256 * 1024), DMA_TAIL_SLICE_BYTES);
+        let tail_band = 768 * 1024;
+        assert_eq!(dma_slice_bytes(tail_band), DMA_TAIL_SLICE_BYTES);
+        assert_eq!(tail_band.div_ceil(dma_slice_bytes(tail_band)), 3);
+        assert_eq!(
+            dma_slice_bytes(DMA_LARGE_SLICE_MIN_BYTES - 1),
+            DMA_TAIL_SLICE_BYTES
+        );
+        assert_eq!(dma_slice_bytes(DMA_LARGE_SLICE_MIN_BYTES), DMA_SLOT_BYTES);
+        assert_eq!(
+            DMA_LARGE_SLICE_MIN_BYTES.div_ceil(dma_slice_bytes(DMA_LARGE_SLICE_MIN_BYTES)),
+            3
+        );
+        let main_band = 1920 * 1024;
+        assert_eq!(dma_slice_bytes(main_band), DMA_SLOT_BYTES);
+        assert_eq!(main_band.div_ceil(dma_slice_bytes(main_band)), 4);
+        assert_eq!(dma_slice_bytes(4 * 1024 * 1024), DMA_SLOT_BYTES);
+    }
+
+    #[test]
+    fn fused_add_scatter_local_rs_matches_repack_layout() {
+        let band_packs = [160usize, 160, 128, 64];
+        let full_packs: usize = band_packs.iter().sum();
+        let local_rows = 8usize;
+        let mut scattered = vec![u32::MAX; local_rows * full_packs];
+        let mut col_off = 0usize;
+        for (b, &c_b) in band_packs.iter().enumerate() {
+            for pack_idx in 0..(local_rows * c_b) {
+                let row = pack_idx / c_b;
+                let col = pack_idx - row * c_b;
+                let dst_idx = row * full_packs + col_off + col;
+                scattered[dst_idx] = ((b as u32) << 24) | (pack_idx as u32);
+            }
+            col_off += c_b;
+        }
+        let p1 = band_packs[0];
+        let p2 = p1 + band_packs[1];
+        let p3 = p2 + band_packs[2];
+        for idx in 0..(local_rows * full_packs) {
+            let local_row = idx / full_packs;
+            let col = idx % full_packs;
+            let (want_b, want_pack) = if col < p1 {
+                (0u32, local_row * band_packs[0] + col)
+            } else if col < p2 {
+                (1u32, local_row * band_packs[1] + (col - p1))
+            } else if col < p3 {
+                (2u32, local_row * band_packs[2] + (col - p2))
+            } else {
+                (3u32, local_row * band_packs[3] + (col - p3))
+            };
+            assert_eq!(scattered[idx], (want_b << 24) | (want_pack as u32));
+        }
+    }
+
+    fn int4g16_quant_pack_group(vals: &[f32; 16]) -> (u32, u32, u16) {
+        let mut max_abs = 0.0f32;
+        for &v in vals {
+            max_abs = max_abs.max(v.abs());
+        }
+        let scale_h = f16::from_f32(max_abs * (1.0f32 / 7.0f32));
+        let scale_f = scale_h.to_f32();
+        let inv = if scale_f > 0.0 { 1.0 / scale_f } else { 0.0 };
+        let q = |v: f32| -> u32 {
+            let qi = (v * inv).round_ties_even().clamp(-7.0, 7.0) as i32;
+            (qi + 7) as u32
+        };
+        let mut w0 = 0u32;
+        let mut w1 = 0u32;
+        for i in 0..8 {
+            w0 |= q(vals[i]) << (i * 4);
+            w1 |= q(vals[8 + i]) << (i * 4);
+        }
+        (w0, w1, scale_h.to_bits())
+    }
+
+    fn int4g16_dequant_group(w0: u32, w1: u32, scale_bits: u16) -> [f32; 16] {
+        let scale = f16::from_bits(scale_bits).to_f32();
+        let mut out = [0.0f32; 16];
+        for i in 0..8 {
+            let u0 = ((w0 >> (i * 4)) & 0xf) as i32;
+            let u1 = ((w1 >> (i * 4)) & 0xf) as i32;
+            out[i] = (u0 - 7) as f32 * scale;
+            out[8 + i] = (u1 - 7) as f32 * scale;
+        }
+        out
+    }
+
+    #[test]
+    fn int4g16_parse_comm_bytes_and_pack_roundtrip() {
+        assert_eq!(parse_prefill_compress_mode(Some("4")), COMPRESS_INT4);
+        assert_eq!(parse_prefill_compress_mode(Some(" 4 ")), COMPRESS_INT4);
+        assert_eq!(parse_prefill_compress_mode(None), COMPRESS_INT5);
+        assert_eq!(parse_prefill_compress_mode(Some("5")), COMPRESS_INT5);
+        assert_eq!(parse_prefill_compress_mode(Some("6")), COMPRESS_INT6);
+        assert_eq!(parse_prefill_compress_mode(Some("8")), COMPRESS_INT8);
+        assert_eq!(parse_prefill_compress_mode(Some("0")), COMPRESS_NONE);
+
+        // 8K chunk band 0 (1280 cols, k=4 -> 327680 stripe packs = 5 MiB F16):
+        // INT5 = 1920 KiB (0.375x), INT4 = 1600 KiB (0.3125x, exact -16.67% vs INT5).
+        let b0_packs = 2048 * 1280 * 2 / PACK_BYTES;
+        assert_eq!(compress_comm_bytes(b0_packs, COMPRESS_INT5), 1920 * 1024);
+        assert_eq!(compress_comm_bytes(b0_packs, COMPRESS_INT4), 1600 * 1024);
+        let b3_packs = 2048 * 512 * 2 / PACK_BYTES;
+        assert_eq!(compress_comm_bytes(b3_packs, COMPRESS_INT5), 768 * 1024);
+        assert_eq!(compress_comm_bytes(b3_packs, COMPRESS_INT4), 640 * 1024);
+
+        let mut sb_words = [0u32; 20];
+        let mut sb_scales = [0u16; 8];
+        for g in 0..8usize {
+            let mut vals = [0.0f32; 16];
+            for i in 0..16usize {
+                vals[i] = if g == 0 && i == 0 {
+                    0.0
+                } else {
+                    ((g * 16 + i) as f32 - 63.5) * 0.0625
+                };
+            }
+            let (w0, w1, s_bits) = int4g16_quant_pack_group(&vals);
+            sb_words[g] = w0;
+            sb_words[8 + g] = w1;
+            sb_scales[g] = s_bits;
+            let rec = int4g16_dequant_group(w0, w1, s_bits);
+            let scale = f16::from_bits(s_bits).to_f32();
+            if g == 0 {
+                assert_eq!(rec[0], 0.0);
+            }
+            for i in 0..16 {
+                assert!(
+                    (rec[i] - vals[i]).abs() <= scale * 0.55 + 1e-5,
+                    "g={g} i={i} vals={} rec={} scale={scale}",
+                    vals[i],
+                    rec[i]
+                );
+            }
+        }
+        for w in 0..4 {
+            sb_words[16 + w] = (sb_scales[w * 2] as u32) | ((sb_scales[w * 2 + 1] as u32) << 16);
+        }
+        assert_eq!(std::mem::size_of_val(&sb_words), INT4_SB_OUT_BYTES);
+    }
+
+    #[cfg(all(feature = "v100", feature = "nccl"))]
+    #[test]
+    fn int4g16_cuda_stage1_and_add_scatter_match_reference() {
+        use candle_core::Device;
+
+        let Ok(dev) = Device::new_cuda(0) else {
+            return;
+        };
+        // 12 rows x 32 cols, k=2 -> 6 local rows x 4 packs/row = 24 stripe packs (1 full + 1 tail SB).
+        let rows = 12usize;
+        let band_cols = 32usize;
+        let dst_cols = 64usize;
+        let dst_col_off = 16usize;
+        let local_rows = rows / 2;
+        let total_elems = rows * band_cols;
+        let total_bytes = total_elems * std::mem::size_of::<f16>();
+        let stripe_packs = total_bytes / (2 * PACK_BYTES);
+        let q_bytes = compress_comm_bytes(stripe_packs, COMPRESS_INT4);
+
+        let mut host_in = vec![f16::ZERO; total_elems];
+        for (i, v) in host_in.iter_mut().enumerate() {
+            let x = ((i % 29) as f32 - 14.0) * 0.125;
+            *v = f16::from_f32(x);
+        }
+        let host_out = gpu::run_int4_scatter_gpu_roundtrip(
+            &dev,
+            &host_in,
+            rows,
+            band_cols,
+            dst_cols,
+            dst_col_off,
+            q_bytes,
+        )
+        .expect("GPU INT4G16 stage1 + add_scatter roundtrip failed");
+
+        let band_packs = band_cols / 8;
+        let dst_packs = dst_cols / 8;
+        let col_off_packs = dst_col_off / 8;
+        let mut local_sum = vec![0.0f32; local_rows * band_cols];
+        for i in 0..local_sum.len() {
+            let x = host_in[i].to_f32();
+            local_sum[i] = x + x;
+        }
+        let n_sbs = stripe_packs.div_ceil(INT8_SB_IN_PACKS);
+        let mut expected = vec![0u16; local_rows * dst_cols];
+        for sb in 0..n_sbs {
+            for g in 0..8usize {
+                let p0 = sb * INT8_SB_IN_PACKS + g;
+                let p1 = p0 + 8;
+                let mut grp = [0.0f32; 16];
+                if p0 < stripe_packs {
+                    for e in 0..8 {
+                        grp[e] = local_sum[p0 * 8 + e];
+                    }
+                }
+                if p1 < stripe_packs {
+                    for e in 0..8 {
+                        grp[8 + e] = local_sum[p1 * 8 + e];
+                    }
+                }
+                let (w0, w1, s_bits) = int4g16_quant_pack_group(&grp);
+                let rem = int4g16_dequant_group(w0, w1, s_bits);
+                if p0 < stripe_packs {
+                    let row = p0 / band_packs;
+                    let col = p0 % band_packs;
+                    let dst_pack = row * dst_packs + col_off_packs + col;
+                    for e in 0..8 {
+                        let loc_h = f16::from_f32(local_sum[p0 * 8 + e]).to_f32();
+                        expected[dst_pack * 8 + e] = f16::from_f32(loc_h + rem[e]).to_bits();
+                    }
+                }
+                if p1 < stripe_packs {
+                    let row = p1 / band_packs;
+                    let col = p1 % band_packs;
+                    let dst_pack = row * dst_packs + col_off_packs + col;
+                    for e in 0..8 {
+                        let loc_h = f16::from_f32(local_sum[p1 * 8 + e]).to_f32();
+                        expected[dst_pack * 8 + e] = f16::from_f32(loc_h + rem[8 + e]).to_bits();
+                    }
+                }
+            }
+        }
+        let got_bits: Vec<u16> = host_out.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got_bits, expected);
     }
 }

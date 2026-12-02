@@ -122,7 +122,7 @@ fn top_pools(scores: &[f32], keep: usize) -> Vec<u32> {
 pub(super) enum FusedProj {
     Merged {
         linear: Arc<dyn QuantMethod>,
-        weight: Tensor,
+        weight: Option<Tensor>,
     },
     Split(Vec<Arc<dyn QuantMethod>>),
 }
@@ -151,16 +151,20 @@ impl FusedProj {
         let linear = Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
             Linear::new(weight.clone(), None),
         ))?);
-        Ok(Self::Merged { linear, weight })
+        Ok(Self::Merged {
+            linear,
+            weight: Some(weight),
+        })
     }
 
     // The merged projection as the dense decode kernels run a `role`; split parts keep their own layers.
     fn wrapped(self, role: super::dense::DenseRole) -> Result<Self> {
         Ok(match self {
-            Self::Merged { linear, weight } => Self::Merged {
-                linear: super::dense::wrap(linear, role)?,
-                weight,
-            },
+            Self::Merged { linear, weight } => {
+                let linear = super::dense::wrap(linear, role)?;
+                let weight = weight.filter(|_| linear.unquant_weight_bias().is_some());
+                Self::Merged { linear, weight }
+            }
             split => split,
         })
     }
@@ -180,9 +184,20 @@ impl FusedProj {
 
     fn forward_f32(&self, x: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Merged { weight, .. } => x
+            Self::Merged {
+                weight: Some(weight),
+                ..
+            } => x
                 .to_dtype(DType::F32)?
                 .broadcast_matmul(&weight.to_dtype(DType::F32)?.t()?),
+            Self::Merged {
+                linear,
+                weight: None,
+            } => {
+                let weight = linear.dequantize_w()?;
+                x.to_dtype(DType::F32)?
+                    .broadcast_matmul(&weight.to_dtype(DType::F32)?.t()?)
+            }
             Self::Split(_) => self.forward(x)?.to_dtype(DType::F32),
         }
     }
@@ -351,6 +366,15 @@ impl Glm5NextMlaCache {
         }
     }
 
+    // Allows discardable and tree verify on HBM-resident ColdLatentTier while keeping prefix_cache flat-only.
+    #[cfg(feature = "v100")]
+    pub(super) fn supports_direct_latent_verify(&self) -> bool {
+        if self.dcp.is_some() || self.has_evicted_cold_blocks() {
+            return false;
+        }
+        matches!(&self.store, Some(MlaStore::Latent(_)))
+    }
+
     pub(crate) fn has_cold_tier(&self) -> bool {
         #[cfg(feature = "v100")]
         {
@@ -359,6 +383,32 @@ impl Glm5NextMlaCache {
         #[cfg(not(feature = "v100"))]
         {
             false
+        }
+    }
+
+    pub fn has_evicted_cold_blocks(&self) -> bool {
+        #[cfg(feature = "v100")]
+        {
+            self.tier
+                .as_ref()
+                .is_some_and(cold_tier::ColdLatentTier::has_evicted_cold_blocks)
+        }
+        #[cfg(not(feature = "v100"))]
+        {
+            false
+        }
+    }
+
+    pub fn can_stay_hot_for_tree(&self) -> bool {
+        #[cfg(feature = "v100")]
+        {
+            self.tier
+                .as_ref()
+                .is_none_or(|t| t.can_stay_hot_for_tree(self.seqlen))
+        }
+        #[cfg(not(feature = "v100"))]
+        {
+            true
         }
     }
 
@@ -763,6 +813,10 @@ impl Glm5NextMlaCache {
                 ev.wait_on(stream.cu_stream())?;
             }
         }
+        #[cfg(feature = "v100")]
+        if let (Some(tier), Some(MlaStore::Latent(_))) = (&self.tier, &self.store) {
+            tier.prepare_step(self.seqlen, MAX_VERIFY_ROWS, device)?;
+        }
         #[cfg(not(feature = "cuda"))]
         let _ = device;
         Ok(())
@@ -825,6 +879,37 @@ impl Glm5NextMlaCache {
     }
 
     #[cfg(feature = "v100")]
+    pub(super) fn ensure_latent_store(&mut self, device: &Device) -> Result<()> {
+        let total = self.seqlen.max(1);
+        let (dcp_size, dcp_rank) = self.dcp_geometry();
+        let reusable = match &self.store {
+            Some(MlaStore::Latent(c)) => {
+                c.dcp_size() == dcp_size
+                    && c.dcp_rank() == dcp_rank
+                    && (self.seqlen > 0 || (c.batch() == 1 && total <= c.capacity()))
+            }
+            Some(MlaStore::Reference(_)) => {
+                candle_core::bail!("this GLM5 MLA cache holds reference state")
+            }
+            None => false,
+        };
+        if !reusable {
+            let tokens = self.capacity.unwrap_or(DEFAULT_CACHE_TOKENS).max(total);
+            let (store, tier) = cold_tier::alloc_store_and_tier(
+                device,
+                1,
+                tokens,
+                self.format,
+                dcp_size,
+                dcp_rank,
+            )?;
+            self.store = Some(MlaStore::Latent(store));
+            self.tier = tier;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "v100")]
     pub(super) fn latent_store(
         &mut self,
         batch: usize,
@@ -857,6 +942,9 @@ impl Glm5NextMlaCache {
             self.store = Some(MlaStore::Latent(store));
             self.tier = tier;
         }
+        if let Some(tier) = &self.tier {
+            tier.prepare_step(self.seqlen, new_tokens, device)?;
+        }
         let Some(MlaStore::Latent(c)) = &self.store else {
             unreachable!("the latent store was just ensured");
         };
@@ -868,6 +956,13 @@ impl Glm5NextMlaCache {
             );
         }
         let store = c.clone().with_device_past(self.device_past.clone())?;
+        let store = match &self.tier {
+            Some(tier) => store.with_tier_block_table(
+                Some(tier.block_table()?),
+                Some(tier.evicted_cold_counter()),
+            ),
+            None => store,
+        };
         #[cfg(test)]
         let store = store.with_fake_quant(self.fake_quant.clone());
         Ok(store)
@@ -957,8 +1052,10 @@ impl Glm5NextMlaCache {
 
     pub(super) fn commit_tree_verified(&mut self, ape: &Tensor, path: &[usize]) -> Result<()> {
         #[cfg(feature = "v100")]
-        if self.tier.is_some() {
-            candle_core::bail!("GLM5 MLA tree commit is unsupported with ColdLatentTier");
+        if self.has_evicted_cold_blocks() {
+            candle_core::bail!(
+                "GLM5 MLA tree commit is unsupported once ColdLatentTier has evicted cold blocks"
+            );
         }
         let Some(rows) = self.verify_rows else {
             candle_core::bail!("GLM5 MLA tree commit without a verify pass");
@@ -968,9 +1065,16 @@ impl Glm5NextMlaCache {
         }
         #[cfg(feature = "v100")]
         if let Some(MlaStore::Latent(store)) = &self.store {
+            let store = match &self.tier {
+                Some(tier) => store.clone().with_tier_block_table(
+                    Some(tier.block_table()?),
+                    Some(tier.evicted_cold_counter()),
+                ),
+                None => store.clone(),
+            };
             let path_i32: Vec<i32> = path.iter().map(|&p| p as i32).collect();
             let path_dev = Tensor::from_vec(path_i32, path.len(), ape.device())?;
-            kernels::commit_tree_verified(store, ape, self.seqlen, path.len(), &path_dev)?;
+            kernels::commit_tree_verified(&store, ape, self.seqlen, path.len(), &path_dev)?;
             self.seqlen += path.len();
             self.verify_rows = None;
             return Ok(());
@@ -1001,9 +1105,7 @@ impl Glm5NextMlaCache {
     pub(super) fn ragged_row(&mut self, device: &Device) -> Result<kernels::RaggedMlaRow> {
         self.wait_pending_restore_event(device)?;
         let store = self.latent_store(1, 1, device)?;
-        if self.tier.is_some() {
-            candle_core::bail!("ragged decode rows require flat HBM MLA storage");
-        }
+        // Callers gate ragged launch on has_evicted_cold_blocks() after all slots prepare.
         store.ragged_row(self.seqlen)
     }
 }
@@ -1089,8 +1191,10 @@ impl Glm5NextMla {
         let xs = x.to_dtype(DType::F16)?.reshape((rows, hid))?;
         let xp = self.x_proj.forward(&xs)?;
         let finished = match tier.as_ref() {
-            Some(t) => t.finish_verify(&xp, &self.finish_weights(), &store, step)?,
-            None => kernels::finish_verify(&xp, &self.finish_weights(), &store, step)?,
+            Some(t) if t.has_evicted_cold_blocks() => {
+                t.finish_verify(&xp, &self.finish_weights(), &store, step)?
+            }
+            _ => kernels::finish_verify(&xp, &self.finish_weights(), &store, step)?,
         };
         let out = self.latent_attend(&finished, &store, tier.as_ref(), step, None)?;
         cache.verify_rows = Some(rows);
@@ -1236,6 +1340,8 @@ pub struct Glm5NextMla {
     pub indexer: Glm5NextIndexer,
     pub(super) all_reduce: SumAllReduce,
     #[cfg(feature = "v100")]
+    index_decode_reduce: Option<SumAllReduce>,
+    #[cfg(feature = "v100")]
     comm_overlap: Option<Arc<crate::v100::comm_overlap::CommOverlapEngine>>,
     #[cfg(feature = "v100")]
     pub(super) dcp_comm: Option<Arc<kernels::DcpPairComm>>,
@@ -1253,6 +1359,8 @@ pub struct Glm5NextMla {
     rms_norm_eps: f64,
     pub(super) kq_scale: f64,
     pub(super) latent_kernels: bool,
+    #[cfg(feature = "v100")]
+    _tier_layer_guard: Option<cold_tier::MlaLayerGuard>,
 }
 
 /// Ranks that can share the index: the selections travel as i32, which of the collectives only NCCL's carry.
@@ -1408,7 +1516,10 @@ impl Glm5NextMla {
         let q_proj = FusedProj::new(vec![q_b_proj, wq_b], weight_dtype)?;
         #[cfg(feature = "v100")]
         let (q_b_linear, wq_b_weight) = match &q_proj {
-            FusedProj::Merged { weight, .. } if device.is_cuda() => {
+            FusedProj::Merged {
+                weight: Some(weight),
+                ..
+            } if device.is_cuda() => {
                 let q_b_rows = local_heads * qk_dim;
                 let q_b_w = weight.narrow(0, 0, q_b_rows)?;
                 let wq_b_w = weight.narrow(0, q_b_rows, index_q)?;
@@ -1436,6 +1547,25 @@ impl Glm5NextMla {
         } else {
             None
         };
+        #[allow(unused_mut)]
+        let mut index = IndexSharding::new(
+            comm.rank(),
+            index_world(comm),
+            tuning.index_shard,
+            tuning.index_decode,
+        );
+        #[cfg(feature = "v100")]
+        #[allow(unused_mut)]
+        let mut index_decode_reduce = None;
+        #[cfg(all(feature = "cuda", feature = "nccl", feature = "v100"))]
+        if index_plan::index_decode_island_tp4_enabled(index.world) {
+            if let Some(island) = comm.split_island(&device)? {
+                if island.world_size() >= 2 && island.world_size() < index.world {
+                    index = index.with_decode_group(island.rank(), island.world_size());
+                    index_decode_reduce = Some(SumAllReduce::new(&island));
+                }
+            }
+        }
 
         Ok(Self {
             x_proj,
@@ -1452,17 +1582,14 @@ impl Glm5NextMla {
             indexer,
             all_reduce: SumAllReduce::new(comm),
             #[cfg(feature = "v100")]
+            index_decode_reduce,
+            #[cfg(feature = "v100")]
             comm_overlap,
             #[cfg(feature = "v100")]
             dcp_comm: None,
             dcp_size: 1,
             dcp_rank: 0,
-            index: IndexSharding::new(
-                comm.rank(),
-                index_world(comm),
-                tuning.index_shard,
-                tuning.index_decode,
-            ),
+            index,
             index_gather: AllGather::new(comm, 0),
             decode_rows: tuning.rows,
             probe: None,
@@ -1474,6 +1601,10 @@ impl Glm5NextMla {
             rms_norm_eps: cfg.rms_norm_eps,
             kq_scale: (cfg.qk_head_dim() as f64).powf(-0.5),
             latent_kernels,
+            #[cfg(feature = "v100")]
+            _tier_layer_guard: latent_kernels
+                .then(|| cold_tier::MlaLayerGuard::register(&device))
+                .flatten(),
         })
     }
 
@@ -1757,17 +1888,17 @@ impl Glm5NextMla {
                             step,
                             share,
                         )?;
-                        let async_ag = if kernels::can_pack_row_shares_u16(store) {
-                            if let Some(ov) =
-                                self.comm_overlap.as_ref().filter(|o| o.has_ce_worker())
-                            {
-                                let packed = kernels::pack_row_shares_u16(&local)?;
-                                ov.start_all_gather_u32(&packed, shares.world())?
-                            } else {
-                                None
-                            }
+                        let use_u16 = kernels::can_pack_row_shares_u16(store, step);
+                        let packed_u16 = if use_u16 {
+                            Some(kernels::pack_row_shares_u16(&local)?)
                         } else {
                             None
+                        };
+                        let async_ag = match (packed_u16.as_ref(), self.comm_overlap.as_ref()) {
+                            (Some(packed), Some(ov)) => {
+                                ov.start_all_gather_u32(packed, shares.world())?
+                            }
+                            _ => None,
                         };
                         // Overlap index AllGather on comm_stream with q_b_lin + absorb on compute_stream.
                         let q_nope = q_b_lin.forward(&finished.q_lora)?;
@@ -1780,10 +1911,19 @@ impl Glm5NextMla {
                                 shares.half(),
                                 shares.world(),
                             )?
+                        } else if let Some(packed) = packed_u16.as_ref() {
+                            let gathered = self.index_gather.all_gather(packed)?;
+                            kernels::unfold_row_shares_u16(
+                                &gathered,
+                                rows,
+                                shares.half(),
+                                shares.world(),
+                            )?
                         } else {
                             self.gather_row_shares(
                                 &local,
                                 store,
+                                step,
                                 rows,
                                 shares.half(),
                                 shares.world(),
@@ -1833,7 +1973,7 @@ impl Glm5NextMla {
             return dcp.merge_v(&v_local, &lse, self.local_heads);
         }
         let ctx = match tier {
-            Some(t) => t.attention(
+            Some(t) if t.has_evicted_cold_blocks() => t.attention(
                 q_abs,
                 store,
                 sel,
@@ -1841,7 +1981,7 @@ impl Glm5NextMla {
                 self.kq_scale as f32,
                 self.attn_rows(step),
             )?,
-            None => kernels::attention(
+            _ => kernels::attention(
                 q_abs,
                 store,
                 sel,
@@ -1852,6 +1992,34 @@ impl Glm5NextMla {
         };
         self.mark(step, MlaPhase::Attention);
         self.unabsorb(&ctx, rows)
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn decode_pool_shard_select(
+        &self,
+        qp: &Tensor,
+        q_col: usize,
+        w_idx: &Tensor,
+        store: &kernels::LatentCache,
+        step: kernels::Step,
+        shards: index_plan::PoolShards,
+    ) -> Result<(Tensor, Tensor)> {
+        let row = index_kernels::RowQside {
+            qp,
+            q_col,
+            w_idx,
+            w_k: &self.attn_k_b,
+            cache: store,
+            step,
+        };
+        let part = index_kernels::absorb_score_shard(&row, shards, self.index.decode_rank)?;
+        let reducer = self
+            .index_decode_reduce
+            .as_ref()
+            .unwrap_or(&self.all_reduce);
+        let all = reducer.sum_all_reduce(&part.candidates)?;
+        let sel = index_kernels::merge_candidates(&all, shards)?;
+        Ok((part.q_abs, sel))
     }
 
     /// Selection, absorb, attention and unabsorb of the q projection `qp`: `[rows, heads * 256]` f16 before o_proj.
@@ -1893,24 +2061,21 @@ impl Glm5NextMla {
                     half: shares.half(),
                 };
                 let local = kernels::index_select_rows(qp, q_col, w_idx, store, step, share)?;
-                let sel =
-                    self.gather_row_shares(&local, store, rows, shares.half(), shares.world())?;
+                let sel = self.gather_row_shares(
+                    &local,
+                    store,
+                    step,
+                    rows,
+                    shares.half(),
+                    shares.world(),
+                )?;
                 let work = MlaIndexWork::RowShare { rows: scored };
                 (self.absorb(qp, rows)?, Some(sel), work)
             }
             IndexRoute::PoolShards(shards) => {
-                let row = index_kernels::RowQside {
-                    qp,
-                    q_col,
-                    w_idx,
-                    w_k: &self.attn_k_b,
-                    cache: store,
-                    step,
-                };
-                let part = index_kernels::absorb_score_shard(&row, shards, self.index.rank)?;
-                let all = self.all_reduce.sum_all_reduce(&part.candidates)?;
-                let sel = index_kernels::merge_candidates(&all, shards)?;
-                (part.q_abs, Some(sel), MlaIndexWork::PoolShard)
+                let (q_abs, sel) =
+                    self.decode_pool_shard_select(qp, q_col, w_idx, store, step, shards)?;
+                (q_abs, Some(sel), MlaIndexWork::PoolShard)
             }
         };
         self.mark(step, MlaPhase::Index(work));
@@ -1925,11 +2090,12 @@ impl Glm5NextMla {
         &self,
         local: &Tensor,
         store: &kernels::LatentCache,
+        step: kernels::Step,
         rows: usize,
         half: usize,
         world: usize,
     ) -> Result<Tensor> {
-        if kernels::can_pack_row_shares_u16(store) {
+        if kernels::can_pack_row_shares_u16(store, step) {
             let packed = kernels::pack_row_shares_u16(local)?;
             let gathered = self.index_gather.all_gather(&packed)?;
             return kernels::unfold_row_shares_u16(&gathered, rows, half, world);

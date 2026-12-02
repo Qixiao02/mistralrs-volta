@@ -47,7 +47,7 @@ use crate::{
 
 pub const ENV_GLM5_SPEC_TREE: &str = "GLM5_SPEC_TREE";
 pub const MAX_MULTI_SPEC_SLOTS: usize = 8;
-pub const MAX_MULTI_VERIFY_ROWS: usize = 48;
+pub const MAX_MULTI_VERIFY_ROWS: usize = 64;
 pub const MAX_TREE_VERIFY_ROWS: usize = 16;
 pub const SPARSE_VERIFY_TOPK: usize = 128;
 pub const MIN_TREE_SPEC_K: usize = 4;
@@ -932,16 +932,9 @@ fn forward_mla_multi_verify(
 ) -> Result<(Tensor, bool)> {
     let (_b, total_rows, hid) = x.dims3()?;
     #[cfg(feature = "v100")]
-    let any_cold_tier = caches
-        .iter()
-        .any(|c| matches!(&c.layers[layer_idx], Glm5NextLayerCache::Mla(m) if m.has_cold_tier()));
-    #[cfg(feature = "v100")]
-    if mla.latent_kernels && !any_cold_tier {
+    if mla.latent_kernels {
         use crate::v100::glm5_mla as kernels;
         let dev = x.device();
-        let xs = x.to_dtype(DType::F16)?.reshape((total_rows, hid))?;
-        let xp = mla.x_proj.forward(&xs)?;
-        let fw = mla.finish_weights();
         let mut stores = Vec::with_capacity(slices.len());
         let mut steps = Vec::with_capacity(slices.len());
         for (slice, slot_cache) in slices.iter().zip(caches.iter_mut()) {
@@ -955,139 +948,156 @@ fn forward_mla_multi_verify(
                 tokens: slice.rows,
                 past: c.seqlen(),
             };
-            c.set_verify_rows(Some(slice.rows));
             stores.push(store);
             steps.push(step);
         }
-        let mla_slots: Vec<kernels::MultiVerifySlot<'_>> = slices
-            .iter()
-            .zip(stores.iter())
-            .zip(steps.iter())
-            .map(|((slice, store), &step)| kernels::MultiVerifySlot {
-                cache: store,
-                step,
-                row_offset: slice.offset,
-            })
-            .collect();
-        let (q_lora, w_idx) = if mla_slots.len() <= MLA_MULTI_KERNEL_MAX_SLOTS {
-            let finished = kernels::finish_multi_verify(&xp, &fw, &mla_slots)?;
-            (finished.q_lora, finished.w_idx)
-        } else {
-            let chunks = mla_slots.len().div_ceil(MLA_MULTI_KERNEL_MAX_SLOTS);
-            let mut q_parts = Vec::with_capacity(chunks);
-            let mut w_parts = Vec::with_capacity(chunks);
-            for chunk in mla_slots.chunks(MLA_MULTI_KERNEL_MAX_SLOTS) {
-                let row0 = chunk[0].row_offset;
-                let chunk_rows: usize = chunk.iter().map(|s| s.step.tokens).sum();
-                let rebased: Vec<kernels::MultiVerifySlot<'_>> = chunk
-                    .iter()
-                    .map(|s| kernels::MultiVerifySlot {
-                        cache: s.cache,
-                        step: s.step,
-                        row_offset: s.row_offset - row0,
-                    })
-                    .collect();
-                let xp_c = xp.narrow(0, row0, chunk_rows)?.contiguous()?;
-                let f = kernels::finish_multi_verify(&xp_c, &fw, &rebased)?;
-                q_parts.push(f.q_lora);
-                w_parts.push(f.w_idx);
+        // Re-check after all slots call latent_store because elastic reclaim can evict an earlier slot.
+        let any_cold_tier = caches.iter().any(|c| {
+            matches!(
+                &c.layers[layer_idx],
+                Glm5NextLayerCache::Mla(m) if m.has_evicted_cold_blocks()
+            )
+        });
+        if !any_cold_tier {
+            for (slice, slot_cache) in slices.iter().zip(caches.iter_mut()) {
+                let Glm5NextLayerCache::Mla(c) = &mut slot_cache.layers[layer_idx] else {
+                    candle_core::bail!("expected MLA cache at layer {layer_idx}");
+                };
+                c.set_verify_rows(Some(slice.rows));
             }
-            (Tensor::cat(&q_parts, 0)?, Tensor::cat(&w_parts, 0)?)
-        };
-        let qp = mla.q_proj.forward(&q_lora)?;
-        let q_abs_cat = mla.absorb(&qp, total_rows)?;
-        let q_col = mla.local_heads * mla.qk_nope_head_dim;
-        let v_cat = if mla_slots.len() <= MLA_MULTI_KERNEL_MAX_SLOTS {
-            let sel = if steps.iter().any(|s| s.sparse()) {
-                Some(kernels::index_select_multi_verify(
-                    &qp, q_col, &w_idx, &mla_slots,
-                )?)
+            let xs = x.to_dtype(DType::F16)?.reshape((total_rows, hid))?;
+            let xp = mla.x_proj.forward(&xs)?;
+            let fw = mla.finish_weights();
+            let mla_slots: Vec<kernels::MultiVerifySlot<'_>> = slices
+                .iter()
+                .zip(stores.iter())
+                .zip(steps.iter())
+                .map(|((slice, store), &step)| kernels::MultiVerifySlot {
+                    cache: store,
+                    step,
+                    row_offset: slice.offset,
+                })
+                .collect();
+            let (q_lora, w_idx) = if mla_slots.len() <= MLA_MULTI_KERNEL_MAX_SLOTS {
+                let finished = kernels::finish_multi_verify(&xp, &fw, &mla_slots)?;
+                (finished.q_lora, finished.w_idx)
             } else {
-                None
+                let chunks = mla_slots.len().div_ceil(MLA_MULTI_KERNEL_MAX_SLOTS);
+                let mut q_parts = Vec::with_capacity(chunks);
+                let mut w_parts = Vec::with_capacity(chunks);
+                for chunk in mla_slots.chunks(MLA_MULTI_KERNEL_MAX_SLOTS) {
+                    let row0 = chunk[0].row_offset;
+                    let chunk_rows: usize = chunk.iter().map(|s| s.step.tokens).sum();
+                    let rebased: Vec<kernels::MultiVerifySlot<'_>> = chunk
+                        .iter()
+                        .map(|s| kernels::MultiVerifySlot {
+                            cache: s.cache,
+                            step: s.step,
+                            row_offset: s.row_offset - row0,
+                        })
+                        .collect();
+                    let xp_c = xp.narrow(0, row0, chunk_rows)?.contiguous()?;
+                    let f = kernels::finish_multi_verify(&xp_c, &fw, &rebased)?;
+                    q_parts.push(f.q_lora);
+                    w_parts.push(f.w_idx);
+                }
+                (Tensor::cat(&q_parts, 0)?, Tensor::cat(&w_parts, 0)?)
             };
-            if let Some(dcp) = &mla.dcp_comm {
-                let (ctx_cat, lse_cat) = kernels::attention_multi_verify_with_lse(
-                    &q_abs_cat,
-                    &mla_slots,
-                    sel.as_ref(),
-                    mla.kq_scale as f32,
-                    mla.attn_rows(steps[0]),
-                )?;
-                let v_local = mla.unabsorb(&ctx_cat, total_rows)?;
-                dcp.merge_v(&v_local, &lse_cat, mla.local_heads)?
-            } else {
-                let ctx_cat = kernels::attention_multi_verify(
-                    &q_abs_cat,
-                    &mla_slots,
-                    sel.as_ref(),
-                    mla.kq_scale as f32,
-                    mla.attn_rows(steps[0]),
-                )?;
-                mla.unabsorb(&ctx_cat, total_rows)?
-            }
-        } else {
-            let chunks = mla_slots.len().div_ceil(MLA_MULTI_KERNEL_MAX_SLOTS);
-            let mut ctx_parts = Vec::with_capacity(chunks);
-            let mut lse_parts = Vec::with_capacity(chunks);
-            let planned = mla.attn_rows(steps[0]);
-            for chunk in mla_slots.chunks(MLA_MULTI_KERNEL_MAX_SLOTS) {
-                let row0 = chunk[0].row_offset;
-                let chunk_rows: usize = chunk.iter().map(|s| s.step.tokens).sum();
-                let rebased: Vec<kernels::MultiVerifySlot<'_>> = chunk
-                    .iter()
-                    .map(|s| kernels::MultiVerifySlot {
-                        cache: s.cache,
-                        step: s.step,
-                        row_offset: s.row_offset - row0,
-                    })
-                    .collect();
-                let sel = if rebased.iter().any(|s| s.step.sparse()) {
-                    let qp_c = qp.narrow(0, row0, chunk_rows)?.contiguous()?;
-                    let w_c = w_idx.narrow(0, row0, chunk_rows)?.contiguous()?;
+            let qp = mla.q_proj.forward(&q_lora)?;
+            let q_abs_cat = mla.absorb(&qp, total_rows)?;
+            let q_col = mla.local_heads * mla.qk_nope_head_dim;
+            let v_cat = if mla_slots.len() <= MLA_MULTI_KERNEL_MAX_SLOTS {
+                let sel = if steps.iter().any(|s| s.sparse()) {
                     Some(kernels::index_select_multi_verify(
-                        &qp_c, q_col, &w_c, &rebased,
+                        &qp, q_col, &w_idx, &mla_slots,
                     )?)
                 } else {
                     None
                 };
-                let q_abs_c = q_abs_cat.narrow(0, row0, chunk_rows)?.contiguous()?;
-                if mla.dcp_comm.is_some() {
-                    let (ctx_c, lse_c) = kernels::attention_multi_verify_with_lse(
-                        &q_abs_c,
-                        &rebased,
+                if let Some(dcp) = &mla.dcp_comm {
+                    let (ctx_cat, lse_cat) = kernels::attention_multi_verify_with_lse(
+                        &q_abs_cat,
+                        &mla_slots,
                         sel.as_ref(),
                         mla.kq_scale as f32,
-                        planned,
+                        mla.attn_rows(steps[0]),
                     )?;
-                    ctx_parts.push(ctx_c);
-                    lse_parts.push(lse_c);
+                    let v_local = mla.unabsorb(&ctx_cat, total_rows)?;
+                    dcp.merge_v(&v_local, &lse_cat, mla.local_heads)?
                 } else {
-                    ctx_parts.push(kernels::attention_multi_verify(
-                        &q_abs_c,
-                        &rebased,
+                    let ctx_cat = kernels::attention_multi_verify(
+                        &q_abs_cat,
+                        &mla_slots,
                         sel.as_ref(),
                         mla.kq_scale as f32,
-                        planned,
-                    )?);
+                        mla.attn_rows(steps[0]),
+                    )?;
+                    mla.unabsorb(&ctx_cat, total_rows)?
                 }
-            }
-            let ctx_cat = Tensor::cat(&ctx_parts, 0)?;
-            let v_local = mla.unabsorb(&ctx_cat, total_rows)?;
-            if let Some(dcp) = &mla.dcp_comm {
-                let lse_cat = Tensor::cat(&lse_parts, 0)?;
-                dcp.merge_v(&v_local, &lse_cat, mla.local_heads)?
             } else {
-                v_local
+                let chunks = mla_slots.len().div_ceil(MLA_MULTI_KERNEL_MAX_SLOTS);
+                let mut ctx_parts = Vec::with_capacity(chunks);
+                let mut lse_parts = Vec::with_capacity(chunks);
+                let planned = mla.attn_rows(steps[0]);
+                for chunk in mla_slots.chunks(MLA_MULTI_KERNEL_MAX_SLOTS) {
+                    let row0 = chunk[0].row_offset;
+                    let chunk_rows: usize = chunk.iter().map(|s| s.step.tokens).sum();
+                    let rebased: Vec<kernels::MultiVerifySlot<'_>> = chunk
+                        .iter()
+                        .map(|s| kernels::MultiVerifySlot {
+                            cache: s.cache,
+                            step: s.step,
+                            row_offset: s.row_offset - row0,
+                        })
+                        .collect();
+                    let sel = if rebased.iter().any(|s| s.step.sparse()) {
+                        let qp_c = qp.narrow(0, row0, chunk_rows)?.contiguous()?;
+                        let w_c = w_idx.narrow(0, row0, chunk_rows)?.contiguous()?;
+                        Some(kernels::index_select_multi_verify(
+                            &qp_c, q_col, &w_c, &rebased,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let q_abs_c = q_abs_cat.narrow(0, row0, chunk_rows)?.contiguous()?;
+                    if mla.dcp_comm.is_some() {
+                        let (ctx_c, lse_c) = kernels::attention_multi_verify_with_lse(
+                            &q_abs_c,
+                            &rebased,
+                            sel.as_ref(),
+                            mla.kq_scale as f32,
+                            planned,
+                        )?;
+                        ctx_parts.push(ctx_c);
+                        lse_parts.push(lse_c);
+                    } else {
+                        ctx_parts.push(kernels::attention_multi_verify(
+                            &q_abs_c,
+                            &rebased,
+                            sel.as_ref(),
+                            mla.kq_scale as f32,
+                            planned,
+                        )?);
+                    }
+                }
+                let ctx_cat = Tensor::cat(&ctx_parts, 0)?;
+                let v_local = mla.unabsorb(&ctx_cat, total_rows)?;
+                if let Some(dcp) = &mla.dcp_comm {
+                    let lse_cat = Tensor::cat(&lse_parts, 0)?;
+                    dcp.merge_v(&v_local, &lse_cat, mla.local_heads)?
+                } else {
+                    v_local
+                }
+            };
+            let out = mla.o_proj.forward(&v_cat)?.reshape((1, total_rows, hid))?;
+            if allow_partial {
+                return Ok((out.to_dtype(x.dtype())?, true));
             }
-        };
-        let out = mla.o_proj.forward(&v_cat)?.reshape((1, total_rows, hid))?;
-        if allow_partial {
-            return Ok((out.to_dtype(x.dtype())?, true));
+            return Ok((
+                mla.all_reduce.sum_all_reduce(&out)?.to_dtype(x.dtype())?,
+                false,
+            ));
         }
-        return Ok((
-            mla.all_reduce.sum_all_reduce(&out)?.to_dtype(x.dtype())?,
-            false,
-        ));
     }
     #[cfg(feature = "v100")]
     if mla.latent_kernels {
@@ -1175,52 +1185,54 @@ fn forward_mla_tree_verify(
 ) -> Result<(Tensor, bool)> {
     let (_b, rows, hid) = x.dims3()?;
     #[cfg(feature = "v100")]
-    if mla.latent_kernels && !cache.has_cold_tier() {
+    if mla.latent_kernels && cache.can_stay_hot_for_tree() {
         use crate::v100::glm5_mla as kernels;
         cache.wait_pending_restore_event(x.device())?;
         let mask_dev = tree_mask_u8
             .ok_or_else(|| candle_core::Error::Msg("tree_mask_u8 required on CUDA".into()))?;
         let store = cache.latent_store(1, rows, x.device())?.verifying();
-        let step = kernels::Step {
-            batch: 1,
-            tokens: rows,
-            past: cache.seqlen(),
-        };
-        let xs = x.to_dtype(DType::F16)?.reshape((rows, hid))?;
-        let xp = mla.x_proj.forward(&xs)?;
-        let finished = kernels::finish_tree(&xp, &mla.finish_weights(), &store, step)?;
-        let qp = mla.q_proj.forward(&finished.q_lora)?;
-        let q_col = mla.local_heads * mla.qk_nope_head_dim;
-        let sel = if step.past / kernels::KPOOL > kernels::TOPK_POOLS {
-            Some(kernels::index_select_tree(
-                &qp,
-                q_col,
-                &finished.w_idx,
+        if !cache.has_evicted_cold_blocks() {
+            let step = kernels::Step {
+                batch: 1,
+                tokens: rows,
+                past: cache.seqlen(),
+            };
+            let xs = x.to_dtype(DType::F16)?.reshape((rows, hid))?;
+            let xp = mla.x_proj.forward(&xs)?;
+            let finished = kernels::finish_tree(&xp, &mla.finish_weights(), &store, step)?;
+            let qp = mla.q_proj.forward(&finished.q_lora)?;
+            let q_col = mla.local_heads * mla.qk_nope_head_dim;
+            let sel = if step.past / kernels::KPOOL > kernels::TOPK_POOLS {
+                Some(kernels::index_select_tree(
+                    &qp,
+                    q_col,
+                    &finished.w_idx,
+                    &store,
+                    step,
+                )?)
+            } else {
+                None
+            };
+            let q_abs = mla.absorb(&qp, rows)?;
+            let ctx = kernels::attention_tree(
+                &q_abs,
                 &store,
+                sel.as_ref(),
                 step,
-            )?)
-        } else {
-            None
-        };
-        let q_abs = mla.absorb(&qp, rows)?;
-        let ctx = kernels::attention_tree(
-            &q_abs,
-            &store,
-            sel.as_ref(),
-            step,
-            mla.kq_scale as f32,
-            mask_dev,
-        )?;
-        let v = mla.unabsorb(&ctx, rows)?;
-        let out = mla.o_proj.forward(&v)?.reshape((1, rows, hid))?;
-        cache.set_verify_rows(Some(rows));
-        if allow_partial {
-            return Ok((out.to_dtype(x.dtype())?, true));
+                mla.kq_scale as f32,
+                mask_dev,
+            )?;
+            let v = mla.unabsorb(&ctx, rows)?;
+            let out = mla.o_proj.forward(&v)?.reshape((1, rows, hid))?;
+            cache.set_verify_rows(Some(rows));
+            if allow_partial {
+                return Ok((out.to_dtype(x.dtype())?, true));
+            }
+            return Ok((
+                mla.all_reduce.sum_all_reduce(&out)?.to_dtype(x.dtype())?,
+                false,
+            ));
         }
-        return Ok((
-            mla.all_reduce.sum_all_reduce(&out)?.to_dtype(x.dtype())?,
-            false,
-        ));
     }
 
     let _ = (rows, hid, tree_mask_u8, allow_partial);
@@ -1838,7 +1850,10 @@ impl Glm5NextModel {
     }
 
     pub(crate) fn sparse_topk_from_streams(&self, streams: &Tensor) -> Result<SparseTopKVerifyOut> {
-        let _head = self.head()?;
+        let _head = match &self.island_draft_head {
+            Some(h) => h,
+            None => self.head()?,
+        };
         let (b, s, n, d) = streams.dims4()?;
         let rows = b * s;
         #[cfg(feature = "v100")]
@@ -2007,11 +2022,7 @@ impl Glm5NextModel {
             );
         }
         let total_rows = self.check_multi_verify_slices(slices, caches)?;
-        if !graph
-            || !self.supports_ragged_decode()
-            || taps_of.len() > TAP_LAYERS.len()
-            || caches.iter().any(|c| c.has_cold_tier())
-        {
+        if !graph || !self.supports_ragged_decode() || taps_of.len() > TAP_LAYERS.len() {
             for (cache, vg) in caches.iter_mut().zip(verify_graphs.iter_mut()) {
                 self.sync_verify_past(&**cache, &**vg)?;
                 cache.wait_pending_restore_events(self.device())?;
@@ -2021,13 +2032,35 @@ impl Glm5NextModel {
         }
 
         let input = self.multi_verify_input(input, total_rows)?;
-        for (cache, vg) in caches.iter_mut().zip(verify_graphs.iter_mut()) {
+        for (slice, cache) in slices.iter().zip(caches.iter_mut()) {
             let cache: &mut Glm5NextCache = &mut **cache;
-            let vg: &mut Glm5NextVerifyGraphs = &mut **vg;
             cache.wait_pending_restore_events(self.device())?;
             for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
                 layer.prepare_verify_graph_cache(layer_cache, self.device())?;
+                if let Glm5NextLayerCache::Mla(mla) = layer_cache {
+                    let _ = mla.latent_store(1, slice.rows, self.device())?;
+                }
             }
+        }
+        // Check cold blocks after all slots prepare because elastic reclaim can evict an earlier slot.
+        if caches.iter().any(|c| c.has_evicted_cold_blocks()) {
+            for (cache, vg) in caches.iter_mut().zip(verify_graphs.iter_mut()) {
+                self.sync_verify_past(&**cache, &**vg)?;
+                cache.wait_pending_restore_events(self.device())?;
+                cache.sync_past()?;
+            }
+            return self.run_multi_verify_mode(
+                self.multi_verify_in(&input),
+                slices,
+                caches,
+                taps_of,
+                mode,
+                total_rows,
+            );
+        }
+        for (cache, vg) in caches.iter_mut().zip(verify_graphs.iter_mut()) {
+            let cache: &mut Glm5NextCache = &mut **cache;
+            let vg: &mut Glm5NextVerifyGraphs = &mut **vg;
             self.bind_verify_past(cache, vg)?;
             self.sync_verify_past(cache, vg)?;
             cache.wait_pending_restore_events(self.device())?;
@@ -2255,7 +2288,7 @@ impl Glm5NextModel {
             );
         }
         let single_slice = [MultiSlotSlice { offset: 0, rows }];
-        if !graph || !self.supports_ragged_decode() || cache.has_cold_tier() {
+        if !graph || !self.supports_ragged_decode() {
             self.sync_verify_past(cache, verify_graphs)?;
             cache.wait_pending_restore_events(self.device())?;
             cache.sync_past()?;
@@ -2273,6 +2306,23 @@ impl Glm5NextModel {
         cache.wait_pending_restore_events(self.device())?;
         for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
             layer.prepare_verify_graph_cache(layer_cache, self.device())?;
+            if let Glm5NextLayerCache::Mla(mla) = layer_cache {
+                let _ = mla.latent_store(1, rows, self.device())?;
+            }
+        }
+        if cache.has_evicted_cold_blocks() {
+            self.sync_verify_past(cache, verify_graphs)?;
+            cache.wait_pending_restore_events(self.device())?;
+            cache.sync_past()?;
+            let (streams, taps) = self.run_multi_verify_streams(
+                self.multi_verify_in(&input_t),
+                &single_slice,
+                &mut [cache],
+                taps_of,
+                rows,
+            )?;
+            verify_graphs.taps = taps.clone();
+            return Ok((self.sparse_topk_from_streams(&streams)?, taps));
         }
         self.bind_verify_past(cache, verify_graphs)?;
         self.sync_verify_past(cache, verify_graphs)?;
@@ -2444,7 +2494,7 @@ impl Glm5NextModel {
                 || !crate::v100::enabled()
                 || self.act_dtype != DType::F16
                 || !super::mla::latent_kernels_fit(&self.cfg, self.tp.local_attention_heads)
-                || cache.has_cold_tier()
+                || cache.has_evicted_cold_blocks()
                 || cache.layers.len() != self.layers.len()
             {
                 return false;
@@ -2455,7 +2505,7 @@ impl Glm5NextModel {
                 .zip(cache.layers.iter())
                 .all(|(layer, lc)| match (&layer.attn, lc) {
                     (Glm5NextAttnBlock::Mla(_), Glm5NextLayerCache::Mla(m)) => {
-                        m.uses_latent_store()
+                        m.supports_direct_latent_verify()
                     }
                     (Glm5NextAttnBlock::Kda(kda), Glm5NextLayerCache::Kda(c)) => {
                         let default_mode = if kda.state_codec
@@ -2762,7 +2812,7 @@ impl Glm5NextModel {
         if !graph
             || !self.supports_ragged_decode()
             || taps_of.len() > TAP_LAYERS.len()
-            || cache.has_cold_tier()
+            || !cache.can_stay_hot_for_tree()
             || cache.layers.len() != self.layers.len()
             || !(1..=MAX_TREE_VERIFY_ROWS).contains(&rows)
             || cache
@@ -2777,6 +2827,9 @@ impl Glm5NextModel {
         cache.wait_pending_restore_events(self.device())?;
         for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
             layer.prepare_verify_graph_cache(layer_cache, self.device())?;
+            if let Glm5NextLayerCache::Mla(mla) = layer_cache {
+                let _ = mla.latent_store(1, rows, self.device())?;
+            }
         }
         let any_sequential_kda = cache.layers.iter().any(|lc| {
             matches!(
@@ -2787,7 +2840,7 @@ impl Glm5NextModel {
                     })
             )
         });
-        if any_sequential_kda {
+        if any_sequential_kda || !cache.can_stay_hot_for_tree() {
             self.sync_verify_past(cache, verify_graphs)?;
             return self.forward_stage_tree_verify(input, cache, plan, taps_of, head);
         }
@@ -3224,6 +3277,20 @@ fn drafter_tc_linear(
 
 #[cfg(feature = "v100")]
 const DRAFTER_PUSH_AR_MAX_BYTES: usize = 512 * 1024;
+#[cfg(feature = "v100")]
+const SPARSE_TOPK_INTRA_ISLAND_AR_MAX_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(feature = "v100")]
+const INTRA_ISLAND_MAX_WORLD: usize = 4;
+
+#[cfg(feature = "v100")]
+fn sparse_topk_ar_cap_bytes(world: usize) -> usize {
+    // Intra-island NVLink2 PushAllReduce handles 4 MiB 1-shot; dual-island zc_proxy caps graph AR at 512 KiB.
+    if world <= INTRA_ISLAND_MAX_WORLD {
+        SPARSE_TOPK_INTRA_ISLAND_AR_MAX_BYTES
+    } else {
+        DRAFTER_PUSH_AR_MAX_BYTES
+    }
+}
 
 #[cfg(feature = "v100")]
 fn reduce_sparse_topk_packed(
@@ -3234,12 +3301,12 @@ fn reduce_sparse_topk_packed(
 ) -> Result<Tensor> {
     let packed = packed.contiguous()?;
     let total_bytes = packed.elem_count() * packed.dtype().size_in_bytes();
-    if total_bytes <= DRAFTER_PUSH_AR_MAX_BYTES || world <= 1 {
+    let cap_bytes = sparse_topk_ar_cap_bytes(world);
+    if total_bytes <= cap_bytes || world <= 1 {
         return reduce.sum_all_reduce(&packed)?.contiguous();
     }
-    // Chunk along dim 0 (world) so B=5..8 sparse top-k stays <= 512 KiB zc_proxy and CUDA Graph capturable.
     let per_rank_bytes = total_bytes / world;
-    let chunk_ranks = (DRAFTER_PUSH_AR_MAX_BYTES / per_rank_bytes).max(1);
+    let chunk_ranks = (cap_bytes / per_rank_bytes).max(1);
     if chunk_ranks >= world {
         return reduce.sum_all_reduce(&packed)?.contiguous();
     }
@@ -3274,12 +3341,12 @@ fn drafter_push_reduce(w: &super::drafter::weights::DrafterWeights, xs: &Tensor)
         xs.clone()
     };
     let dtype = xs.dtype();
-    // Keep B=5..8 reductions inside the 512 KiB PushAllReduce cap so both HTP8 islands sum in identical rank order.
+    let cap_bytes = sparse_topk_ar_cap_bytes(w.tp.world);
     if xs.rank() == 2 {
         let (rows, cols) = xs.dims2()?;
         let row_bytes = cols * dtype.size_in_bytes();
-        if row_bytes > 0 && rows * row_bytes > DRAFTER_PUSH_AR_MAX_BYTES {
-            let chunk_rows = DRAFTER_PUSH_AR_MAX_BYTES / row_bytes;
+        if row_bytes > 0 && rows * row_bytes > cap_bytes {
+            let chunk_rows = cap_bytes / row_bytes;
             if chunk_rows > 0 && chunk_rows < rows {
                 let mut parts = Vec::with_capacity(rows.div_ceil(chunk_rows));
                 for start in (0..rows).step_by(chunk_rows) {
@@ -3579,6 +3646,154 @@ enum BatchedStage {
 }
 
 #[cfg(feature = "v100")]
+const DRAFTER_PINNED_READBACK_SPINS: u32 = 1024;
+#[cfg(feature = "v100")]
+const DRAFTER_PINNED_UPLOAD_MAX_WORDS: usize = MAX_MULTI_SPEC_SLOTS
+    * (DRAFTER_ROUND_SCALARS + 1 + crate::v100::glm5_drafter_select::SAMPLE_SPEC_FIELDS + DRAFTS);
+#[cfg(feature = "v100")]
+const DRAFTER_PINNED_READBACK_MAX_WORDS: usize =
+    MAX_MULTI_SPEC_SLOTS * DRAFTS * (1 + 2 * CANDIDATES);
+
+#[cfg(feature = "v100")]
+struct PinnedU32Stage {
+    upload: *mut u32,
+    readback: *mut u32,
+    upload_done: candle_core::cuda_backend::cudarc::driver::sys::CUevent,
+    readback_done: candle_core::cuda_backend::cudarc::driver::sys::CUevent,
+    context: Arc<candle_core::cuda_backend::cudarc::driver::CudaContext>,
+}
+
+#[cfg(feature = "v100")]
+unsafe impl Send for PinnedU32Stage {}
+
+#[cfg(feature = "v100")]
+impl Drop for PinnedU32Stage {
+    fn drop(&mut self) {
+        use candle_core::cuda_backend::cudarc::driver::{result, sys};
+        if self.context.bind_to_thread().is_err() {
+            return;
+        }
+        let _ = unsafe { sys::cuEventSynchronize(self.upload_done) };
+        let _ = unsafe { sys::cuEventSynchronize(self.readback_done) };
+        unsafe {
+            let _ = result::event::destroy(self.upload_done);
+            let _ = result::event::destroy(self.readback_done);
+            let _ = sys::cuMemFreeHost(self.upload.cast());
+            let _ = sys::cuMemFreeHost(self.readback.cast());
+        }
+    }
+}
+
+#[cfg(feature = "v100")]
+impl PinnedU32Stage {
+    fn new(device: &candle_core::Device) -> Result<Self> {
+        use candle_core::cuda_backend::cudarc::driver::{result, sys};
+        let context = device.as_cuda_device()?.cuda_stream().context().clone();
+        context.bind_to_thread().map_err(candle_core::Error::wrap)?;
+        let alloc = |words: usize| -> Result<*mut u32> {
+            let mut raw = std::ptr::null_mut();
+            let bytes = words * std::mem::size_of::<u32>();
+            unsafe { sys::cuMemHostAlloc(&mut raw, bytes, 0) }
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+            Ok(raw.cast())
+        };
+        let upload = alloc(DRAFTER_PINNED_UPLOAD_MAX_WORDS)?;
+        let readback = match alloc(DRAFTER_PINNED_READBACK_MAX_WORDS) {
+            Ok(ptr) => ptr,
+            Err(err) => {
+                let _ = unsafe { sys::cuMemFreeHost(upload.cast()) };
+                return Err(err);
+            }
+        };
+        let mk_event = || {
+            result::event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)
+                .map_err(candle_core::Error::wrap)
+        };
+        let upload_done = match mk_event() {
+            Ok(ev) => ev,
+            Err(err) => {
+                let _ = unsafe { sys::cuMemFreeHost(upload.cast()) };
+                let _ = unsafe { sys::cuMemFreeHost(readback.cast()) };
+                return Err(err);
+            }
+        };
+        let readback_done = match mk_event() {
+            Ok(ev) => ev,
+            Err(err) => {
+                let _ = unsafe { result::event::destroy(upload_done) };
+                let _ = unsafe { sys::cuMemFreeHost(upload.cast()) };
+                let _ = unsafe { sys::cuMemFreeHost(readback.cast()) };
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            upload,
+            readback,
+            upload_done,
+            readback_done,
+            context,
+        })
+    }
+
+    fn wait_event(ev: candle_core::cuda_backend::cudarc::driver::sys::CUevent) -> Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::{sys, DriverError};
+        for _ in 0..DRAFTER_PINNED_READBACK_SPINS {
+            let st = unsafe { sys::cuEventQuery(ev) };
+            if st == sys::CUresult::CUDA_SUCCESS {
+                return Ok(());
+            }
+            if st != sys::CUresult::CUDA_ERROR_NOT_READY {
+                return Err(candle_core::Error::wrap(DriverError(st)));
+            }
+            std::hint::spin_loop();
+        }
+        unsafe { sys::cuEventSynchronize(ev) }
+            .result()
+            .map_err(candle_core::Error::wrap)
+    }
+
+    fn queue_readback(
+        &mut self,
+        src: &Tensor,
+        words: usize,
+        device: &candle_core::Device,
+    ) -> Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        if words > DRAFTER_PINNED_READBACK_MAX_WORDS {
+            candle_core::bail!(
+                "drafter pinned readback of {words} words exceeds {DRAFTER_PINNED_READBACK_MAX_WORDS}"
+            );
+        }
+        self.context
+            .bind_to_thread()
+            .map_err(candle_core::Error::wrap)?;
+        let src_ptr = crate::cuda::qwen4_exp::dev_ptr(src)?;
+        let stream = device.as_cuda_device()?.cuda_stream().cu_stream();
+        let bytes = words * std::mem::size_of::<u32>();
+        // Safety: pinned readback buffer holds at least `bytes` and stays locked until `finish_readback`.
+        unsafe {
+            sys::cuMemcpyDtoHAsync_v2(self.readback.cast(), src_ptr, bytes, stream)
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+            sys::cuEventRecord(self.readback_done, stream)
+                .result()
+                .map_err(candle_core::Error::wrap)?;
+        }
+        Ok(())
+    }
+
+    fn finish_readback(&self, words: usize) -> Result<Vec<u32>> {
+        self.context
+            .bind_to_thread()
+            .map_err(candle_core::Error::wrap)?;
+        Self::wait_event(self.readback_done)?;
+        // Safety: `readback_done` completed on the stream that wrote `words` u32s.
+        Ok(unsafe { std::slice::from_raw_parts(self.readback, words).to_vec() })
+    }
+}
+
+#[cfg(feature = "v100")]
 struct BatchedDrafterEntry {
     taps: Tensor,
     embeds: Tensor,
@@ -3586,6 +3801,7 @@ struct BatchedDrafterEntry {
     anchors: Tensor,
     specs: Tensor,
     uniforms: Tensor,
+    pinned: Arc<Mutex<PinnedU32Stage>>,
     hidden_out: Option<Tensor>,
     drafts_out: Option<Tensor>,
     probs_out: Option<Tensor>,
@@ -3696,6 +3912,7 @@ struct BatchedDrafterScratch {
     anchors: Tensor,
     specs: Tensor,
     uniforms: Tensor,
+    pinned: Arc<Mutex<PinnedU32Stage>>,
 }
 
 #[cfg(feature = "v100")]
@@ -3727,6 +3944,7 @@ impl BatchedDrafterScratch {
                 device,
             )?,
             uniforms: Tensor::zeros((MAX_MULTI_SPEC_SLOTS, DRAFTS), DType::F32, device)?,
+            pinned: Arc::new(Mutex::new(PinnedU32Stage::new(device)?)),
         })
     }
 }
@@ -3792,6 +4010,7 @@ impl BatchedDrafterCache {
             anchors: scratch.anchors.narrow(0, 0, n)?,
             specs: scratch.specs.narrow(0, 0, n)?,
             uniforms: scratch.uniforms.narrow(0, 0, n)?,
+            pinned: Arc::clone(&scratch.pinned),
             hidden_out: None,
             drafts_out,
             probs_out,
@@ -3799,6 +4018,17 @@ impl BatchedDrafterCache {
             stage: BatchedStage::Cold,
         };
         Ok((entry, evicted))
+    }
+
+    fn pinned_for(&mut self, device: &candle_core::Device) -> Result<Arc<Mutex<PinnedU32Stage>>> {
+        let loc = device.location();
+        if !self.scratch.contains_key(&loc) {
+            self.scratch
+                .insert(loc, BatchedDrafterScratch::new(device)?);
+        }
+        Ok(Arc::clone(
+            &self.scratch.get(&loc).expect("inserted scratch").pinned,
+        ))
     }
 
     fn put_back(&mut self, key: BatchedDrafterKey, entry: BatchedDrafterEntry) {
@@ -3846,7 +4076,7 @@ fn load_batched_drafter_entry(
     mask_embed: &Tensor,
 ) -> Result<()> {
     use crate::v100::glm5_drafter as kernels;
-    use candle_core::cuda_backend::cudarc::driver::result::memcpy_dtod_async;
+    use candle_core::cuda_backend::cudarc::driver::sys;
     let n = reqs.len();
     let dev = mask_embed.device();
     let mask_contig = mask_embed.contiguous()?;
@@ -3857,7 +4087,11 @@ fn load_batched_drafter_entry(
         0
     };
     let total_words = n * DRAFTER_ROUND_SCALARS + n + extra_words;
-    let mut words = Vec::with_capacity(total_words);
+    if total_words > DRAFTER_PINNED_UPLOAD_MAX_WORDS {
+        candle_core::bail!(
+            "batched drafter pinned upload {total_words} exceeds {DRAFTER_PINNED_UPLOAD_MAX_WORDS}"
+        );
+    }
     let tap_ranges: Vec<kernels::MultiTapRange> = reqs
         .iter()
         .map(|req| kernels::MultiTapRange {
@@ -3866,72 +4100,96 @@ fn load_batched_drafter_entry(
         })
         .collect();
     kernels::pack_multi_taps_rows_strided(tap_tensors, &tap_ranges, BLOCK_ROWS, &entry.taps)?;
+    let mut pinned = entry
+        .pinned
+        .lock()
+        .map_err(|_| candle_core::Error::Msg("drafter pinned stage poisoned".into()))?;
+    pinned
+        .context
+        .bind_to_thread()
+        .map_err(candle_core::Error::wrap)?;
+    PinnedU32Stage::wait_event(pinned.upload_done)?;
+    // Safety: `upload_done` completed so pinned upload buffer is idle and holds `total_words` u32s.
+    let dst_words = unsafe { std::slice::from_raw_parts_mut(pinned.upload, total_words) };
+    let mut cursor = 0usize;
     for (i, req) in reqs.iter().enumerate() {
         let emb_dst = entry.embeds.narrow(0, i * BLOCK_ROWS, BLOCK_ROWS)?;
         kernels::pack_block_embeds_into(&req.anchor_embed.contiguous()?, &mask_contig, &emb_dst)?;
         for s in drafter_round_scalars(req.state, req.first_pos, req.tap_len) {
-            words.push(i32::try_from(s).map_err(candle_core::Error::wrap)? as u32);
+            dst_words[cursor] = i32::try_from(s).map_err(candle_core::Error::wrap)? as u32;
+            cursor += 1;
         }
     }
     for req in reqs.iter() {
-        words.push(req.anchor);
+        dst_words[cursor] = req.anchor;
+        cursor += 1;
     }
     if let Some(smp) = sampled {
         for (spec, _) in smp.iter() {
-            words.push(spec.inverse_temperature.to_bits());
-            words.push((spec.top_k as f32).to_bits());
-            words.push(spec.top_p.to_bits());
-            words.push(spec.min_p.to_bits());
+            dst_words[cursor] = spec.inverse_temperature.to_bits();
+            dst_words[cursor + 1] = (spec.top_k as f32).to_bits();
+            dst_words[cursor + 2] = spec.top_p.to_bits();
+            dst_words[cursor + 3] = spec.min_p.to_bits();
+            cursor += spec_fields;
         }
         for (_, uniforms) in smp.iter() {
             for &u in uniforms {
-                words.push(u.to_bits());
+                dst_words[cursor] = u.to_bits();
+                cursor += 1;
             }
         }
     }
 
-    let upload = Tensor::from_vec(words, total_words, dev)?;
-    let src = crate::cuda::qwen4_exp::dev_ptr(&upload)?;
     let stream = dev.as_cuda_device()?.cuda_stream().cu_stream();
-    let scalar_bytes = n * DRAFTER_ROUND_SCALARS * std::mem::size_of::<u32>();
+    let scalar_words = n * DRAFTER_ROUND_SCALARS;
+    let scalar_bytes = scalar_words * std::mem::size_of::<u32>();
     let anchor_bytes = n * std::mem::size_of::<u32>();
-    // Safety: `upload` stays live on `stream` across all async DtoD copies below.
+    // Safety: pinned upload buffer stays valid until `upload_done` completes on `stream`.
     unsafe {
-        memcpy_dtod_async(
+        let base = pinned.upload;
+        sys::cuMemcpyHtoDAsync_v2(
             crate::cuda::qwen4_exp::dev_ptr(&entry.scalars)?,
-            src,
+            base.cast(),
             scalar_bytes,
             stream,
         )
+        .result()
         .map_err(candle_core::Error::wrap)?;
-        let mut off = scalar_bytes as u64;
-        memcpy_dtod_async(
+        let mut word_off = scalar_words;
+        sys::cuMemcpyHtoDAsync_v2(
             crate::cuda::qwen4_exp::dev_ptr(&entry.anchors)?,
-            src + off,
+            base.add(word_off).cast(),
             anchor_bytes,
             stream,
         )
+        .result()
         .map_err(candle_core::Error::wrap)?;
-        off += anchor_bytes as u64;
+        word_off += n;
         if sampled.is_some() {
-            let spec_bytes = n * spec_fields * std::mem::size_of::<f32>();
+            let spec_words = n * spec_fields;
+            let spec_bytes = spec_words * std::mem::size_of::<f32>();
             let unif_bytes = n * DRAFTS * std::mem::size_of::<f32>();
-            memcpy_dtod_async(
+            sys::cuMemcpyHtoDAsync_v2(
                 crate::cuda::qwen4_exp::dev_ptr(&entry.specs)?,
-                src + off,
+                base.add(word_off).cast(),
                 spec_bytes,
                 stream,
             )
+            .result()
             .map_err(candle_core::Error::wrap)?;
-            off += spec_bytes as u64;
-            memcpy_dtod_async(
+            word_off += spec_words;
+            sys::cuMemcpyHtoDAsync_v2(
                 crate::cuda::qwen4_exp::dev_ptr(&entry.uniforms)?,
-                src + off,
+                base.add(word_off).cast(),
                 unif_bytes,
                 stream,
             )
+            .result()
             .map_err(candle_core::Error::wrap)?;
         }
+        sys::cuEventRecord(pinned.upload_done, stream)
+            .result()
+            .map_err(candle_core::Error::wrap)?;
     }
     Ok(())
 }
@@ -4215,15 +4473,22 @@ where
         )
     });
     let drafts_out = entry.drafts_out.clone().expect("greedy drafts_out");
+    let pinned_arc = Arc::clone(&entry.pinned);
     BatchedDrafterCache::global()
         .lock()
         .map_err(|_| candle_core::Error::Msg("batched multi-drafter cache poisoned".into()))?
         .put_back(key, entry);
     res?;
-    let rows = drafts_out.to_vec2::<u32>()?;
+    let total_words = n * count;
+    let mut pinned = pinned_arc
+        .lock()
+        .map_err(|_| candle_core::Error::Msg("drafter pinned stage poisoned".into()))?;
+    pinned.queue_readback(&drafts_out, total_words, &device)?;
     for req in reqs.iter_mut() {
         req.state.commit_append(req.first_pos, req.tap_len);
     }
+    let flat = pinned.finish_readback(total_words)?;
+    let rows = flat.chunks_exact(count).map(|c| c.to_vec()).collect();
     Ok(rows)
 }
 
@@ -4307,18 +4572,24 @@ where
         pack_sampled_drafter_out_into(&drafts_b, &all_ids, &probs_b, &packed_b)
     });
     let packed_out = entry.packed_out.clone().expect("sampled packed_out");
+    let pinned_arc = Arc::clone(&entry.pinned);
     BatchedDrafterCache::global()
         .lock()
         .map_err(|_| candle_core::Error::Msg("batched multi-drafter cache poisoned".into()))?
         .put_back(key, entry);
     res?;
 
-    let packed_host = packed_out.to_vec1::<u32>()?;
+    let drafts_elems = n * count;
+    let cand_elems = drafts_elems * CANDIDATES;
+    let total_packed = drafts_elems + 2 * cand_elems;
+    let mut pinned = pinned_arc
+        .lock()
+        .map_err(|_| candle_core::Error::Msg("drafter pinned stage poisoned".into()))?;
+    pinned.queue_readback(&packed_out, total_packed, &device)?;
     for req in reqs.iter_mut() {
         req.state.commit_append(req.first_pos, req.tap_len);
     }
-    let drafts_elems = n * count;
-    let cand_elems = drafts_elems * CANDIDATES;
+    let packed_host = pinned.finish_readback(total_packed)?;
     let drafts_slice = &packed_host[..drafts_elems];
     let ids_slice = &packed_host[drafts_elems..(drafts_elems + cand_elems)];
     let probs_slice = &packed_host[(drafts_elems + cand_elems)..];
@@ -4425,18 +4696,45 @@ fn select_multi_sampled_gpu(
         max_count,
     )?;
 
-    let drafts_host = drafts_dev.to_vec2::<u32>()?;
-    let ids_host = ids_in.flatten_all()?.to_vec1::<u32>()?;
-    let probs_host = probs_dev.flatten_all()?.to_vec1::<f32>()?;
+    let drafts_elems = n * max_count;
+    let cand_elems = drafts_elems * CANDIDATES;
+    let total_packed = drafts_elems + 2 * cand_elems;
+    // Safety: pack_sampled_drafter_out_into writes every element before readback.
+    let packed_dev = unsafe { Tensor::empty(total_packed, DType::U32, dev)? };
+    crate::v100::glm5_drafter_select::pack_sampled_drafter_out_into(
+        &drafts_dev,
+        &ids_in,
+        &probs_dev,
+        &packed_dev,
+    )?;
+    let pinned_arc = BatchedDrafterCache::global()
+        .lock()
+        .map_err(|_| candle_core::Error::Msg("batched multi-drafter cache poisoned".into()))?
+        .pinned_for(dev)?;
+    let packed_host = {
+        let mut pinned = pinned_arc
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("drafter pinned stage poisoned".into()))?;
+        pinned.queue_readback(&packed_dev, total_packed, dev)?;
+        pinned.finish_readback(total_packed)?
+    };
+    let drafts_slice = &packed_host[..drafts_elems];
+    let ids_slice = &packed_host[drafts_elems..(drafts_elems + cand_elems)];
+    let probs_slice = &packed_host[(drafts_elems + cand_elems)..];
     let mut out = Vec::with_capacity(n);
     for (i, req) in reqs.iter().enumerate() {
         let k = req.count;
-        let row_base = i * max_count * CANDIDATES;
+        let d_base = i * max_count;
+        let row_base = d_base * CANDIDATES;
         let row_end = row_base + k * CANDIDATES;
         out.push(SampledDrafts {
-            drafts: drafts_host[i][..k].to_vec(),
-            cand_ids: ids_host[row_base..row_end].to_vec(),
-            cand_probs: probs_host[row_base..row_end].to_vec(),
+            drafts: drafts_slice[d_base..(d_base + k)].to_vec(),
+            cand_ids: ids_slice[row_base..row_end].to_vec(),
+            cand_probs: probs_slice[row_base..row_end]
+                .iter()
+                .copied()
+                .map(f32::from_bits)
+                .collect(),
             width: CANDIDATES,
         });
     }
@@ -5614,7 +5912,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_slot_batched_verify_handles_8_slots_with_32_rows() -> Result<()> {
+    fn multi_slot_batched_verify_handles_8_slots_with_64_rows() -> Result<()> {
         let dev = Device::Cpu;
         let cfg = tiny_hybrid_config();
         let model = build_tiny_model(&cfg, &dev)?;
@@ -5629,12 +5927,14 @@ mod tests {
         for i in 0..MAX_MULTI_SPEC_SLOTS {
             let p_len = 2 + (i % 3);
             let prompt: Vec<u32> = (0..p_len).map(|j| ((i * 5 + j + 1) % 40) as u32).collect();
-            let blk: Vec<u32> = (0..6).map(|j| ((i * 3 + j + 10) % 44) as u32).collect();
+            let blk: Vec<u32> = (0..MAX_VERIFY_ROWS)
+                .map(|j| ((i * 3 + j + 10) % 44) as u32)
+                .collect();
             let p_t = Tensor::from_slice(&prompt, (1, p_len), &dev)?;
             model.forward_stage(Glm5NextStageIn::Ids(&p_t), &mut batched_caches[i])?;
             model.forward_stage(Glm5NextStageIn::Ids(&p_t), &mut ref_caches[i])?;
             verify_blocks.push(blk);
-            accepts.push(1 + (i % 6));
+            accepts.push(1 + (i % MAX_VERIFY_ROWS));
         }
 
         let mut cat_tokens = Vec::with_capacity(MAX_MULTI_VERIFY_ROWS);
@@ -5709,14 +6009,18 @@ mod tests {
             );
         }
 
-        // Verify rows > MAX_MULTI_VERIFY_ROWS (8 * 7 = 56 > 48) is rejected.
+        // Verify rows > MAX_MULTI_VERIFY_ROWS (8 * 9 = 72 > 64) is rejected.
         let over_slices: Vec<MultiSlotSlice> = (0..MAX_MULTI_SPEC_SLOTS)
             .map(|i| MultiSlotSlice {
-                offset: i * 7,
-                rows: 7,
+                offset: i * (MAX_VERIFY_ROWS + 1),
+                rows: MAX_VERIFY_ROWS + 1,
             })
             .collect();
-        let over_ids = Tensor::zeros((1, 56), DType::U32, &dev)?;
+        let over_ids = Tensor::zeros(
+            (1, MAX_MULTI_SPEC_SLOTS * (MAX_VERIFY_ROWS + 1)),
+            DType::U32,
+            &dev,
+        )?;
         let mut cache_refs: Vec<&mut Glm5NextCache> = batched_caches.iter_mut().collect();
         assert!(model
             .forward_stage_multi_verify(

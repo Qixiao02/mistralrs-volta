@@ -1165,6 +1165,15 @@ mod nccl_ops {
         }
     }
 
+    #[cfg(feature = "v100")]
+    const P2P_RS_MAX_BYTES: usize = 64 * 1024 * 1024;
+    #[cfg(feature = "v100")]
+    const P2P_RS_PACK_BYTES: usize = 16;
+    #[cfg(feature = "v100")]
+    const P2P_RS_WORLD_4: usize = 4;
+    #[cfg(feature = "v100")]
+    const P2P_RS_WORLD_8: usize = 8;
+
     /// Sum over the ranks of f16/f32 `[world * rows, cols]`, keeping each rank's `[rows, cols]` share.
     #[cfg(feature = "v100")]
     #[derive(Clone, Debug)]
@@ -1180,6 +1189,86 @@ mod nccl_ops {
 
         pub fn reduce_scatter(&self, xs: &Tensor) -> Result<Tensor> {
             xs.apply_op1_no_bwd(self)
+        }
+
+        pub fn p2p_scatter_ptr(&self, total_bytes: usize) -> Option<u64> {
+            if !crate::v100::enabled() {
+                return None;
+            }
+            let super::Comm::Nccl(nccl_comm) = self.comm.as_ref() else {
+                return None;
+            };
+            let world = nccl_comm.world_size();
+            if !(world == P2P_RS_WORLD_4 || world == P2P_RS_WORLD_8)
+                || total_bytes == 0
+                || total_bytes > P2P_RS_MAX_BYTES
+                || !total_bytes.is_multiple_of(world * P2P_RS_PACK_BYTES)
+            {
+                return None;
+            }
+            nccl_comm.v100_push()?.p2p_large_scatter_ptr()
+        }
+
+        /// Safety: caller must have populated `p2p_scatter_ptr(total_rows * cols * 2)` on `device`'s stream.
+        pub unsafe fn reduce_scatter_from_scatter_f16(
+            &self,
+            total_rows: usize,
+            cols: usize,
+            device: &candle_core::Device,
+        ) -> Result<Option<Tensor>> {
+            use candle_core::cuda::cudarc::driver::DevicePtr;
+            use candle_core::Storage;
+            use half::f16;
+
+            let Some(total_bytes) = total_rows
+                .checked_mul(cols)
+                .and_then(|e| e.checked_mul(std::mem::size_of::<f16>()))
+            else {
+                return Ok(None);
+            };
+            let Some(src_ptr) = self.p2p_scatter_ptr(total_bytes) else {
+                return Ok(None);
+            };
+            let super::Comm::Nccl(nccl_comm) = self.comm.as_ref() else {
+                return Ok(None);
+            };
+            let world = nccl_comm.world_size();
+            if total_rows == 0 || !total_rows.is_multiple_of(world) || cols == 0 {
+                return Ok(None);
+            }
+            let Some(push) = nccl_comm.v100_push() else {
+                return Ok(None);
+            };
+            let candle_core::Device::Cuda(cuda_dev) = device else {
+                return Ok(None);
+            };
+            let stream = cuda_dev.cuda_stream();
+            if stream.context().ordinal() != nccl_comm.device_ordinal() {
+                return Ok(None);
+            }
+            stream
+                .context()
+                .bind_to_thread()
+                .map_err(candle_core::Error::wrap)?;
+            let local_rows = total_rows / world;
+            let out = Tensor::empty((local_rows, cols), DType::F16, device)?;
+            let dst_ptr = {
+                let (st, lay) = out.storage_and_layout();
+                let Storage::Cuda(cs) = &*st else {
+                    return Ok(None);
+                };
+                let slice = cs.as_cuda_slice::<f16>()?;
+                let ptr = slice.slice(lay.start_offset()..).device_ptr(&stream).0;
+                ptr
+            };
+            let ok =
+                push.p2p_reduce_scatter_f16(src_ptr, dst_ptr, total_bytes, stream.cu_stream())?;
+            if ok {
+                crate::v100::gguf::runtime::retain_graph_tensors([&out])?;
+                Ok(Some(out))
+            } else {
+                Ok(None)
+            }
         }
     }
 

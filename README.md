@@ -8,7 +8,7 @@
 
 基于 [mistral.rs](https://github.com/EricLBuehler/mistral.rs) · 三旗舰主力：**GLM-5.3-Flash NVFP4**（8 卡 HTP8+2M KV / PP2×TP4）· **Qwen3.8-Flash-Next NVFP4**（4 卡 TP4+MTP4 / 8 卡 HTP8+MTP5）· **DeepSeek-V4.1-Flash MXFP4**（8 卡 HTP8 Wave 3C）
 
-[![Version](https://img.shields.io/badge/version-v0.1.3-A6E22E?style=flat-square)](https://github.com/Qixiao02/mistralrs-volta/releases/tag/v0.1.3)
+[![Version](https://img.shields.io/badge/version-v0.1.4-A6E22E?style=flat-square)](https://github.com/Qixiao02/mistralrs-volta/releases/tag/v0.1.4)
 ![GPU](https://img.shields.io/badge/GPU-Tesla%20V100%20SM70-76B900?style=flat-square&logo=nvidia&logoColor=white)
 ![CUDA](https://img.shields.io/badge/CUDA-12.8%20%2B%20NCCL-22D3EE?style=flat-square)
 ![API](https://img.shields.io/badge/API-OpenAI%20%7C%20Responses%20%7C%20Claude-38BDF8?style=flat-square)
@@ -59,12 +59,12 @@
 - **硬件与系统**：Linux x86_64（`glibc >= 2.35`，Ubuntu 22.04 / 24.04，CPU 支持 AVX2 / `x86-64-v3`），4 × 或 8 × NVIDIA Tesla V100-SXM2-32GB（驱动 `>= 525`，建议 `ulimit -l unlimited`）
 - **方式 A：下载 GitHub Releases 预编译 `.tar.gz` 便携包（推荐，免编译）**
 
-在 [Releases `v0.1.3`](https://github.com/Qixiao02/mistralrs-volta/releases/tag/v0.1.3) 提供两个归档与校验文件：
-- `mistralrs-v100-0.1.3-linux-x86_64.tar.gz`（~71 MB）：便携版 `bin/mistralrs`（SM70 专属 + `x86-64-v3` + `glibc 2.35` 兼容）及全套 V100 启动/运维脚本（`start.sh`、`start-dsv41-mxfp4.sh`、`glm5-serve/` 等）；
-- `mistralrs-v100-0.1.3-cuda12-libs.tar.gz`（~935 MB，可选）：内置未修改的 NVIDIA CUDA 12.8 运行库（`cudart` / `cuBLAS` / `cuBLASLt` / `cuRAND`）与 NCCL 2.27.5；若宿主机已装 CUDA 12.x + NCCL 2.x 可跳过，若缺库或系统为 CUDA 11/13 则解压叠加到同一目录即可（不修改系统库）。
+在 [Releases `v0.1.4`](https://github.com/Qixiao02/mistralrs-volta/releases/tag/v0.1.4) 提供两个归档与校验文件：
+- `mistralrs-v100-0.1.4-linux-x86_64.tar.gz`（~72 MB）：便携版 `bin/mistralrs`（SM70 专属 + `x86-64-v3` 兼容，含 Wave 4+5 全栈内核）及全套 V100 启动/运维脚本（`start.sh`、`start-dsv41-mxfp4.sh`、`glm5-serve/` 等）；
+- `mistralrs-v100-0.1.4-cuda12-libs.tar.gz`（~935 MB，可选）：内置未修改的 NVIDIA CUDA 12.8 运行库（`cudart` / `cuBLAS` / `cuBLASLt` / `cuRAND`）与 NCCL 2.27.5；若宿主机已装 CUDA 12.x + NCCL 2.x 可跳过（此前已下载 `v0.1.3` 同名库的 `lib/` 亦可直接复用），若缺库或系统为 CUDA 11/13 则解压叠加到同一目录即可（不修改系统库）。
 
 ```bash
-VER=0.1.3
+VER=0.1.4
 BASE="https://github.com/Qixiao02/mistralrs-volta/releases/download/v${VER}"
 
 # 1) 下载核心包与校验清单（宿主机缺 CUDA 12.x / NCCL 2.x 时一并下载 cuda12-libs）
@@ -73,10 +73,10 @@ curl -fLO "${BASE}/SHA256SUMS.txt"
 # 可选（若宿主机缺 CUDA 12.8 / NCCL 2.27.5 运行库）：
 curl -fLO "${BASE}/mistralrs-v100-${VER}-cuda12-libs.tar.gz"
 
-# 2) 校验 SHA-256 并解压（两个 tar 包均展开到同一目录 mistralrs-v100-0.1.3/）
+# 2) 校验 SHA-256 并解压（两个 tar 包均展开到同一目录 mistralrs-v100-0.1.4/）
 sha256sum -c --ignore-missing SHA256SUMS.txt
 tar -xzf "mistralrs-v100-${VER}-linux-x86_64.tar.gz"
-# 可选：叠加 CUDA 12.8 + NCCL 2.27.5 运行库到 mistralrs-v100-0.1.3/lib/
+# 可选：叠加 CUDA 12.8 + NCCL 2.27.5 运行库到 mistralrs-v100-0.1.4/lib/
 tar -xzf "mistralrs-v100-${VER}-cuda12-libs.tar.gz"
 
 # 3) 自检环境并启动（脚本会自动优先加载包内 bin/mistralrs 与 lib/）
@@ -97,36 +97,49 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features "cuda v100 ncc
 
 ---
 
-### 2. GLM-5.3-Flash NVFP4（`v0.1.3` 首推 8 卡 `HTP8 + 2M 分层 KV + DFlash2`，兼备 `PP2×TP4`）
+### 2. GLM-5.3-Flash NVFP4（`v0.1.4` 旗舰 `HTP8 + INT4G16 + 弹性 2M KV` & `PP2×TP4 BOUNDARY=23 + 2M ColdTier`）
 
-`glm5-serve.sh` 支持单阶 8 卡层级张量并行（**`v0.1.3` 首推 `TOPOLOGY=tp8` + `GLM5_HIERARCHICAL_TP8=1`**，带 2M 分层 `ColdLatentTier` KV 池支持 `8×256K` 满额并发）与双岛两阶流水（`TOPOLOGY=pp2, BOUNDARY=25/23`），内置健康探测、`/dev/shm` 自动清理与整组安全退出（详细参数见 [glm5-serve 运维手册](scripts/v100/glm5-serve/README.md) 与 [glm5-serve.env.example](scripts/v100/glm5-serve/glm5-serve.env.example)）：
+`glm5-serve.sh` 支持单阶 8 卡层级张量并行（**`v0.1.4` 全能首推 `TOPOLOGY=tp8` + `GLM5_HIERARCHICAL_TP8=1` + `MISTRALRS_V100_ISLAND_AR_PREFILL_BITS=4`**）与双岛两阶流水（**`TOPOLOGY=pp2, BOUNDARY=23, GLM5_PP_ADAPTIVE_CHUNK=1, kda_state=leapquant`**，支持纯 HBM 极速预填或叠加 2M `ColdLatentTier` 支撑 **`4×500K`（2.1M）极限多子代理并发**）。详细参数见 [glm5-serve 运维手册](scripts/v100/glm5-serve/README.md) 与 [glm5-serve.env.example](scripts/v100/glm5-serve/glm5-serve.env.example)：
 
 ```bash
 cd scripts/v100/glm5-serve
 cp glm5-serve.env.example glm5-serve.env   # 填写 BIN、MODEL_DIR 与 DFlash2 drafter 路径
 
-# 【v0.1.3 旗舰首推 Profile A（8 卡 HTP8 + 2M 分层 KV 池 + TP4 W8 DFlash2 + PLD）】
-# 8 卡每卡均匀空余 ~5.4 GiB，2,097,152 KV 位置（8×256K 并发），冷预填 7,064 tok/s，B=1 189–282 / B=8 411–421 tok/s
+# 【v0.1.4 旗舰全能 Profile A（8 卡 HTP8 + INT4G16 + 弹性 2M ColdLatentTier + DFlash2）】
+# 48K 预填 6,135 / 128K 5,886-5,907 tok/s；短文解码 200-210 / 48K 147-173 / 128K 142-161 tok/s；
+# 4x125K (544K) 与 4x500K (2.1M) 并发全过零崩溃（跑单路 500K-1M 时将 MAX_MODEL_LEN 设为 550000 或 1048576）
 # glm5-serve.env.example 已默认预填以下全套最佳参数，可直接 ./glm5-serve.sh start：
 TOPOLOGY=tp8 GPUS_TP8=0,1,2,3,4,5,6,7 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
 SERVED_MODEL_NAME=GLM-5.3-Flash-HTP8-DFlash2 MAX_MODEL_LEN=262400 MAX_SEQS=8 \
 MIMALLOC_PURGE_DELAY=0 MISTRALRS_V100_LOAD_THREADS=8 TOKIO_WORKER_THREADS=16 \
 MISTRALRS_V100_PUSH_ALLREDUCE=1 MISTRALRS_V100_P2P_RS_AG=1 MISTRALRS_V100_P2P_RS_HC_COMBINE=0 \
-GLM5_HIERARCHICAL_TP8=1 GLM5_MLA_DCP2=0 MISTRALRS_V100_ISLAND_ALLREDUCE=1 MISTRALRS_V100_ISLAND_AR_COMPRESS=1 \
+GLM5_HIERARCHICAL_TP8=1 GLM5_MLA_DCP2=0 MISTRALRS_V100_ISLAND_ALLREDUCE=1 \
+MISTRALRS_V100_ISLAND_AR_COMPRESS=1 MISTRALRS_V100_ISLAND_AR_PREFILL_BITS=4 \
 GLM5_COMM_OVERLAP=1 GLM5_SHARDED_MHC=1 GLM5_MHC_FUSED_ZC_PROXY=0 GLM5_MOE_W2_ATOMIC_FREE=1 \
-GLM5_MLA_PREFILL_BQ=auto GLM5_DENSE_W8=all GLM5_SPEC_TREE=off MISTRALRS_GLM5_SPEC_AHEAD=1 \
+GLM5_MLA_PREFILL_BQ=auto GLM5_DENSE_W8=all GLM5_EP2_INTERLEAVE=1 GLM5_SPEC_TREE=off MISTRALRS_GLM5_SPEC_AHEAD=1 \
 MISTRALRS_ADAPTIVE_SPEC_K=0 GLM5_ADAPTIVE_SPEC_K_MID=5 GLM5_ADAPTIVE_SPEC_K_LARGE=3 \
 GLM5_ACTIVE_HOT_KV_TOKENS=32768 GLM5_ACTIVE_COLD_RAM_MIB=16384 GLM5_ACTIVE_MAX_HOT_SEQS=8 \
+GLM5_COLD_PREFILL_SUBTILE=256 GLM5_COLD_STAGE_DMA=1 \
 MISTRALRS_POOL_WASH_FRAG_MIB=1280 MISTRALRS_POOL_WASH_AVAIL_MIB=2048 MISTRALRS_POOL_WASH_HARD_AVAIL_MIB=1024 \
 MISTRALRS_VRAM_ADMISSION_MARGIN_MIB=768 MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
-GLM5_NEXT="kv=i8g64,load=direct,decode=graph,chunk=8192,chunk_shared=2048,kv_tokens=2097152,headroom=1536,gpu_cache=0,ram_cache=16384,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,moe_prefill=fused,dense_w8=all,index_decode=sharded,kda_step=pinned,kda_state=f32,kda_ckpt=r4i8,pld=auto,probe=off,drafter=/path/to/GLM-5.3-Flash-DFlash2,drafter_exec=graph,spec_k=7" \
+GLM5_NEXT="kv=i8g64,load=direct,decode=graph,chunk=8192,chunk_shared=4096,kv_tokens=2097152,headroom=1536,gpu_cache=0,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,moe_prefill=fused,dense_w8=all,index_decode=sharded,kda_step=pinned,kda_state=f32,kda_ckpt=r4i8,pld=auto,probe=off,drafter=/path/to/GLM-5.3-Flash-DFlash2,drafter_exec=graph,spec_k=7" \
 ./glm5-serve.sh start
 
-# 【备选 Profile B（双岛 PP2×TP4 生产档）】：BOUNDARY=25 + gpu_cache=2048 + kda_state=f32 + PLD+DFlash2
-TOPOLOGY=pp2 BOUNDARY=25 GLM5_HIERARCHICAL_TP8=0 SERVED_MODEL_NAME=GLM-5.3-Flash \
-GLM5_PP_MULTI_SPEC_MAX_SLOTS=8 GLM5_SPEC_TREE=off GLM5_MIXED_PREFILL_ROWS=4096 \
-GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_shared=4096,gpu_cache=2048,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,drafter=/path/to/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph,kda_state=f32" \
-MISTRALRS_ADAPTIVE_SPEC_K=1 MISTRALRS_MAX_THINK_TOKENS=2048 \
+# 【Profile B（双岛 PP2×TP4 纯 HBM 极速预填档）】：BOUNDARY=23 + 自适应短块 + 批量 leapquant
+# 128K 预填 6,673 tok/s（历史新高）、MIXED_B4 5,016 tok/s（+26.6%）、多省 +1.0 GiB/卡显存
+TOPOLOGY=pp2 BOUNDARY=23 GLM5_HIERARCHICAL_TP8=0 SERVED_MODEL_NAME=GLM-5.3-Flash-PP2TP4-DFlash2 \
+GLM5_PP_MULTI_SPEC_MAX_SLOTS=8 GLM5_SPEC_TREE=off GLM5_MIXED_PREFILL_ROWS=4096 GLM5_PP_ADAPTIVE_CHUNK=1 \
+GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_shared=4096,gpu_cache=2048,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,moe_prefill=fused,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,kda_state=leapquant,kda_ckpt=r4i8,probe=off,drafter=/path/to/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph" \
+MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
+./glm5-serve.sh start
+
+# 【Profile C（PP2×TP4 + 2M ColdLatentTier 极限超长并发档）】：4×500K（2.1M）零告警、比 HTP8 快 58%
+TOPOLOGY=pp2 BOUNDARY=23 MAX_MODEL_LEN=550000 GLM5_HIERARCHICAL_TP8=0 \
+SERVED_MODEL_NAME=GLM-5.3-Flash-PP2TP4-DFlash2 GLM5_PP_MULTI_SPEC_MAX_SLOTS=8 GLM5_SPEC_TREE=off \
+GLM5_MIXED_PREFILL_ROWS=4096 GLM5_PP_ADAPTIVE_CHUNK=1 \
+GLM5_ACTIVE_HOT_KV_TOKENS=32768 GLM5_ACTIVE_COLD_RAM_MIB=16384 GLM5_ACTIVE_MAX_HOT_SEQS=8 \
+GLM5_COLD_PREFILL_SUBTILE=256 GLM5_COLD_STAGE_DMA=1 \
+GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_shared=4096,kv_tokens=2097152,headroom=1536,gpu_cache=0,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,moe_prefill=fused,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,kda_state=leapquant,kda_ckpt=r4i8,probe=off,drafter=/path/to/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph" \
 MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
 ./glm5-serve.sh start
 ```
@@ -229,14 +242,15 @@ LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
 
 ---
 
-## ✨ v0.1.3 三旗舰统一 HTP8 与 SM70 核心技术特性
+## ✨ v0.1.4 三旗舰统一 HTP8 与 SM70 核心技术特性
 
 从 `v0.0.8` 迈向 `v0.1.0 -> v0.1.2 -> v0.1.3`，我们在 `v0.1.2` 全链路抗挂死加固基础上，于 **`v0.1.3`** 正式将三大旗舰模型（**GLM-5.3-Flash**、**Qwen3.8-Flash-Next**、**DeepSeek-V4.1-Flash MXFP4**）全面升级至**统一 8 卡 Hierarchical TP8（HTP8）架构**，落地 **2M 分层 `ColdLatentTier` KV 池**、**Qwen3.8 MTP5 + EMA**、**DeepSeek-V4.1 Wave 3A/3B/3C（64 GiB 共享 Engram 缓存 + 双岛去重 + 批解码注意力）** 以及 **4 层全集群显存崩溃守护与精准纳秒级指标**：
 
-### v0.0.8 -> v0.1.3 核心工程演进
+### v0.0.8 -> v0.1.4 核心工程演进
 
 | 里程碑与模块 | 核心工程落地内容 | 实测收益 `[M]` |
 | --- | --- | --- |
+| **`v0.1.4` GLM-5.3 Wave 4 + Wave 5 全栈重铸与 2.1M 并发验证** | **SM70 共享算子**：NVFP4 加载期原位双射重排（`GLM5_NVFP4_FAST_PACK=1`，`-40%` INT32 解码指令、零额外显存）、`[router; shared_gate; shared_up]` 单 GEMM 融合 + 直写 `shared_down`、`kda_chunk_prepare_ptx_kernel` 全 PTX `mma.m8n8k4`（`<=48 KiB` SMEM, 2 CTAs/SM）、批量/ragged `kda_state=leapquant` (`B=1..64`)；**长文解码断崖根治**：修复 `ColdLatentTier` 弹性热池上限（单流 ~277K 零冷块驱逐 + `VerifyGraph` 激活）、切换剩余 `has_cold_tier()` 门控、tiered `compact_tree_kernel`、MLA 块基址外提、`SingleVerifyKsAdapter` 与 `GLM5_INDEX_DECODE_ISLAND_TP4=1`；**通信与 PP2 流水**：`INT4G16` 跨岛预填压缩（`-16.7%` PCIe 流量，100% bit-exact）、纯前向 DAG `add_stream + ev_add_done` 尾段重叠、共享代理线程 1/8-CTA mHC ZC Proxy、`PP2 BOUNDARY=23` + `GLM5_PP_ADAPTIVE_CHUNK=1` + 连续预填流水 | **双岛无跨岛 NVLink 8×V100 真实代码库语料**：HTP8 `48K` 预填 **`6,135 tok/s`**（**`3.33×`** vs `v0.1.3`）、`128K` **`5,886–5,907 tok/s`**、短文 **`200–210 tok/s`**、`48K/128K` 解码 **`147–173 / 142–161 tok/s`**（**`4.6×`**）、`B=8` **`292.7 tok/s`**；PP2 `128K` 预填 **`6,673 tok/s`**、`MIXED_B4` **`5,016 tok/s`**（`+26.6%`）；**`4×125K`（`544K`）与 `4×500K`（`2.10M`）三套配置 `24/24` 通过、`24/24` 捞针全中、`0 DMAR / 0 Xid`** |
 | **`v0.1.3` 三旗舰统一 HTP8、2M KV 池与 DSv4.1f Wave 3C** | **GLM-5.3 HTP8**：INT5/INT6 压缩跨岛 `IslandAR`、无原子 `W2`、`dense_w8=all`、DFlash2 跨岛 `/dev/shm` 同步 + **共享 `ColdLatentTier` 2M KV 池**；**DSv4.1f Wave 3A–3C**：HF `MXFP4` + `FP8 Engram`、**64 GiB 跨进程 `/dev/shm` 共享 Engram 缓存**、`PairHandoff` 预填去重、`ScaleMmap mlock`、4-band 无原子 `W2`、`F16 P2P Attn AR`、`B=2..8` 批解码注意力与前缀感知 CED；**Qwen3.8**：`MTP5 + EMA`、`WARPS=6` QSA 与 `TP4/TP8/HTP8` 一键选档；**基础层**：4 层显存崩溃守护、通用 8 卡拓扑发现与真实 `cached_tokens`/纳秒步进指标 | **GLM HTP8**：冷预填 **`7,064 tok/s`**、`B=1` **`189–282`**、`B=8` **`411–421 tok/s`**、**`2,097,152` KV（8×256K）**；**DSv4.1f 真实代码语料**：`16K–32K` 冷预填 **`4,517–5,125 tok/s`**（最高 `5.54×`）、`B=8` 解码 **`154–162 tok/s`**（`+59.5%`）、**`256K×8` `8/8 PASS`**（峰值 `29.7 GiB`）；全线 **`0 DMAR / 0 Xid`** |
 | **`v0.1.2` 全链路稳定性与抗挂死加固** | 加固引擎调度/抢占与客户端断连清理、GLM-5.3/PP2 runner IPC 报错传递、PagedAttention L1+L2 LRU 与 QSA/GDN 生命周期校验、`glm5_embed::supports_head_norm` 越界保护、`MISTRALRS_V100=0` LeapQuant 状态解包门控、`/v1/messages/count_tokens`、`top_logprobs` 边界校验与后台 `/v1/responses` 取消 | CPU `2,492 + 166` 全过；V100 CUDA **`53/53`** (`V100=1`) + **`5/5`** (`V100=0`) + **`18/18`** 3× TP4 复测全过；8 卡 6 波混沌压测 **`14.541 s` `ok: true`**（`0` panic / `exit 70` / `CUDA_ERROR` / 新增 `Xid`） |
 | **`v0.1.1` 分组检查点热修** | 统一 `HostCheckpoint` 为分组块布局并补齐 `parse_layout` 校验，消除 `gpu_cache=2048` 并发长序列溢出降级后命中直接恢复路径导致的 `invalid host KDA recurrent dims -> exit 70` | `host_checkpoint_grouped_layout_*` 与 `v100_cuda_interleaved_layers_*` 双模式验证通过 |
@@ -309,6 +323,20 @@ LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
 ### 1. GLM-5.3-Flash NVFP4（8 × V100：`HTP8` 与 `PP2×TP4`）
 
 硬件：8 × V100-SXM2-32GB（双 4 卡 NVLink 岛，岛间 PCIe）· 架构：45 层（34 KDA + 11 DSA MLA，前 3 层稠密，288 专家 top-8）· 默认 KV：`I8G64`。
+
+#### 🔹 `v0.1.4` Wave 4 + Wave 5 双模式真实代码库语料与 `4×500K`（2.1M）极限并发实测
+
+硬件：双岛 8 × V100-SXM2-32GB（2×4 NVLink2 岛，**两岛之间无跨岛 NVLink**、单条共享 PCIe Gen3 x16、开启严格 VT-d IOMMU；带跨岛 NVLink 的 DGX-1 / Cube-Mesh 节点会自动启用纯 NVLink 跨岛融合路径，高并发解码吞吐更高）。全套实测均以多样真实代码库语料（`cached=0`、贪婪 `T=0.0`）验证 **`DMAR_DELTA=0`、`XID_DELTA=0`、bit-exact `PARITY=f83659b79a46`**：
+
+| `v0.1.4` 实测场景（真实源码语料，`cached=0`） | `v0.1.3` HTP8 基线 | **`v0.1.4` HTP8 (`+INT4G16`)** | **`v0.1.4` PP2 (`B23 + leapquant`)** | 说明 |
+| --- | ---: | ---: | ---: | --- |
+| **`16K` 暖态预填** | `6,085.7 tok/s` | **`6,456.4 tok/s`** (`+6.1%`) | `5,747.4 tok/s` (`+3.3%` vs B25) | `INT4G16` + `ADAPTIVE_CHUNK=1` |
+| **`48K` 预填 / 解码 (128ct)** | `1,844.3` / — | **`6,134.5`** (**`3.33×`**) / **`147.0–153.6`** *(后半 **`172.8`**)* | **`6,438.7 tok/s`** / `90.5–122.8` | 弹性热池修复彻底消除 33.8K 断崖 |
+| **`128K`（136.6K）预填 / 解码** | *(10s stall)* | **`5,886.1–5,906.8`** / **`142.1–148.3`** *(后半 **`161.4`**, **`4.62×`**)* | **`6,673.2 tok/s`** (`20.45s` 新高) | 岛内 TP4 索引 + 弹性 HBM 全热 |
+| **`MIXED_B4`（1 短 + 3×15K 长）** | `3,722.0 tok/s` | **`5,117–5,121 tok/s`** (`+37.6%`) | **`5,015.8 tok/s`** (`+26.6%`) | PP2 连续预填突发流水 + 混跑投机 |
+| **`B=1` 短文解码 / `B=8` 并发解码** | `81.9–127.4` / — | **`200.3–202.5`** *(后半 **`210.3`**)* / **`285.9–292.7`** | `108.9–163.7` / **`251.9`** *(warm `+13.8%`)* | `ZC_PROXY=1` 达 `292.7 decwin` |
+| **`4×125K` 并发（`544,272 tok`, 0 错峰）** | — | **`4/4 OK` · `4/4 捞针` · `110.9s` (`166.5` 尾解码)** | **`4/4 OK` · `4/4 捞针` · `122.0s` (`147.0` 尾解码)** | 最低空闲显存 `3,140–3,208 MiB` |
+| **`4×500K` 极限并发（`2,100,470 tok`, `MAX_MODEL_LEN=550000`）** | — | **`4/4 OK` · `4/4 捞针` · `1,045.3s` (`min_free 2,332 MiB`)** | **+2M ColdTier：`4/4 OK` · `4/4 捞针` · `662.3s` (`min_free 2,438 MiB`, `0 WARN`)** | 纯 HBM PP2 亦 `4/4 OK` (`528.2s`, 准入限流+休眠零崩溃) |
 
 #### 🔹 `v0.1.3` 8 卡 Hierarchical TP8（HTP8）+ 2M 分层 `ColdLatentTier` 实测
 
@@ -541,7 +569,7 @@ V100 没有硬件 FP8，常规 `FP16` KV 会在长对话并发时迅速吃光 32
 
 <p align="center"><img src="res/volta/arch.svg" alt="mistralrs-volta v0.1.0 架构图：客户端经 OpenAI/Claude 接口进入 mistralrs serve 6ms 波次聚批、L1/L2 LRU DMA 与全图自推进中枢，下发至 4 卡 TP4+MTP4（Qwen3.8 Waves 5-10）或 8 卡 PP2xTP4/TP8（GLM-5.3 Waves 1A-2A）" width="100%"></p>
 
-以下核心模块均针对 Tesla V100（SM70）重写并在当前 `v0.1.3` 发布分支源码树核对路径：
+以下核心模块均针对 Tesla V100（SM70）重写并在当前 `v0.1.4` 发布分支源码树核对路径：
 
 | 模块职责 | 核心设计 | 源码位置 |
 | --- | --- | --- |
@@ -591,7 +619,7 @@ V100 没有硬件 FP8，常规 `FP16` KV 会在长对话并发时迅速吃光 32
 
 | 类别 | 推荐入口 | 内容简介 |
 | --- | --- | --- |
-| **GLM-5.3-Flash 运维手册** | [scripts/v100/glm5-serve/README.md](scripts/v100/glm5-serve/README.md) · [glm5-serve.env.example](scripts/v100/glm5-serve/glm5-serve.env.example) | `v0.1.3` 8 卡 `HTP8 + 2M KV + DFlash2` 与 `PP2×TP4` 一键启停配置、前缀恢复与排障 |
+| **GLM-5.3-Flash 运维手册** | [scripts/v100/glm5-serve/README.md](scripts/v100/glm5-serve/README.md) · [glm5-serve.env.example](scripts/v100/glm5-serve/glm5-serve.env.example) | `v0.1.4` 8 卡 `HTP8 + INT4G16` 与 `PP2×TP4 (B23 + 2M ColdTier)` 一键启停配置、前缀恢复与排障 |
 | **Qwen3.8 / DSv4.1 启动脚本** | [scripts/v100/README.md](scripts/v100/README.md) · [start.sh](scripts/v100/start.sh) · [start-dsv41-mxfp4.sh](scripts/v100/start-dsv41-mxfp4.sh) · [start-dsv41.sh](scripts/v100/start-dsv41.sh) | Qwen3.8 `TP4/TP8/HTP8` 与 DeepSeek-V4.1 MXFP4 Wave 3C / GGUF 启动脚本与参数手册 |
 | **V100 性能与配置指南** | [v100-long-context.md](docs/src/content/docs/guides/perf/v100-long-context.md) · [deepseek41-v100.md](docs/src/content/docs/guides/perf/deepseek41-v100.md) · [ple-overlays.md](docs/src/content/docs/guides/customize/ple-overlays.md) | SM70 长上下文参数开关、DeepSeek-V4.1 运行选项与 PLE 行覆写格式说明 |
 | **口径说明与开源声明** | [DATA-SOURCES.md](res/volta/DATA-SOURCES.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) · [LICENSE](LICENSE) | README 图表各项指标的硬件配置与实测口径、第三方代码版权声明与 MIT 许可证 |

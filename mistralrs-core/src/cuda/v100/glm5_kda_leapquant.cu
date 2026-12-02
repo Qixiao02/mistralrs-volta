@@ -34,6 +34,7 @@ constexpr int LR_PASSES = HEAD_DIM / LR_ROWS_PER_PASS;
 constexpr int LR_VECS = HEAD_DIM / (LR_ROW_LANES * HALVES_PER_U4);
 constexpr int GATE_THREADS = DR_VB * LR_ROW_LANES;
 constexpr int VERIFY_MAX_ROWS = 16;
+constexpr int DECODE_MAX_ROWS = 64;
 constexpr int LEAPQUANT_MAX_MULTI_SLOTS = 8;
 
 constexpr int QUANT_THREADS = 256;
@@ -46,7 +47,10 @@ constexpr size_t LQ_SK_OFFSET = HEAD_DIM * HEAD_DIM;
 constexpr size_t LQ_SV_OFFSET = LQ_SK_OFFSET + HEAD_DIM * sizeof(float);
 constexpr size_t LQ_UQ_OFFSET = LQ_SV_OFFSET + HEAD_DIM * sizeof(float);
 constexpr size_t LQ_HEAD_BYTES = LQ_UQ_OFFSET + LEAPQUANT_RANK * (2 * HEAD_DIM) * sizeof(__half);
+constexpr size_t STATE_HEAD_F32_BYTES = (size_t)HEAD_DIM * HEAD_DIM * sizeof(float);
+constexpr int PACK_COPY_U4_PER_HEAD = static_cast<int>(LQ_HEAD_BYTES / sizeof(uint4));
 static_assert(LQ_HEAD_BYTES == 19456, "packed head checkpoint must be 19456 bytes");
+static_assert(LQ_HEAD_BYTES % sizeof(uint4) == 0, "packed head bytes must be 16-byte aligned");
 
 struct LeapQuantKdaArgs {
   const __half *proj;
@@ -110,6 +114,35 @@ struct LeapQuantVerifyMultiArgs {
   float lower_bound;
   float rms_eps;
   LeapQuantVerifySlotDesc slots[LEAPQUANT_MAX_MULTI_SLOTS];
+};
+
+struct RaggedLeapQuantKdaRow {
+  float *conv_state[QKV];
+  void *state;
+  float *k_buf;
+  float *u_buf;
+  float *g_buf;
+  int32_t *hcnt_dev;
+};
+static_assert(sizeof(RaggedLeapQuantKdaRow) == 64, "ragged leapquant row must be 64 bytes");
+
+struct LeapQuantRaggedArgs {
+  const __half *proj;
+  const float *conv_w[QKV];
+  const __half *f_b;
+  const __half *g_b;
+  const float *dt_bias;
+  const float *exp_a;
+  const float *norm_w;
+  const RaggedLeapQuantKdaRow *ragged;
+  float *scratch;
+  int32_t *counters;
+  __half *out;
+  int32_t batch;
+  int32_t heads;
+  int32_t proj_ld;
+  float lower_bound;
+  float rms_eps;
 };
 
 struct ProjLayout {
@@ -269,6 +302,8 @@ __device__ __forceinline__ void leapquant_verify_body(const LeapQuantKdaArgs &a)
   __shared__ float s_scalar[6];
   __shared__ float s_red[DR_WARPS];
   __shared__ float s_red2[DR_WARPS];
+  __shared__ float s_uk_w[LEAPQUANT_RANK][DR_WARPS];
+  __shared__ float s_uq_w[LEAPQUANT_RANK][DR_WARPS];
   __shared__ float s_uk[LEAPQUANT_RANK];
   __shared__ float s_uq[LEAPQUANT_RANK];
   __shared__ float s_dk[LEAPQUANT_RING_CAP];
@@ -477,16 +512,15 @@ __device__ __forceinline__ void leapquant_verify_body(const LeapQuantKdaArgs &a)
     for (int r = 0; r < LEAPQUANT_RANK; ++r) {
       const float uk_w = leapquant_warp_sum(ut_reg[r] * pck);
       const float uq_w = leapquant_warp_sum(ut_reg[r] * pcq);
-      __syncthreads();
       if (lane == 0) {
-        s_red[warp] = uk_w;
-        s_red2[warp] = uq_w;
+        s_uk_w[r][warp] = uk_w;
+        s_uq_w[r][warp] = uq_w;
       }
-      __syncthreads();
-      if (t == 0) {
-        s_uk[r] = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-        s_uq[r] = s_red2[0] + s_red2[1] + s_red2[2] + s_red2[3];
-      }
+    }
+    __syncthreads();
+    if (t < LEAPQUANT_RANK) {
+      s_uk[t] = s_uk_w[t][0] + s_uk_w[t][1] + s_uk_w[t][2] + s_uk_w[t][3];
+      s_uq[t] = s_uq_w[t][0] + s_uq_w[t][1] + s_uq_w[t][2] + s_uq_w[t][3];
     }
 
     const bool on_branch2 = (a.fork_parent >= 0 && m >= a.branch_start);
@@ -1174,6 +1208,211 @@ __global__ void __launch_bounds__(QUANT_THREADS) leapquant_flush_batch_kernel(co
   leapquant_quantize_matrix_cta(s, head_ptr, sm.quant);
 }
 
+__global__ void __launch_bounds__(DR_THREADS) leapquant_decode_batched_kernel(const LeapQuantKdaArgs a) {
+  const int m = blockIdx.z;
+  const ProjLayout pl = proj_layout(a.heads);
+  const size_t lc = static_cast<size_t>(pl.lc);
+  const size_t state_stride_bytes = static_cast<size_t>(a.heads) * STATE_HEAD_F32_BYTES;
+  const size_t win_stride_floats = static_cast<size_t>(a.heads) * LEAPQUANT_RING_CAP * HEAD_DIM;
+
+  LeapQuantKdaArgs sa = a;
+  sa.proj = a.proj + static_cast<size_t>(m) * a.proj_ld;
+  sa.conv_state[0] = a.conv_state[0] + static_cast<size_t>(m) * lc * CONV_HIST;
+  sa.conv_state[1] = a.conv_state[1] + static_cast<size_t>(m) * lc * CONV_HIST;
+  sa.conv_state[2] = a.conv_state[2] + static_cast<size_t>(m) * lc * CONV_HIST;
+  sa.state = static_cast<uint8_t *>(a.state) + static_cast<size_t>(m) * state_stride_bytes;
+  sa.scratch = a.scratch + static_cast<size_t>(m) * 2 * lc;
+  sa.counters = a.counters + static_cast<size_t>(m) * a.heads;
+  sa.out = a.out + static_cast<size_t>(m) * lc;
+  sa.k_buf = a.k_buf + static_cast<size_t>(m) * win_stride_floats;
+  sa.u_buf = a.u_buf + static_cast<size_t>(m) * win_stride_floats;
+  sa.g_buf = a.g_buf + static_cast<size_t>(m) * win_stride_floats;
+  sa.x_log = nullptr;
+  sa.rows = 1;
+  sa.fork_parent = -1;
+  sa.branch_start = 0;
+  sa.commit_inline = 1;
+  sa.use_host_hcnt = 0;
+  leapquant_verify_body(sa);
+}
+
+__global__ void __launch_bounds__(DR_THREADS) leapquant_decode_ragged_kernel(const LeapQuantRaggedArgs a) {
+  const int m = blockIdx.z;
+  const RaggedLeapQuantKdaRow r = a.ragged[m];
+  const ProjLayout pl = proj_layout(a.heads);
+  const size_t lc = static_cast<size_t>(pl.lc);
+
+  LeapQuantKdaArgs sa{};
+  sa.proj = a.proj + static_cast<size_t>(m) * a.proj_ld;
+  sa.conv_w[0] = a.conv_w[0];
+  sa.conv_w[1] = a.conv_w[1];
+  sa.conv_w[2] = a.conv_w[2];
+  sa.f_b = a.f_b;
+  sa.g_b = a.g_b;
+  sa.dt_bias = a.dt_bias;
+  sa.exp_a = a.exp_a;
+  sa.norm_w = a.norm_w;
+  sa.conv_state[0] = r.conv_state[0];
+  sa.conv_state[1] = r.conv_state[1];
+  sa.conv_state[2] = r.conv_state[2];
+  sa.state = r.state;
+  sa.scratch = a.scratch + static_cast<size_t>(m) * 2 * lc;
+  sa.counters = a.counters + static_cast<size_t>(m) * a.heads;
+  sa.out = a.out + static_cast<size_t>(m) * lc;
+  sa.k_buf = r.k_buf;
+  sa.u_buf = r.u_buf;
+  sa.g_buf = r.g_buf;
+  sa.x_log = nullptr;
+  sa.hcnt_dev = r.hcnt_dev;
+  sa.rows = 1;
+  sa.heads = a.heads;
+  sa.proj_ld = a.proj_ld;
+  sa.fork_parent = -1;
+  sa.branch_start = 0;
+  sa.commit_inline = 1;
+  sa.use_host_hcnt = 0;
+  sa.lower_bound = a.lower_bound;
+  sa.rms_eps = a.rms_eps;
+  leapquant_verify_body(sa);
+}
+
+__global__ void leapquant_inc_hcnt_ragged_kernel(
+    const RaggedLeapQuantKdaRow *ragged,
+    int32_t batch,
+    int32_t delta
+) {
+  for (int m = blockIdx.x * blockDim.x + threadIdx.x; m < batch; m += blockDim.x * gridDim.x) {
+    if (ragged[m].hcnt_dev != nullptr) {
+      *(ragged[m].hcnt_dev) += delta;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(QUANT_THREADS) leapquant_flush_batched_kernel(const LeapQuantKdaArgs a) {
+  const int h = blockIdx.x;
+  const int m = blockIdx.y;
+  const int h_new = a.use_host_hcnt
+                        ? a.new_hcnt_arg
+                        : (*a.hcnt_dev + (a.accepted ? min(max(*a.accepted, 0), a.rows) : a.rows));
+  if (h_new <= 0) {
+    return;
+  }
+  const int clamped = min(h_new, LEAPQUANT_RING_CAP);
+  __shared__ SmemFlush sm;
+  const size_t state_stride_bytes = static_cast<size_t>(a.heads) * STATE_HEAD_F32_BYTES;
+  const size_t win_stride_floats = static_cast<size_t>(a.heads) * LEAPQUANT_RING_CAP * HEAD_DIM;
+  uint8_t *head_ptr =
+      static_cast<uint8_t *>(a.state) + static_cast<size_t>(m) * state_stride_bytes + (size_t)h * LQ_HEAD_BYTES;
+  const float *k_buf = a.k_buf + static_cast<size_t>(m) * win_stride_floats;
+  const float *u_buf = a.u_buf + static_cast<size_t>(m) * win_stride_floats;
+  const float *g_buf = a.g_buf + static_cast<size_t>(m) * win_stride_floats;
+  float s[QUANT_COLS_PER_THREAD];
+  leapquant_load_and_replay_cta(head_ptr, k_buf, u_buf, g_buf, h, clamped, s, sm.replay);
+  leapquant_quantize_matrix_cta(s, head_ptr, sm.quant);
+}
+
+__global__ void __launch_bounds__(QUANT_THREADS) leapquant_pack_batched_kernel(
+    const float *src_f32,
+    uint8_t *dst_u8,
+    int32_t heads
+) {
+  const int h = blockIdx.x;
+  const int m = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int v = tid >> 1;
+  const int half_col = tid & 1;
+  const int k_base = half_col * QUANT_COLS_PER_THREAD;
+  const size_t mh = static_cast<size_t>(m) * heads + h;
+  const float *src_row = src_f32 + (mh * HEAD_DIM + v) * HEAD_DIM + k_base;
+
+  float s[QUANT_COLS_PER_THREAD];
+#pragma unroll 8
+  for (int c = 0; c < QUANT_COLS_PER_THREAD; c += 4) {
+    const float4 v4 = ld4(src_row + c);
+    s[c + 0] = v4.x;
+    s[c + 1] = v4.y;
+    s[c + 2] = v4.z;
+    s[c + 3] = v4.w;
+  }
+
+  __shared__ SmemQuant sq;
+  leapquant_quantize_matrix_cta(s, dst_u8 + mh * LQ_HEAD_BYTES, sq);
+}
+
+__global__ void __launch_bounds__(QUANT_THREADS) leapquant_copy_packed_to_state_kernel(
+    const uint8_t *src_stage,
+    uint8_t *dst_state,
+    int32_t heads
+) {
+  const int h = blockIdx.x;
+  const int m = blockIdx.y;
+  const size_t mh = static_cast<size_t>(m) * heads + h;
+  const size_t state_stride_bytes = static_cast<size_t>(heads) * STATE_HEAD_F32_BYTES;
+  const uint4 *src = reinterpret_cast<const uint4 *>(src_stage + mh * LQ_HEAD_BYTES);
+  uint4 *dst =
+      reinterpret_cast<uint4 *>(dst_state + static_cast<size_t>(m) * state_stride_bytes + (size_t)h * LQ_HEAD_BYTES);
+  for (int i = threadIdx.x; i < PACK_COPY_U4_PER_HEAD; i += QUANT_THREADS) {
+    dst[i] = src[i];
+  }
+}
+
+__global__ void __launch_bounds__(QUANT_THREADS) leapquant_copy_state_to_packed_kernel(
+    const uint8_t *src_state,
+    uint8_t *dst_stage,
+    int32_t heads
+) {
+  const int h = blockIdx.x;
+  const int m = blockIdx.y;
+  const size_t mh = static_cast<size_t>(m) * heads + h;
+  const size_t state_stride_bytes = static_cast<size_t>(heads) * STATE_HEAD_F32_BYTES;
+  const uint4 *src = reinterpret_cast<const uint4 *>(
+      src_state + static_cast<size_t>(m) * state_stride_bytes + (size_t)h * LQ_HEAD_BYTES
+  );
+  uint4 *dst = reinterpret_cast<uint4 *>(dst_stage + mh * LQ_HEAD_BYTES);
+  for (int i = threadIdx.x; i < PACK_COPY_U4_PER_HEAD; i += QUANT_THREADS) {
+    dst[i] = src[i];
+  }
+}
+
+__global__ void __launch_bounds__(QUANT_THREADS) leapquant_dequantize_batched_kernel(
+    const uint8_t *src_stage,
+    float *dst_f32,
+    const float *k_buf,
+    const float *u_buf,
+    const float *g_buf,
+    const int32_t *hcnt_dev,
+    int32_t heads
+) {
+  const int h = blockIdx.x;
+  const int m = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int v = tid >> 1;
+  const int half_col = tid & 1;
+  const int k_base = half_col * QUANT_COLS_PER_THREAD;
+  const int h_cnt = hcnt_dev != nullptr ? min(max(*hcnt_dev, 0), LEAPQUANT_RING_CAP) : 0;
+  const size_t mh = static_cast<size_t>(m) * heads + h;
+  const size_t win_stride_floats = static_cast<size_t>(heads) * LEAPQUANT_RING_CAP * HEAD_DIM;
+
+  __shared__ SmemReplay sr;
+  float s[QUANT_COLS_PER_THREAD];
+  leapquant_load_and_replay_cta(
+      src_stage + mh * LQ_HEAD_BYTES,
+      k_buf + static_cast<size_t>(m) * win_stride_floats,
+      u_buf + static_cast<size_t>(m) * win_stride_floats,
+      g_buf + static_cast<size_t>(m) * win_stride_floats,
+      h,
+      h_cnt,
+      s,
+      sr
+  );
+
+  float *dst_row = dst_f32 + (mh * HEAD_DIM + v) * HEAD_DIM + k_base;
+#pragma unroll 8
+  for (int c = 0; c < QUANT_COLS_PER_THREAD; c += 4) {
+    *reinterpret_cast<float4 *>(dst_row + c) = make_float4(s[c], s[c + 1], s[c + 2], s[c + 3]);
+  }
+}
+
 }  // namespace
 
 extern "C" int32_t mistralrs_glm5_kda_leapquant_verify(const LeapQuantKdaArgs *a, cudaStream_t stream) {
@@ -1326,4 +1565,139 @@ extern "C" int32_t mistralrs_glm5_kda_leapquant_unpack_ckpt(
       src_u8, dst_f32, nullptr, nullptr, nullptr, nullptr
   );
   return cudaGetLastError();
+}
+
+extern "C" int32_t mistralrs_glm5_kda_leapquant_decode_batched(
+    const LeapQuantKdaArgs *a,
+    int32_t batch,
+    cudaStream_t stream
+) {
+  if (batch < 1 || a->heads < 1) {
+    return cudaErrorInvalidValue;
+  }
+  const size_t lc = static_cast<size_t>(a->heads) * HEAD_DIM;
+  const size_t state_stride_bytes = static_cast<size_t>(a->heads) * STATE_HEAD_F32_BYTES;
+  const size_t win_stride_floats = static_cast<size_t>(a->heads) * LEAPQUANT_RING_CAP * HEAD_DIM;
+  for (int r0 = 0; r0 < batch; r0 += DECODE_MAX_ROWS) {
+    const int c_batch = min(DECODE_MAX_ROWS, batch - r0);
+    LeapQuantKdaArgs c = *a;
+    c.proj += static_cast<size_t>(r0) * a->proj_ld;
+    for (int s = 0; s < QKV; ++s) {
+      c.conv_state[s] += static_cast<size_t>(r0) * lc * CONV_HIST;
+    }
+    c.state = static_cast<uint8_t *>(a->state) + static_cast<size_t>(r0) * state_stride_bytes;
+    c.scratch += static_cast<size_t>(r0) * 2 * lc;
+    c.out += static_cast<size_t>(r0) * lc;
+    c.k_buf += static_cast<size_t>(r0) * win_stride_floats;
+    c.u_buf += static_cast<size_t>(r0) * win_stride_floats;
+    c.g_buf += static_cast<size_t>(r0) * win_stride_floats;
+    leapquant_decode_batched_kernel<<<dim3(DR_VTILES, a->heads, c_batch), DR_THREADS, 0, stream>>>(c);
+  }
+  if (!a->use_host_hcnt && a->hcnt_dev != nullptr) {
+    leapquant_inc_hcnt_kernel<<<1, 1, 0, stream>>>(a->hcnt_dev, 1);
+  }
+  return cudaGetLastError();
+}
+
+extern "C" int32_t mistralrs_glm5_kda_leapquant_decode_ragged(
+    const LeapQuantRaggedArgs *a,
+    cudaStream_t stream
+) {
+  if (a->batch < 1 || a->heads < 1 || a->ragged == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  const size_t lc = static_cast<size_t>(a->heads) * HEAD_DIM;
+  for (int r0 = 0; r0 < a->batch; r0 += DECODE_MAX_ROWS) {
+    LeapQuantRaggedArgs c = *a;
+    c.batch = min(DECODE_MAX_ROWS, a->batch - r0);
+    c.proj += static_cast<size_t>(r0) * a->proj_ld;
+    c.ragged = a->ragged + r0;
+    c.scratch += static_cast<size_t>(r0) * 2 * lc;
+    c.out += static_cast<size_t>(r0) * lc;
+    leapquant_decode_ragged_kernel<<<dim3(DR_VTILES, a->heads, c.batch), DR_THREADS, 0, stream>>>(c);
+  }
+  const int threads = min(a->batch, QUANT_THREADS);
+  leapquant_inc_hcnt_ragged_kernel<<<1, threads, 0, stream>>>(a->ragged, a->batch, 1);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t mistralrs_glm5_kda_leapquant_flush_batched(
+    const LeapQuantKdaArgs *a,
+    int32_t batch,
+    cudaStream_t stream
+) {
+  if (batch < 1 || a->heads < 1) {
+    return cudaErrorInvalidValue;
+  }
+  leapquant_flush_batched_kernel<<<dim3(a->heads, batch), QUANT_THREADS, 0, stream>>>(*a);
+  if (!a->use_host_hcnt && a->hcnt_dev != nullptr) {
+    leapquant_set_hcnt_kernel<<<1, 1, 0, stream>>>(a->hcnt_dev, 0);
+  }
+  return cudaGetLastError();
+}
+
+extern "C" int32_t mistralrs_glm5_kda_leapquant_quantize_from_f32_batched(
+    const LeapQuantKdaArgs *a,
+    int32_t batch,
+    cudaStream_t stream
+) {
+  if (batch < 1 || a->heads < 1 || a->scratch == nullptr || a->state == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  uint8_t *stage = reinterpret_cast<uint8_t *>(a->scratch);
+  leapquant_pack_batched_kernel<<<dim3(a->heads, batch), QUANT_THREADS, 0, stream>>>(
+      static_cast<const float *>(a->state), stage, a->heads
+  );
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return err;
+  }
+  leapquant_copy_packed_to_state_kernel<<<dim3(a->heads, batch), QUANT_THREADS, 0, stream>>>(
+      stage, static_cast<uint8_t *>(a->state), a->heads
+  );
+  err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return err;
+  }
+  if (a->hcnt_dev != nullptr) {
+    leapquant_set_hcnt_kernel<<<1, 1, 0, stream>>>(a->hcnt_dev, 0);
+    return cudaGetLastError();
+  }
+  return cudaSuccess;
+}
+
+extern "C" int32_t mistralrs_glm5_kda_leapquant_dequantize_to_f32_batched(
+    const LeapQuantKdaArgs *a,
+    int32_t batch,
+    cudaStream_t stream
+) {
+  if (batch < 1 || a->heads < 1 || a->scratch == nullptr || a->state == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  uint8_t *stage = reinterpret_cast<uint8_t *>(a->scratch);
+  leapquant_copy_state_to_packed_kernel<<<dim3(a->heads, batch), QUANT_THREADS, 0, stream>>>(
+      static_cast<const uint8_t *>(a->state), stage, a->heads
+  );
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return err;
+  }
+  leapquant_dequantize_batched_kernel<<<dim3(a->heads, batch), QUANT_THREADS, 0, stream>>>(
+      stage,
+      static_cast<float *>(a->state),
+      a->k_buf,
+      a->u_buf,
+      a->g_buf,
+      a->hcnt_dev,
+      a->heads
+  );
+  err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return err;
+  }
+  if (a->hcnt_dev != nullptr) {
+    leapquant_set_hcnt_kernel<<<1, 1, 0, stream>>>(a->hcnt_dev, 0);
+    return cudaGetLastError();
+  }
+  return cudaSuccess;
 }

@@ -1,6 +1,10 @@
 //! Dense projections of the GLM-5.3 decode path: 8-bit weights and decode passes up to 64 rows.
 
+#[cfg(feature = "v100")]
+use std::collections::HashMap;
 use std::sync::{atomic::AtomicUsize, Arc};
+#[cfg(feature = "v100")]
+use std::sync::{OnceLock, RwLock, Weak};
 
 use candle_core::{quantized::QTensor, DType, Device, Result, Tensor};
 use mistralrs_quant::{
@@ -43,6 +47,44 @@ pub struct Glm5NextDense {
     weights: crate::v100::glm5_dense::DenseWeights,
 }
 
+#[cfg(feature = "v100")]
+static V100_DENSE_REGISTRY: OnceLock<RwLock<HashMap<usize, Weak<Glm5NextDense>>>> = OnceLock::new();
+
+#[cfg(feature = "v100")]
+fn v100_dense_registry() -> &'static RwLock<HashMap<usize, Weak<Glm5NextDense>>> {
+    V100_DENSE_REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+#[cfg(feature = "v100")]
+fn register_v100_dense(arc: &Arc<Glm5NextDense>) {
+    let key = Arc::as_ptr(arc) as usize;
+    if let Ok(mut map) = v100_dense_registry().write() {
+        map.insert(key, Arc::downgrade(arc));
+    }
+}
+
+/// Resolves a `&dyn QuantMethod` backed by a registered `Glm5NextDense` without requiring `Any` on `QuantMethod`.
+#[cfg(feature = "v100")]
+pub(crate) fn lookup_v100_dense(linear: &dyn QuantMethod) -> Option<Arc<Glm5NextDense>> {
+    let key = (linear as *const dyn QuantMethod).cast::<()>() as usize;
+    let guard = v100_dense_registry().read().ok()?;
+    guard.get(&key).and_then(Weak::upgrade)
+}
+
+#[cfg(feature = "v100")]
+impl Drop for Glm5NextDense {
+    fn drop(&mut self) {
+        let key = std::ptr::from_ref(self) as usize;
+        if let Some(reg) = V100_DENSE_REGISTRY.get() {
+            if let Ok(mut map) = reg.write() {
+                if map.get(&key).is_some_and(|w| w.strong_count() == 0) {
+                    map.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 /// `inner` as the declared tuning has a projection of `role` run. Call it where the projection is built.
 pub(crate) fn wrap(inner: Arc<dyn QuantMethod>, role: DenseRole) -> Result<Arc<dyn QuantMethod>> {
     wrap_with(inner, role, glm5_next_tuning().into())
@@ -56,7 +98,9 @@ pub(crate) fn wrap_returning_w8(
     #[cfg(feature = "v100")]
     if let Some(dense) = Glm5NextDense::build(&inner, role, glm5_next_tuning().into())? {
         let w8 = dense.weights.full_w8_pair();
-        return Ok((Arc::new(dense), w8));
+        let arc = Arc::new(dense);
+        register_v100_dense(&arc);
+        return Ok((arc, w8));
     }
     Ok((inner, None))
 }
@@ -71,7 +115,9 @@ pub(crate) fn wrap_with(
 ) -> Result<Arc<dyn QuantMethod>> {
     #[cfg(feature = "v100")]
     if let Some(dense) = Glm5NextDense::build(&inner, role, mode)? {
-        return Ok(Arc::new(dense));
+        let arc = Arc::new(dense);
+        register_v100_dense(&arc);
+        return Ok(arc);
     }
     Ok(inner)
 }
@@ -106,6 +152,15 @@ impl Glm5NextDense {
         role: DenseRole,
         mode: DenseMode,
     ) -> Result<Option<Self>> {
+        Self::build_with_drop_attn_fp16(inner, role, mode, policy::attn_tp4_drop_fp16_enabled())
+    }
+
+    fn build_with_drop_attn_fp16(
+        inner: &Arc<dyn QuantMethod>,
+        role: DenseRole,
+        mode: DenseMode,
+        drop_attn_fp16: bool,
+    ) -> Result<Option<Self>> {
         if inner.quantized_act_type().is_some() || inner.is_distributed().is_some() {
             return Ok(None);
         }
@@ -125,7 +180,7 @@ impl Glm5NextDense {
             return Ok(None);
         };
         let (dtype, device) = inner.dtype_and_device();
-        let keep_inner = !policy::drops_fp16_copy(mode.w8, role, n, k);
+        let keep_inner = !policy::drops_fp16_copy_for(mode.w8, role, n, k, drop_attn_fp16);
         if !keep_inner {
             weights.drop_fp16();
         }
@@ -148,11 +203,104 @@ impl Glm5NextDense {
         self.weights.w8_bytes()
     }
 
+    pub(crate) fn out_features(&self) -> usize {
+        self.out_features
+    }
+
+    pub(crate) fn in_features(&self) -> usize {
+        self.in_features
+    }
+
+    pub(crate) fn supports_w8_dequant_gemm_no_bias(&self) -> bool {
+        !self.has_bias && self.weights.has_full_w8()
+    }
+
+    /// Writes `x @ dequant(w8[col_start..col_start + cols]).T` into `dst_ptr` (`dst_ld` stride) when bias-free.
+    ///
+    /// # Safety
+    /// `dst_ptr` must address `rows * dst_ld` 16-byte aligned `f16` elements on the weight device.
+    pub(crate) unsafe fn w8_dequant_gemm_cols_into_ptr(
+        &self,
+        x: &Tensor,
+        col_start: usize,
+        cols: usize,
+        dst_ptr: u64,
+        dst_ld: usize,
+    ) -> Result<bool> {
+        let Some(&k) = x.dims().last() else {
+            return Ok(false);
+        };
+        if self.has_bias || k != self.in_features || x.dtype() != DType::F16 {
+            return Ok(false);
+        }
+        let rows = x.elem_count() / k;
+        if rows == 0 {
+            return Ok(false);
+        }
+        let flat = x.reshape((rows, k))?;
+        self.weights
+            .w8_dequant_gemm_cols_into_ptr(&flat, col_start, cols, dst_ptr, dst_ld)
+    }
+
+    /// Writes `x @ dequant(w8).T` directly into `dst_ptr` (`[rows, dst_cols]` f16) when bias-free.
+    ///
+    /// # Safety
+    /// `dst_ptr` must address `rows * dst_cols` 16-byte aligned `f16` elements on the weight device.
+    pub(crate) unsafe fn w8_dequant_gemm_into_ptr(
+        &self,
+        x: &Tensor,
+        dst_ptr: u64,
+        dst_cols: usize,
+    ) -> Result<bool> {
+        if dst_cols != self.out_features {
+            return Ok(false);
+        }
+        self.w8_dequant_gemm_cols_into_ptr(x, 0, dst_cols, dst_ptr, dst_cols)
+    }
+
     fn kernel_pass(&self, a: &Tensor) -> Result<Option<Tensor>> {
         match self.plan.pass(self.weights.pass_rows(a)) {
             DensePass::Inner => Ok(None),
             DensePass::Exact(kernel) => self.weights.exact(a, kernel),
             DensePass::W8 { kernel, tail } => self.weights.w8(a, kernel, tail),
+        }
+    }
+
+    fn w8_prefill_forward(&self, a: &Tensor) -> Result<Option<Tensor>> {
+        let orig_dtype = a.dtype();
+        let mut out_shape = a.dims().to_vec();
+        let Some(&k) = out_shape.last() else {
+            candle_core::bail!("Glm5NextDense expects rank >= 1 input");
+        };
+        if k != self.in_features {
+            candle_core::bail!(
+                "Glm5NextDense input width {k} does not match {}",
+                self.in_features
+            );
+        }
+        *out_shape.last_mut().expect("checked non-empty") = self.out_features;
+        let total_rows = a.elem_count() / k;
+        if total_rows == 0 {
+            return Ok(Some(Tensor::zeros(out_shape, orig_dtype, a.device())?));
+        }
+        if total_rows <= policy::MAX_PASS_ROWS {
+            return Ok(None);
+        }
+        let flat = if orig_dtype == DType::F16 {
+            a.reshape((total_rows, k))?.contiguous()?
+        } else {
+            a.to_dtype(DType::F16)?
+                .reshape((total_rows, k))?
+                .contiguous()?
+        };
+        let Some(out) = self.weights.w8_dequant_gemm(&flat)? else {
+            return Ok(None);
+        };
+        let reshaped = out.reshape(out_shape)?;
+        if orig_dtype == DType::F16 {
+            Ok(Some(reshaped))
+        } else {
+            Ok(Some(reshaped.to_dtype(orig_dtype)?))
         }
     }
 
@@ -211,6 +359,13 @@ impl QuantMethod for Glm5NextDense {
     }
 
     fn dequantize_w(&self) -> Result<Tensor> {
+        if let Some(inner) = &self.inner {
+            return inner.dequantize_w();
+        }
+        #[cfg(feature = "v100")]
+        if let Some(w) = self.weights.dequantize_w8_f16()? {
+            return Ok(w);
+        }
         self.require_inner()?.dequantize_w()
     }
 
@@ -224,6 +379,9 @@ impl QuantMethod for Glm5NextDense {
         }
         #[cfg(feature = "v100")]
         {
+            if let Some(out) = self.w8_prefill_forward(a)? {
+                return Ok(out);
+            }
             self.w8_chunked_forward(a)
         }
         #[cfg(not(feature = "v100"))]
@@ -473,6 +631,184 @@ mod host_tests {
             &inner,
             &wrap(inner.clone(), DenseRole::KdaOut)?
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn tp4_attn_roles_stay_unwrapped_on_host_even_under_all() -> Result<()> {
+        let mode = DenseMode {
+            rows: DecodeRows::Fast,
+            w8: DenseW8::All,
+        };
+        for role in [DenseRole::KdaIn, DenseRole::KdaOut, DenseRole::MlaOut] {
+            let inner = host_layer(false)?;
+            let wrapped = wrap_with(inner.clone(), role, mode)?;
+            assert!(Arc::ptr_eq(&inner, &wrapped), "{role:?}");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "v100"))]
+mod w8_drop_gpu_tests {
+    use candle_nn::Linear;
+    use half::f16;
+    use mistralrs_quant::UnquantLinear;
+
+    use super::*;
+    use crate::models::glm5_next::tuning::{DecodeRows, DenseW8};
+
+    const SEED: u64 = 0x6c6d_3577_3864_726f;
+    const PREFILL_REL_RMS: f32 = 3e-3;
+    const F16_REF_REL_RMS: f32 = 1.5e-2;
+    const WEIGHT_STD: f32 = 0.02;
+    const BIAS_STD: f32 = 0.5;
+
+    fn cuda_dev() -> Result<Device> {
+        mistralrs_quant::v100_set_enabled(true);
+        let dev = Device::new_cuda(0)?;
+        dev.set_seed(SEED)?;
+        Ok(dev)
+    }
+
+    fn rel_rms(got: &Tensor, want: &Tensor) -> Result<f32> {
+        let got = got.to_dtype(DType::F32)?;
+        let want = want.to_dtype(DType::F32)?;
+        let err = (got - &want)?.sqr()?.sum_all()?.to_scalar::<f32>()?;
+        let ref_sq = want.sqr()?.sum_all()?.to_scalar::<f32>()?;
+        Ok((err / ref_sq.max(f32::MIN_POSITIVE)).sqrt())
+    }
+
+    #[test]
+    fn w8_dequant_f16_matches_host_reference_bit_for_bit() -> Result<()> {
+        let dev = cuda_dev()?;
+        for (n, k) in [(13usize, 576usize), (64, 256), (128, 2048)] {
+            let w = Tensor::randn(0f32, WEIGHT_STD, (n, k), &dev)?.to_dtype(DType::F16)?;
+            let weights = crate::v100::glm5_dense::DenseWeights::new(&w, None, n)?
+                .expect("SM70 dense weights");
+            let deq = weights.dequantize_w8_f16()?.expect("full w8 dequant");
+            let got_bits: Vec<u16> = deq
+                .flatten_all()?
+                .to_vec1::<f16>()?
+                .into_iter()
+                .map(f16::to_bits)
+                .collect();
+            let (q, scales) = weights.w8_host()?.expect("w8 host");
+            let want = w8::dequantize(&w8::W8Rows { k, q, scales });
+            let want_bits: Vec<u16> = want
+                .into_iter()
+                .map(|v| f16::from_f32(v).to_bits())
+                .collect();
+            assert_eq!(got_bits, want_bits, "{n}x{k}: dequant bits differ");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_attn_roles_use_dequant_cublas_prefill_and_match_chunked_w8() -> Result<()> {
+        let dev = cuda_dev()?;
+        let mode = DenseMode {
+            rows: DecodeRows::Fast,
+            w8: DenseW8::All,
+        };
+        for (role, n, k, with_bias) in [
+            (DenseRole::KdaIn, 256usize, 512usize, false),
+            (DenseRole::KdaOut, 512, 256, false),
+            (DenseRole::MlaOut, 512, 512, true),
+        ] {
+            let w = Tensor::randn(0f32, WEIGHT_STD, (n, k), &dev)?.to_dtype(DType::F16)?;
+            let b = with_bias
+                .then(|| Tensor::randn(0f32, BIAS_STD, n, &dev)?.to_dtype(DType::F16))
+                .transpose()?;
+            let inner: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
+                QuantMethodConfig::Unquantized(Linear::new(w, b)),
+            )?);
+
+            let kept = Glm5NextDense::build_with_drop_attn_fp16(&inner, role, mode, false)?
+                .expect("wrapped");
+            assert!(kept.has_fp16_inner(), "{role:?} kept inner");
+            assert!(kept.unquant_weight_bias().is_some());
+
+            let dropped = Glm5NextDense::build_with_drop_attn_fp16(&inner, role, mode, true)?
+                .expect("wrapped");
+            assert!(!dropped.has_fp16_inner(), "{role:?} dropped inner");
+            assert!(dropped.unquant_weight_bias().is_none());
+            assert_eq!(dropped.dequantize_w()?.dims(), [n, k]);
+
+            for rows in [1usize, 16, policy::MAX_PASS_ROWS + 1, 128] {
+                let x = Tensor::randn(0f32, 1.0, (1, rows, k), &dev)?.to_dtype(DType::F16)?;
+                let got = dropped.forward(&x)?;
+                assert_eq!(got.dims(), [1, rows, n]);
+                let want_w8 = dropped.w8_chunked_forward(&x)?;
+                assert!(
+                    rel_rms(&got, &want_w8)? < PREFILL_REL_RMS,
+                    "{role:?} rows={rows}: prefill vs chunked w8"
+                );
+                let want_f16 = inner.forward(&x)?;
+                assert!(
+                    rel_rms(&got, &want_f16)? < F16_REF_REL_RMS,
+                    "{role:?} rows={rows}: prefill vs f16"
+                );
+            }
+        }
+        crate::v100::glm5_dense::purge_dequant_scratch(&dev);
+        Ok(())
+    }
+
+    #[test]
+    fn w8_dequant_gemm_into_ptr_and_cols_match_forward() -> Result<()> {
+        use candle_core::{cuda_backend::cudarc::driver::DevicePtr, Storage};
+
+        let dev = cuda_dev()?;
+        let (n, k, rows) = (512usize, 256usize, 96usize);
+        let w = Tensor::randn(0f32, WEIGHT_STD, (n, k), &dev)?.to_dtype(DType::F16)?;
+        let inner: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
+            QuantMethodConfig::Unquantized(Linear::new(w, None)),
+        )?);
+        let mode = DenseMode {
+            rows: DecodeRows::Fast,
+            w8: DenseW8::All,
+        };
+        let dense = Arc::new(
+            Glm5NextDense::build_with_drop_attn_fp16(&inner, DenseRole::KdaOut, mode, true)?
+                .expect("wrapped"),
+        );
+        register_v100_dense(&dense);
+        let qm: Arc<dyn QuantMethod> = dense.clone();
+        assert!(lookup_v100_dense(&*qm).is_some());
+        assert!(dense.supports_w8_dequant_gemm_no_bias());
+
+        let x = Tensor::randn(0f32, 1.0, (rows, k), &dev)?.to_dtype(DType::F16)?;
+        let want = dense.forward(&x)?;
+
+        let ptr_of = |t: &Tensor| -> Result<u64> {
+            let (s, l) = t.storage_and_layout();
+            let Storage::Cuda(cs) = &*s else {
+                unreachable!();
+            };
+            let sl = cs.as_cuda_slice::<f16>()?;
+            let ptr = sl.slice(l.start_offset()..).device_ptr(sl.stream()).0;
+            Ok(ptr)
+        };
+        let out = Tensor::zeros((rows, n), DType::F16, &dev)?;
+        assert!(unsafe { dense.w8_dequant_gemm_into_ptr(&x, ptr_of(&out)?, n)? });
+        assert!(rel_rms(&out, &want)? < PREFILL_REL_RMS);
+
+        let half_n = n / 2;
+        let b0 = Tensor::zeros((rows, half_n), DType::F16, &dev)?;
+        let b1 = Tensor::zeros((rows, half_n), DType::F16, &dev)?;
+        assert!(unsafe {
+            dense.w8_dequant_gemm_cols_into_ptr(&x, 0, half_n, ptr_of(&b0)?, half_n)?
+        });
+        assert!(unsafe {
+            dense.w8_dequant_gemm_cols_into_ptr(&x, half_n, half_n, ptr_of(&b1)?, half_n)?
+        });
+        let stitched = Tensor::cat(&[&b0, &b1], 1)?;
+        assert!(rel_rms(&stitched, &want)? < PREFILL_REL_RMS);
+
+        drop(qm);
+        drop(dense);
+        crate::v100::glm5_dense::purge_dequant_scratch(&dev);
         Ok(())
     }
 }

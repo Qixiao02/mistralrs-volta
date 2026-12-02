@@ -4,15 +4,22 @@
 
 use core::ffi::c_void;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
     },
 };
 
 use candle_core::{
-    cuda_backend::cudarc::driver::{result::stream as cu_stream, sys, DevicePtr},
+    cuda_backend::{
+        cudarc::{
+            cublas::{result::gemm_ex, sys as cublas_sys},
+            driver::{result::stream as cu_stream, sys, DevicePtr},
+        },
+        WrapErr,
+    },
     DType, Device, DeviceLocation, Result, Storage, Tensor,
 };
 use mistralrs_quant::QuantMethod;
@@ -24,9 +31,18 @@ use crate::models::glm5_next::moe_nvfp4::prefill_plan::{
 
 // The kernels read activation rows as 16-byte vectors.
 const X_ALIGN_HALVES: usize = 8;
+const F16_BYTES: usize = 2;
+const VEC_ALIGN_BYTES: u64 = (X_ALIGN_HALVES * F16_BYTES) as u64;
 const U32_BYTES: u64 = 4;
 const SLICE_BLOCK_COLS: usize = 128;
+const W2_PRELOAD_MAX_INTER: usize = 512;
+const W2_MODE_SLICE_F32: i32 = 0;
+const W2_MODE_ATOMIC_FREE: i32 = 1;
+const W2_MODE_F16_ATOMIC: i32 = 2;
 const W2_ATOMIC_FREE_ENV: &str = "GLM5_MOE_W2_ATOMIC_FREE";
+const W2_F16_ATOMIC_ENV: &str = "GLM5_MOE_W2_F16_ATOMIC";
+const GEMM_ALPHA: f32 = 1.0;
+const GEMM_BETA: f32 = 0.0;
 
 fn w2_atomic_free_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -34,6 +50,15 @@ fn w2_atomic_free_enabled() -> bool {
         std::env::var(W2_ATOMIC_FREE_ENV)
             .map(|v| v.trim() != "0")
             .unwrap_or(true)
+    })
+}
+
+fn w2_f16_atomic_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var(W2_F16_ATOMIC_ENV)
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
     })
 }
 
@@ -73,6 +98,8 @@ mod ffi {
         pub(super) expert_base: i32,
         pub(super) slice_buf_floats: i32,
         pub(super) atomic_free: i32,
+        pub(super) expert_stride: i32,
+        pub(super) fast_pack: i32,
     }
 
     extern "C" {
@@ -421,6 +448,7 @@ struct StackPtrs {
     global_scales: [*const f32; 3],
     experts: usize,
     inter: usize,
+    fast_pack: bool,
 }
 
 /// The routed experts' stacks checked against `hidden`; `None` when a layer does not expose lane-major NVFP4 tensors.
@@ -430,26 +458,32 @@ fn stack_ptrs(
     down: &dyn QuantMethod,
     hidden: usize,
 ) -> Result<Option<StackPtrs>> {
-    let (Some(gate), Some(up), Some(down)) = (
+    let (Some(gate_s), Some(up_s), Some(down_s)) = (
         gate.v100_nvfp4_experts(),
         up.v100_nvfp4_experts(),
         down.v100_nvfp4_experts(),
     ) else {
         return Ok(None);
     };
-    let (experts, inter, gate_k) = gate.0.dims3()?;
-    let (down_experts, down_n, down_k) = down.0.dims3()?;
+    let fast_pack = super::glm5_moe_nvfp4::is_fast_packed(gate);
+    if fast_pack != super::glm5_moe_nvfp4::is_fast_packed(up)
+        || fast_pack != super::glm5_moe_nvfp4::is_fast_packed(down)
+    {
+        return Ok(None);
+    }
+    let (experts, inter, gate_k) = gate_s.0.dims3()?;
+    let (down_experts, down_n, down_k) = down_s.0.dims3()?;
     if gate_k * 2 != hidden
-        || up.0.dims() != gate.0.dims()
+        || up_s.0.dims() != gate_s.0.dims()
         || down_experts != experts
         || down_n != hidden
         || down_k * 2 != inter
     {
         candle_core::bail!(
             "GLM-5.3 NVFP4 experts gate {:?} / up {:?} / down {:?} do not fit hidden {hidden}",
-            gate.0.dims(),
-            up.0.dims(),
-            down.0.dims()
+            gate_s.0.dims(),
+            up_s.0.dims(),
+            down_s.0.dims()
         );
     }
     let mut ptrs = StackPtrs {
@@ -458,13 +492,199 @@ fn stack_ptrs(
         global_scales: [std::ptr::null(); 3],
         experts,
         inter,
+        fast_pack,
     };
-    for (i, (weight, scales, global_scales)) in [gate, up, down].into_iter().enumerate() {
+    for (i, (weight, scales, global_scales)) in [gate_s, up_s, down_s].into_iter().enumerate() {
         ptrs.weight[i] = dev_ptr(weight)? as *const u8;
         ptrs.scales[i] = dev_ptr(scales)? as *const u8;
         ptrs.global_scales[i] = dev_ptr(global_scales)? as *const f32;
     }
     Ok(Some(ptrs))
+}
+
+#[derive(Clone)]
+pub(crate) enum DirectSharedWeight {
+    F16(Tensor),
+    W8(Arc<crate::models::glm5_next::dense::Glm5NextDense>),
+}
+
+/// Shared-expert down projection deferred into each W2 output band to avoid materializing `[rows, hidden]` `shared`.
+#[derive(Clone)]
+pub(crate) struct DirectSharedDown {
+    act: Tensor,
+    weight: DirectSharedWeight,
+    rows: usize,
+    hidden: usize,
+    inter: usize,
+}
+
+impl DirectSharedDown {
+    pub(crate) fn new_f16(act: Tensor, down_f16: Tensor) -> Result<Option<Self>> {
+        let (rows, inter) = act.dims2()?;
+        let (hidden, w_inter) = down_f16.dims2()?;
+        if rows == 0
+            || inter == 0
+            || w_inter != inter
+            || !inter.is_multiple_of(X_ALIGN_HALVES)
+            || !hidden.is_multiple_of(X_ALIGN_HALVES)
+            || act.dtype() != DType::F16
+            || down_f16.dtype() != DType::F16
+            || !act.device().is_cuda()
+            || !act.device().same_device(down_f16.device())
+        {
+            return Ok(None);
+        }
+        let act = f16_rows(&act)?;
+        let weight = f16_rows(&down_f16)?;
+        Ok(Some(Self {
+            act,
+            weight: DirectSharedWeight::F16(weight),
+            rows,
+            hidden,
+            inter,
+        }))
+    }
+
+    pub(crate) fn new_w8(
+        act: Tensor,
+        dense: Arc<crate::models::glm5_next::dense::Glm5NextDense>,
+    ) -> Result<Option<Self>> {
+        let (rows, inter) = act.dims2()?;
+        let hidden = dense.out_features();
+        if rows == 0
+            || inter == 0
+            || dense.in_features() != inter
+            || !dense.supports_w8_dequant_gemm_no_bias()
+            || !inter.is_multiple_of(X_ALIGN_HALVES)
+            || !hidden.is_multiple_of(X_ALIGN_HALVES)
+            || act.dtype() != DType::F16
+            || !act.device().is_cuda()
+        {
+            return Ok(None);
+        }
+        let act = f16_rows(&act)?;
+        Ok(Some(Self {
+            act,
+            weight: DirectSharedWeight::W8(dense),
+            rows,
+            hidden,
+            inter,
+        }))
+    }
+
+    /// Safety: `dst_ptr` must address `self.rows * dst_ld` 16-byte aligned f16 elements on `self.act.device()`.
+    unsafe fn gemm_cols_into_ptr(
+        &self,
+        col_base: usize,
+        cols: usize,
+        dst_ptr: u64,
+        dst_ld: usize,
+    ) -> Result<()> {
+        if cols == 0
+            || col_base
+                .checked_add(cols)
+                .is_none_or(|end| end > self.hidden)
+            || dst_ld < cols
+            || !dst_ptr.is_multiple_of(VEC_ALIGN_BYTES)
+        {
+            candle_core::bail!(
+                "direct shared_down band invalid: col_base={col_base}, cols={cols}, hidden={}, dst_ld={dst_ld}, ptr={dst_ptr:#x}",
+                self.hidden
+            );
+        }
+        match &self.weight {
+            DirectSharedWeight::F16(w) => {
+                let cuda = self.act.device().as_cuda_device()?;
+                cuda.cuda_stream()
+                    .context()
+                    .bind_to_thread()
+                    .map_err(candle_core::Error::wrap)?;
+                mistralrs_quant::v100_retain_capture_tensors([&self.act, w])?;
+                let w_ptr = dev_ptr(w)? + (col_base * self.inter * F16_BYTES) as u64;
+                let a_ptr = dev_ptr(&self.act)?;
+                let c_int = |v: usize| i32::try_from(v).map_err(candle_core::Error::wrap);
+                let blas = cuda.cublas_handle();
+                gemm_ex(
+                    *blas.handle(),
+                    cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+                    cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+                    c_int(cols)?,
+                    c_int(self.rows)?,
+                    c_int(self.inter)?,
+                    std::ptr::from_ref(&GEMM_ALPHA).cast::<c_void>(),
+                    w_ptr as *const c_void,
+                    cublas_sys::cudaDataType_t::CUDA_R_16F,
+                    c_int(self.inter)?,
+                    a_ptr as *const c_void,
+                    cublas_sys::cudaDataType_t::CUDA_R_16F,
+                    c_int(self.inter)?,
+                    std::ptr::from_ref(&GEMM_BETA).cast::<c_void>(),
+                    dst_ptr as *mut c_void,
+                    cublas_sys::cudaDataType_t::CUDA_R_16F,
+                    c_int(dst_ld)?,
+                    cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                )
+                .w()?;
+                Ok(())
+            }
+            DirectSharedWeight::W8(dense) => {
+                mistralrs_quant::v100_retain_capture_tensors([&self.act])?;
+                let ok = dense
+                    .w8_dequant_gemm_cols_into_ptr(&self.act, col_base, cols, dst_ptr, dst_ld)?;
+                if !ok {
+                    candle_core::bail!(
+                        "direct shared_down W8 GEMM declined band col_base={col_base}, cols={cols}"
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+thread_local! {
+    static DIRECT_SHARED_SCOPE: RefCell<Option<DirectSharedDown>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct SharedDownDirectGuard {
+    prev: Option<DirectSharedDown>,
+}
+
+impl SharedDownDirectGuard {
+    pub(crate) fn enter(direct: DirectSharedDown) -> Self {
+        let prev = DIRECT_SHARED_SCOPE.with(|cell| cell.borrow_mut().replace(direct));
+        Self { prev }
+    }
+
+    pub(crate) fn scoped() -> Self {
+        let prev = DIRECT_SHARED_SCOPE.with(|cell| cell.borrow_mut().take());
+        Self { prev }
+    }
+}
+
+pub(crate) fn set_direct_shared(direct: Option<DirectSharedDown>) {
+    DIRECT_SHARED_SCOPE.with(|cell| {
+        *cell.borrow_mut() = direct;
+    });
+}
+
+impl Drop for SharedDownDirectGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        DIRECT_SHARED_SCOPE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+fn match_direct_shared(rows: usize, hidden: usize, dev: &Device) -> Option<DirectSharedDown> {
+    DIRECT_SHARED_SCOPE.with(|cell| {
+        let guard = cell.borrow();
+        let ds = guard.as_ref()?;
+        (ds.rows == rows && ds.hidden == hidden && ds.act.device().same_device(dev))
+            .then(|| ds.clone())
+    })
 }
 
 /// One GLM prefill MoE call: the expert stacks, `x [tokens, hidden]`, `ids` u32 and `weights` f32 `[tokens, topk]`, and
@@ -479,6 +699,7 @@ pub struct Glm5MoePrefill<'a> {
     pub shared: &'a Tensor,
     pub swiglu_limit: f32,
     pub expert_base: usize,
+    pub expert_stride: usize,
 }
 
 /// The f16 buffers a stage reads or writes; one it does not touch gets a null pointer.
@@ -510,14 +731,16 @@ pub struct PrefillPass {
     slice_buf: Option<Tensor>,
     _w2_lease: Option<W2ScratchLease>,
     _slice_lease: Option<SliceLease>,
-    atomic_free: bool,
+    w2_mode: i32,
     x: Tensor,
     ids: Tensor,
     weights: Tensor,
-    shared: Tensor,
+    shared: Option<Tensor>,
+    direct_shared: Option<DirectSharedDown>,
     stacks: StackPtrs,
     swiglu_limit: f32,
     expert_base: usize,
+    expert_stride: usize,
     stream: i64,
 }
 
@@ -559,9 +782,10 @@ impl PrefillPass {
         let Some(stacks) = stack_ptrs(m.gate, m.up, m.down, hidden)? else {
             return Ok(None);
         };
+        let direct_shared = match_direct_shared(tokens, hidden, dev);
         if id_tokens != tokens
             || m.weights.dims() != m.ids.dims()
-            || m.shared.dims() != [tokens, hidden]
+            || (direct_shared.is_none() && m.shared.dims() != [tokens, hidden])
         {
             candle_core::bail!(
                 "GLM-5.3 NVFP4 prefill got x {:?}, routes {:?} / {:?}, shared {:?}",
@@ -599,7 +823,17 @@ impl PrefillPass {
                 )
             },
         };
-        let (route_pos, w2_buf, w2_lease) = if !atomic_free {
+        let w2_mode = if !atomic_free {
+            W2_MODE_SLICE_F32
+        } else if w2_f16_atomic_enabled()
+            && shape.inter <= W2_PRELOAD_MAX_INTER
+            && shape.hidden.is_multiple_of(X_ALIGN_HALVES)
+        {
+            W2_MODE_F16_ATOMIC
+        } else {
+            W2_MODE_ATOMIC_FREE
+        };
+        let (route_pos, w2_buf, w2_lease) = if w2_mode != W2_MODE_ATOMIC_FREE {
             (None, None, None)
         } else if capturing {
             let rp = unsafe { Tensor::empty(shape.routes(), DType::U32, dev)? };
@@ -616,7 +850,7 @@ impl PrefillPass {
             let (rp, wb) = lease.views(shape.routes(), shape.hidden)?;
             (Some(rp), Some(wb), Some(lease))
         };
-        let (slice_buf, slice_lease) = if atomic_free {
+        let (slice_buf, slice_lease) = if w2_mode != W2_MODE_SLICE_F32 {
             (None, None)
         } else if capturing {
             let sb = Tensor::zeros(
@@ -630,6 +864,11 @@ impl PrefillPass {
             let sb = lease.tensor().clone();
             (Some(sb), Some(lease))
         };
+        let shared = if direct_shared.is_some() {
+            None
+        } else {
+            Some(f16_rows(m.shared)?)
+        };
         let pass = Self {
             shape,
             plan: plan.copied().unwrap_or_else(|| PrefillPlan::new(&shape)),
@@ -640,24 +879,28 @@ impl PrefillPass {
             slice_buf,
             _w2_lease: w2_lease,
             _slice_lease: slice_lease,
-            atomic_free,
+            w2_mode,
             x: f16_rows(m.x)?,
             ids: m.ids.contiguous()?,
             weights: m.weights.to_dtype(DType::F32)?.contiguous()?,
-            shared: m.shared.to_dtype(DType::F16)?.contiguous()?,
+            shared,
+            direct_shared,
             stacks,
             swiglu_limit: m.swiglu_limit,
             expert_base: m.expert_base,
+            expert_stride: m.expert_stride,
             stream: stream(dev)?,
         };
         mistralrs_quant::v100_retain_capture_tensors([
             &pass.x,
             &pass.ids,
             &pass.weights,
-            &pass.shared,
             &pass.tables,
             &pass.sorted,
         ])?;
+        if let Some(buf) = &pass.shared {
+            mistralrs_quant::v100_retain_capture_tensors([buf])?;
+        }
         if let Some(buf) = &pass.route_pos {
             mistralrs_quant::v100_retain_capture_tensors([buf])?;
         }
@@ -668,6 +911,11 @@ impl PrefillPass {
             mistralrs_quant::v100_retain_capture_tensors([buf])?;
         }
         Ok(Some(pass))
+    }
+
+    #[cfg_attr(not(feature = "nccl"), allow(dead_code))]
+    pub(crate) fn has_direct_shared_down(&self) -> bool {
+        self.direct_shared.is_some()
     }
 
     /// Uninitialized `[rows, cols]` f16 that the stage making it must fill before anything reads it.
@@ -700,6 +948,10 @@ impl PrefillPass {
             ),
             None => (std::ptr::null_mut(), 0),
         };
+        let shared = match &self.shared {
+            Some(buf) => dev_ptr(buf)? as *const c_void,
+            None => std::ptr::null(),
+        };
         Ok(ffi::Glm5MoePrefillArgs {
             x: dev_ptr(&self.x)? as *const c_void,
             weight: self.stacks.weight,
@@ -707,7 +959,7 @@ impl PrefillPass {
             global_scales: self.stacks.global_scales,
             ids: dev_ptr(&self.ids)? as *const u32,
             topk_weights: dev_ptr(&self.weights)? as *const f32,
-            shared: dev_ptr(&self.shared)? as *const c_void,
+            shared,
             expert_counts: table(tables.counts),
             expert_bounds: table(tables.bounds),
             tile_offsets: table(tables.gate_up_tiles),
@@ -730,7 +982,9 @@ impl PrefillPass {
             swiglu_limit: self.swiglu_limit,
             expert_base: self.expert_base as i32,
             slice_buf_floats,
-            atomic_free: i32::from(self.atomic_free),
+            atomic_free: self.w2_mode,
+            expert_stride: self.expert_stride as i32,
+            fast_pack: i32::from(self.stacks.fast_pack),
         })
     }
 
@@ -776,10 +1030,14 @@ impl PrefillPass {
     pub fn down_into(&self, act: &Tensor, out: &Tensor) -> Result<()> {
         let s = &self.shape;
         let act = f16_rows(&act.reshape((s.routes(), s.inter))?)?;
-        let args = self.args(&Buffers {
+        let mut args = self.args(&Buffers {
             act: Some(&act),
             out: Some(out),
         })?;
+        if let Some(ds) = &self.direct_shared {
+            unsafe { ds.gemm_cols_into_ptr(0, s.hidden, call_ptr(out)?, s.hidden)? };
+            args.shared = args.out as *const c_void;
+        }
         if let Some(lease) = &self._slice_lease {
             lease.mark_dirty();
         }
@@ -801,6 +1059,9 @@ impl PrefillPass {
             out: Some(b.band_io),
         })?;
         args.band = b.cols as i32;
+        if let Some(ds) = &self.direct_shared {
+            unsafe { ds.gemm_cols_into_ptr(b.col_base, b.cols, call_ptr(b.band_io)?, b.cols)? };
+        }
         if let Some(lease) = &self._slice_lease {
             lease.mark_dirty();
         }
@@ -830,13 +1091,25 @@ impl PrefillPass {
         if let Some(lease) = &self._slice_lease {
             lease.mark_dirty();
         }
-        let status = unsafe {
-            ffi::mistralrs_v100_glm5_moe_prefill_down_band_shared(
-                &args,
-                b.col_base as i32,
-                b.cols as i32,
-                self.stream,
-            )
+        let status = if let Some(ds) = &self.direct_shared {
+            unsafe {
+                ds.gemm_cols_into_ptr(b.col_base, b.cols, call_ptr(b.band_io)?, b.cols)?;
+                ffi::mistralrs_v100_glm5_moe_prefill_down_band(
+                    &args,
+                    b.col_base as i32,
+                    b.cols as i32,
+                    self.stream,
+                )
+            }
+        } else {
+            unsafe {
+                ffi::mistralrs_v100_glm5_moe_prefill_down_band_shared(
+                    &args,
+                    b.col_base as i32,
+                    b.cols as i32,
+                    self.stream,
+                )
+            }
         };
         check(status, "down band shared")?;
         if let Some(lease) = &self._slice_lease {
@@ -864,12 +1137,22 @@ impl PrefillPass {
         if let Some(lease) = &self._slice_lease {
             lease.mark_dirty();
         }
-        let status = ffi::mistralrs_v100_glm5_moe_prefill_down_band_shared(
-            &args,
-            col_base as i32,
-            cols as i32,
-            self.stream,
-        );
+        let status = if let Some(ds) = &self.direct_shared {
+            ds.gemm_cols_into_ptr(col_base, cols, out_ptr, cols)?;
+            ffi::mistralrs_v100_glm5_moe_prefill_down_band(
+                &args,
+                col_base as i32,
+                cols as i32,
+                self.stream,
+            )
+        } else {
+            ffi::mistralrs_v100_glm5_moe_prefill_down_band_shared(
+                &args,
+                col_base as i32,
+                cols as i32,
+                self.stream,
+            )
+        };
         check(status, "down band shared raw")?;
         if let Some(lease) = &self._slice_lease {
             lease.mark_clean();

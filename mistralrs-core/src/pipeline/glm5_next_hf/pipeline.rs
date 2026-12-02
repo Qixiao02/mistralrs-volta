@@ -355,32 +355,42 @@ impl Pipeline for Glm5NextHfPipeline {
     }
 
     fn set_next_prefill_hint(&mut self, next: Option<&Sequence>) {
-        if !self.runner.model().spec().embed {
+        // Warm-next prefill only runs on stage 0 of a multi-stage pipeline; skip cloning prompt tokens on PP=1.
+        let spec = self.runner.model().spec();
+        if !spec.embed || spec.head || self.runner.stage().is_none() {
             self.runner.set_next_prefill_hint(None);
             return;
         }
-        let hint = next.and_then(|seq| {
-            let tokens = seq.get_toks();
-            let max_len = self.metadata.max_seq_len;
-            if seq.num_computed_tokens() != 0
-                || seq.images().is_some()
-                || tokens.is_empty()
-                || tokens.len() > max_len
-            {
-                return None;
-            }
-            let capacity = self.runner.reserve_policy().initial(
-                tokens.len(),
-                seq.max_generation_len(max_len),
-                max_len,
-            );
-            Some(NextPrefillHint {
-                seq_id: *seq.id(),
-                tokens: tokens.to_vec(),
-                capacity,
-            })
-        });
-        self.runner.set_next_prefill_hint(hint);
+        let Some(seq) = next else {
+            self.runner.set_next_prefill_hint(None);
+            return;
+        };
+        let tokens = seq.get_toks();
+        let max_len = self.metadata.max_seq_len;
+        if seq.num_computed_tokens() != 0
+            || seq.images().is_some()
+            || tokens.is_empty()
+            || tokens.len() > max_len
+        {
+            self.runner.set_next_prefill_hint(None);
+            return;
+        }
+        let capacity = self.runner.reserve_policy().initial(
+            tokens.len(),
+            seq.max_generation_len(max_len),
+            max_len,
+        );
+        if self
+            .runner
+            .matches_next_prefill_hint(*seq.id(), tokens.len(), capacity)
+        {
+            return;
+        }
+        self.runner.set_next_prefill_hint(Some(NextPrefillHint {
+            seq_id: *seq.id(),
+            tokens: tokens.to_vec(),
+            capacity,
+        }));
     }
 
     async fn step_default_prefill_quantum(

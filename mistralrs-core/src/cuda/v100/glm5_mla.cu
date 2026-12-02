@@ -19,6 +19,7 @@
 #include <type_traits>
 
 #include "v100_sm70_mma.cuh"
+#include "v100_key_stationary_index.cuh"
 
 namespace {
 
@@ -49,6 +50,17 @@ constexpr int LAT_GROUPS = KV_DIM / LAT_GROUP;
 constexpr int LAT_I8_ROW_BYTES = KV_DIM + LAT_GROUPS * 2;
 constexpr float LAT_QMAX = 127.0f;
 constexpr float LAT_MIN_SCALE = 0x1p-24f;
+constexpr int TIER_BLOCK_SHIFT = 10;
+constexpr int TIER_BLOCK_MASK = (1 << TIER_BLOCK_SHIFT) - 1;
+constexpr int MULTI_VERIFY_MAX_GROUP = 8;
+constexpr int SINGLE_VERIFY_KS_MIN_TOKENS = 3;
+constexpr int SINGLE_VERIFY_KS_QSHARD_WAVES = 2;
+
+__device__ __forceinline__ uint64_t warp_bcast_u64(uint64_t v) {
+  const uint32_t lo = __shfl_sync(FULL_MASK, static_cast<uint32_t>(v), 0);
+  const uint32_t hi = __shfl_sync(FULL_MASK, static_cast<uint32_t>(v >> 32), 0);
+  return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -211,7 +223,7 @@ __global__ void __launch_bounds__(FIN_THREADS) finish_kernel(const FinishParams 
                            past_len(msl.past, msl.s_prev) + multi_local_r,
                            msl.cap,
                            msl.lat_cap > 0 ? msl.lat_cap : msl.cap,
-                           0}
+                           msl.pad0}
             : (ragged ? p.ragged[r]
                       : RaggedMlaRow{p.latent,
                                      p.latent_i8,
@@ -220,7 +232,7 @@ __global__ void __launch_bounds__(FIN_THREADS) finish_kernel(const FinishParams 
                                      past_len(p.past, p.s_prev) + r % p.s,
                                      p.cap,
                                      p.lat_cap > 0 ? p.lat_cap : p.cap,
-                                     0});
+                                     p.dcp_pad});
   const int bi = (multi || ragged) ? 0 : r / p.s;
   const int pos = rm.past;
   const int lat_stride = rm.lat_cap > 0 ? rm.lat_cap : rm.cap;
@@ -322,18 +334,51 @@ __global__ void __launch_bounds__(FIN_THREADS) finish_kernel(const FinishParams 
     }
     __syncthreads();
     if (local_pos >= 0) {
-      unsigned char *dst = rm.latent_i8 + ((size_t)bi * lat_stride + local_pos) * LAT_I8_ROW_BYTES;
+      if (rm.pad0 > 0) {
+        const int blk = local_pos >> TIER_BLOCK_SHIFT;
+        const int off = local_pos & TIER_BLOCK_MASK;
+        if (blk >= 0 && blk < rm.pad0) {
+          const uint64_t *kv_dir = reinterpret_cast<const uint64_t *>(rm.latent);
+          const uint64_t *sc_dir = reinterpret_cast<const uint64_t *>(rm.latent_i8);
+          uint64_t kv_base = 0u;
+          uint64_t sc_base = 0u;
+          if (lane == 0) {
+            kv_base = __ldg(kv_dir + blk);
+            sc_base = __ldg(sc_dir + blk);
+          }
+          kv_base = warp_bcast_u64(kv_base);
+          sc_base = warp_bcast_u64(sc_base);
+          if (kv_base != 0u && sc_base != 0u) {
+            int8_t *kv_dst = reinterpret_cast<int8_t *>(kv_base) + static_cast<size_t>(off) * KV_DIM;
+            __half *sc_dst = reinterpret_cast<__half *>(sc_base) + static_cast<size_t>(off) * LAT_GROUPS;
 #pragma unroll
-      for (int i = 0; i < KV_PER_THREAD; ++i) {
-        const int c = tid + i * FIN_THREADS;
-        // A group of 64 consecutive elements is the lanes of two neighbouring warps.
-        const int gw = tid / LAT_GROUP * 2;
-        const float gmax = fmaxf(lat_red[i][gw], lat_red[i][gw + 1]);
-        const __half sc = __float2half_rn(fmaxf(gmax / LAT_QMAX, LAT_MIN_SCALE));
-        reinterpret_cast<int8_t *>(dst)[c] =
-            static_cast<int8_t>(max(-127, min(127, __float2int_rn(__fdiv_rn(lv[i], __half2float(sc))))));
-        if (tid % LAT_GROUP == 0) {
-          reinterpret_cast<__half *>(dst + KV_DIM)[c / LAT_GROUP] = sc;
+            for (int i = 0; i < KV_PER_THREAD; ++i) {
+              const int c = tid + i * FIN_THREADS;
+              const int gw = tid / LAT_GROUP * 2;
+              const float gmax = fmaxf(lat_red[i][gw], lat_red[i][gw + 1]);
+              const __half sc = __float2half_rn(fmaxf(gmax / LAT_QMAX, LAT_MIN_SCALE));
+              kv_dst[c] =
+                  static_cast<int8_t>(max(-127, min(127, __float2int_rn(__fdiv_rn(lv[i], __half2float(sc))))));
+              if (tid % LAT_GROUP == 0) {
+                sc_dst[c / LAT_GROUP] = sc;
+              }
+            }
+          }
+        }
+      } else {
+        unsigned char *dst = rm.latent_i8 + ((size_t)bi * lat_stride + local_pos) * LAT_I8_ROW_BYTES;
+#pragma unroll
+        for (int i = 0; i < KV_PER_THREAD; ++i) {
+          const int c = tid + i * FIN_THREADS;
+          // A group of 64 consecutive elements is the lanes of two neighbouring warps.
+          const int gw = tid / LAT_GROUP * 2;
+          const float gmax = fmaxf(lat_red[i][gw], lat_red[i][gw + 1]);
+          const __half sc = __float2half_rn(fmaxf(gmax / LAT_QMAX, LAT_MIN_SCALE));
+          reinterpret_cast<int8_t *>(dst)[c] =
+              static_cast<int8_t>(max(-127, min(127, __float2int_rn(__fdiv_rn(lv[i], __half2float(sc))))));
+          if (tid % LAT_GROUP == 0) {
+            reinterpret_cast<__half *>(dst + KV_DIM)[c / LAT_GROUP] = sc;
+          }
         }
       }
     }
@@ -479,14 +524,54 @@ struct CommitTreeParams {
   int past;
   int accepted;
   int cap;
+  int tier_max_blocks;
 };
 
 __global__ void __launch_bounds__(FIN_THREADS) compact_tree_kernel(const CommitTreeParams c) {
   const int tid = threadIdx.x;
+  const int lane = tid % WARP;
   for (int m = 0; m < c.accepted; ++m) {
     const int src = c.path[m];
     if (src != m) {
-      if (c.latent_i8 == nullptr) {
+      if (c.tier_max_blocks > 0) {
+        const int dst_tok = c.past + m;
+        const int src_tok = c.past + src;
+        const int dst_blk = dst_tok >> TIER_BLOCK_SHIFT;
+        const int src_blk = src_tok >> TIER_BLOCK_SHIFT;
+        if (dst_blk >= 0 && dst_blk < c.tier_max_blocks && src_blk >= 0 && src_blk < c.tier_max_blocks) {
+          const uint64_t *kv_dir = reinterpret_cast<const uint64_t *>(c.latent);
+          const uint64_t *sc_dir = reinterpret_cast<const uint64_t *>(c.latent_i8);
+          uint64_t dst_kv_base = 0u;
+          uint64_t src_kv_base = 0u;
+          uint64_t dst_sc_base = 0u;
+          uint64_t src_sc_base = 0u;
+          if (lane == 0) {
+            dst_kv_base = __ldg(kv_dir + dst_blk);
+            src_kv_base = __ldg(kv_dir + src_blk);
+            dst_sc_base = __ldg(sc_dir + dst_blk);
+            src_sc_base = __ldg(sc_dir + src_blk);
+          }
+          dst_kv_base = warp_bcast_u64(dst_kv_base);
+          src_kv_base = warp_bcast_u64(src_kv_base);
+          dst_sc_base = warp_bcast_u64(dst_sc_base);
+          src_sc_base = warp_bcast_u64(src_sc_base);
+          if (dst_kv_base != 0u && src_kv_base != 0u && dst_sc_base != 0u && src_sc_base != 0u) {
+            const int dst_off = dst_tok & TIER_BLOCK_MASK;
+            const int src_off = src_tok & TIER_BLOCK_MASK;
+            unsigned char *dst_kv =
+                reinterpret_cast<unsigned char *>(dst_kv_base) + static_cast<size_t>(dst_off) * KV_DIM;
+            const unsigned char *src_kv =
+                reinterpret_cast<const unsigned char *>(src_kv_base) + static_cast<size_t>(src_off) * KV_DIM;
+            for (int i = tid; i < KV_DIM; i += FIN_THREADS) {
+              dst_kv[i] = src_kv[i];
+            }
+            if (tid < LAT_GROUPS) {
+              reinterpret_cast<__half *>(dst_sc_base)[static_cast<size_t>(dst_off) * LAT_GROUPS + tid] =
+                  reinterpret_cast<const __half *>(src_sc_base)[static_cast<size_t>(src_off) * LAT_GROUPS + tid];
+            }
+          }
+        }
+      } else if (c.latent_i8 == nullptr) {
         __half *dst_lat = c.latent + (size_t)(c.past + m) * KV_DIM;
         const __half *src_lat = c.latent + (size_t)(c.past + src) * KV_DIM;
         for (int i = tid; i < KV_DIM; i += FIN_THREADS) {
@@ -710,6 +795,80 @@ template <int G>
 __global__ void __launch_bounds__(SCORE_THREADS, SCORE_MIN_BLOCKS) index_score_kernel(const ScoreParams a) {
   index_score_block<G>(a, blockIdx.x, blockIdx.y, gridDim.y);
 }
+
+struct MultiVerifyKsAdapter {
+  ScoreParams a;
+
+  __device__ __forceinline__ int tokens(int seq) const { return a.multi_slots[seq].rows; }
+
+  __device__ __forceinline__ int visible(int seq, int t) const {
+    const MultiVerifyMlaSlot &sl = a.multi_slots[seq];
+    const int past = past_len(sl.past, sl.s_prev);
+    return min((past + t + 1) / KPOOL, sl.cap / KPOOL);
+  }
+
+  __device__ __forceinline__ void write_lengths(int seq, int t, int v) const {
+    a.lengths[a.multi_slots[seq].row_offset + t] = v;
+  }
+
+  __device__ __forceinline__ int slot(int seq, int) const { return seq; }
+
+  __device__ __forceinline__ uint4 load_k_vec(int slot_idx, int krow, int col) const {
+    return __ldg(reinterpret_cast<const uint4 *>(a.multi_slots[slot_idx].kpool + (size_t)krow * IDX_DIM + col));
+  }
+
+  __device__ __forceinline__ uint4 load_q_vec(int seq, int t, int head, int col) const {
+    const int r = a.multi_slots[seq].row_offset + t;
+    return __ldg(reinterpret_cast<const uint4 *>(a.iq + (size_t)r * a.iq_ld + head * IDX_DIM + col));
+  }
+
+  __device__ __forceinline__ float load_w(int seq, int t, int head) const {
+    const int r = a.multi_slots[seq].row_offset + t;
+    return __ldg(a.w + (size_t)r * IDX_HEADS + head);
+  }
+
+  __device__ __forceinline__ float *score_row(int seq, int t) const {
+    const int r = a.multi_slots[seq].row_offset + t;
+    return a.scores + (size_t)r * a.stride;
+  }
+
+  __device__ __forceinline__ bool has_block_scores() const { return false; }
+
+  __device__ __forceinline__ float *block_score_row(int, int) const { return nullptr; }
+};
+
+struct SingleVerifyKsAdapter {
+  ScoreParams a;
+
+  __device__ __forceinline__ int tokens(int) const { return a.s; }
+
+  __device__ __forceinline__ int visible(int, int t) const {
+    const int past = past_len(a.past, a.s_prev);
+    return a.tree_mode != 0 ? min(past / KPOOL, a.cap_pools) : min((past + t + 1) / KPOOL, a.cap_pools);
+  }
+
+  __device__ __forceinline__ void write_lengths(int, int t, int v) const { a.lengths[t] = v; }
+
+  __device__ __forceinline__ int slot(int, int) const { return 0; }
+
+  __device__ __forceinline__ uint4 load_k_vec(int, int krow, int col) const {
+    return __ldg(reinterpret_cast<const uint4 *>(a.kpool + (size_t)krow * IDX_DIM + col));
+  }
+
+  __device__ __forceinline__ uint4 load_q_vec(int, int t, int head, int col) const {
+    return __ldg(reinterpret_cast<const uint4 *>(a.iq + (size_t)t * a.iq_ld + head * IDX_DIM + col));
+  }
+
+  __device__ __forceinline__ float load_w(int, int t, int head) const {
+    return __ldg(a.w + (size_t)t * IDX_HEADS + head);
+  }
+
+  __device__ __forceinline__ float *score_row(int, int t) const { return a.scores + (size_t)t * a.stride; }
+
+  __device__ __forceinline__ bool has_block_scores() const { return false; }
+
+  __device__ __forceinline__ float *block_score_row(int, int) const { return nullptr; }
+};
 
 // top-k: exact by (score descending, index ascending), indices out in ascending order and -1 padded. One block per row
 // (four radix passes over order-preserving keys, then an index-order compaction), or chunks of a long row selected by their
@@ -1336,13 +1495,19 @@ struct F16Tile {
   struct Raw {
     uint4 v;
   };
-  static __device__ __forceinline__ Raw zero() { return Raw{make_uint4(0u, 0u, 0u, 0u)}; }
-  static __device__ __forceinline__ Raw load(const AttnParams &p, int bi, int tok, int vec) {
+  struct CacheCtx {
+    const __half *lat;
+  };
+  static __device__ __forceinline__ CacheCtx bind(const AttnParams &p, int bi) {
     const int lat_stride = p.lat_cap > 0 ? p.lat_cap : p.cap;
     const __half *lat = p.n_multi_slots > 0
                             ? p.multi_slots[bi].latent
                             : (p.ragged != nullptr ? p.ragged[bi].latent : (p.latent + (size_t)bi * lat_stride * KV_DIM));
-    return Raw{__ldg(reinterpret_cast<const uint4 *>(lat + (size_t)tok * KV_DIM) + vec)};
+    return CacheCtx{lat};
+  }
+  static __device__ __forceinline__ Raw zero() { return Raw{make_uint4(0u, 0u, 0u, 0u)}; }
+  static __device__ __forceinline__ Raw load_warp(CacheCtx &ctx, int tok, int vec, int /*lane*/) {
+    return Raw{__ldg(reinterpret_cast<const uint4 *>(ctx.lat + (size_t)tok * KV_DIM) + vec)};
   }
   static __device__ __forceinline__ uint4 halves(const Raw &r) { return r.v; }
 };
@@ -1362,17 +1527,73 @@ struct I8Tile {
     uint2 q;
     __half2 scale;
   };
-  static __device__ __forceinline__ Raw zero() { return Raw{make_uint2(0u, 0u), half2_from_bits(0u)}; }
-  static __device__ __forceinline__ Raw load(const AttnParams &p, int bi, int tok, int vec) {
+  struct CacheCtx {
+    const uint64_t *kv_dir;
+    const uint64_t *sc_dir;
+    const unsigned char *flat_base;
+    int tier_max_blocks;
+    int cached_blk;
+    uint64_t cached_kv_base;
+    uint64_t cached_sc_base;
+  };
+  static __device__ __forceinline__ CacheCtx bind(const AttnParams &p, int bi) {
+    const int tier_max_blocks =
+        p.n_multi_slots > 0 ? p.multi_slots[bi].pad0 : (p.ragged != nullptr ? p.ragged[bi].pad0 : p.multi_pad);
+    if (tier_max_blocks > 0) {
+      const uint64_t *kv_dir = reinterpret_cast<const uint64_t *>(
+          p.n_multi_slots > 0 ? p.multi_slots[bi].latent : (p.ragged != nullptr ? p.ragged[bi].latent : p.latent));
+      const uint64_t *sc_dir = reinterpret_cast<const uint64_t *>(
+          p.n_multi_slots > 0 ? p.multi_slots[bi].latent_i8
+                              : (p.ragged != nullptr ? p.ragged[bi].latent_i8 : p.latent_i8));
+      return CacheCtx{kv_dir, sc_dir, nullptr, tier_max_blocks, -1, 0u, 0u};
+    }
     const int lat_stride = p.lat_cap > 0 ? p.lat_cap : p.cap;
     const unsigned char *base =
         p.n_multi_slots > 0
             ? p.multi_slots[bi].latent_i8
             : (p.ragged != nullptr ? p.ragged[bi].latent_i8 : (p.latent_i8 + (size_t)bi * lat_stride * LAT_I8_ROW_BYTES));
-    const unsigned char *row = base + (size_t)tok * LAT_I8_ROW_BYTES;
+    return CacheCtx{nullptr, nullptr, base, 0, -1, 0u, 0u};
+  }
+  static __device__ __forceinline__ Raw zero() { return Raw{make_uint2(0u, 0u), half2_from_bits(0u)}; }
+  // Requires warp-uniform tok (all 32 lanes cover one 256-dim half of the same token row).
+  static __device__ __forceinline__ Raw load_warp(CacheCtx &ctx, int tok, int vec, int lane) {
+    const unsigned char *kv_row = nullptr;
+    const __half *sc_row = nullptr;
+    if (ctx.tier_max_blocks > 0) {
+      const int blk = tok >> TIER_BLOCK_SHIFT;
+      const int off = tok & TIER_BLOCK_MASK;
+      if (blk < 0 || blk >= ctx.tier_max_blocks) {
+        return zero();
+      }
+      if (blk != ctx.cached_blk) {
+        uint64_t kv_base = 0u;
+        uint64_t sc_base = 0u;
+        if (lane == 0) {
+          kv_base = __ldg(ctx.kv_dir + blk);
+          sc_base = __ldg(ctx.sc_dir + blk);
+        }
+        ctx.cached_blk = blk;
+        ctx.cached_kv_base = warp_bcast_u64(kv_base);
+        ctx.cached_sc_base = warp_bcast_u64(sc_base);
+      }
+      if (ctx.cached_kv_base == 0u || ctx.cached_sc_base == 0u) {
+        return zero();
+      }
+      kv_row = reinterpret_cast<const unsigned char *>(ctx.cached_kv_base) + static_cast<size_t>(off) * KV_DIM;
+      sc_row = reinterpret_cast<const __half *>(ctx.cached_sc_base) + static_cast<size_t>(off) * LAT_GROUPS;
+    } else {
+      const unsigned char *row = ctx.flat_base + static_cast<size_t>(tok) * LAT_I8_ROW_BYTES;
+      kv_row = row;
+      sc_row = reinterpret_cast<const __half *>(row + KV_DIM);
+    }
     Raw r;
-    r.q = __ldg(reinterpret_cast<const uint2 *>(row) + vec);
-    r.scale = __half2half2(__ldg(reinterpret_cast<const __half *>(row + KV_DIM) + vec / (LAT_GROUP / VEC_HALVES)));
+    r.q = __ldg(reinterpret_cast<const uint2 *>(kv_row) + vec);
+    uint32_t sc_bits = 0u;
+    if (lane < 4) {
+      const __half2 h2 = __half2half2(__ldg(sc_row + (vec >> 5) * 4 + lane));
+      sc_bits = *reinterpret_cast<const uint32_t *>(&h2);
+    }
+    r.scale = half2_from_bits(__shfl_sync(FULL_MASK, sc_bits, lane >> 3));
     return r;
   }
   static __device__ __forceinline__ uint4 halves(const Raw &r) {
@@ -1442,8 +1663,10 @@ __global__ void __launch_bounds__(ATT_THREADS, 1) attn_kernel(const AttnParams p
     *reinterpret_cast<uint4 *>(sm.q + h * KV_LD + v * VEC_HALVES) = q_regs[i];
   }
 
+  static_assert(KV_ROW_VECS == 2 * WARP, "attn warp-uniform token row");
   const int vec = tid % KV_ROW_VECS;
   const int e0 = tid / KV_ROW_VECS;
+  typename Tile::CacheCtx tile_ctx = Tile::bind(p, sm.row_bi);
   typename Tile::Raw regs[ATT_LOADS];
   bool live[ATT_LOADS];
   auto load_tile = [&](int t) {
@@ -1453,7 +1676,7 @@ __global__ void __launch_bounds__(ATT_THREADS, 1) attn_kernel(const AttnParams p
       const int global_tok = entry_token(rinfo, sel, t * TILE + e0 + i * ATT_ROWS_PER_PASS);
       const int tok = dcp_map_tok(global_tok, p.dcp_size, p.dcp_rank);
       live[i] = tok >= 0;
-      regs[i] = live[i] ? Tile::load(p, rinfo.bi, tok, vec) : Tile::zero();
+      regs[i] = live[i] ? Tile::load_warp(tile_ctx, tok, vec, lane) : Tile::zero();
     }
   };
   load_tile(t_begin);
@@ -1795,13 +2018,13 @@ __global__ void __launch_bounds__(ATT_THREADS, 2) prefill_attn_kernel(const Attn
 
   const int vec = tid % KV_ROW_VECS;
   const int e0 = tid / KV_ROW_VECS;
+  typename Tile::CacheCtx tile_ctx = Tile::bind(p, sm.bi);
   typename Tile::Raw regs[PRE_LOADS];
   unsigned char mask_regs[PRE_LOADS];
   auto load_tile = [&](int t) {
     const int pool_entries = sm.pool_entries;
     const int tail0_end = pool_entries + sm.tail0_len;
     const int total_entries = sm.total_entries;
-    const int cur_bi = sm.bi;
 #pragma unroll
     for (int i = 0; i < PRE_LOADS; ++i) {
       const int e = t * PRE_TILE + e0 + i * ATT_ROWS_PER_PASS;
@@ -1823,7 +2046,7 @@ __global__ void __launch_bounds__(ATT_THREADS, 2) prefill_attn_kernel(const Attn
         m = 0;
       }
       mask_regs[i] = m;
-      regs[i] = m != 0 ? Tile::load(p, cur_bi, tok, vec) : Tile::zero();
+      regs[i] = m != 0 ? Tile::load_warp(tile_ctx, tok, vec, lane) : Tile::zero();
     }
   };
   load_tile(0);
@@ -2281,11 +2504,10 @@ __global__ void __launch_bounds__(ATT_THREADS, 1) prefill4_attn_kernel(const Att
   const int total_entries = sm.total_entries;
   const int cur_bi = sm.bi;
 
+  static_assert(PRE4_KV_VECS == 2 * WARP, "prefill4 warp-uniform token row");
   const int vec = tid % PRE4_KV_VECS;
   const int e0 = tid / PRE4_KV_VECS;
-  const int lat_stride = p.lat_cap > 0 ? p.lat_cap : p.cap;
-  const int scale_half_idx = (vec >> 5) * 4 + (lane & 3);
-  const int scale_src_lane = lane >> 3;
+  typename Tile::CacheCtx tile_ctx = Tile::bind(p, cur_bi);
 
   typename Tile::Raw regs[PRE4_LOADS];
   unsigned char mask_regs[PRE4_LOADS];
@@ -2311,27 +2533,7 @@ __global__ void __launch_bounds__(ATT_THREADS, 1) prefill4_attn_kernel(const Att
         }
       }
       mask_regs[i] = m;
-      if constexpr (std::is_same_v<Tile, I8Tile>) {
-        if (m != 0) {
-          const unsigned char *row = p.latent_i8 + ((size_t)cur_bi * lat_stride + tok) * LAT_I8_ROW_BYTES;
-          regs[i].q = __ldg(reinterpret_cast<const uint2 *>(row) + vec);
-          uint32_t sc_bits = 0;
-          if (lane < 4) {
-            const __half h = __ldg(reinterpret_cast<const __half *>(row + KV_DIM) + scale_half_idx);
-            const __half2 h2 = __half2half2(h);
-            sc_bits = *reinterpret_cast<const uint32_t *>(&h2);
-          }
-          sc_bits = __shfl_sync(FULL_MASK, sc_bits, scale_src_lane);
-          regs[i].scale = half2_from_bits(sc_bits);
-        } else {
-          regs[i] = I8Tile::zero();
-        }
-      } else {
-        (void)lat_stride;
-        (void)scale_half_idx;
-        (void)scale_src_lane;
-        regs[i] = m != 0 ? Tile::load(p, cur_bi, tok, vec) : Tile::zero();
-      }
+      regs[i] = m != 0 ? Tile::load_warp(tile_ctx, tok, vec, lane) : Tile::zero();
     }
   };
   if (n_tiles > 0) {
@@ -3009,12 +3211,51 @@ extern "C" int mistralrs_v100_glm5_mla_commit_tree(const CommitTreeParams *param
 
 extern "C" int mistralrs_v100_glm5_mla_index_score(const ScoreParams *params, int64_t stream) {
   const ScoreParams a = *params;
+  const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  if (a.n_multi_slots > 0 && a.group > 1) {
+    if (a.rows <= 0 || a.stride <= 0 || a.ragged != nullptr || a.n_multi_slots > MAX_MULTI_VERIFY_SLOTS ||
+        a.group > MULTI_VERIFY_MAX_GROUP) {
+      return static_cast<int>(cudaErrorInvalidValue);
+    }
+    int max_slot_rows = 0;
+    for (int i = 0; i < a.n_multi_slots; ++i) {
+      const int sr = a.multi_slots[i].rows;
+      if (sr <= 0 || sr > v100_ks_idx::KS_MAX_SHARD_Q) {
+        return static_cast<int>(cudaErrorInvalidValue);
+      }
+      max_slot_rows = max(max_slot_rows, sr);
+    }
+    const int k_tiles = max(1, (a.stride + v100_ks_idx::KS_TILE_K - 1) / v100_ks_idx::KS_TILE_K);
+    const int denom = k_tiles * a.n_multi_slots;
+    const int q_shards = (denom < sm_count() && max_slot_rows >= 2 * v100_ks_idx::KS_MIN_SHARD_Q) ? 2 : 1;
+    const dim3 grid(static_cast<unsigned int>(k_tiles), static_cast<unsigned int>(q_shards),
+                    static_cast<unsigned int>(a.n_multi_slots));
+    v100_ks_idx::ks_configure_smem_carveout(
+        v100_ks_idx::key_stationary_score_kernel<MultiVerifyKsAdapter, false>, s);
+    v100_ks_idx::key_stationary_score_kernel<MultiVerifyKsAdapter, false>
+        <<<grid, v100_ks_idx::KS_THREADS, 0, s>>>(MultiVerifyKsAdapter{a});
+    return launch_status();
+  }
+  if (a.n_multi_slots == 0 && a.ragged == nullptr && a.rows == a.s && a.s >= SINGLE_VERIFY_KS_MIN_TOKENS &&
+      a.s <= v100_ks_idx::KS_MAX_SHARD_Q) {
+    if (a.rows <= 0 || a.stride <= 0) {
+      return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int k_tiles = max(1, (a.stride + v100_ks_idx::KS_TILE_K - 1) / v100_ks_idx::KS_TILE_K);
+    const int q_shards =
+        (k_tiles < SINGLE_VERIFY_KS_QSHARD_WAVES * sm_count() && a.s >= 2 * v100_ks_idx::KS_MIN_SHARD_Q) ? 2 : 1;
+    const dim3 grid(static_cast<unsigned int>(k_tiles), static_cast<unsigned int>(q_shards), 1u);
+    v100_ks_idx::ks_configure_smem_carveout(
+        v100_ks_idx::key_stationary_score_kernel<SingleVerifyKsAdapter, false>, s);
+    v100_ks_idx::key_stationary_score_kernel<SingleVerifyKsAdapter, false>
+        <<<grid, v100_ks_idx::KS_THREADS, 0, s>>>(SingleVerifyKsAdapter{a});
+    return launch_status();
+  }
   if (a.rows <= 0 || a.stride <= 0 || (a.group != 1 && a.group != 2) || (a.group == 2 && a.s % 2 != 0) ||
       (a.ragged != nullptr && (a.s != 1 || a.group != 1)) ||
       (a.n_multi_slots > 0 && (a.n_multi_slots > MAX_MULTI_VERIFY_SLOTS || a.group != 1))) {
     return static_cast<int>(cudaErrorInvalidValue);
   }
-  const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   const int groups = (a.rows + a.group - 1) / a.group;
   const dim3 grid(groups, score_tile_columns(a, groups));
   if (a.group == 1) {
@@ -3121,10 +3362,13 @@ extern "C" int mistralrs_v100_glm5_mla_attn_plan(int32_t row_groups, int32_t max
 
 extern "C" int mistralrs_v100_glm5_mla_attn(const AttnParams *params, int64_t stream) {
   const AttnParams p = *params;
+  const bool tiered_single = p.n_multi_slots == 0 && p.ragged == nullptr && p.multi_pad > 0;
   const bool valid_store =
       p.n_multi_slots > 0
           ? (p.n_multi_slots <= MAX_MULTI_VERIFY_SLOTS)
-          : (p.ragged != nullptr ? (p.s == 1) : ((p.latent == nullptr) != (p.latent_i8 == nullptr)));
+          : (p.ragged != nullptr ? (p.s == 1)
+                                 : (tiered_single ? (p.latent != nullptr && p.latent_i8 != nullptr)
+                                                  : ((p.latent == nullptr) != (p.latent_i8 == nullptr))));
   const int gh = p.groups > 0 ? p.heads / p.groups : 0;
   if (p.rows <= 0 || p.s <= 0 || p.chunks <= 0 || p.tiles_per_cta <= 0 || p.groups <= 0 ||
       p.heads != p.groups * gh || (gh != HALF_GROUP_HEADS && gh != GROUP_HEADS) ||
@@ -3133,7 +3377,7 @@ extern "C" int mistralrs_v100_glm5_mla_attn(const AttnParams *params, int64_t st
     return static_cast<int>(cudaErrorInvalidValue);
   }
   const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-  const bool i8 = (p.ragged != nullptr || p.n_multi_slots > 0) ? (p.i8 != 0) : (p.latent_i8 != nullptr);
+  const bool i8 = (p.ragged != nullptr || p.n_multi_slots > 0 || tiered_single) ? (p.i8 != 0) : (p.latent_i8 != nullptr);
   if ((p.heads % HALF_GROUP_HEADS == 0) && p.chunks == 1 && p.s > GEMV_MAX_TOKENS && p.past == nullptr &&
       p.ragged == nullptr && p.n_multi_slots == 0 && p.tree_mask == nullptr && p.rows % p.s == 0) {
     const int bq = p.prefill_bq > 0 ? p.prefill_bq : default_prefill_bq(p.sel != nullptr);

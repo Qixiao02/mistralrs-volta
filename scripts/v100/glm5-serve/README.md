@@ -1,12 +1,12 @@
-# GLM-5.3-Flash NVFP4 服务运维页（v0.1.3 · 8 × V100，HTP8 / PP2 × TP4）
+# GLM-5.3-Flash NVFP4 服务运维页（v0.1.4 · 8 × V100，HTP8 / PP2 × TP4）
 
 一条命令起服务、看状态、停服务。引擎是 `mistralrs serve`，对外是 OpenAI / Anthropic 兼容接口（`/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/messages`，流式和非流式）。以下示例路径均为占位符，请按本机实际路径在 `glm5-serve.env` 中配置。
 
 | 项目 | 内容 |
 | --- | --- |
-| 拓扑 | **`TOPOLOGY=tp8` + `GLM5_HIERARCHICAL_TP8=1`（v0.1.3 首推 HTP8）**：单阶段 8 卡层级张量并行（岛内 NVLink Push AR + 跨岛压缩 `IslandAR` + 共享锁页 `ColdLatentTier` 2M KV 池 + TP4 W8 DFlash2 跨岛 `/dev/shm` 同步，默认 `NCCL_P2P_LEVEL=NVL` 防严格 VT-d IOMMU 跨桥 `DMAR`）；**`TOPOLOGY=pp2`（`BOUNDARY=25/23`）**：双岛两阶流水（阶段 0 = GPU 0–3，阶段 1 = GPU 4–7） |
+| 拓扑 | **`TOPOLOGY=tp8` + `GLM5_HIERARCHICAL_TP8=1`（v0.1.4 旗舰全能 HTP8 + `INT4G16`）**：单阶段 8 卡层级张量并行（岛内 NVLink Push AR + 跨岛 `INT4G16` 压缩 `IslandAR` + 前向 DAG `add_stream` 尾段重叠 + 弹性 2M `ColdLatentTier` + `GLM5_INDEX_DECODE_ISLAND_TP4=1`，默认 `NCCL_P2P_LEVEL=NVL` 防严格 VT-d IOMMU `DMAR`）；**`TOPOLOGY=pp2`（`BOUNDARY=23` + `GLM5_PP_ADAPTIVE_CHUNK=1` + `kda_state=leapquant`）**：双岛两阶流水（阶段 0 = GPU 0–3，阶段 1 = GPU 4–7），可按需叠加 2M `ColdLatentTier` 支撑 `4×500K`（2.1M）极限并发 |
 | 入口 | `glm5-serve.sh`（本目录），同目录还要 `glm_chat_template.py`、`glm_no_thp.py` 和 `glm5-serve.env` |
-| 实测 | `v0.1.3` 8×V100 HTP8 + 2M 分层 KV 池（`kv_tokens=2097152`，8×256K 并发，每卡空余 ~5.4 GiB）：冷预填突破 **`7,064 tok/s`**（8K）/ **`6,914 tok/s`**（16K），DFlash2 `B=1` 达 **`189–282 tok/s`**、`B=4` **`268–303 tok/s`**、`B=8` **`411–421 tok/s`**，零 `DMAR` / 零 `Xid`；`PP2×TP4` 延续 `v0.1.0–0.1.2` `B=8` 公共 `451–473`（HTTP 峰 `600`）、21/21 四环境与 6 波混沌全通过 |
+| 实测 | `v0.1.4` 8×V100 双岛（无跨岛 NVLink + 严格 IOMMU）真实代码库语料实测：**HTP8 + INT4G16**：`16K` 暖态 **`6,456 tok/s`**、`48K` **`6,135 tok/s`**（`3.33×` vs `v0.1.3`）、`128K` **`5,886–5,907 tok/s`**、短文解码 **`200–210 tok/s`**、`48K/128K` 解码暴涨至 **`147–173 / 142–161 tok/s`**（`4.6×`）、`B=8` 达 **`286–293 tok/s`**（开 `GLM5_MHC_FUSED_ZC_PROXY=1`）；**PP2 `BOUNDARY=23 + leapquant`**：`128K` 预填 **`6,673 tok/s`**、`MIXED_B4` **`5,016 tok/s`**（`+26.6%`）；**超长 4 并发压测**：`HTP8 2M`、`PP2 纯 HBM`、`PP2 + 2M ColdTier` 三套配置在 `4×125K`（`544K`）与 `4×500K`（**`2.10M`**）均 **`24/24` 通过、`24/24` 大海捞针命中、零崩溃、`DMAR=0 / Xid=0`**（`PP2 + 2M ColdTier` 在 2.1M 下仅 `662 s`，比 HTP8 快 58%） |
 
 ## 1. 日常命令
 
@@ -14,21 +14,24 @@
 cd scripts/v100/glm5-serve
 cp glm5-serve.env.example glm5-serve.env   # 填入 BIN、MODEL_DIR 与 DFlash2 drafter 路径
 
-# 档位 A（v0.1.3 旗舰推荐：8 卡 HTP8 + 2M 分层 ColdLatentTier KV 池 + TP4 W8 DFlash2 + PLD）：
-# 直接使用新版 glm5-serve.env.example 中的默认配置即可一键启动：
+# 档位 A（v0.1.4 旗舰全能推荐：8 卡 HTP8 + INT4G16 + 弹性 2M ColdLatentTier + DFlash2）：
+# 直接使用新版 glm5-serve.env.example 中的默认配置即可一键启动（跑单路 500K-1M 时将 MAX_MODEL_LEN 设为 550000 或 1048576）：
 ./glm5-serve.sh start
 
-# 档位 B（双岛 PP2×TP4 生产档：BOUNDARY=25 + gpu_cache=2048 + kda_state=f32 + PLD + DFlash2）：
-TOPOLOGY=pp2 BOUNDARY=25 GLM5_HIERARCHICAL_TP8=0 SERVED_MODEL_NAME=GLM-5.3-Flash \
-GLM5_PP_MULTI_SPEC_MAX_SLOTS=8 GLM5_SPEC_TREE=off GLM5_MIXED_PREFILL_ROWS=4096 \
-GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_shared=4096,gpu_cache=2048,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,drafter=/path/to/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph,kda_state=f32" \
-MISTRALRS_ADAPTIVE_SPEC_K=1 MISTRALRS_MAX_THINK_TOKENS=2048 \
+# 档位 B（PP2×TP4 纯 HBM 极速预填档：BOUNDARY=23 + 自适应短块 + 批量 leapquant）：
+TOPOLOGY=pp2 BOUNDARY=23 GLM5_HIERARCHICAL_TP8=0 SERVED_MODEL_NAME=GLM-5.3-Flash-PP2TP4-DFlash2 \
+GLM5_PP_MULTI_SPEC_MAX_SLOTS=8 GLM5_SPEC_TREE=off GLM5_MIXED_PREFILL_ROWS=4096 GLM5_PP_ADAPTIVE_CHUNK=1 \
+GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_shared=4096,gpu_cache=2048,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,moe_prefill=fused,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,kda_state=leapquant,kda_ckpt=r4i8,probe=off,drafter=/path/to/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph" \
 MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
 ./glm5-serve.sh start
 
-# 档位 C（PP2×TP4 极限省显存档：BOUNDARY=23 + gpu_cache=0 + kda_state=leapquant,kda_ckpt=r4i8）：
-TOPOLOGY=pp2 BOUNDARY=23 GLM5_HIERARCHICAL_TP8=0 \
-GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_shared=1024,gpu_cache=0,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,kda_step=pinned,dense_w8=head,index_decode=sharded,kda_state=leapquant,kda_ckpt=r4i8" \
+# 档位 C（PP2×TP4 + 2M ColdLatentTier 极限超长并发档：4x500K / 2.1M 多子代理零告警稳态）：
+TOPOLOGY=pp2 BOUNDARY=23 MAX_MODEL_LEN=550000 GLM5_HIERARCHICAL_TP8=0 \
+SERVED_MODEL_NAME=GLM-5.3-Flash-PP2TP4-DFlash2 GLM5_PP_MULTI_SPEC_MAX_SLOTS=8 GLM5_SPEC_TREE=off \
+GLM5_MIXED_PREFILL_ROWS=4096 GLM5_PP_ADAPTIVE_CHUNK=1 \
+GLM5_ACTIVE_HOT_KV_TOKENS=32768 GLM5_ACTIVE_COLD_RAM_MIB=16384 GLM5_ACTIVE_MAX_HOT_SEQS=8 \
+GLM5_COLD_PREFILL_SUBTILE=256 GLM5_COLD_STAGE_DMA=1 \
+GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_shared=4096,kv_tokens=2097152,headroom=1536,gpu_cache=0,ram_cache=auto,prompt_ids=replicated,reserve=4096,grow=on,state_reuse=on,rows=fast,moe_prefill=fused,kda_step=pinned,dense_w8=head,index_decode=sharded,pld=auto,kda_state=leapquant,kda_ckpt=r4i8,probe=off,drafter=/path/to/GLM-5.3-Flash-DFlash2,spec_k=7,drafter_exec=graph" \
 MISTRALRS_ENGINE_STALL_REPORT_S=120 MISTRALRS_ENGINE_STALL_STOP_S=600 \
 ./glm5-serve.sh start
 

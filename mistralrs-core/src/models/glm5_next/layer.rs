@@ -41,6 +41,8 @@ const HOST_EXPERTS_ENV: &str = "MISTRALRS_GLM5_HOST_EXPERTS";
 const EXPERT_SLOTS_ENV: &str = "MISTRALRS_GLM5_EXPERT_SLOTS";
 #[cfg(feature = "v100")]
 const DEFAULT_EXPERT_SLOTS: usize = 64;
+#[cfg(feature = "v100")]
+const FUSED_ROUTER_ALIGN: usize = 8;
 
 pub fn clamped_swiglu(gate: &Tensor, up: &Tensor, limit: f32) -> Result<Tensor> {
     #[cfg(feature = "v100")]
@@ -177,27 +179,61 @@ impl GateUpProj {
         up: Arc<dyn QuantMethod>,
         role: super::dense::DenseRole,
     ) -> Result<Self> {
+        Self::new_with_router(gate, up, role, None).map(|(proj, _)| proj)
+    }
+
+    #[cfg_attr(not(feature = "v100"), allow(unused_variables))]
+    fn new_with_router(
+        gate: Arc<dyn QuantMethod>,
+        up: Arc<dyn QuantMethod>,
+        role: super::dense::DenseRole,
+        router_f16: Option<&Tensor>,
+    ) -> Result<(Self, Option<Tensor>)> {
         if let (Some((wg, None)), Some((wu, None))) =
             (gate.unquant_weight_bias(), up.unquant_weight_bias())
         {
             if let (Ok((inter, k_g)), Ok((inter_u, k_u))) = (wg.dims2(), wu.dims2()) {
                 if inter == inter_u && k_g == k_u && wg.dtype() == wu.dtype() {
+                    #[cfg(feature = "v100")]
+                    if let Some(rf16) = router_f16 {
+                        if let Ok((n_experts, k_r)) = rf16.dims2() {
+                            if k_r == k_g
+                                && rf16.dtype() == DType::F16
+                                && wg.dtype() == DType::F16
+                                && rf16.device().is_cuda()
+                                && rf16.device().same_device(wg.device())
+                                && rf16.device().same_device(wu.device())
+                                && (n_experts * k_g).is_multiple_of(FUSED_ROUTER_ALIGN)
+                            {
+                                let fused = Tensor::cat(&[rf16, &wg, &wu], 0)?.contiguous()?;
+                                let merged = fused.narrow(0, n_experts, 2 * inter)?;
+                                let proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
+                                    QuantMethodConfig::Unquantized(Linear::new(merged, None)),
+                                )?);
+                                let (proj, w8) = super::dense::wrap_returning_w8(proj, role)?;
+                                return Ok((Self::Merged { proj, inter, w8 }, Some(fused)));
+                            }
+                        }
+                    }
                     let merged = Tensor::cat(&[&wg, &wu], 0)?;
                     let proj: Arc<dyn QuantMethod> = Arc::new(UnquantLinear::new(
                         QuantMethodConfig::Unquantized(Linear::new(merged, None)),
                     )?);
                     let (proj, w8) = super::dense::wrap_returning_w8(proj, role)?;
-                    return Ok(Self::Merged { proj, inter, w8 });
+                    return Ok((Self::Merged { proj, inter, w8 }, None));
                 }
             }
         }
         let (gate, wg_w8) = super::dense::wrap_returning_w8(gate, role)?;
         let (up, wu_w8) = super::dense::wrap_returning_w8(up, role)?;
-        Ok(Self::Split {
-            gate,
-            up,
-            w8: wg_w8.zip(wu_w8).map(|(g, u)| [g, u]),
-        })
+        Ok((
+            Self::Split {
+                gate,
+                up,
+                w8: wg_w8.zip(wu_w8).map(|(g, u)| [g, u]),
+            },
+            None,
+        ))
     }
 
     fn forward_swiglu(&self, x: &Tensor, limit: f32) -> Result<Tensor> {
@@ -369,27 +405,55 @@ impl Glm5NextSharedExpert {
         col_shard: Shard,
         row_shard: Shard,
     ) -> Result<Self> {
+        Self::load_sharded_with_router(vb, cfg, col_shard, row_shard, None).map(|(s, _)| s)
+    }
+
+    pub(super) fn load_sharded_with_router(
+        vb: ShardedVarBuilder,
+        cfg: &Glm5NextConfig,
+        col_shard: Shard,
+        row_shard: Shard,
+        router_f16: Option<&Tensor>,
+    ) -> Result<(Self, Option<Tensor>)> {
         let h = cfg.hidden_size;
         let inter = cfg.shared_expert_intermediate_size();
 
         let gate_proj = load_linear_with_shard(h, inter, col_shard, vb.pp("gate_proj"))?;
         let up_proj = load_linear_with_shard(h, inter, col_shard, vb.pp("up_proj"))?;
         let down_proj = load_linear_with_shard(inter, h, row_shard, vb.pp("down_proj"))?;
-        let gate_up = GateUpProj::new(gate_proj, up_proj, super::dense::DenseRole::SharedExpert)?;
+        let (gate_up, fused_router) = GateUpProj::new_with_router(
+            gate_proj,
+            up_proj,
+            super::dense::DenseRole::SharedExpert,
+            router_f16,
+        )?;
         let (down_proj, down_w8) =
             super::dense::wrap_returning_w8(down_proj, super::dense::DenseRole::SharedExpert)?;
 
-        Ok(Self {
-            gate_up,
-            down_proj,
-            down_w8,
-            swiglu_limit: cfg.shared_swiglu_limit,
-        })
+        Ok((
+            Self {
+                gate_up,
+                down_proj,
+                down_w8,
+                swiglu_limit: cfg.shared_swiglu_limit,
+            },
+            fused_router,
+        ))
     }
 
     pub fn forward_partial(&self, x: &Tensor) -> Result<Tensor> {
         let act = self.gate_up.forward_swiglu(x, self.swiglu_limit)?;
         self.down_proj.forward(&act)
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn down_proj(&self) -> &Arc<dyn QuantMethod> {
+        &self.down_proj
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn swiglu_limit(&self) -> f32 {
+        self.swiglu_limit
     }
 
     /// The gate, up and down weights when all three are plain bias-free dense tensors.
@@ -678,6 +742,7 @@ pub(super) struct RaggedAttnCtx<'a> {
     pub max_past: usize,
     pub format: Glm5NextKvFormat,
     pub graph: bool,
+    pub kda_leapquant: bool,
 }
 
 impl Glm5NextAttnBlock {
@@ -705,7 +770,13 @@ impl Glm5NextAttnBlock {
     #[cfg(feature = "v100")]
     pub(super) fn forward_ragged(&self, x: &Tensor, ctx: RaggedAttnCtx<'_>) -> Result<Tensor> {
         match self {
-            Self::Kda(kda) => kda.forward_ragged(x, ctx.kda_table, ctx.byte_offset),
+            Self::Kda(kda) => {
+                if ctx.kda_leapquant {
+                    kda.forward_ragged_leapquant(x, ctx.kda_table, ctx.byte_offset)
+                } else {
+                    kda.forward_ragged(x, ctx.kda_table, ctx.byte_offset)
+                }
+            }
             Self::Mla(mla) => mla.forward_ragged(
                 x,
                 crate::v100::glm5_mla::RaggedLaunch {
@@ -730,6 +801,9 @@ impl Glm5NextAttnBlock {
     ) -> Result<Tensor> {
         match self {
             Self::Kda(kda) => {
+                if ctx.kda_leapquant {
+                    return kda.forward_ragged_leapquant_partial(x, ctx.kda_table, ctx.byte_offset);
+                }
                 let kernels = kda.v100.as_ref().ok_or_else(|| {
                     candle_core::Error::Msg("GLM5 KDA ragged decode needs the V100 kernels".into())
                 })?;
@@ -817,7 +891,7 @@ impl Glm5NextAttnBlock {
                 let state = kda.v100_state(c, b, x.device())?;
                 let width = kernels.layout().width();
                 let proj = kda.project(x)?.reshape((b, width))?.contiguous()?;
-                let leapquant_ok = b == 1 && kda.local_heads > 0 && lc == kda.local_heads * 128;
+                let leapquant_ok = kda.leapquant_supported(b);
                 let gated = if kda.state_codec == KdaStateCodec::Leapquant && leapquant_ok {
                     let win = kda.ensure_leapquant_state(c, &state)?;
                     let capturing = matches!(
@@ -844,13 +918,17 @@ impl Glm5NextAttnBlock {
             }
             (Self::Mla(mla), Glm5NextLayerCache::Mla(c)) => {
                 use super::mla::index_plan::{IndexRoute, IndexStep};
-                use crate::v100::{glm5_mla as kernels, glm5_mla_index as index_kernels};
-                if !mla.latent_kernels || c.has_cold_tier() {
+                use crate::v100::glm5_mla as kernels;
+                if !mla.latent_kernels || c.has_evicted_cold_blocks() {
                     return Ok(None);
                 }
                 c.wait_pending_restore_event(x.device())?;
                 let past = c.seqlen();
                 let store = c.latent_store(b, 1, x.device())?;
+                // Re-check after latent_store because tier.prepare_step can evict on this step.
+                if c.has_evicted_cold_blocks() {
+                    return Ok(None);
+                }
                 let step = kernels::Step {
                     batch: b,
                     tokens: 1,
@@ -910,18 +988,15 @@ impl Glm5NextAttnBlock {
                         (mla.absorb(&qp, b)?, Some(s_idx))
                     }
                     IndexRoute::PoolShards(shards) => {
-                        let row = index_kernels::RowQside {
-                            qp: &qp,
+                        let (qa, s_idx) = mla.decode_pool_shard_select(
+                            &qp,
                             q_col,
-                            w_idx: &finished.w_idx,
-                            w_k: &mla.attn_k_b,
-                            cache: &store,
+                            &finished.w_idx,
+                            &store,
                             step,
-                        };
-                        let part = index_kernels::absorb_score_shard(&row, shards, mla.index.rank)?;
-                        let all = mla.all_reduce.sum_all_reduce(&part.candidates)?;
-                        let s_idx = index_kernels::merge_candidates(&all, shards)?;
-                        (part.q_abs, Some(s_idx))
+                            shards,
+                        )?;
+                        (qa, Some(s_idx))
                     }
                 };
                 let v = mla.attend_and_unabsorb(&q_abs, &store, None, sel.as_ref(), step)?;
@@ -1444,8 +1519,13 @@ impl Glm5NextDecoderLayer {
             row_len: ctx.range.len,
         };
         let guard = CommOverlapRsGuard::enter(rs_slice);
-        let out = self.attn.forward(&attn_x, cache)?;
-        let took_rs = guard.took_rs();
+        let (out, kda_rs) = match (&self.attn, cache) {
+            (Glm5NextAttnBlock::Kda(kda), Glm5NextLayerCache::Kda(c)) => {
+                kda.forward_sharded(&attn_x, c, ctx.range)?
+            }
+            (_, cache) => (self.attn.forward(&attn_x, cache)?, false),
+        };
+        let took_rs = kda_rs || guard.took_rs();
         drop(guard);
         let attn_local = if took_rs {
             out.reshape((1, ctx.range.len, ctx.hidden))?
@@ -1625,6 +1705,28 @@ impl Glm5NextDecoderLayer {
         match (&self.attn, cache) {
             (Glm5NextAttnBlock::Kda(kda), Glm5NextLayerCache::Kda(c)) => kda.ragged_row(c, device),
             _ => candle_core::bail!("expected KDA layer and cache for ragged KDA row"),
+        }
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn uses_leapquant_ragged(&self, batch: usize) -> bool {
+        match &self.attn {
+            Glm5NextAttnBlock::Kda(kda) => kda.uses_leapquant_ragged(batch),
+            Glm5NextAttnBlock::Mla(_) => false,
+        }
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn ragged_kda_leapquant_row(
+        &self,
+        cache: &mut Glm5NextLayerCache,
+        device: &Device,
+    ) -> Result<crate::v100::glm5_kda_leapquant::RaggedLeapQuantKdaRow> {
+        match (&self.attn, cache) {
+            (Glm5NextAttnBlock::Kda(kda), Glm5NextLayerCache::Kda(c)) => {
+                kda.ragged_leapquant_row(c, device)
+            }
+            _ => candle_core::bail!("expected KDA layer and cache for ragged leapquant KDA row"),
         }
     }
 

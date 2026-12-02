@@ -3087,8 +3087,10 @@ mod tests {
 
         // Where this rank keeps a prompt: where its model reads the ids of a whole pass from.
         fn prompt_device(&self) -> Device {
-            self.model
-                .token_device(PassKind::Prefill, PREFILL_CHUNK_ROWS)
+            self.model.token_device(
+                PassKind::Prefill,
+                crate::models::glm5_next::model::PREFILL_CHUNK_ROWS,
+            )
         }
     }
 

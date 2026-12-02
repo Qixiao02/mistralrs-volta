@@ -29,9 +29,13 @@ constexpr float W8_MIN_SCALE = 0x1p-14f;
 constexpr int QUANT_WARPS = 8;
 constexpr int QUANT_THREADS = QUANT_WARPS * WARP;
 constexpr int QUANT_PER_LANE = W8_GROUP / WARP;
+constexpr int DEQUANT_THREADS = 256;
+constexpr size_t DEQUANT_MAX_BLOCKS = 4096;
+constexpr int HALVES_PER_W8_GROUP = W8_GROUP / HALVES_PER_VEC;
 constexpr int SWIGLU_THREADS = 256;
 constexpr size_t SWIGLU_MAX_BLOCKS = 2048;
 constexpr uintptr_t VEC_ALIGN_MASK = 15u;
+constexpr uintptr_t W8_DEQUANT_ALIGN_MASK = sizeof(uint2) - 1;
 constexpr int KERNEL_LANES = 0;
 constexpr int KERNEL_TILED = 1;
 constexpr int KERNEL_TC = 2;
@@ -511,6 +515,30 @@ __device__ __forceinline__ uint4 dequant_w8_half8(uint32_t lo, uint32_t hi, __ha
   return out;
 }
 
+__device__ __forceinline__ void st_global_cs_v4(uint4 *dst, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+#else
+  *dst = v;
+#endif
+}
+
+__global__ void __launch_bounds__(DEQUANT_THREADS)
+    w8_dequant_f16_kernel(const signed char *__restrict__ q, const __half *__restrict__ scales,
+                          __half *__restrict__ out, size_t total_vecs) {
+  const uint2 *qv = reinterpret_cast<const uint2 *>(q);
+  uint4 *ov = reinterpret_cast<uint4 *>(out);
+  const size_t stride = static_cast<size_t>(gridDim.x) * DEQUANT_THREADS;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * DEQUANT_THREADS + threadIdx.x; i < total_vecs; i += stride) {
+    const uint2 packed = __ldcs(qv + i);
+    const __half2 sc2 = __half2half2(__ldg(scales + (i / HALVES_PER_W8_GROUP)));
+    st_global_cs_v4(ov + i, dequant_w8_half8(packed.x, packed.y, sc2));
+  }
+}
+
 template <bool COOP> __device__ __forceinline__ void tc_stage_sync() {
   if constexpr (COOP) {
     __syncthreads();
@@ -899,6 +927,23 @@ extern "C" int mistralrs_v100_glm5_dense_w8_quantize(const __half *w, signed cha
   const size_t groups = static_cast<size_t>(n) * (k / W8_GROUP);
   const unsigned int blocks = static_cast<unsigned int>((groups + QUANT_WARPS - 1) / QUANT_WARPS);
   w8_quantize_kernel<<<blocks, QUANT_THREADS, 0, reinterpret_cast<cudaStream_t>(stream)>>>(w, q, scales, groups);
+  return launch_status();
+}
+
+// q: [n, k] int8 with k a multiple of 64; scales: [n, k / 64] f16; out: [n, k] f16.
+extern "C" int mistralrs_v100_glm5_dense_w8_dequant_f16(const signed char *q, const __half *scales, __half *out,
+                                                        int32_t n, int32_t k, int64_t stream) {
+  if (n < 1 || k < W8_GROUP || k % W8_GROUP != 0 ||
+      (reinterpret_cast<uintptr_t>(q) & W8_DEQUANT_ALIGN_MASK) != 0 ||
+      (reinterpret_cast<uintptr_t>(out) & VEC_ALIGN_MASK) != 0) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  const size_t total_vecs = static_cast<size_t>(n) * static_cast<size_t>(k / HALVES_PER_VEC);
+  const size_t needed = (total_vecs + DEQUANT_THREADS - 1) / DEQUANT_THREADS;
+  const unsigned int blocks =
+      static_cast<unsigned int>(needed < DEQUANT_MAX_BLOCKS ? needed : DEQUANT_MAX_BLOCKS);
+  w8_dequant_f16_kernel<<<blocks, DEQUANT_THREADS, 0, reinterpret_cast<cudaStream_t>(stream)>>>(q, scales, out,
+                                                                                                total_vecs);
   return launch_status();
 }
 

@@ -147,6 +147,7 @@ pub(crate) fn purge_all_v100_scratchpads(device: &candle_core::Device) {
         }
         mistralrs_quant::v100_nvfp4_purge_prefill_workspaces(device);
         glm5_moe_prefill::purge_prefill_scratch(device);
+        glm5_dense::purge_dequant_scratch(device);
         glm5_kda::purge_prefill_scratch(device);
         glm5_mla::purge_indexer_scratch(device);
         glm5_next_mhc::purge_shared_workspaces(device);

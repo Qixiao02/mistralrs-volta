@@ -239,6 +239,7 @@ impl Inputs {
             shared: &self.shared,
             swiglu_limit: experts.swiglu_limit,
             expert_base: experts.expert_base(),
+            expert_stride: experts.expert_stride(),
         }
     }
 
@@ -478,16 +479,32 @@ fn prefill_dispatch_matches_the_host_dispatch() -> Result<()> {
                 };
                 let label = format!("rows={rows} {routing:?} gate/up {gate_up} down {down}");
                 assert_eq!(table(tables.bounds)?, want.bounds, "{label}: bounds");
-                assert_eq!(
-                    table(tables.gate_up_tiles)?,
-                    tile_offsets(&want.bounds, gate_up.rows()),
-                    "{label}: gate/up tiles"
-                );
-                assert_eq!(
-                    table(tables.down_tiles)?,
-                    tile_offsets(&want.bounds, down.rows()),
-                    "{label}: down tiles"
-                );
+                let check_lpt_tiles = |got: &[u32], block_rows: usize, kind: &str| {
+                    let want_seq = tile_offsets(&want.bounds, block_rows);
+                    let total = want_seq[experts] as usize;
+                    assert_eq!(got[experts] as usize, total, "{label}: {kind} total tiles");
+                    let mut covered = vec![false; total];
+                    let mut order: Vec<(usize, u32)> = (0..experts)
+                        .map(|e| (e, want.bounds[e + 1] - want.bounds[e]))
+                        .collect();
+                    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    let mut cursor = 0usize;
+                    for (e, cnt) in order {
+                        let tiles = (cnt as usize).div_ceil(block_rows);
+                        assert_eq!(
+                            got[e] as usize, cursor,
+                            "{label}: {kind} LPT offset for expert {e} (count={cnt})"
+                        );
+                        for slot in &mut covered[cursor..cursor + tiles] {
+                            assert!(!std::mem::replace(slot, true));
+                        }
+                        cursor += tiles;
+                    }
+                    assert_eq!(cursor, total);
+                    assert!(covered.into_iter().all(|c| c));
+                };
+                check_lpt_tiles(&table(tables.gate_up_tiles)?, gate_up.rows(), "gate/up");
+                check_lpt_tiles(&table(tables.down_tiles)?, down.rows(), "down");
                 // The device scatters with atomics, so an expert's routes come in any order.
                 let mut sorted = pass.sorted.to_vec1::<u32>()?;
                 for pair in want.bounds.windows(2) {

@@ -914,7 +914,7 @@ pub const PP_MULTI_SPEC_ROWS_ENV: &str = "GLM5_PP_MULTI_SPEC_ROWS";
 pub const PP_MULTI_THINK_ROWS_ENV: &str = "GLM5_PP_MULTI_THINK_ROWS";
 const PP_MULTI_SPEC_MB_MAX_SLOTS: usize = 4;
 pub const DEFAULT_PP_MULTI_SPEC_MAX_SLOTS: usize = 2 * PP_MULTI_SPEC_MB_MAX_SLOTS;
-pub const DEFAULT_PP_MULTI_SPEC_ROWS: usize = MAX_MULTI_VERIFY_ROWS;
+pub const DEFAULT_PP_MULTI_SPEC_ROWS: usize = PP_MULTI_SPEC_MB_MAX_SLOTS * (1 + DRAFTS);
 pub const DEFAULT_PP_MULTI_THINK_ROWS: usize = 16;
 const SINGLE_STAGE_GRAPH_MULTI_SPEC_MAX_SLOTS: usize = MAX_MULTI_SPEC_SLOTS;
 const MAX_MULTI_DECODE_ROWS: usize = MAX_MULTI_VERIFY_ROWS;
@@ -922,7 +922,7 @@ const ADAPTIVE_SPEC_K_MID_ENV: &str = "GLM5_ADAPTIVE_SPEC_K_MID";
 const ADAPTIVE_SPEC_K_LARGE_ENV: &str = "GLM5_ADAPTIVE_SPEC_K_LARGE";
 const ADAPTIVE_SPEC_K_SMALL_BATCH: usize = 7;
 const ADAPTIVE_SPEC_K_MID_BATCH: usize = 7;
-const ADAPTIVE_SPEC_K_LARGE_BATCH: usize = 5;
+const ADAPTIVE_SPEC_K_LARGE_BATCH: usize = 7;
 const ADAPTIVE_SPEC_SMALL_MAX_SLOTS: usize = 2;
 const ADAPTIVE_SPEC_MID_MAX_SLOTS: usize = 4;
 
@@ -944,11 +944,11 @@ fn configured_adaptive_spec_k_large() -> usize {
             .ok()
             .and_then(|raw| raw.trim().parse::<usize>().ok())
             .unwrap_or(ADAPTIVE_SPEC_K_LARGE_BATCH)
-            .clamp(1, ADAPTIVE_SPEC_K_LARGE_BATCH)
+            .clamp(1, MAX_BLOCK)
     })
 }
 
-// Purely derived from active batch size and process-global env so all HTP8 ranks stay lockstep within 48 rows.
+// Purely derived from active batch size and process-global env so all HTP8 ranks stay lockstep within 64 rows.
 pub(crate) fn adaptive_multi_spec_k(active_slots: usize) -> usize {
     if active_slots <= ADAPTIVE_SPEC_SMALL_MAX_SLOTS {
         ADAPTIVE_SPEC_K_SMALL_BATCH
@@ -1095,8 +1095,6 @@ impl<M: PassModel> Glm5NextRunner<M> {
             && self.cfg.depth.get() >= MIN_MICROBATCH_DEPTH
             && rows.len() >= 2
             && rows.len() <= max_slots
-            && self.prefilling.is_empty()
-            && !self.lookahead.has_prompts()
             && self.model.supports_multi_spec()
             && microbatch_sample_specs(rows, greedy).is_some()
             && rows
@@ -1348,7 +1346,10 @@ impl<M: PassModel> Glm5NextRunner<M> {
         ctx: PrefetchMultiMb0<'_>,
         slots: &mut [(usize, Slot<M::Cache, M::SpecState>)],
     ) -> Option<(PreparedMultiChunk, Vec<PrefetchedMultiEntry>)> {
-        if self.cfg.decode != Glm5NextDecode::Graph {
+        if self.cfg.decode != Glm5NextDecode::Graph
+            || !self.prefilling.is_empty()
+            || self.lookahead.has_prompts()
+        {
             return None;
         }
         let n_slots = ctx.rows.len();
@@ -2534,11 +2535,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
         max_drafts: usize,
         stop_tokens: &[u32],
     ) -> Option<Vec<u32>> {
-        if !self.is_real_stage_model()
-            || !PldMode::Auto
-                .effective()
-                .is_enabled(self.model.has_drafter())
-        {
+        if !self.is_real_stage_model() || self.cfg.serve.pld.effective() != PldMode::On {
             return None;
         }
         let k = max_drafts.clamp(1, DRAFTS);
@@ -5687,10 +5684,10 @@ mod spec_runner_tests {
         assert_eq!(adaptive_multi_spec_k(2), 7);
         assert_eq!(adaptive_multi_spec_k(3), 7);
         assert_eq!(adaptive_multi_spec_k(4), 7);
-        assert_eq!(adaptive_multi_spec_k(5), 5);
-        assert_eq!(adaptive_multi_spec_k(6), 5);
-        assert_eq!(adaptive_multi_spec_k(7), 5);
-        assert_eq!(adaptive_multi_spec_k(8), 5);
+        assert_eq!(adaptive_multi_spec_k(5), 7);
+        assert_eq!(adaptive_multi_spec_k(6), 7);
+        assert_eq!(adaptive_multi_spec_k(7), 7);
+        assert_eq!(adaptive_multi_spec_k(8), 7);
         for b in 1..=MAX_MULTI_SPEC_SLOTS {
             let rows = b * (adaptive_multi_spec_k(b) + 1);
             assert!(
@@ -5789,7 +5786,7 @@ mod spec_runner_tests {
                     total_emitted[i].push(first[0]);
                 }
 
-                // Step through B=8 -> B=6 -> B=4 -> B=2 to verify adaptive spec_k 3 -> 3 -> 5 -> 7.
+                // Step through B=8 -> B=6 -> B=4 -> B=2 to verify full spec_k=7 up to 64 verify rows.
                 let schedule = [8usize, 6, 4, 4, 2, 2];
                 let mut observed_draft_lens = Vec::new();
                 for (step_idx, &count) in schedule.iter().enumerate() {
@@ -5837,7 +5834,7 @@ mod spec_runner_tests {
                 "HTP8 rank lockstep KV history diverged (mode={mode})"
             );
             assert_eq!(lens_a, lens_b);
-            assert_eq!(lens_a, vec![3, 3, 5, 5, 7, 7]);
+            assert_eq!(lens_a, vec![7, 7, 7, 7, 7, 7]);
             assert_eq!(tel_a.multi_verify_calls.load(Ordering::Relaxed), 6);
             assert_eq!(tel_a.multi_verify_max_slots.load(Ordering::Relaxed), 8);
             assert_eq!(
@@ -5850,5 +5847,150 @@ mod spec_runner_tests {
                 em_a[0].len()
             );
         }
+    }
+
+    #[test]
+    fn pp2_b8_two_microbatch_interleaved_spec_decode_keeps_warm_prefetch_and_allows_mixed_prefill()
+    {
+        let cfg = RunnerConfig {
+            kv: Glm5NextKvFormat::default(),
+            handoff: Glm5NextHandoff::Whole,
+            pass_rows: 4096,
+            shared_rows: DEFAULT_SHARED_ROWS,
+            depth: NonZeroUsize::new(2).unwrap(),
+            head: Glm5NextHead::Auto,
+            decode: Glm5NextDecode::Graph,
+            microbatches: Glm5NextMicrobatches::Auto,
+            kv_tokens: usize::MAX,
+            gpu_cache_mib: None,
+            ram_cache_mib: 0,
+            serve: Glm5NextServeTuning::BASELINE,
+            spec_k: DRAFTS,
+        };
+        let (l0, l1) = LoopbackLink::pair();
+        let tel0 = Arc::new(FakeTelemetry::default());
+        let tel1 = Arc::new(FakeTelemetry::default());
+
+        let run_stage = |idx: usize,
+                         link: Arc<dyn crate::pipeline_parallel::StageLink>,
+                         tel: Arc<FakeTelemetry>| {
+            let mut r = build_stage_runner(idx, link, cfg, true, true, vec![7, 6, 5], tel);
+            let mut positions = vec![0usize; 8];
+            let mut last_toks = vec![0u32; 8];
+            let mut total_emitted = vec![Vec::<u32>::new(); 8];
+
+            for i in 0..8 {
+                let prompt = vec![(i as u32) * 3 + 1, (i as u32) * 3 + 2, (i as u32) * 3 + 3];
+                let ChunkOutcome::Done { output, .. } = r
+                    .run_chunk(
+                        ChunkRequest {
+                            seq_id: i + 1,
+                            start: 0,
+                            tokens: &prompt,
+                            capacity: 256,
+                            max_new_remaining: 64,
+                            stop_tokens: &[],
+                            speculate: true,
+                        },
+                        true,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected Done on prefill");
+                };
+                let StepOutput::ExchangedTokens(first) = output else {
+                    panic!("expected ExchangedTokens");
+                };
+                positions[i] = prompt.len();
+                last_toks[i] = first[0];
+                total_emitted[i].push(first[0]);
+            }
+
+            // Steady-state B=8 (4+4): step 0 arms prefetched_multi, steps 1..4 hit warm overlap with 0 flushes.
+            let mut warm_hits = 0usize;
+            for step in 0..4 {
+                let batch: Vec<StepRow> = (0..8)
+                    .map(|i| decode_row(i + 1, positions[i], last_toks[i], 64, &[]))
+                    .collect();
+                assert!(r.can_two_microbatch_multi_spec(&batch, true));
+                if step > 0 {
+                    assert!(r.matches_warm_two_microbatch_multi_spec(&batch, true));
+                    warm_hits += 1;
+                }
+                let StepOutput::ExchangedMultiTokens(per_seq) = r.run(&batch, true).unwrap() else {
+                    panic!("expected ExchangedMultiTokens on B=8 PP2 decode");
+                };
+                assert_eq!(per_seq.len(), 8);
+                assert!(r.prefetched_multi.is_some());
+                for (i, emitted) in per_seq.into_iter().enumerate() {
+                    positions[i] += emitted.len();
+                    last_toks[i] = *emitted.last().unwrap();
+                    total_emitted[i].extend(emitted);
+                }
+            }
+
+            // Start an in-progress prompt (seq 9); B=8 decode must stay speculative without arming prefetch.
+            let long_prompt: Vec<u32> = (0..5000).map(|k| ((k % VOCAB) + 1) as u32).collect();
+            let ChunkOutcome::Pending { .. } = r
+                .run_chunk(
+                    ChunkRequest {
+                        seq_id: 9,
+                        start: 0,
+                        tokens: &long_prompt,
+                        capacity: 8192,
+                        max_new_remaining: 64,
+                        stop_tokens: &[],
+                        speculate: true,
+                    },
+                    true,
+                )
+                .unwrap()
+            else {
+                panic!("expected Pending on mixed prompt chunk 0");
+            };
+            assert!(r.prefetched_multi.is_none());
+            let mixed_batch: Vec<StepRow> = (0..8)
+                .map(|i| decode_row(i + 1, positions[i], last_toks[i], 64, &[]))
+                .collect();
+            assert!(r.can_two_microbatch_multi_spec(&mixed_batch, true));
+            let StepOutput::ExchangedMultiTokens(per_seq) = r.run(&mixed_batch, true).unwrap()
+            else {
+                panic!("expected ExchangedMultiTokens during mixed prefill");
+            };
+            assert_eq!(per_seq.len(), 8);
+            assert!(r.prefetched_multi.is_none());
+            for (i, emitted) in per_seq.into_iter().enumerate() {
+                positions[i] += emitted.len();
+                last_toks[i] = *emitted.last().unwrap();
+                total_emitted[i].extend(emitted);
+            }
+
+            let histories: Vec<Vec<u32>> = (1..=8)
+                .map(|id| r.states.get(id).unwrap().state.seen.clone())
+                .collect();
+            let ids: Vec<usize> = (1..=9).collect();
+            r.release(&ids);
+            (total_emitted, histories, warm_hits)
+        };
+
+        let tel0_bg = Arc::clone(&tel0);
+        let tel1_bg = Arc::clone(&tel1);
+        let (s0, s1) = std::thread::scope(|s| {
+            let tail = s.spawn(|| run_stage(1, l1, tel1_bg));
+            let head = run_stage(0, l0, tel0_bg);
+            (head, tail.join().unwrap())
+        });
+        assert_eq!(s0.0, s1.0, "PP2 Stage 0/1 emitted tokens diverged");
+        assert_eq!(s0.1, s1.1, "PP2 Stage 0/1 KV histories diverged");
+        assert_eq!(s0.2, 3);
+        assert_eq!(s1.2, 3);
+        assert_eq!(
+            tel0.multi_verify_max_rows.load(Ordering::Relaxed),
+            DEFAULT_PP_MULTI_SPEC_ROWS
+        );
+        assert_eq!(
+            tel1.multi_verify_max_rows.load(Ordering::Relaxed),
+            DEFAULT_PP_MULTI_SPEC_ROWS
+        );
     }
 }
