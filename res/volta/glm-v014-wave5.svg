@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" width="1000" height="560" role="img" aria-label="GLM-5.3-Flash NVFP4 v0.1.4 Wave 4+5 实测跃升与 4x500K (2.1M) 极限并发：左图真实源码语料 48K 预填 1,844 升至 6,135/6,439 tok/s (3.33x)、128K 预填 5,907/6,673 tok/s、48K/128K 解码暴涨 3.1x/4.6x 至 154-173 与 148-161 tok/s、短文突破 200-210 tok/s；右图 4x500K (2.1M) 0 错峰压测三套配置全部 24/24 通过且 24/24 捞针命中，PP2+2M ColdTier 仅 662s 零告警" font-family="'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#080D18"/><stop offset="1" stop-color="#0F1B30"/></linearGradient>
+  <linearGradient id="accv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C6F36B"/><stop offset="1" stop-color="#22D3EE"/></linearGradient>
+  <linearGradient id="limeGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#69A800"/><stop offset="1" stop-color="#B8F347"/></linearGradient>
+  <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0284C7"/><stop offset="1" stop-color="#22D3EE"/></linearGradient>
+  <radialGradient id="halo" cx=".95" cy="0" r=".7"><stop offset="0" stop-color="#22D3EE" stop-opacity=".09"/><stop offset="1" stop-color="#22D3EE" stop-opacity="0"/></radialGradient>
+  <radialGradient id="halo2" cx="0" cy="1" r=".6"><stop offset="0" stop-color="#76B900" stop-opacity=".07"/><stop offset="1" stop-color="#76B900" stop-opacity="0"/></radialGradient>
+</defs>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#bg)" stroke="#22324F"/>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#halo)"/>
+<rect x="1" y="1" width="998" height="558" rx="20" fill="url(#halo2)"/>
+<rect x="34" y="28" width="5" height="26" rx="2.5" fill="url(#accv)"/>
+<text x="50" y="49" font-size="22" fill="#E6EDF7" font-weight="700">GLM-5.3-Flash NVFP4 · v0.1.4 Wave 4+5 性能跃升与 4×500K (2.1M) 压测</text>
+<text x="50" y="74" font-size="13.5" fill="#8EA0BC">8 × V100 双岛（无跨岛 NVLink + 严格 IOMMU）· 真实源码语料 cached=0 · 全部 bit-exact PARITY · 0 DMAR / 0 Xid</text>
+
+<!-- Left panel: Long-context prefill & decode leap -->
+<rect x="34" y="96" width="484" height="402" rx="14" fill="#0A1220" stroke="#1E304F"/>
+<text x="52" y="122" font-size="16" fill="#E6EDF7" font-weight="700">长上下文预填与解码跃升（v0.1.3 / W4 → v0.1.4）</text>
+<rect x="52" y="133" width="11" height="11" rx="2.5" fill="#475569"/>
+<text x="68" y="143" font-size="11.5" fill="#B4C0D4">基线 (v0.1.3 / W4)</text>
+<rect x="184" y="133" width="11" height="11" rx="2.5" fill="#22D3EE"/>
+<text x="200" y="143" font-size="11.5" fill="#B4C0D4">v0.1.4 HTP8 (+INT4G16)</text>
+<rect x="346" y="133" width="11" height="11" rx="2.5" fill="#A6E22E"/>
+<text x="362" y="143" font-size="11.5" fill="#B4C0D4">v0.1.4 PP2 (B23)</text>
+
+<!-- Row 1: 48K Prefill (scale: 250px = 7000 tok/s) -->
+<text x="52" y="172" font-size="12.5" fill="#CBD5E1" font-weight="700">48K 真实源码冷预填 (tok/s)</text>
+<rect x="52" y="180" width="66" height="12" rx="3" fill="#475569"/>
+<text x="124" y="190" font-size="11" fill="#94A8C7" font-family="'Cascadia Mono','Consolas',monospace">1,844 (v0.1.3)</text>
+<rect x="52" y="196" width="219" height="12" rx="3" fill="url(#cyanGrad)"/>
+<text x="277" y="206" font-size="11.5" fill="#7FE3F5" font-weight="700" font-family="'Cascadia Mono','Consolas',monospace">6,135 (3.33×)</text>
+<rect x="52" y="212" width="230" height="12" rx="3" fill="url(#limeGrad)"/>
+<text x="288" y="222" font-size="11.5" fill="#D9FF7A" font-weight="700" font-family="'Cascadia Mono','Consolas',monospace">6,439 (PP2 B23)</text>
+
+<!-- Row 2: 128K Prefill (scale: 250px = 7000 tok/s) -->
+<text x="52" y="250" font-size="12.5" fill="#CBD5E1" font-weight="700">128K (136.6K) 真实源码冷预填 (tok/s)</text>
+<rect x="52" y="258" width="178" height="12" rx="3" fill="#475569"/>
+<text x="236" y="268" font-size="11" fill="#94A8C7" font-family="'Cascadia Mono','Consolas',monospace">4,972 (Wave 4; v0.1.3 卡顿)</text>
+<rect x="52" y="274" width="211" height="12" rx="3" fill="url(#cyanGrad)"/>
+<text x="269" y="284" font-size="11.5" fill="#7FE3F5" font-weight="700" font-family="'Cascadia Mono','Consolas',monospace">5,907 (+18.8%)</text>
+<rect x="52" y="290" width="238" height="12" rx="3" fill="url(#limeGrad)"/>
+<text x="296" y="300" font-size="11.5" fill="#D9FF7A" font-weight="700" font-family="'Cascadia Mono','Consolas',monospace">6,673 (20.45s 历史新高)</text>
+
+<line x1="52" y1="314" x2="500" y2="314" stroke="#18253E"/>
+
+<!-- Row 3: 48K Decode (scale: 250px = 220 tok/s) -->
+<text x="52" y="336" font-size="12.5" fill="#CBD5E1" font-weight="700">HTP8 48K 上下文解码 (tok/s, 128ct / 后半段)</text>
+<rect x="52" y="344" width="56" height="12" rx="3" fill="#475569"/>
+<text x="114" y="354" font-size="11" fill="#94A8C7" font-family="'Cascadia Mono','Consolas',monospace">49.0 (Wave 4 冷块断崖)</text>
+<rect x="52" y="360" width="175" height="13" rx="3" fill="url(#cyanGrad)"/>
+<text x="233" y="371" font-size="11.5" fill="#7FE3F5" font-weight="800" font-family="'Cascadia Mono','Consolas',monospace">153.6 / 后半 172.8 (3.13×)</text>
+
+<!-- Row 4: 128K Decode (scale: 250px = 220 tok/s) -->
+<text x="52" y="396" font-size="12.5" fill="#CBD5E1" font-weight="700">HTP8 128K 上下文解码 (tok/s, 128ct / 后半段)</text>
+<rect x="52" y="404" width="36" height="12" rx="3" fill="#475569"/>
+<text x="94" y="414" font-size="11" fill="#94A8C7" font-family="'Cascadia Mono','Consolas',monospace">32.1 (Wave 4 断崖)</text>
+<rect x="52" y="420" width="169" height="13" rx="3" fill="url(#limeGrad)"/>
+<text x="227" y="431" font-size="11.5" fill="#D9FF7A" font-weight="800" font-family="'Cascadia Mono','Consolas',monospace">148.3 / 后半 161.4 (4.62×)</text>
+
+<!-- Row 5: Short B=1 Decode -->
+<text x="52" y="456" font-size="12.5" fill="#CBD5E1" font-weight="700">HTP8 短文 B=1 解码 (tok/s)</text>
+<rect x="52" y="464" width="198" height="12" rx="3" fill="#475569"/>
+<text x="256" y="474" font-size="11" fill="#94A8C7" font-family="'Cascadia Mono','Consolas',monospace">174.2 (Wave 4)</text>
+<rect x="52" y="479" width="230" height="12" rx="3" fill="url(#limeGrad)"/>
+<text x="288" y="489" font-size="11.5" fill="#D9FF7A" font-weight="800" font-family="'Cascadia Mono','Consolas',monospace">202.5 / 后半 210.3</text>
+
+<!-- Right panel: 4x125K & 4x500K (2.1M) Extreme Concurrency -->
+<rect x="532" y="96" width="434" height="402" rx="14" fill="#0A1220" stroke="#1E304F"/>
+<text x="550" y="122" font-size="16" fill="#E6EDF7" font-weight="700">4 并发超长多子代理压测（0 错峰 · 零崩溃）</text>
+<text x="550" y="142" font-size="12" fill="#8EA0BC">3 套配置 × 2 档位 = 24/24 全过 · 24/24 50% 深度捞针命中</text>
+
+<!-- Box 1: 4x125K (544K) -->
+<rect x="550" y="156" width="398" height="118" rx="10" fill="#0D182B" stroke="#1E3556"/>
+<text x="564" y="177" font-size="13" fill="#7FE3F5" font-weight="700">档位 1：4 × 125K（实测 544,272 tok 同时打满）</text>
+<text x="564" y="201" font-size="11.5" fill="#CBD5E1">HTP8 + 2M ColdTier</text>
+<text x="724" y="201" font-size="11.5" fill="#D9FF7A" font-weight="700" font-family="'Cascadia Mono','Consolas',monospace">110.9s · 尾 166.5 t/s · 剩 3.2G</text>
+<text x="564" y="224" font-size="11.5" fill="#CBD5E1">PP2 + 2M ColdTier</text>
+<text x="724" y="224" font-size="11.5" fill="#7FE3F5" font-weight="700" font-family="'Cascadia Mono','Consolas',monospace">122.0s · 尾 147.0 t/s · 剩 3.1G</text>
+<text x="564" y="247" font-size="11.5" fill="#CBD5E1">PP2 纯 HBM (877K 池)</text>
+<text x="724" y="247" font-size="11.5" fill="#93C5FD" font-weight="700" font-family="'Cascadia Mono','Consolas',monospace">122.5s · 尾 125.5 t/s · 剩 2.3G</text>
+<text x="564" y="266" font-size="10.5" fill="#8EA0BC">全部 4/4 OK · 4/4 Needle HIT · 8/8 进程健康 · 0 DMAR / 0 Xid</text>
+
+<!-- Box 2: 4x500K (2.1M) -->
+<rect x="550" y="286" width="398" height="162" rx="10" fill="#0D182B" stroke="#2D6A24"/>
+<text x="564" y="307" font-size="13" fill="#B8F347" font-weight="700">档位 2：4 × 500K（实测 2,100,470 tok 极限压测！）</text>
+
+<text x="564" y="331" font-size="11.5" fill="#CBD5E1">HTP8 + 2M ColdTier</text>
+<rect x="698" y="320" width="166" height="13" rx="3" fill="#3B82F6"/>
+<text x="870" y="331" font-size="11" fill="#93C5FD" font-weight="700" font-family="'Cascadia Mono','Consolas',monospace">1,045s (剩 2.3G)</text>
+
+<text x="564" y="362" font-size="11.5" fill="#A6E22E" font-weight="700">PP2 + 2M ColdTier</text>
+<rect x="698" y="351" width="105" height="13" rx="3" fill="url(#limeGrad)"/>
+<text x="809" y="362" font-size="11" fill="#D9FF7A" font-weight="800" font-family="'Cascadia Mono','Consolas',monospace">662s (快 58%, 0 WARN)</text>
+
+<text x="564" y="393" font-size="11.5" fill="#7FE3F5">PP2 纯 HBM (2.4×超池)</text>
+<rect x="698" y="382" width="84" height="13" rx="3" fill="url(#cyanGrad)"/>
+<text x="788" y="393" font-size="11" fill="#7FE3F5" font-weight="700" font-family="'Cascadia Mono','Consolas',monospace">528s (限流+休眠零崩)</text>
+
+<line x1="564" y1="412" x2="934" y2="412" stroke="#18253E"/>
+<text x="564" y="430" font-size="11" fill="#CBD5E1">全部 4/4 OK · 4/4 Needle HIT (260K+ 深处精准召回)</text>
+<text x="564" y="443" font-size="10.5" fill="#8EA0BC">PP2+2M ColdTier：最低剩显存 2,438 MiB · 剩余内存 159 GiB</text>
+
+<!-- Bottom green banner inside right panel -->
+<rect x="550" y="458" width="398" height="30" rx="8" fill="#0B1F16" stroke="#2D6A24"/>
+<text x="749" y="478" font-size="12" fill="#B8F347" text-anchor="middle" font-weight="700">压测后短文校验：100% 恢复满速与一致哈希 · 0 泄露</text>
+
+<text x="34" y="524" font-size="13" fill="#8EA0BC">Wave 4+5 通过 NVFP4 重排、KDA PTX、融合路由、弹性 2M 热池修复、岛内 TP4 索引与 INT4G16 全面推高双模式性能与极限稳态。</text>
+<text x="34" y="544" font-size="12.5" fill="#7084A4">说明：8 × V100-SXM2-32GB · MAX_MODEL_LEN=550000 · 详细口径与日志见 DATA-SOURCES.md 与 glm5-serve/README.md</text>
+</svg>
