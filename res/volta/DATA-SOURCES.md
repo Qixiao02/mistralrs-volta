@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | `banner.svg` / `v015-host-kv.svg` | `v0.1.5`、8M (`16×512K`) Host-KV、GLM 500K 冷层解码 `7.66×` (`104.2 tok/s`)、Qwen 4 卡 `482K` 捞针 `63.0 tok/s`、`16×64K` `209.4 tok/s`、`0 DMAR / 0 Xid` | 详见下方 `1Z`（`v0.1.5`）与 `1A`（`v0.1.4`）实机口径 |
 
-## 1Z. `v0.1.5` Host-KV `16×512K` 全栈（GLM-5.3 + Qwen3.8）与 Issue #1 回归实测口径
+## 1Z. `v0.1.5` Host-KV `16×512K` 全栈（GLM-5.3 + Qwen3.8）与 PP2 并发回归实测口径
 
 所有 `v0.1.5` 实测均在同台双岛 8 × V100-SXM2-32GB（Qwen3.8 使用单岛 4 × V100-SXM2-32GB NVLink2）上以真实多样源码语料实测，全线 **`DMAR_DELTA=0`、`XID_DELTA=0`、`0` 崩溃**：
 
@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | **GLM-5.3-Flash `v0.1.5` `PP2 B23 + leapquant + 2M ColdTier`** | `4×500K`（`2.10M`）：500K 冷层解码 **`104.2 tok/s`**（vs `v0.1.4` `13.6 tok/s`，**`7.66×`**）、总墙钟 **`532.89 s`**（vs `662.25 s`，`-19.5%`）、`/dev/shm` 冷存峰值仅 **`2,944 MiB`**（`min_ram_avail=167,800 MiB`, `min_gpu_free=2,306 MiB`）、**`4/4` Needle 命中**、`PARITY=f83659b79a46`、`128K` 预填 `6,175` / 解码 `105.8 tok/s`、`B=8` `8/8 OK`、`B=16` `16/16 OK` | `2,112 B` 池级异步 `copy_stream` DMA + `192 MiB` 池 LRU + 跨 3 层 KDA+MoE 预取 + `/dev/shm` 同岛去重 + `B=16 (8+8)` 投机验证 |
 | **GLM-5.3-Flash `v0.1.5` `HTP8 + 2M ColdTier`** | `4×500K`（`2.10M`）：500K 冷层解码 **`48.4` / `43.4 tok/s`**（vs `v0.1.4` `13.1 tok/s`，**`3.3–3.7×`**）、`/dev/shm` 冷存峰值 `5,632 MiB`、`min_gpu_free=1,674 MiB`、**`4/4` Needle 命中**、`PARITY=f83659b79a46`、`B=16` `16/16 OK` | `TOPOLOGY=tp8`, `GLM5_HIERARCHICAL_TP8=1`, `MISTRALRS_V100_ISLAND_AR_PREFILL_BITS=4`, `GLM5_COLD_SHM_DEDUP=1` |
-| **GLM-5.3-Flash `v0.1.5` PP2 Issue #1 回归验证** | `4×` 并发 `50,670 tok` 100% 共享前缀跨越 `33,792` 热窗：**`4/4 OK`、`4/4` Needle 命中**（墙钟 `58.04 s`, `W2` 解码 `54.7 tok/s`）、前后 `PARITY=f83659b79a46` 逐位一致、**`0` `vote_min` / `0` `exit 70` / `0` `tight_vram_swap` / `0` `ERROR`** | `PP2 B23 + leapquant + 2M ColdTier`, `MISTRALRS_VOTE_MIN_TIMEOUT_S=60`, 含 `build_prefetched_multi_mb0` / `supports_tree_spec_slot` 跨段死锁修复与 `Glm5NextStageModel::available_pass_bytes()` |
+| **GLM-5.3-Flash `v0.1.5` PP2 共享前缀跨冷窗回归验证** | `4×` 并发 `50,670 tok` 100% 共享前缀跨越 `33,792` 热窗：**`4/4 OK`、`4/4` Needle 命中**（墙钟 `58.04 s`, `W2` 解码 `54.7 tok/s`）、前后 `PARITY=f83659b79a46` 逐位一致、**`0` `vote_min` / `0` `exit 70` / `0` `tight_vram_swap` / `0` `ERROR`** | `PP2 B23 + leapquant + 2M ColdTier`, `MISTRALRS_VOTE_MIN_TIMEOUT_S=60`, 含 `build_prefetched_multi_mb0` / `supports_tree_spec_slot` 跨段死锁修复与 `Glm5NextStageModel::available_pass_bytes()` |
 | **Qwen3.8-Flash-Next `v0.1.5` 4 卡 TP4 `8M` Host-KV + `INDEX_I8=1` + `MTP4`** | `--pa-context-len 8388608`（`8,390,944 tok` 含 MTP 共 13 层 QSA）仅占 **`3,537 MB/GPU`**（`442 B/tok`，对比 `INDEX_I8=0` 需 `6,657 MB` 超出 `6,324 MB` 上限，**省 `-3,120 MB` / `-46.9%` HBM**）；自适应 LRU 解析 `cache_mib=2368 (auto, 90,436 slots/layer)`；**482,347 tok 75% 深度（~362K 跨过旧 256K 截断）大海捞针 `1/1` 精确命中 @ `63.0 tok/s`**（`max_shm=6,820 MiB` ≈ `14.1 GiB/1M` 2-head 去重）；纯稳态 `B=8 -> B=16`：`1K` `226.4 -> 272.9` (**`+20.5%`**, 峰 `303.4`)、`16K` `204.5 -> 251.5` (**`+23.0%`**, 峰 `269.8`, `16/16 HIT`)、`64K` `188.8 -> 209.4 tok/s` (**`+10.9%`**, 稳态 `204.2–217.8`, 较定长 `1536 MiB` 抖动版 `79.9` 暴涨 **`2.62×`**, `16/16 HIT`) | 4×V100-SXM2-32GB TP4, `MISTRALRS_V100_QSA_HOST_KV=1`, `MISTRALRS_V100_QSA_INDEX_I8=1`, `MISTRALRS_V100_QSA_HOST_CACHE_MIB=auto`, `MISTRALRS_V100_QSA_CPU_ATTN=0`, `batched LeapQuant GDN`, `512K YaRN`, `DMAR=0 / Xid=0`；可选 `CPU_ATTN=1` 额外省 `+1.4–1.8 GiB/卡` 显存（`1K 46.3->47.9`, `16K B=8 19.2 tok/s`，仅限极致省显存应急） |
 
 ## 1A. `v0.1.4` GLM-5.3-Flash Wave 4 + Wave 5 双模式与 2.1M 极限并发实测口径（8 × V100-SXM2-32GB）
