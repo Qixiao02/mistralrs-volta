@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 210" width="1200" height="210" role="img" aria-label="mistralrs-volta v0.1.5: High-Throughput SM70 Inference Engine for NVIDIA Tesla V100" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs>
+  <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+    <circle cx="1.5" cy="1.5" r="1" fill="#30363D" opacity="0.6"/>
+  </pattern>
+</defs>
+<rect x="0.5" y="0.5" width="1199" height="209" rx="14" fill="#0D1117" stroke="#30363D"/>
+<rect x="1" y="1" width="1198" height="208" rx="13.5" fill="url(#dots)"/>
+<rect x="0.5" y="0.5" width="5" height="209" rx="2.5" fill="#3FB950"/>
+
+<!-- Left Brand Block -->
+<text x="48" y="86" font-size="48" font-weight="800" fill="#F0F6FC" letter-spacing="-1.4">mistralrs-volta</text>
+<rect x="404" y="56" width="74" height="28" rx="14" fill="#12261E" stroke="#238636"/>
+<text x="441" y="75" font-size="13.5" font-weight="700" fill="#3FB950" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,'Cascadia Mono','JetBrains Mono',Consolas,monospace">v0.1.5</text>
+
+<text x="48" y="124" font-size="18.5" font-weight="600" fill="#C9D1D9">专为 NVIDIA Tesla V100 (SM70) 打造的超长上下文推理引擎</text>
+<text x="48" y="156" font-size="14" fill="#8B949E">原生 NVFP4 / MXFP4 算子 · 4 卡与 8 卡协同 · 最高 8M (16×512K) Host-KV · 0 DMAR</text>
+
+<!-- Right Minimal Spec Cards -->
+<g transform="translate(768, 30)">
+  <rect x="0" y="0" width="388" height="44" rx="8" fill="#161B22" stroke="#30363D"/>
+  <text x="16" y="27" font-size="11.5" font-weight="700" fill="#8B949E" letter-spacing="0.8" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">TARGET</text>
+  <text x="108" y="27" font-size="13.5" font-weight="600" fill="#E6EDF3">4× / 8× Tesla V100-32GB (SM70)</text>
+
+  <rect x="0" y="53" width="388" height="44" rx="8" fill="#161B22" stroke="#30363D"/>
+  <text x="16" y="80" font-size="11.5" font-weight="700" fill="#8B949E" letter-spacing="0.8" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">MODELS</text>
+  <text x="108" y="80" font-size="13.5" font-weight="600" fill="#E6EDF3">GLM-5.3 · Qwen3.8 · DeepSeek-V4.1</text>
+
+  <rect x="0" y="106" width="388" height="44" rx="8" fill="#12261E" stroke="#238636"/>
+  <text x="16" y="133" font-size="11.5" font-weight="700" fill="#3FB950" letter-spacing="0.8" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">MEMORY</text>
+  <text x="108" y="133" font-size="13.5" font-weight="700" fill="#AFF5B4">2M–8M 池级冷存 · INT8 索引省 46.9%</text>
+</g>
+</svg>
