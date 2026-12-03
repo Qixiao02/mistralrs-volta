@@ -262,6 +262,13 @@ MISTRALRS_PAGED_L2_CACHE_MIB=16384 \
 
 ---
 
+## 特别致谢
+
+- 特别感谢 **[1CatAI/1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM)** 在 Tesla V100（SM70）现代大模型推理工程、底层算子与性能基准上的开创性探索与开源贡献，本项目在 SM70 内核实践与工程对标中受益良多。
+- 感谢上游 **[mistral.rs](https://github.com/EricLBuehler/mistral.rs)** 及社区相关 V100 开源项目（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
+
+---
+
 ## 文档与许可
 
 - **运维与调优**：[GLM-5.3 运维手册](scripts/v100/glm5-serve/README.md) · [Qwen3.8 脚本手册](scripts/v100/README.md) · [长上下文参数指南](docs/src/content/docs/guides/perf/v100-long-context.md)
