@@ -14,7 +14,7 @@
 <text x="441" y="75" font-size="13.5" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,'Cascadia Mono','JetBrains Mono',Consolas,monospace">v0.1.5</text>
 
 <text x="48" y="124" font-size="18.5" font-weight="600" fill="#334155">专为 NVIDIA Tesla V100 (SM70) 打造的超长上下文推理引擎</text>
-<text x="48" y="156" font-size="14" fill="#64748B">原生 NVFP4 / MXFP4 算子 · 4 卡与 8 卡协同 · 最高 8M (16×512K) Host-KV · 0 DMAR</text>
+<text x="48" y="156" font-size="14" fill="#64748B">原生 NVFP4 算子 · 4 卡与 8 卡协同 · 最高 8M (16×512K) Host-KV · 0 DMAR</text>
 
 <!-- Right Minimal Spec Cards -->
 <g transform="translate(768, 30)">
@@ -24,7 +24,7 @@
 
   <rect x="0" y="53" width="388" height="44" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
   <text x="16" y="80" font-size="11.5" font-weight="700" fill="#64748B" letter-spacing="0.8" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">MODELS</text>
-  <text x="108" y="80" font-size="13.5" font-weight="600" fill="#0F172A">GLM-5.3 · Qwen3.8 · DeepSeek-V4.1</text>
+  <text x="108" y="80" font-size="13.5" font-weight="600" fill="#0F172A">GLM-5.3-Flash · Qwen3.8-Flash-Next</text>
 
   <rect x="0" y="106" width="388" height="44" rx="8" fill="#F0FDF4" stroke="#BBF7D0"/>
   <text x="16" y="133" font-size="11.5" font-weight="700" fill="#15803D" letter-spacing="0.8" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">MEMORY</text>

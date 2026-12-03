@@ -24,7 +24,7 @@
 - 8 卡 `4×125K` 与 `4×500K`（`2.10M`）极限并发三套配置 `24/24` 通过、零崩溃、`0 DMAR / 0 Xid`。
 
 ## v0.1.3 (2026-12-01)
-- **三旗舰统一 8 卡 HTP8**：GLM-5.3-Flash（2M 分层 `ColdLatentTier` + INT5/6 跨岛 `IslandAR` + 无原子 `W2`）、Qwen3.8-Flash-Next（`TP4/TP8/HTP8` 一键选档 + `MTP5 + EMA`）、DeepSeek-V4.1-Flash MXFP4 Wave 3A–3C（64 GiB `/dev/shm` 共享 Engram + `PairHandoff` + `B=2..8` 批解码注意力，`256K×8` `8/8 PASS`）。
+- **双旗舰统一 8 卡 HTP8**：GLM-5.3-Flash（2M 分层 `ColdLatentTier` + INT5/6 跨岛 `IslandAR` + 无原子 `W2`）、Qwen3.8-Flash-Next（`TP4/TP8/HTP8` 一键选档 + `MTP5 + EMA`）。
 - 新增 4 层全集群显存守护与真实 `cached_tokens` / 纳秒步进指标。
 
 ## v0.1.2 (2026-11-23)

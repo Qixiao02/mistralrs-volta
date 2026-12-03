@@ -48,17 +48,3 @@
 | **4 卡 `8M` Host-KV + `INDEX_I8=1` (`v0.1.5`)** | `8,390,944 tok` 仅 `3,537 MB/卡` · `482K` 捞针 **`63.0 tok/s` (`1/1 HIT`)** · `16×16K` **`251.5`** · `16×64K` **`209.4 tok/s`** | `MISTRALRS_V100_QSA_HOST_KV=1`, `INDEX_I8=1`, `HOST_CACHE_MIB=auto` |
 
 > 历史分段图表留档：[swift-compare.svg](../res/volta/swift-compare.svg) · [perf.svg](../res/volta/perf.svg) · [kv.svg](../res/volta/kv.svg)
-
----
-
-## 4. DeepSeek-V4.1-Flash MXFP4（8× V100 HTP8 Wave 3C）
-
-真实多样代码库语料（`52.48 MiB`、`3,114` 文件、`cached=0`、`DSV41_ENGRAM_SHARED_CACHE_GIB=64`、`PairHandoff`、`DMAR=0 / Xid=0`）：
-
-| 上下文 | 冷预填 (`1 / 4 / 8` 并发) | 纯并发解码 (`B=1 / B=4 / B=8`, `max_tokens=256`) |
-| --- | --- | --- |
-| **16K** | `4,517 / 4,764 / 4,722 tok/s` | `59.3 / 116.0 / 154.2 tok/s` |
-| **32K** | **`5,044 / 5,125 tok/s`** | — |
-| **64K** | `1,814–2,301 / 2,225 / 2,245 tok/s` | `60.1 / 121.6` / **`162.2 tok/s`** |
-| **128K** | `3,006 tok/s` | `61.1 / 121.3 / 155.4 tok/s` |
-| **256K** | `2,525 tok/s` | `61.3 / 101.9` / **`119.0 tok/s`**（`8/8 PASS`，峰值 `29.7 GiB`） |
