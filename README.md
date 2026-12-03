@@ -72,6 +72,12 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features "cuda v100 ncc
 
 ### GLM-5.3-Flash（8× V100-SXM2-32GB，真实源码语料 `cached=0`）
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="res/volta/glm5-charts-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="res/volta/glm5-charts-light.svg">
+  <img alt="GLM-5.3-Flash 8× V100 预填吞吐与 500K 冷层跃迁实测" src="res/volta/glm5-charts-dark.svg" width="100%">
+</picture>
+
 | 测试场景 | HTP8 (`+INT4G16`) | PP2 (`B23/B24 + leapquant`) | 对比与校验 |
 | --- | ---: | ---: | --- |
 | 16K / 48K 冷预填 | **6,456** / **6,135** tok/s | 5,747 / **6,439** tok/s | 48K 较 v0.1.3 提速 **3.33×** |
@@ -86,6 +92,12 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features "cuda v100 ncc
 | 锁页前缀热恢复 / 启动就绪 | **0.24 s** (70K) · **0.58 s** (256K) | 暖页 **51 s** / 冷盘 **73 s** | 热恢复快 67.7× · 分片直读快 5× |
 
 ### Qwen3.8-Flash-Next（4× V100-SXM2-32GB TP4 + MTP4）
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="res/volta/qwen38-charts-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="res/volta/qwen38-charts-light.svg">
+  <img alt="Qwen3.8-Flash-Next 4× V100 并发扩展与 8M Host-KV 实测" src="res/volta/qwen38-charts-dark.svg" width="100%">
+</picture>
 
 #### 纯 HBM 极速档（≤256K 池，L1/L2 LRU）
 
@@ -105,6 +117,14 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features "cuda v100 ncc
 | 64K Host-KV 并发解码（总 1.1M） | 188.8 tok/s | **209.4** tok/s（稳态 204–218） | **+10.9%** · 较固定 LRU 提速 **2.62×** |
 | 482K 75% 深度（~362K）大海捞针 | — | **63.0** tok/s（单流） | **1/1 精确命中**，彻底修复旧 256K 截断 |
 | 8M 池显存 / 主机内存占用 | **3,537 MB/卡** (-46.9%) | **14.1 GiB / 1M** (`/dev/shm`) | FP16 需 6,657 MB 超限；auto LRU 2,368 MiB |
+
+### 8M 显存账本与 1K → 500K 超长上下文走势
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="res/volta/memory-scaling-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="res/volta/memory-scaling-light.svg">
+  <img alt="4 卡 8M 稀疏索引显存红线与 1K 到 500K 零断崖解码走势" src="res/volta/memory-scaling-dark.svg" width="100%">
+</picture>
 
 > 全线实测 `DMAR=0`、`Xid=0`、`PARITY=f83659b79a46` 逐位一致。完整分项与口径见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 与 [DATA-SOURCES.md](res/volta/DATA-SOURCES.md)。
 
