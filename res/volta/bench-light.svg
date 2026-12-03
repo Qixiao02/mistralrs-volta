@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 356" width="1200" height="356" role="img" aria-label="mistralrs-volta v0.1.5 V100-32GB Benchmark Overview for GLM-5.3, Qwen3.8, and DeepSeek-V4.1" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<rect x="0.5" y="0.5" width="1199" height="355" rx="14" fill="#FFFFFF" stroke="#E2E8F0"/>
+
+<!-- Header -->
+<text x="28" y="38" font-size="16" font-weight="700" fill="#0F172A">Tesla V100-SXM2-32GB 实测概览（v0.1.5）</text>
+<text x="1172" y="37" font-size="12" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">Real Source Corpus · DMAR=0 · Xid=0</text>
+<line x1="28" y1="54" x2="1172" y2="54" stroke="#E2E8F0"/>
+
+<!-- Column 1: GLM-5.3-Flash -->
+<g transform="translate(28, 72)">
+  <rect x="0" y="0" width="368" height="258" rx="10" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <text x="20" y="30" font-size="14.5" font-weight="700" fill="#0F172A">GLM-5.3-Flash</text>
+  <text x="348" y="30" font-size="11.5" font-weight="600" fill="#15803D" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">8×V100 · NVFP4</text>
+
+  <text x="20" y="68" font-size="28" font-weight="800" fill="#15803D" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">104.2</text>
+  <text x="114" y="66" font-size="12.5" font-weight="600" fill="#475569">tok/s · 500K 冷层 (7.66×)</text>
+  <line x1="20" y1="84" x2="348" y2="84" stroke="#E2E8F0"/>
+
+  <text x="20" y="108" font-size="12" fill="#475569">PP2 500K 冷层解码（原 13.6）</text>
+  <rect x="20" y="116" width="328" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="20" y="116" width="280" height="8" rx="4" fill="#16A34A"/>
+  <text x="348" y="108" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">104.2 tok/s</text>
+
+  <text x="20" y="150" font-size="12" fill="#475569">HTP8 500K 冷层解码（原 13.1）</text>
+  <rect x="20" y="158" width="328" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="20" y="158" width="150" height="8" rx="4" fill="#22C55E"/>
+  <text x="348" y="150" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">48.4 tok/s</text>
+
+  <text x="20" y="192" font-size="12" fill="#475569">128K 预填（PP2 / HTP8）</text>
+  <rect x="20" y="200" width="328" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="20" y="200" width="302" height="8" rx="4" fill="#0F172A"/>
+  <text x="348" y="192" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">6,673 / 5,907</text>
+
+  <text x="20" y="238" font-size="11.5" fill="#64748B">4×500K 墙钟 532.9s (-19.5%) · SHM 2.9 GiB</text>
+</g>
+
+<!-- Column 2: Qwen3.8-Flash-Next -->
+<g transform="translate(416, 72)">
+  <rect x="0" y="0" width="368" height="258" rx="10" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <text x="20" y="30" font-size="14.5" font-weight="700" fill="#0F172A">Qwen3.8-Flash-Next</text>
+  <text x="348" y="30" font-size="11.5" font-weight="600" fill="#0369A1" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">4×V100 · Host-KV</text>
+
+  <text x="20" y="68" font-size="28" font-weight="800" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">8M</text>
+  <text x="66" y="66" font-size="12.5" font-weight="600" fill="#475569">池 (16×512K) · 仅 3,537 MB/卡</text>
+  <line x1="20" y1="84" x2="348" y2="84" stroke="#E2E8F0"/>
+
+  <text x="20" y="108" font-size="12" fill="#475569">16×16K Host-KV（vs B=8 204.5）</text>
+  <rect x="20" y="116" width="328" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="20" y="116" width="286" height="8" rx="4" fill="#0284C7"/>
+  <text x="348" y="108" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">251.5 (+23%)</text>
+
+  <text x="20" y="150" font-size="12" fill="#475569">16×64K Host-KV（原 79.9 抖动）</text>
+  <rect x="20" y="158" width="328" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="20" y="158" width="242" height="8" rx="4" fill="#0EA5E9"/>
+  <text x="348" y="150" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">209.4 (2.62×)</text>
+
+  <text x="20" y="192" font-size="12" fill="#475569">482K 75% 深度捞针（362K 处）</text>
+  <rect x="20" y="200" width="328" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="20" y="200" width="120" height="8" rx="4" fill="#0F172A"/>
+  <text x="348" y="192" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">63.0 · 1/1 HIT</text>
+
+  <text x="20" y="238" font-size="11.5" fill="#64748B">INT8 索引省 46.9% · 纯 HBM B=8 达 859.5 tok/s</text>
+</g>
+
+<!-- Column 3: DeepSeek-V4.1-Flash -->
+<g transform="translate(804, 72)">
+  <rect x="0" y="0" width="368" height="258" rx="10" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <text x="20" y="30" font-size="14.5" font-weight="700" fill="#0F172A">DeepSeek-V4.1-Flash</text>
+  <text x="348" y="30" font-size="11.5" font-weight="600" fill="#4338CA" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">8×V100 · MXFP4</text>
+
+  <text x="20" y="68" font-size="28" font-weight="800" fill="#4338CA" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">256K×8</text>
+  <text x="148" y="66" font-size="12.5" font-weight="600" fill="#475569">并发全过 · 峰 29.7 GiB</text>
+  <line x1="20" y1="84" x2="348" y2="84" stroke="#E2E8F0"/>
+
+  <text x="20" y="108" font-size="12" fill="#475569">32K / 16K 真实代码冷预填</text>
+  <rect x="20" y="116" width="328" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="20" y="116" width="272" height="8" rx="4" fill="#4F46E5"/>
+  <text x="348" y="108" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">5,125 / 4,764</text>
+
+  <text x="20" y="150" font-size="12" fill="#475569">B=8 并发解码（64K 场景）</text>
+  <rect x="20" y="158" width="328" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="20" y="158" width="224" height="8" rx="4" fill="#6366F1"/>
+  <text x="348" y="150" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">162.2 tok/s</text>
+
+  <text x="20" y="192" font-size="12" fill="#475569">256K × 8 满载并发解码</text>
+  <rect x="20" y="200" width="328" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="20" y="200" width="176" height="8" rx="4" fill="#0F172A"/>
+  <text x="348" y="192" font-size="12" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">119.0 · 8/8 OK</text>
+
+  <text x="20" y="238" font-size="11.5" fill="#64748B">64 GiB /dev/shm 共享 Engram · 双岛去重</text>
+</g>
+</svg>
