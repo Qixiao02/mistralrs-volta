@@ -49,7 +49,7 @@ tar -xzf "mistralrs-v100-${VER}-linux-x86_64.tar.gz" && cd "mistralrs-v100-${VER
 ./check-env.sh
 ```
 
-> 宿主机若缺少 CUDA 12.x / NCCL 2.x 运行库，可额外下载同版本的 `mistralrs-v100-0.1.6-cuda12-libs.tar.gz` 解压到同一目录（不改动系统库）。
+> 宿主机若缺少 CUDA 12.x / NCCL 2.x 运行库，可复用 [`v0.1.5` 的 `mistralrs-v100-0.1.5-cuda12-libs.tar.gz`](https://github.com/Qixiao02/mistralrs-volta/releases/tag/v0.1.5) 解压覆盖到 `mistralrs-v100-0.1.6/`（`tar -xzf mistralrs-v100-0.1.5-cuda12-libs.tar.gz --strip-components=1 -C mistralrs-v100-0.1.6`，不改动系统库）。
 
 <details>
 <summary>从源码编译（需要 CUDA 12.x + NCCL + Rust stable）</summary>
