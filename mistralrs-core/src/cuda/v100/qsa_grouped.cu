@@ -5,6 +5,7 @@
 
 #include <cfloat>
 #include <cstdint>
+#include <mutex>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -54,12 +55,14 @@ constexpr size_t MAX_SMEM = 98304;
 constexpr int PLAN_THREADS = 512;
 constexpr int PLAN_WARPS = PLAN_THREADS / WARP;
 constexpr int WORD_BITS = 32;
-// 4096 bitmap words cover 131072 blocks (512K keys), tiled in 2048-word passes to stay under Volta's 96 KiB SMEM.
-constexpr int PLAN_MAX_WORDS = 4096;
+// 8192 bitmap words cover 262144 blocks (1M keys), tiled in 2048-word passes to stay under Volta's 96 KiB SMEM.
+constexpr int PLAN_MAX_WORDS = 8192;
 constexpr int PLAN_TILE_WORDS = 2048;
 constexpr int PLAN_MAX_TILES = PLAN_MAX_WORDS / PLAN_TILE_WORDS;
 static_assert(PLAN_MAX_WORDS % PLAN_TILE_WORDS == 0, "plan word limit splits into equal tiles");
-static_assert((size_t)MAX_QUERIES * PLAN_TILE_WORDS * sizeof(uint32_t) + 2048 <= MAX_SMEM,
+static_assert((size_t)MAX_QUERIES * PLAN_TILE_WORDS * sizeof(uint32_t) +
+                  (size_t)PLAN_MAX_TILES * (PLAN_WARPS + 1) * (1 << M_TILES) * sizeof(int) <=
+              MAX_SMEM,
               "plan tile bitmap fits within Volta dynamic shared memory");
 
 constexpr int DEQUANT_THREADS = 256;
@@ -894,6 +897,9 @@ struct MistralrsQsaVerifyTcParams {
   float *part_acc;
   float *part_ml;
   void *out;
+  const void *gate;
+  int64_t gate_row_stride;
+  int64_t gate_head_stride;
   int32_t n_seqs;
   int32_t q_len;
   int32_t topk;
@@ -907,16 +913,21 @@ struct MistralrsQsaVerifyTcParams {
   int32_t flashinfer_layout;
   int32_t q_is_bhtd;
   float scale;
+  int32_t pad;
 };
+constexpr size_t VERIFY_TC_PARAMS_BYTES = 184;
+static_assert(sizeof(MistralrsQsaVerifyTcParams) == VERIFY_TC_PARAMS_BYTES, "verify TC launch ABI");
 
 namespace verify_tc {
 
 constexpr int VERIFY_PLAN_THREADS = 256;
 constexpr int VERIFY_PLAN_WARPS = VERIFY_PLAN_THREADS / WARP;
-// 4096 bitmap words cover 131072 blocks (512K keys) within default 48 KiB static SMEM (~40.1 KiB total).
-constexpr int VERIFY_MAX_WORDS = 4096;
+// 8192 bitmap words cover 262144 blocks (1M keys), tiled in 4096-word passes inside 48 KiB static SMEM.
+constexpr int VERIFY_MAX_WORDS = 8192;
+constexpr int VERIFY_TILE_WORDS = 4096;
 constexpr int VERIFY_SMEM_MASKS = 4104;
-static_assert((size_t)VERIFY_MAX_WORDS * (sizeof(uint32_t) + sizeof(uint16_t)) +
+static_assert(VERIFY_MAX_WORDS % VERIFY_TILE_WORDS == 0, "verify word limit splits into equal tiles");
+static_assert((size_t)VERIFY_TILE_WORDS * (sizeof(uint32_t) + sizeof(uint16_t)) +
                   (size_t)VERIFY_SMEM_MASKS * sizeof(uint32_t) +
                   (size_t)(VERIFY_PLAN_WARPS + 1) * sizeof(int) <=
                   48 * 1024,
@@ -924,12 +935,20 @@ static_assert((size_t)VERIFY_MAX_WORDS * (sizeof(uint32_t) + sizeof(uint16_t)) +
 
 constexpr int VERIFY_WARPS_4 = 4;
 constexpr int VERIFY_WARPS_6 = 6;
+constexpr int VERIFY_WARPS_8 = 8;
 constexpr int VERIFY_KV_LOAD_THREADS = VERIFY_WARPS_4 * WARP;
 constexpr int VERIFY_ROWS_PER_WARP = 8;
 constexpr int VERIFY_EPILOGUE_ROWS = 16;
 
 constexpr int verify_warps_for(int q_len, int group) {
-  return (q_len * group > VERIFY_WARPS_4 * VERIFY_ROWS_PER_WARP) ? VERIFY_WARPS_6 : VERIFY_WARPS_4;
+  const int total = q_len * group;
+  if (total <= VERIFY_WARPS_4 * VERIFY_ROWS_PER_WARP) {
+    return VERIFY_WARPS_4;
+  }
+  if (total <= VERIFY_WARPS_6 * VERIFY_ROWS_PER_WARP) {
+    return VERIFY_WARPS_6;
+  }
+  return VERIFY_WARPS_8;
 }
 constexpr int VERIFY_STEP_KEYS = 8;
 constexpr int VERIFY_VT_STRIDE = VERIFY_STEP_KEYS;
@@ -938,9 +957,170 @@ constexpr int VERIFY_QP_TILES = VERIFY_QP_DIMS / 8;
 constexpr int VERIFY_K_SPLIT = 8;
 constexpr int VERIFY_MAX_SPLITS = 64;
 constexpr int VERIFY_TARGET_CTAS = 240;
+constexpr int VERIFY_FUSED_MAX_SPLITS = 16;
+constexpr int VERIFY_FUSED_MAX_CTAS = 80;
+constexpr int VERIFY_FUSED_MAX_GROUPS = VERIFY_FUSED_MAX_CTAS / 2;
+constexpr int VERIFY_FUSED_BARRIER_STRIDE = 32;
+constexpr int VERIFY_FUSED_SINGLE_SPLIT_PAIRS = 16;
+constexpr int VERIFY_FUSED_MAX_DEVICES = 16;
+constexpr int VERIFY_FUSED_MAX_STREAM_SLOTS = 16;
 constexpr int VERIFY_REDUCE_DIMS = 32;
 constexpr int VERIFY_REDUCE_LANES = 8;
 constexpr int VERIFY_REDUCE_THREADS = VERIFY_REDUCE_DIMS * VERIFY_REDUCE_LANES;
+static_assert(VERIFY_MAX_SPLITS <= 2 * WARP, "verify reduce warp 0 covers all splits in two loads");
+
+struct VerifyBarrierEntry {
+  cudaStream_t stream;
+  uint32_t *buf;
+  bool used;
+};
+
+struct VerifyBarrierPool {
+  std::mutex mu;
+  VerifyBarrierEntry entries[VERIFY_FUSED_MAX_DEVICES][VERIFY_FUSED_MAX_STREAM_SLOTS];
+};
+
+VerifyBarrierPool &verify_fused_barrier_pool() {
+  static VerifyBarrierPool pool{};
+  return pool;
+}
+
+uint32_t *get_verify_fused_barrier(cudaStream_t s) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= VERIFY_FUSED_MAX_DEVICES) {
+    return nullptr;
+  }
+  VerifyBarrierPool &pool = verify_fused_barrier_pool();
+  std::lock_guard<std::mutex> lock(pool.mu);
+  int free_slot = -1;
+  for (int i = 0; i < VERIFY_FUSED_MAX_STREAM_SLOTS; ++i) {
+    if (pool.entries[dev][i].used && pool.entries[dev][i].stream == s) {
+      return pool.entries[dev][i].buf;
+    }
+    if (!pool.entries[dev][i].used && free_slot < 0) {
+      free_slot = i;
+    }
+  }
+  if (free_slot < 0) {
+    return nullptr;
+  }
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+    return nullptr;
+  }
+  uint32_t *buf = nullptr;
+  const size_t bytes =
+      static_cast<size_t>(VERIFY_FUSED_MAX_GROUPS) * VERIFY_FUSED_BARRIER_STRIDE * sizeof(uint32_t);
+  if (cudaMalloc(reinterpret_cast<void **>(&buf), bytes) != cudaSuccess) {
+    return nullptr;
+  }
+  if (cudaMemset(buf, 0, bytes) != cudaSuccess) {
+    cudaFree(buf);
+    return nullptr;
+  }
+  pool.entries[dev][free_slot] = VerifyBarrierEntry{s, buf, true};
+  return buf;
+}
+
+__device__ __forceinline__ uint32_t vtc_ld_acquire_gpu_u32(const uint32_t *addr) {
+  uint32_t val;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(addr) : "memory");
+  return val;
+}
+
+__device__ __forceinline__ void vtc_st_release_gpu_u32(uint32_t *addr, uint32_t val) {
+  asm volatile("st.release.gpu.global.u32 [%0], %1;" : : "l"(addr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ uint32_t vtc_atom_add_acq_rel_gpu_u32(uint32_t *addr, uint32_t val) {
+  uint32_t old;
+  asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], %2;"
+               : "=r"(old)
+               : "l"(addr), "r"(val)
+               : "memory");
+  return old;
+}
+
+__device__ __forceinline__ float vtc_ld_cg_f32(const float *addr) {
+  float val;
+  asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(addr));
+  return val;
+}
+
+__device__ __forceinline__ float2 vtc_ld_cg_f32x2(const float2 *addr) {
+  float2 val;
+  asm volatile("ld.global.cg.v2.f32 {%0, %1}, [%2];" : "=f"(val.x), "=f"(val.y) : "l"(addr));
+  return val;
+}
+
+__device__ __forceinline__ void vtc_st_cg_f32(float *addr, float val) {
+  asm volatile("st.global.cg.f32 [%0], %1;" : : "l"(addr), "f"(val));
+}
+
+__device__ __forceinline__ int verify_fused_active_splits(int splits, int n_union) {
+  const int n_pairs = (n_union + 1) >> 1;
+  if (splits <= 1 || n_pairs <= VERIFY_FUSED_SINGLE_SPLIT_PAIRS) {
+    return 1;
+  }
+  int active = (n_pairs + 3) >> 2;
+  if (active > splits) {
+    active = splits;
+  }
+  return active < 1 ? 1 : active;
+}
+
+__device__ __forceinline__ int verify_active_splits(int splits, int n_union) {
+  const int n_pairs = (n_union + 1) >> 1;
+  int active = (n_pairs < splits) ? n_pairs : splits;
+  return (active < 1) ? 1 : active;
+}
+
+__device__ __forceinline__ uint2 dense_block_desc(const int32_t *seq_pages, int max_pages_per_seq,
+                                                  int block_size, int kv_len, int blk) {
+  const int key0 = blk * RATIO;
+  const int page_idx = key0 / block_size;
+  const int off = key0 - page_idx * block_size;
+  const int phys_page = (page_idx < max_pages_per_seq) ? __ldg(seq_pages + page_idx) : 0;
+  int live = kv_len - key0;
+  if (live > RATIO) {
+    live = RATIO;
+  } else if (live < 0) {
+    live = 0;
+  }
+  return make_uint2(static_cast<uint32_t>(phys_page), static_cast<uint32_t>((off << 4) | live));
+}
+
+__device__ __forceinline__ uint32_t dense_pair_vis(int kv_len, int q_len, int qi, int u, bool has1) {
+  const int pos = kv_len - q_len + qi;
+  if (pos < 0) {
+    return 0u;
+  }
+  const int vis0 = pos + 1 - u * RATIO;
+  const uint32_t lo = (vis0 >= RATIO) ? FULL_NIBBLE : (vis0 > 0 ? ((1u << vis0) - 1u) : 0u);
+  uint32_t hi = 0u;
+  if (has1) {
+    const int vis1 = vis0 - RATIO;
+    hi = (vis1 >= RATIO) ? FULL_NIBBLE : (vis1 > 0 ? ((1u << vis1) - 1u) : 0u);
+  }
+  return lo | (hi << 4);
+}
+
+// Bit-exact match to qsa_gate_mul_kernel: round y and sigmoid(gate) to f16 before half multiply.
+__device__ __forceinline__ __half apply_optional_gate(float y_f32, const __half *gate,
+                                                      int64_t gate_row_stride,
+                                                      int64_t gate_head_stride, size_t row,
+                                                      int q_heads, int d) {
+  const __half yh = __float2half_rn(y_f32);
+  if (gate == nullptr) {
+    return yh;
+  }
+  const size_t token = row / static_cast<size_t>(q_heads);
+  const size_t head = row - token * static_cast<size_t>(q_heads);
+  const float gf = __half2float(__ldg(gate + static_cast<int64_t>(token) * gate_row_stride +
+                                      static_cast<int64_t>(head) * gate_head_stride + d));
+  const __half gh = __float2half_rn(1.0f / (1.0f + expf(-gf)));
+  return __hmul(yh, gh);
+}
 
 __device__ __forceinline__ void mma_m8n8k4(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0,
                                            uint32_t b1) {
@@ -979,8 +1159,8 @@ __global__ void __launch_bounds__(VERIFY_PLAN_THREADS)
                            int max_pages_per_seq,
                            int block_size,
                            int union_stride) {
-  __shared__ uint32_t sh_present[VERIFY_MAX_WORDS];
-  __shared__ uint16_t sh_prefix[VERIFY_MAX_WORDS];
+  __shared__ uint32_t sh_present[VERIFY_TILE_WORDS];
+  __shared__ uint16_t sh_prefix[VERIFY_TILE_WORDS];
   __shared__ uint32_t sh_masks[VERIFY_SMEM_MASKS];
   __shared__ int sh_warp_tot[VERIFY_PLAN_WARPS];
   __shared__ int sh_running;
@@ -1002,166 +1182,218 @@ __global__ void __launch_bounds__(VERIFY_PLAN_THREADS)
   }
 
   const int seq_blocks = (kv_len + RATIO - 1) / RATIO;
+  const int32_t *seq_pages = block_tables + static_cast<size_t>(seq) * max_pages_per_seq;
+  uint2 *seq_desc = union_desc + static_cast<size_t>(seq) * union_stride;
+  uint32_t *seq_mask = union_mask + static_cast<size_t>(seq) * union_stride;
+
+  // Short contexts where every query keeps all complete blocks skip the bitmap scan.
+  bool dense_fast = (selected == nullptr || n_selected == nullptr);
+  if (!dense_fast && (kv_len / RATIO) <= topk && seq_blocks <= union_stride) {
+    dense_fast = true;
+    for (int qi = 0; qi < q_len; ++qi) {
+      const int pos = kv_len - q_len + qi;
+      if (pos >= 0 && n_selected[seq * q_len + qi] != (pos + 1) / RATIO) {
+        dense_fast = false;
+        break;
+      }
+    }
+  }
+  if (dense_fast) {
+    const int u_count = min(seq_blocks, union_stride);
+    for (int blk = tid; blk < u_count; blk += VERIFY_PLAN_THREADS) {
+      seq_desc[blk] = dense_block_desc(seq_pages, max_pages_per_seq, block_size, kv_len, blk);
+      const int key0 = blk * RATIO;
+      uint32_t m = 0u;
+      for (int qi = 0; qi < q_len; ++qi) {
+        const int pos = kv_len - q_len + qi;
+        if (pos >= 0) {
+          const int vis = pos + 1 - key0;
+          if (vis >= RATIO) {
+            m |= FULL_NIBBLE << (NIBBLE * qi);
+          } else if (vis > 0) {
+            m |= ((1u << vis) - 1u) << (NIBBLE * qi);
+          }
+        }
+      }
+      seq_mask[blk] = m;
+    }
+    if (tid == 0) {
+      union_count[seq] = u_count;
+    }
+    return;
+  }
+
   int n_words = (seq_blocks + WORD_BITS - 1) / WORD_BITS;
   if (n_words > VERIFY_MAX_WORDS) {
     n_words = VERIFY_MAX_WORDS;
   }
-  for (int w = tid; w < n_words; w += VERIFY_PLAN_THREADS) {
-    sh_present[w] = 0u;
-  }
-  if (tid == 0) {
-    sh_running = 0;
-  }
-  __syncthreads();
 
-  for (int qi = 0; qi < q_len; ++qi) {
-    const int pos = kv_len - q_len + qi;
-    if (pos < 0) {
-      continue;
-    }
-    const int t = seq * q_len + qi;
-    const int n_sel = n_selected[t];
-    const int max_complete = (pos + 1) / RATIO;
-    const int32_t *sel_row = selected + static_cast<size_t>(t) * topk;
-    for (int i = tid; i < n_sel; i += VERIFY_PLAN_THREADS) {
-      const int blk = sel_row[i];
-      if (blk >= 0 && blk < max_complete && (blk >> 5) < n_words) {
-        atomicOr(&sh_present[blk >> 5], 1u << (blk & 31));
-      }
+  int tile_u_base = 0;
+
+  for (int w0 = 0; w0 < n_words && tile_u_base < union_stride; w0 += VERIFY_TILE_WORDS) {
+    const int tile_w = min(VERIFY_TILE_WORDS, n_words - w0);
+    const int b_begin = w0 << 5;
+    const int b_end = (w0 + tile_w) << 5;
+
+    for (int lw = tid; lw < tile_w; lw += VERIFY_PLAN_THREADS) {
+      sh_present[lw] = 0u;
     }
     if (tid == 0) {
-      const int rem = (pos + 1) & 3;
-      if (rem > 0) {
-        const int tblk = (pos + 1) >> 2;
-        if ((tblk >> 5) < n_words) {
-          atomicOr(&sh_present[tblk >> 5], 1u << (tblk & 31));
+      sh_running = 0;
+    }
+    __syncthreads();
+
+    for (int qi = 0; qi < q_len; ++qi) {
+      const int pos = kv_len - q_len + qi;
+      if (pos < 0) {
+        continue;
+      }
+      const int t = seq * q_len + qi;
+      const int n_sel = n_selected[t];
+      const int max_complete = (pos + 1) / RATIO;
+      const int hi = min(max_complete, b_end);
+      const int32_t *sel_row = selected + static_cast<size_t>(t) * topk;
+      for (int i = tid; i < n_sel; i += VERIFY_PLAN_THREADS) {
+        const int blk = sel_row[i];
+        if (blk >= b_begin && blk < hi) {
+          atomicOr(&sh_present[(blk >> 5) - w0], 1u << (blk & 31));
         }
       }
-    }
-  }
-  __syncthreads();
-
-  for (int base = 0; base < n_words; base += VERIFY_PLAN_THREADS) {
-    const int w = base + tid;
-    const int cnt = (w < n_words) ? __popc(sh_present[w]) : 0;
-    int inc = cnt;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-      const int n = __shfl_up_sync(FULL_MASK, inc, o);
-      if (lane >= o) {
-        inc += n;
-      }
-    }
-    if (lane == 31) {
-      sh_warp_tot[warp] = inc;
-    }
-    __syncthreads();
-    if (warp == 0) {
-      int winc = (lane < VERIFY_PLAN_WARPS) ? sh_warp_tot[lane] : 0;
-#pragma unroll
-      for (int o = 1; o < VERIFY_PLAN_WARPS; o <<= 1) {
-        const int n = __shfl_up_sync(FULL_MASK, winc, o);
-        if (lane >= o) {
-          winc += n;
-        }
-      }
-      if (lane < VERIFY_PLAN_WARPS) {
-        sh_warp_tot[lane] = winc;
-      }
-    }
-    __syncthreads();
-    const int warp_excl = (warp > 0) ? sh_warp_tot[warp - 1] : 0;
-    const int excl = sh_running + warp_excl + inc - cnt;
-    if (w < n_words) {
-      sh_prefix[w] = static_cast<uint16_t>(excl);
-    }
-    __syncthreads();
-    if (tid == 0) {
-      sh_running += sh_warp_tot[VERIFY_PLAN_WARPS - 1];
-    }
-    __syncthreads();
-  }
-
-  int total_union = sh_running;
-  if (total_union > union_stride) {
-    total_union = union_stride;
-  }
-  const bool use_smem_masks = (total_union <= VERIFY_SMEM_MASKS);
-  uint32_t *mask_buf =
-      use_smem_masks ? sh_masks : (union_mask + static_cast<size_t>(seq) * union_stride);
-  for (int u = tid; u < total_union; u += VERIFY_PLAN_THREADS) {
-    mask_buf[u] = 0u;
-  }
-  __syncthreads();
-
-  for (int qi = 0; qi < q_len; ++qi) {
-    const int pos = kv_len - q_len + qi;
-    if (pos < 0) {
-      continue;
-    }
-    const int t = seq * q_len + qi;
-    const int n_sel = n_selected[t];
-    const int max_complete = (pos + 1) / RATIO;
-    const int32_t *sel_row = selected + static_cast<size_t>(t) * topk;
-    const uint32_t full_qmask = FULL_NIBBLE << (NIBBLE * qi);
-    for (int i = tid; i < n_sel; i += VERIFY_PLAN_THREADS) {
-      const int blk = sel_row[i];
-      if (blk >= 0 && blk < max_complete && (blk >> 5) < n_words) {
-        const int w = blk >> 5;
-        const int b = blk & 31;
-        const int u = sh_prefix[w] + __popc(sh_present[w] & ((1u << b) - 1u));
-        if (u < total_union) {
-          atomicOr(&mask_buf[u], full_qmask);
-        }
-      }
-    }
-    if (tid == 0) {
-      const int rem = (pos + 1) & 3;
-      if (rem > 0) {
-        const int tblk = (pos + 1) >> 2;
-        if ((tblk >> 5) < n_words) {
-          const int w = tblk >> 5;
-          const int b = tblk & 31;
-          const int u = sh_prefix[w] + __popc(sh_present[w] & ((1u << b) - 1u));
-          if (u < total_union) {
-            atomicOr(&mask_buf[u], ((1u << rem) - 1u) << (NIBBLE * qi));
+      if (tid == 0) {
+        const int rem = (pos + 1) & 3;
+        if (rem > 0) {
+          const int tblk = (pos + 1) >> 2;
+          if (tblk >= b_begin && tblk < b_end) {
+            atomicOr(&sh_present[(tblk >> 5) - w0], 1u << (tblk & 31));
           }
         }
       }
     }
-  }
-  __syncthreads();
+    __syncthreads();
 
-  const int32_t *seq_pages = block_tables + static_cast<size_t>(seq) * max_pages_per_seq;
-  uint2 *seq_desc = union_desc + static_cast<size_t>(seq) * union_stride;
-  uint32_t *seq_mask = union_mask + static_cast<size_t>(seq) * union_stride;
-  for (int w = tid; w < n_words; w += VERIFY_PLAN_THREADS) {
-    uint32_t word = sh_present[w];
-    int u = sh_prefix[w];
-    while (word != 0u && u < total_union) {
-      const int bit = __ffs(word) - 1;
-      const int blk = (w << 5) + bit;
-      const int key0 = blk * RATIO;
-      const int page_idx = key0 / block_size;
-      const int off = key0 - page_idx * block_size;
-      const int phys_page = (page_idx < max_pages_per_seq) ? seq_pages[page_idx] : 0;
-      int live = kv_len - key0;
-      if (live > RATIO) {
-        live = RATIO;
-      } else if (live < 0) {
-        live = 0;
+    for (int base = 0; base < tile_w; base += VERIFY_PLAN_THREADS) {
+      const int lw = base + tid;
+      const int cnt = (lw < tile_w) ? __popc(sh_present[lw]) : 0;
+      int inc = cnt;
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) {
+        const int n = __shfl_up_sync(FULL_MASK, inc, o);
+        if (lane >= o) {
+          inc += n;
+        }
       }
-      seq_desc[u] =
-          make_uint2(static_cast<uint32_t>(phys_page), static_cast<uint32_t>((off << 4) | live));
-      if (use_smem_masks) {
-        seq_mask[u] = sh_masks[u];
+      if (lane == 31) {
+        sh_warp_tot[warp] = inc;
       }
-      u += 1;
-      word &= (word - 1u);
+      __syncthreads();
+      if (warp == 0) {
+        int winc = (lane < VERIFY_PLAN_WARPS) ? sh_warp_tot[lane] : 0;
+#pragma unroll
+        for (int o = 1; o < VERIFY_PLAN_WARPS; o <<= 1) {
+          const int n = __shfl_up_sync(FULL_MASK, winc, o);
+          if (lane >= o) {
+            winc += n;
+          }
+        }
+        if (lane < VERIFY_PLAN_WARPS) {
+          sh_warp_tot[lane] = winc;
+        }
+      }
+      __syncthreads();
+      const int warp_excl = (warp > 0) ? sh_warp_tot[warp - 1] : 0;
+      const int excl = sh_running + warp_excl + inc - cnt;
+      if (lw < tile_w) {
+        sh_prefix[lw] = static_cast<uint16_t>(excl);
+      }
+      __syncthreads();
+      if (tid == 0) {
+        sh_running += sh_warp_tot[VERIFY_PLAN_WARPS - 1];
+      }
+      __syncthreads();
     }
+
+    const int tile_union = sh_running;
+    const int tile_cap = min(tile_union, union_stride - tile_u_base);
+    if (tile_cap > 0) {
+      const bool use_smem_masks = (tile_cap <= VERIFY_SMEM_MASKS);
+      uint32_t *mask_buf = use_smem_masks ? sh_masks : (seq_mask + tile_u_base);
+      for (int lu = tid; lu < tile_cap; lu += VERIFY_PLAN_THREADS) {
+        mask_buf[lu] = 0u;
+      }
+      __syncthreads();
+
+      for (int qi = 0; qi < q_len; ++qi) {
+        const int pos = kv_len - q_len + qi;
+        if (pos < 0) {
+          continue;
+        }
+        const int t = seq * q_len + qi;
+        const int n_sel = n_selected[t];
+        const int max_complete = (pos + 1) / RATIO;
+        const int hi = min(max_complete, b_end);
+        const int32_t *sel_row = selected + static_cast<size_t>(t) * topk;
+        const uint32_t full_qmask = FULL_NIBBLE << (NIBBLE * qi);
+        for (int i = tid; i < n_sel; i += VERIFY_PLAN_THREADS) {
+          const int blk = sel_row[i];
+          if (blk >= b_begin && blk < hi) {
+            const int lw = (blk >> 5) - w0;
+            const int b = blk & 31;
+            const int lu = sh_prefix[lw] + __popc(sh_present[lw] & ((1u << b) - 1u));
+            if (lu < tile_cap) {
+              atomicOr(&mask_buf[lu], full_qmask);
+            }
+          }
+        }
+        if (tid == 0) {
+          const int rem = (pos + 1) & 3;
+          if (rem > 0) {
+            const int tblk = (pos + 1) >> 2;
+            if (tblk >= b_begin && tblk < b_end) {
+              const int lw = (tblk >> 5) - w0;
+              const int b = tblk & 31;
+              const int lu = sh_prefix[lw] + __popc(sh_present[lw] & ((1u << b) - 1u));
+              if (lu < tile_cap) {
+                atomicOr(&mask_buf[lu], ((1u << rem) - 1u) << (NIBBLE * qi));
+              }
+            }
+          }
+        }
+      }
+      __syncthreads();
+
+      for (int lw = tid; lw < tile_w; lw += VERIFY_PLAN_THREADS) {
+        uint32_t word = sh_present[lw];
+        int lu = sh_prefix[lw];
+        while (word != 0u && lu < tile_cap) {
+          const int bit = __ffs(word) - 1;
+          const int blk = ((w0 + lw) << 5) + bit;
+          const int key0 = blk * RATIO;
+          const int page_idx = key0 / block_size;
+          const int off = key0 - page_idx * block_size;
+          const int phys_page = (page_idx < max_pages_per_seq) ? seq_pages[page_idx] : 0;
+          int live = kv_len - key0;
+          if (live > RATIO) {
+            live = RATIO;
+          } else if (live < 0) {
+            live = 0;
+          }
+          const int u = tile_u_base + lu;
+          seq_desc[u] =
+              make_uint2(static_cast<uint32_t>(phys_page), static_cast<uint32_t>((off << 4) | live));
+          if (use_smem_masks) {
+            seq_mask[u] = sh_masks[lu];
+          }
+          lu += 1;
+          word &= (word - 1u);
+        }
+      }
+      tile_u_base += tile_cap;
+    }
+    __syncthreads();
   }
+
   if (tid == 0) {
-    union_count[seq] = total_union;
+    union_count[seq] = tile_u_base;
   }
 }
 
@@ -1175,6 +1407,10 @@ struct VerifyTcSmem {
       __half p[WARPS][VERIFY_ROWS_PER_WARP][VERIFY_STEP_KEYS + PAD];
     } kv;
     float out[VERIFY_EPILOGUE_ROWS][HEAD_DIM + PAD];
+    struct {
+      float weight[VERIFY_FUSED_MAX_SPLITS];
+      float inv_total;
+    } red;
   };
 };
 
@@ -1367,10 +1603,18 @@ __global__ void __launch_bounds__(WARPS * WARP, WARPS == VERIFY_WARPS_4 ? 3 : 2)
   const int slot = tc_slot(lane);
 
   const int total_qh = p.q_len * group;
-  const int n_union = p.union_count[seq];
+  const bool short_dense = (p.union_desc == nullptr);
+  const int kv_len = short_dense ? static_cast<int>(p.kv_lens[seq]) : 0;
+  const int n_union =
+      short_dense ? (kv_len > 0 ? (kv_len + RATIO - 1) / RATIO : 0) : p.union_count[seq];
+  const int active_splits = verify_active_splits(splits, n_union);
+  if (split >= active_splits) {
+    return;
+  }
   const int n_pairs = (n_union + 1) >> 1;
-  const int pair_begin = static_cast<int>(static_cast<long long>(n_pairs) * split / splits);
-  const int pair_end = static_cast<int>(static_cast<long long>(n_pairs) * (split + 1) / splits);
+  const int pair_begin = static_cast<int>(static_cast<long long>(n_pairs) * split / active_splits);
+  const int pair_end =
+      static_cast<int>(static_cast<long long>(n_pairs) * (split + 1) / active_splits);
   const int u_begin = pair_begin * 2;
   const int u_end = (pair_end * 2 < n_union) ? (pair_end * 2) : n_union;
 
@@ -1390,8 +1634,8 @@ __global__ void __launch_bounds__(WARPS * WARP, WARPS == VERIFY_WARPS_4 ? 3 : 2)
           out_h[d] = __float2half_rn(0.0f);
         }
       } else if (tid == 0) {
-        p.part_ml[(row * splits + split) * 2] = -FLT_MAX;
-        p.part_ml[(row * splits + split) * 2 + 1] = 0.0f;
+        vtc_st_cg_f32(&p.part_ml[(row * splits + split) * 2], -FLT_MAX);
+        vtc_st_cg_f32(&p.part_ml[(row * splits + split) * 2 + 1], 0.0f);
       }
     }
     return;
@@ -1442,36 +1686,58 @@ __global__ void __launch_bounds__(WARPS * WARP, WARPS == VERIFY_WARPS_4 ? 3 : 2)
   float m1 = -FLT_MAX;
   float l1 = 0.0f;
 
-  const uint2 *seq_desc = p.union_desc + static_cast<size_t>(seq) * p.union_stride;
-  const uint32_t *seq_mask = p.union_mask + static_cast<size_t>(seq) * p.union_stride;
+  const int32_t *seq_pages =
+      short_dense ? (p.block_tables + static_cast<size_t>(seq) * p.max_pages_per_seq) : nullptr;
+  const uint2 *seq_desc =
+      short_dense ? nullptr : (p.union_desc + static_cast<size_t>(seq) * p.union_stride);
+  const uint32_t *seq_mask =
+      short_dense ? nullptr : (p.union_mask + static_cast<size_t>(seq) * p.union_stride);
 
   VerifyPackedRaw raw_kv{};
   uint32_t cur_mask0 = 0u;
   uint32_t cur_mask1 = 0u;
   if constexpr (PACKED_INT8) {
     const bool has1_init = (u_begin + 1 < u_end);
-    const uint2 desc0_init = seq_desc[u_begin];
-    const uint2 desc1_init = has1_init ? seq_desc[u_begin + 1] : make_uint2(0u, 0u);
-    cur_mask0 = seq_mask[u_begin];
-    cur_mask1 = has1_init ? seq_mask[u_begin + 1] : 0u;
+    const uint2 desc0_init =
+        short_dense
+            ? dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size, kv_len, u_begin)
+            : seq_desc[u_begin];
+    const uint2 desc1_init =
+        has1_init
+            ? (short_dense ? dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size, kv_len,
+                                              u_begin + 1)
+                           : seq_desc[u_begin + 1])
+            : make_uint2(0u, 0u);
+    if (!short_dense) {
+      cur_mask0 = seq_mask[u_begin];
+      cur_mask1 = has1_init ? seq_mask[u_begin + 1] : 0u;
+    }
     const VerifyKvPairCtx init_ctx{p.k_cache, p.v_cache, desc0_init, desc1_init,
                                    has1_init, p.kv_heads, kv_h, p.block_size};
     load_verify_kv_pair_raw(init_ctx, raw_kv);
   }
 
   for (int u = u_begin; u < u_end; u += 2) {
-    uint32_t mask0;
-    uint32_t mask1;
+    const bool has1 = (u + 1 < u_end);
+    uint32_t mask0 = 0u;
+    uint32_t mask1 = 0u;
     if constexpr (PACKED_INT8) {
       store_verify_kv_pair_packed(raw_kv, sh);
       mask0 = cur_mask0;
       mask1 = cur_mask1;
     } else {
-      const bool has1 = (u + 1 < u_end);
-      const uint2 desc0 = seq_desc[u];
-      const uint2 desc1 = has1 ? seq_desc[u + 1] : make_uint2(0u, 0u);
-      mask0 = seq_mask[u];
-      mask1 = has1 ? seq_mask[u + 1] : 0u;
+      const uint2 desc0 =
+          short_dense ? dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size, kv_len, u)
+                      : seq_desc[u];
+      const uint2 desc1 =
+          has1 ? (short_dense
+                      ? dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size, kv_len, u + 1)
+                      : seq_desc[u + 1])
+               : make_uint2(0u, 0u);
+      if (!short_dense) {
+        mask0 = seq_mask[u];
+        mask1 = has1 ? seq_mask[u + 1] : 0u;
+      }
       const VerifyKvPairCtx kv_ctx{p.k_cache, p.v_cache, desc0, desc1,
                                    has1, p.kv_heads, kv_h, p.block_size};
       load_verify_kv_pair<false, FI, WARPS>(kv_ctx, sh);
@@ -1482,10 +1748,20 @@ __global__ void __launch_bounds__(WARPS * WARP, WARPS == VERIFY_WARPS_4 ? 3 : 2)
       const int u_next = u + 2;
       if (u_next < u_end) {
         const bool next_has1 = (u_next + 1 < u_end);
-        const uint2 next_desc0 = seq_desc[u_next];
-        const uint2 next_desc1 = next_has1 ? seq_desc[u_next + 1] : make_uint2(0u, 0u);
-        cur_mask0 = seq_mask[u_next];
-        cur_mask1 = next_has1 ? seq_mask[u_next + 1] : 0u;
+        const uint2 next_desc0 =
+            short_dense
+                ? dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size, kv_len, u_next)
+                : seq_desc[u_next];
+        const uint2 next_desc1 =
+            next_has1
+                ? (short_dense ? dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size,
+                                                  kv_len, u_next + 1)
+                               : seq_desc[u_next + 1])
+                : make_uint2(0u, 0u);
+        if (!short_dense) {
+          cur_mask0 = seq_mask[u_next];
+          cur_mask1 = next_has1 ? seq_mask[u_next + 1] : 0u;
+        }
         const VerifyKvPairCtx next_ctx{p.k_cache, p.v_cache, next_desc0, next_desc1,
                                        next_has1, p.kv_heads, kv_h, p.block_size};
         load_verify_kv_pair_raw(next_ctx, raw_kv);
@@ -1508,13 +1784,17 @@ __global__ void __launch_bounds__(WARPS * WARP, WARPS == VERIFY_WARPS_4 ? 3 : 2)
 
     const uint32_t vis0 =
         (qh0 < total_qh)
-            ? (((mask0 >> (NIBBLE * qi0)) & FULL_NIBBLE) |
-               (((mask1 >> (NIBBLE * qi0)) & FULL_NIBBLE) << 4))
+            ? (short_dense
+                   ? dense_pair_vis(kv_len, p.q_len, qi0, u, has1)
+                   : (((mask0 >> (NIBBLE * qi0)) & FULL_NIBBLE) |
+                      (((mask1 >> (NIBBLE * qi0)) & FULL_NIBBLE) << 4)))
             : 0u;
     const uint32_t vis1 =
         (qh1 < total_qh)
-            ? (((mask0 >> (NIBBLE * qi1)) & FULL_NIBBLE) |
-               (((mask1 >> (NIBBLE * qi1)) & FULL_NIBBLE) << 4))
+            ? (short_dense
+                   ? dense_pair_vis(kv_len, p.q_len, qi1, u, has1)
+                   : (((mask0 >> (NIBBLE * qi1)) & FULL_NIBBLE) |
+                      (((mask1 >> (NIBBLE * qi1)) & FULL_NIBBLE) << 4)))
             : 0u;
 
 #pragma unroll
@@ -1658,8 +1938,10 @@ __global__ void __launch_bounds__(WARPS * WARP, WARPS == VERIFY_WARPS_4 ? 3 : 2)
           static_cast<size_t>(seq * p.q_len + qi) * p.q_heads + kv_h * group + gh;
       if (splits == 1) {
         __half *dst = static_cast<__half *>(p.out) + row * HEAD_DIM;
+        const __half *gate = static_cast<const __half *>(p.gate);
         for (int d = tid; d < HEAD_DIM; d += THREADS) {
-          dst[d] = __float2half_rn(sh.out[r][d]);
+          dst[d] = apply_optional_gate(sh.out[r][d], gate, p.gate_row_stride, p.gate_head_stride,
+                                       row, p.q_heads, d);
         }
       } else {
         float *dst = p.part_acc + (row * splits + split) * HEAD_DIM;
@@ -1675,34 +1957,68 @@ __global__ void __launch_bounds__(WARPS * WARP, WARPS == VERIFY_WARPS_4 ? 3 : 2)
 __global__ void __launch_bounds__(VERIFY_REDUCE_THREADS)
     qsa_verify_reduce_kernel(const float *__restrict__ part_acc,
                              const float *__restrict__ part_ml,
+                             const int32_t *__restrict__ union_count,
+                             const uint32_t *__restrict__ kv_lens,
+                             int q_len,
+                             int q_heads,
                              int splits,
+                             const __half *__restrict__ gate,
+                             int64_t gate_row_stride,
+                             int64_t gate_head_stride,
                              __half *__restrict__ out) {
   __shared__ float weight[VERIFY_MAX_SPLITS];
-  __shared__ float mass[VERIFY_MAX_SPLITS];
+  __shared__ float sh_inv_total;
   __shared__ float lanes[VERIFY_REDUCE_LANES][VERIFY_REDUCE_DIMS];
   const size_t row = blockIdx.x;
   const int dl = threadIdx.x % VERIFY_REDUCE_DIMS;
   const int k = threadIdx.x / VERIFY_REDUCE_DIMS;
   const int d = blockIdx.y * VERIFY_REDUCE_DIMS + dl;
-  const float *ml = part_ml + row * splits * 2;
-  for (int sp = threadIdx.x; sp < splits; sp += VERIFY_REDUCE_THREADS) {
-    weight[sp] = ml[2 * sp];
-    mass[sp] = ml[2 * sp + 1];
-  }
-  __syncthreads();
-  float top = -FLT_MAX;
-  for (int sp = 0; sp < splits; ++sp) {
-    if (mass[sp] > 0.0f) {
-      top = fmaxf(top, weight[sp]);
+  const int seq = static_cast<int>(row / (static_cast<size_t>(q_len) * q_heads));
+  const int n_union = (union_count != nullptr)
+                          ? union_count[seq]
+                          : ((kv_lens[seq] > 0u)
+                                 ? static_cast<int>((kv_lens[seq] + RATIO - 1u) / RATIO)
+                                 : 0);
+  const int active_splits = verify_active_splits(splits, n_union);
+  const float2 *ml2 = reinterpret_cast<const float2 *>(part_ml + row * splits * 2);
+
+  if (k == 0) {
+    const int sp0 = dl;
+    const int sp1 = dl + WARP;
+    const float2 p0 = (sp0 < active_splits) ? ml2[sp0] : make_float2(-FLT_MAX, 0.0f);
+    const float2 p1 = (sp1 < active_splits) ? ml2[sp1] : make_float2(-FLT_MAX, 0.0f);
+    float top = -FLT_MAX;
+    if (p0.y > 0.0f) {
+      top = fmaxf(top, p0.x);
+    }
+    if (p1.y > 0.0f) {
+      top = fmaxf(top, p1.x);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      top = fmaxf(top, __shfl_xor_sync(FULL_MASK, top, off));
+    }
+    const float w0 = (p0.y > 0.0f) ? __expf(p0.x - top) : 0.0f;
+    const float w1 = (p1.y > 0.0f) ? __expf(p1.x - top) : 0.0f;
+    if (sp0 < active_splits) {
+      weight[sp0] = w0;
+    }
+    if (sp1 < active_splits) {
+      weight[sp1] = w1;
+    }
+    float total = fmaf(p0.y, w0, p1.y * w1);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      total += __shfl_xor_sync(FULL_MASK, total, off);
+    }
+    if (dl == 0) {
+      sh_inv_total = (total > 0.0f) ? (1.0f / total) : 0.0f;
     }
   }
   __syncthreads();
-  for (int sp = threadIdx.x; sp < splits; sp += VERIFY_REDUCE_THREADS) {
-    weight[sp] = mass[sp] > 0.0f ? __expf(weight[sp] - top) : 0.0f;
-  }
-  __syncthreads();
+
   float a = 0.0f;
-  for (int sp = k; sp < splits; sp += VERIFY_REDUCE_LANES) {
+  for (int sp = k; sp < active_splits; sp += VERIFY_REDUCE_LANES) {
     const float w = weight[sp];
     if (w > 0.0f) {
       a = fmaf(part_acc[(row * splits + sp) * HEAD_DIM + d], w, a);
@@ -1711,16 +2027,445 @@ __global__ void __launch_bounds__(VERIFY_REDUCE_THREADS)
   lanes[k][dl] = a;
   __syncthreads();
   if (k == 0) {
-    float total = 0.0f;
-    for (int sp = 0; sp < splits; ++sp) {
-      total = fmaf(mass[sp], weight[sp], total);
-    }
     float sum = 0.0f;
 #pragma unroll
     for (int kk = 0; kk < VERIFY_REDUCE_LANES; ++kk) {
       sum += lanes[kk][dl];
     }
-    out[row * HEAD_DIM + d] = __float2half_rn(total > 0.0f ? sum / total : 0.0f);
+    out[row * HEAD_DIM + d] = apply_optional_gate(sum * sh_inv_total, gate, gate_row_stride,
+                                                  gate_head_stride, row, q_heads, d);
+  }
+}
+
+// Single-kernel co-resident short-ctx TC verify attention + L2 barrier + fused sigmoid gate.
+template <bool PACKED_INT8, bool FI, int WARPS>
+__global__ void __launch_bounds__(WARPS * WARP, WARPS == VERIFY_WARPS_4 ? 3 : 2)
+    qsa_verify_tc_fused_gate_kernel(MistralrsQsaVerifyTcParams p, int group, int h_slices,
+                                    uint32_t *barrier) {
+  constexpr int THREADS = WARPS * WARP;
+  constexpr int SLICE_ROWS = WARPS * VERIFY_ROWS_PER_WARP;
+  constexpr int EPILOGUE_HALVES = WARPS / 2;
+  __shared__ VerifyTcSmem<WARPS> sh;
+  __shared__ uint32_t sh_ep;
+
+  const int seq = static_cast<int>(blockIdx.x);
+  const int kv_h = static_cast<int>(blockIdx.y) / h_slices;
+  const int h_slice = static_cast<int>(blockIdx.y) - kv_h * h_slices;
+  const int split = static_cast<int>(blockIdx.z);
+  const int splits = static_cast<int>(gridDim.z);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int qp = (lane >> 2) & 3;
+  const int slot = tc_slot(lane);
+
+  const int total_qh = p.q_len * group;
+  const int kv_len = static_cast<int>(p.kv_lens[seq]);
+  const int n_union = (kv_len > 0) ? ((kv_len + RATIO - 1) / RATIO) : 0;
+  const int active_splits = verify_fused_active_splits(splits, n_union);
+  if (split >= active_splits) {
+    return;
+  }
+  const bool direct_out = (active_splits == 1);
+  const int group_id = seq * (p.kv_heads * h_slices) + static_cast<int>(blockIdx.y);
+  uint32_t ep = 0u;
+  if (!direct_out) {
+    if (tid == 0) {
+      sh_ep = vtc_ld_acquire_gpu_u32(barrier + group_id * VERIFY_FUSED_BARRIER_STRIDE + 2);
+    }
+    __syncthreads();
+    ep = sh_ep;
+  }
+
+  const int n_pairs = (n_union + 1) >> 1;
+  const int pair_begin =
+      direct_out ? 0 : static_cast<int>(static_cast<long long>(n_pairs) * split / active_splits);
+  const int pair_end =
+      direct_out ? n_pairs
+                 : static_cast<int>(static_cast<long long>(n_pairs) * (split + 1) / active_splits);
+  const int u_begin = pair_begin * 2;
+  const int u_end = (pair_end * 2 < n_union) ? (pair_end * 2) : n_union;
+
+  if (u_begin >= u_end) {
+    for (int lr = 0; lr < SLICE_ROWS; ++lr) {
+      const int qh = h_slice * SLICE_ROWS + lr;
+      if (qh >= total_qh) {
+        break;
+      }
+      const int qi = qh / group;
+      const int gh = qh - qi * group;
+      const size_t row =
+          static_cast<size_t>(seq * p.q_len + qi) * p.q_heads + kv_h * group + gh;
+      if (direct_out) {
+        __half *out_h = static_cast<__half *>(p.out) + row * HEAD_DIM;
+        for (int d = tid; d < HEAD_DIM; d += THREADS) {
+          out_h[d] = __float2half_rn(0.0f);
+        }
+      } else if (tid == 0) {
+        vtc_st_cg_f32(&p.part_ml[(row * splits + split) * 2], -FLT_MAX);
+        vtc_st_cg_f32(&p.part_ml[(row * splits + split) * 2 + 1], 0.0f);
+      }
+    }
+    if (direct_out) {
+      return;
+    }
+  } else {
+    uint2 q_reg[16];
+    const int qh_a = h_slice * SLICE_ROWS + warp * VERIFY_ROWS_PER_WARP + slot;
+    if (qh_a < total_qh) {
+      const int qi_a = qh_a / group;
+      const int gh_a = qh_a - qi_a * group;
+      const size_t q_row =
+          (p.q_is_bhtd != 0)
+              ? (static_cast<size_t>(seq) * p.q_heads + kv_h * group + gh_a) * p.q_len + qi_a
+              : static_cast<size_t>(seq * p.q_len + qi_a) * p.q_heads + kv_h * group + gh_a;
+      const __half *q_ptr =
+          static_cast<const __half *>(p.q) + q_row * HEAD_DIM + qp * VERIFY_QP_DIMS;
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(q_ptr + v * 8));
+        q_reg[2 * v] = make_uint2(raw.x, raw.y);
+        q_reg[2 * v + 1] = make_uint2(raw.z, raw.w);
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 16; ++k) {
+        q_reg[k] = make_uint2(0u, 0u);
+      }
+    }
+
+    float acc_o[VERIFY_QP_TILES][8];
+#pragma unroll
+    for (int dt = 0; dt < VERIFY_QP_TILES; ++dt) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        acc_o[dt][i] = 0.0f;
+      }
+    }
+
+    const int r0_local = (lane & 1) + 4 * (lane >> 4);
+    const int r1_local = r0_local + 2;
+    const int qh0 = h_slice * SLICE_ROWS + warp * VERIFY_ROWS_PER_WARP + r0_local;
+    const int qh1 = h_slice * SLICE_ROWS + warp * VERIFY_ROWS_PER_WARP + r1_local;
+    const int qi0 = qh0 / group;
+    const int qi1 = qh1 / group;
+
+    float m0 = -FLT_MAX;
+    float l0 = 0.0f;
+    float m1 = -FLT_MAX;
+    float l1 = 0.0f;
+
+    const int32_t *seq_pages = p.block_tables + static_cast<size_t>(seq) * p.max_pages_per_seq;
+    VerifyPackedRaw raw_kv{};
+    if constexpr (PACKED_INT8) {
+      const bool has1_init = (u_begin + 1 < u_end);
+      const uint2 desc0_init =
+          dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size, kv_len, u_begin);
+      const uint2 desc1_init =
+          has1_init
+              ? dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size, kv_len, u_begin + 1)
+              : make_uint2(0u, 0u);
+      const VerifyKvPairCtx init_ctx{p.k_cache, p.v_cache, desc0_init, desc1_init,
+                                     has1_init, p.kv_heads, kv_h, p.block_size};
+      load_verify_kv_pair_raw(init_ctx, raw_kv);
+    }
+
+    for (int u = u_begin; u < u_end; u += 2) {
+      const bool has1 = (u + 1 < u_end);
+      if constexpr (PACKED_INT8) {
+        store_verify_kv_pair_packed(raw_kv, sh);
+      } else {
+        const uint2 desc0 =
+            dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size, kv_len, u);
+        const uint2 desc1 =
+            has1 ? dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size, kv_len, u + 1)
+                 : make_uint2(0u, 0u);
+        const VerifyKvPairCtx kv_ctx{p.k_cache, p.v_cache, desc0, desc1,
+                                     has1, p.kv_heads, kv_h, p.block_size};
+        load_verify_kv_pair<false, FI, WARPS>(kv_ctx, sh);
+      }
+      __syncthreads();
+
+      if constexpr (PACKED_INT8) {
+        const int u_next = u + 2;
+        if (u_next < u_end) {
+          const bool next_has1 = (u_next + 1 < u_end);
+          const uint2 next_desc0 =
+              dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size, kv_len, u_next);
+          const uint2 next_desc1 =
+              next_has1 ? dense_block_desc(seq_pages, p.max_pages_per_seq, p.block_size, kv_len,
+                                           u_next + 1)
+                        : make_uint2(0u, 0u);
+          const VerifyKvPairCtx next_ctx{p.k_cache, p.v_cache, next_desc0, next_desc1,
+                                         next_has1, p.kv_heads, kv_h, p.block_size};
+          load_verify_kv_pair_raw(next_ctx, raw_kv);
+        }
+      }
+
+      float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int ks = 0; ks < 16; ++ks) {
+        const uint2 bk =
+            *reinterpret_cast<const uint2 *>(&sh.kv.k[slot][qp * VERIFY_QP_DIMS + ks * 4]);
+        mma_m8n8k4(s, q_reg[ks].x, q_reg[ks].y, bk.x, bk.y);
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        s[i] += __shfl_xor_sync(FULL_MASK, s[i], 4);
+        s[i] += __shfl_xor_sync(FULL_MASK, s[i], 8);
+        s[i] *= p.scale;
+      }
+
+      const uint32_t vis0 =
+          (qh0 < total_qh) ? dense_pair_vis(kv_len, p.q_len, qi0, u, has1) : 0u;
+      const uint32_t vis1 =
+          (qh1 < total_qh) ? dense_pair_vis(kv_len, p.q_len, qi1, u, has1) : 0u;
+
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int c = tc_acc_col(lane, i);
+        const uint32_t vis = ((i & 2) == 0) ? vis0 : vis1;
+        if (((vis >> c) & 1u) == 0u) {
+          s[i] = -FLT_MAX;
+        }
+      }
+
+      float mx0 = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[4], s[5]));
+      mx0 = fmaxf(mx0, __shfl_xor_sync(FULL_MASK, mx0, 2));
+      float mx1 = fmaxf(fmaxf(s[2], s[3]), fmaxf(s[6], s[7]));
+      mx1 = fmaxf(mx1, __shfl_xor_sync(FULL_MASK, mx1, 2));
+
+      float pw[8];
+      if (mx0 > -FLT_MAX) {
+        const float new_m0 = fmaxf(m0, mx0);
+        if (m0 > -FLT_MAX && new_m0 > m0) {
+          const float alpha0 = __expf(m0 - new_m0);
+          l0 *= alpha0;
+#pragma unroll
+          for (int dt = 0; dt < VERIFY_QP_TILES; ++dt) {
+            acc_o[dt][0] *= alpha0;
+            acc_o[dt][1] *= alpha0;
+            acc_o[dt][4] *= alpha0;
+            acc_o[dt][5] *= alpha0;
+          }
+        }
+        m0 = new_m0;
+        pw[0] = (s[0] > -FLT_MAX) ? __expf(s[0] - m0) : 0.0f;
+        pw[1] = (s[1] > -FLT_MAX) ? __expf(s[1] - m0) : 0.0f;
+        pw[4] = (s[4] > -FLT_MAX) ? __expf(s[4] - m0) : 0.0f;
+        pw[5] = (s[5] > -FLT_MAX) ? __expf(s[5] - m0) : 0.0f;
+      } else {
+        pw[0] = 0.0f;
+        pw[1] = 0.0f;
+        pw[4] = 0.0f;
+        pw[5] = 0.0f;
+      }
+      float psum0 = pw[0] + pw[1] + pw[4] + pw[5];
+      psum0 += __shfl_xor_sync(FULL_MASK, psum0, 2);
+      l0 += psum0;
+
+      if (mx1 > -FLT_MAX) {
+        const float new_m1 = fmaxf(m1, mx1);
+        if (m1 > -FLT_MAX && new_m1 > m1) {
+          const float alpha1 = __expf(m1 - new_m1);
+          l1 *= alpha1;
+#pragma unroll
+          for (int dt = 0; dt < VERIFY_QP_TILES; ++dt) {
+            acc_o[dt][2] *= alpha1;
+            acc_o[dt][3] *= alpha1;
+            acc_o[dt][6] *= alpha1;
+            acc_o[dt][7] *= alpha1;
+          }
+        }
+        m1 = new_m1;
+        pw[2] = (s[2] > -FLT_MAX) ? __expf(s[2] - m1) : 0.0f;
+        pw[3] = (s[3] > -FLT_MAX) ? __expf(s[3] - m1) : 0.0f;
+        pw[6] = (s[6] > -FLT_MAX) ? __expf(s[6] - m1) : 0.0f;
+        pw[7] = (s[7] > -FLT_MAX) ? __expf(s[7] - m1) : 0.0f;
+      } else {
+        pw[2] = 0.0f;
+        pw[3] = 0.0f;
+        pw[6] = 0.0f;
+        pw[7] = 0.0f;
+      }
+      float psum1 = pw[2] + pw[3] + pw[6] + pw[7];
+      psum1 += __shfl_xor_sync(FULL_MASK, psum1, 2);
+      l1 += psum1;
+
+      if (qp == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          sh.kv.p[warp][tc_acc_row(lane, i)][tc_acc_col(lane, i)] = __float2half_rn(pw[i]);
+        }
+      }
+      __syncwarp(FULL_MASK);
+
+      if (__any_sync(FULL_MASK, (mx0 > -FLT_MAX) || (mx1 > -FLT_MAX))) {
+        const uint2 p_k0 = *reinterpret_cast<const uint2 *>(&sh.kv.p[warp][slot][0]);
+        const uint2 p_k4 = *reinterpret_cast<const uint2 *>(&sh.kv.p[warp][slot][4]);
+#pragma unroll
+        for (int dt = 0; dt < VERIFY_QP_TILES; ++dt) {
+          const int d_col = qp * VERIFY_QP_DIMS + dt * 8 + slot;
+          const int vr = vt_row(d_col);
+          const uint2 bv0 = *reinterpret_cast<const uint2 *>(&sh.kv.v_t[vr][vt_col(d_col, 0)]);
+          const uint2 bv4 = *reinterpret_cast<const uint2 *>(&sh.kv.v_t[vr][vt_col(d_col, 4)]);
+          mma_m8n8k4(acc_o[dt], p_k0.x, p_k0.y, bv0.x, bv0.y);
+          mma_m8n8k4(acc_o[dt], p_k4.x, p_k4.y, bv4.x, bv4.y);
+        }
+      }
+      __syncthreads();
+    }
+
+    const float inv0 = direct_out ? (l0 > 0.0f ? (1.0f / l0) : 0.0f) : 1.0f;
+    const float inv1 = direct_out ? (l1 > 0.0f ? (1.0f / l1) : 0.0f) : 1.0f;
+
+    for (int half_idx = 0; half_idx < EPILOGUE_HALVES; ++half_idx) {
+      if ((warp >> 1) == half_idx) {
+        const int local_warp = warp & 1;
+#pragma unroll
+        for (int dt = 0; dt < VERIFY_QP_TILES; ++dt) {
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            const int r = local_warp * VERIFY_ROWS_PER_WARP + tc_acc_row(lane, i);
+            const int d = qp * VERIFY_QP_DIMS + dt * 8 + tc_acc_col(lane, i);
+            const float scale_out = ((i & 2) == 0) ? inv0 : inv1;
+            sh.out[r][d] = acc_o[dt][i] * scale_out;
+          }
+        }
+        if (!direct_out && qp == 0 && ((lane & 2) == 0)) {
+          if (qh0 < total_qh) {
+            const size_t row0 =
+                static_cast<size_t>(seq * p.q_len + qi0) * p.q_heads + kv_h * group +
+                (qh0 - qi0 * group);
+            vtc_st_cg_f32(&p.part_ml[(row0 * splits + split) * 2], m0);
+            vtc_st_cg_f32(&p.part_ml[(row0 * splits + split) * 2 + 1], l0);
+          }
+          if (qh1 < total_qh) {
+            const size_t row1 =
+                static_cast<size_t>(seq * p.q_len + qi1) * p.q_heads + kv_h * group +
+                (qh1 - qi1 * group);
+            vtc_st_cg_f32(&p.part_ml[(row1 * splits + split) * 2], m1);
+            vtc_st_cg_f32(&p.part_ml[(row1 * splits + split) * 2 + 1], l1);
+          }
+        }
+      }
+      __syncthreads();
+
+      for (int r = 0; r < VERIFY_EPILOGUE_ROWS; ++r) {
+        const int qh = h_slice * SLICE_ROWS + half_idx * VERIFY_EPILOGUE_ROWS + r;
+        if (qh >= total_qh) {
+          break;
+        }
+        const int qi = qh / group;
+        const int gh = qh - qi * group;
+        const size_t row =
+            static_cast<size_t>(seq * p.q_len + qi) * p.q_heads + kv_h * group + gh;
+        if (direct_out) {
+          __half *dst = static_cast<__half *>(p.out) + row * HEAD_DIM;
+          const __half *gate = static_cast<const __half *>(p.gate);
+          for (int d = tid; d < HEAD_DIM; d += THREADS) {
+            dst[d] = apply_optional_gate(sh.out[r][d], gate, p.gate_row_stride, p.gate_head_stride,
+                                         row, p.q_heads, d);
+          }
+        } else {
+          float *dst = p.part_acc + (row * splits + split) * HEAD_DIM;
+          for (int d = tid; d < HEAD_DIM; d += THREADS) {
+            vtc_st_cg_f32(&dst[d], sh.out[r][d]);
+          }
+        }
+      }
+      __syncthreads();
+    }
+    if (direct_out) {
+      return;
+    }
+  }
+
+  // Dual-epoch L2 arrival barrier; last CTA resets alternate epoch slot for next launch/replay.
+  __syncthreads();
+  if (tid == 0) {
+    uint32_t *grp_bar = barrier + group_id * VERIFY_FUSED_BARRIER_STRIDE;
+    const uint32_t target = static_cast<uint32_t>(active_splits);
+    const uint32_t prev = vtc_atom_add_acq_rel_gpu_u32(grp_bar + ep, 1u);
+    if (prev + 1u == target) {
+      vtc_st_release_gpu_u32(grp_bar + (ep ^ 1u), 0u);
+      vtc_st_release_gpu_u32(grp_bar + 2, ep ^ 1u);
+    } else {
+      while (vtc_ld_acquire_gpu_u32(grp_bar + ep) < target) {
+      }
+    }
+  }
+  __syncthreads();
+
+  const int n_slice_rows = min(SLICE_ROWS, total_qh - h_slice * SLICE_ROWS);
+  const __half *gate = static_cast<const __half *>(p.gate);
+  for (int lr = split; lr < n_slice_rows; lr += active_splits) {
+    const int qh = h_slice * SLICE_ROWS + lr;
+    const int qi = qh / group;
+    const int gh = qh - qi * group;
+    const size_t row =
+        static_cast<size_t>(seq * p.q_len + qi) * p.q_heads + kv_h * group + gh;
+    if (warp == 0) {
+      const float2 *ml2 = reinterpret_cast<const float2 *>(p.part_ml + row * splits * 2);
+      const float2 ml =
+          (lane < active_splits) ? vtc_ld_cg_f32x2(ml2 + lane) : make_float2(-FLT_MAX, 0.0f);
+      float top = (ml.y > 0.0f) ? ml.x : -FLT_MAX;
+#pragma unroll
+      for (int off = WARP / 2; off > 0; off >>= 1) {
+        top = fmaxf(top, __shfl_xor_sync(FULL_MASK, top, off));
+      }
+      const float w = (lane < active_splits && ml.y > 0.0f) ? __expf(ml.x - top) : 0.0f;
+      if (lane < active_splits) {
+        sh.red.weight[lane] = w;
+      }
+      float total = ml.y * w;
+#pragma unroll
+      for (int off = WARP / 2; off > 0; off >>= 1) {
+        total += __shfl_xor_sync(FULL_MASK, total, off);
+      }
+      if (lane == 0) {
+        sh.red.inv_total = (total > 0.0f) ? (1.0f / total) : 0.0f;
+      }
+    }
+    __syncthreads();
+    const float inv = sh.red.inv_total;
+    __half *dst = static_cast<__half *>(p.out) + row * HEAD_DIM;
+    for (int d = tid; d < HEAD_DIM; d += THREADS) {
+      if (inv > 0.0f) {
+        float a = 0.0f;
+        for (int sp = 0; sp < active_splits; ++sp) {
+          const float w = sh.red.weight[sp];
+          if (w > 0.0f) {
+            a = fmaf(vtc_ld_cg_f32(&p.part_acc[(row * splits + sp) * HEAD_DIM + d]), w, a);
+          }
+        }
+        dst[d] = apply_optional_gate(a * inv, gate, p.gate_row_stride, p.gate_head_stride, row,
+                                     p.q_heads, d);
+      } else {
+        dst[d] = __float2half_rn(0.0f);
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <int WARPS>
+static inline void launch_verify_tc_fused(const MistralrsQsaVerifyTcParams &params,
+                                          dim3 tc_grid,
+                                          int group,
+                                          int h_slices,
+                                          uint32_t *barrier,
+                                          cudaStream_t s) {
+  constexpr int THREADS = WARPS * WARP;
+  if (params.packed_int8 != 0) {
+    qsa_verify_tc_fused_gate_kernel<true, true, WARPS>
+        <<<tc_grid, THREADS, 0, s>>>(params, group, h_slices, barrier);
+  } else if (params.flashinfer_layout != 0) {
+    qsa_verify_tc_fused_gate_kernel<false, true, WARPS>
+        <<<tc_grid, THREADS, 0, s>>>(params, group, h_slices, barrier);
+  } else {
+    qsa_verify_tc_fused_gate_kernel<false, false, WARPS>
+        <<<tc_grid, THREADS, 0, s>>>(params, group, h_slices, barrier);
   }
 }
 
@@ -1770,6 +2515,35 @@ extern "C" int32_t mistralrs_v100_qsa_verify_splits(
   return static_cast<int32_t>(want < 1 ? 1 : want);
 }
 
+extern "C" int32_t mistralrs_v100_qsa_verify_fused_splits(
+    int32_t n_seqs, int32_t q_len, int32_t q_heads, int32_t kv_heads, int32_t max_blocks) {
+  if (n_seqs < 1 || q_len < 1 || kv_heads < 1 || q_heads < kv_heads || q_heads % kv_heads != 0) {
+    return 0;
+  }
+  const int group = q_heads / kv_heads;
+  const int warps = verify_tc::verify_warps_for(q_len, group);
+  const int slice_rows = warps * verify_tc::VERIFY_ROWS_PER_WARP;
+  const int h_slices = (q_len * group + slice_rows - 1) / slice_rows;
+  const long long base_ctas = static_cast<long long>(n_seqs) * kv_heads * h_slices;
+  if (base_ctas > verify_tc::VERIFY_FUSED_MAX_CTAS) {
+    return 0;
+  }
+  const int max_pairs = (max_blocks + 1) / 2;
+  if (max_pairs <= verify_tc::VERIFY_FUSED_SINGLE_SPLIT_PAIRS ||
+      base_ctas > verify_tc::VERIFY_FUSED_MAX_GROUPS) {
+    return 1;
+  }
+  long long want = verify_tc::VERIFY_FUSED_MAX_CTAS / base_ctas;
+  if (want > verify_tc::VERIFY_FUSED_MAX_SPLITS) {
+    want = verify_tc::VERIFY_FUSED_MAX_SPLITS;
+  }
+  const int useful = (max_pairs + 3) / 4;
+  if (want > useful) {
+    want = useful;
+  }
+  return static_cast<int32_t>(want < 1 ? 1 : want);
+}
+
 extern "C" int32_t mistralrs_v100_qsa_verify_plan_and_attn(
     const MistralrsQsaVerifyTcParams *params, int64_t stream) {
   if (params == nullptr) {
@@ -1778,33 +2552,97 @@ extern "C" int32_t mistralrs_v100_qsa_verify_plan_and_attn(
   if (params->n_seqs <= 0 || params->q_len <= 0) {
     return cudaSuccess;
   }
+  const bool short_dense = (params->selected == nullptr || params->n_selected == nullptr);
   if (params->q_len > MAX_QUERIES || params->kv_heads < 1 ||
       params->q_heads % params->kv_heads != 0 || params->splits < 1 ||
       params->splits > verify_tc::VERIFY_MAX_SPLITS ||
-      (params->splits > 1 && (params->part_acc == nullptr || params->part_ml == nullptr))) {
+      (params->splits > 1 && (params->part_acc == nullptr || params->part_ml == nullptr)) ||
+      (!short_dense && (params->union_desc == nullptr || params->union_mask == nullptr ||
+                        params->union_count == nullptr))) {
     return cudaErrorInvalidValue;
   }
   const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-  verify_tc::qsa_verify_plan_kernel<<<params->n_seqs, verify_tc::VERIFY_PLAN_THREADS, 0, s>>>(
-      params->selected, params->n_selected, params->block_tables, params->kv_lens,
-      params->union_desc, params->union_mask, params->union_count, params->n_seqs, params->q_len,
-      params->topk, params->max_pages_per_seq, params->block_size, params->union_stride);
+  MistralrsQsaVerifyTcParams lp = *params;
+  if (short_dense) {
+    lp.union_desc = nullptr;
+    lp.union_mask = nullptr;
+    lp.union_count = nullptr;
+  } else {
+    verify_tc::qsa_verify_plan_kernel<<<lp.n_seqs, verify_tc::VERIFY_PLAN_THREADS, 0, s>>>(
+        lp.selected, lp.n_selected, lp.block_tables, lp.kv_lens, lp.union_desc, lp.union_mask,
+        lp.union_count, lp.n_seqs, lp.q_len, lp.topk, lp.max_pages_per_seq, lp.block_size,
+        lp.union_stride);
+  }
 
+  const int group = lp.q_heads / lp.kv_heads;
+  const int warps = verify_tc::verify_warps_for(lp.q_len, group);
+  const int slice_rows = warps * verify_tc::VERIFY_ROWS_PER_WARP;
+  const int h_slices = (lp.q_len * group + slice_rows - 1) / slice_rows;
+  const dim3 tc_grid(lp.n_seqs, lp.kv_heads * h_slices, lp.splits);
+  if (warps == verify_tc::VERIFY_WARPS_8) {
+    verify_tc::launch_verify_tc<verify_tc::VERIFY_WARPS_8>(lp, tc_grid, group, h_slices, s);
+  } else if (warps == verify_tc::VERIFY_WARPS_6) {
+    verify_tc::launch_verify_tc<verify_tc::VERIFY_WARPS_6>(lp, tc_grid, group, h_slices, s);
+  } else {
+    verify_tc::launch_verify_tc<verify_tc::VERIFY_WARPS_4>(lp, tc_grid, group, h_slices, s);
+  }
+  if (lp.splits > 1) {
+    const dim3 red_grid(static_cast<unsigned int>(lp.n_seqs * lp.q_len * lp.q_heads),
+                        HEAD_DIM / verify_tc::VERIFY_REDUCE_DIMS);
+    verify_tc::qsa_verify_reduce_kernel<<<red_grid, verify_tc::VERIFY_REDUCE_THREADS, 0, s>>>(
+        lp.part_acc, lp.part_ml, lp.union_count, lp.kv_lens, lp.q_len, lp.q_heads, lp.splits,
+        static_cast<const __half *>(lp.gate), lp.gate_row_stride, lp.gate_head_stride,
+        static_cast<__half *>(lp.out));
+  }
+  return cudaGetLastError();
+}
+
+extern "C" void mistralrs_v100_qsa_verify_fused_prewarm(int64_t stream) {
+  (void)verify_tc::get_verify_fused_barrier(reinterpret_cast<cudaStream_t>(stream));
+}
+
+extern "C" int32_t mistralrs_v100_qsa_verify_fused_gate(
+    const MistralrsQsaVerifyTcParams *params, int64_t stream) {
+  if (params == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  if (params->n_seqs <= 0 || params->q_len <= 0) {
+    return cudaSuccess;
+  }
+  if (params->selected != nullptr || params->n_selected != nullptr ||
+      params->q_len > MAX_QUERIES || params->kv_heads < 1 ||
+      params->q_heads % params->kv_heads != 0 || params->splits < 1 ||
+      params->splits > verify_tc::VERIFY_FUSED_MAX_SPLITS ||
+      (params->splits > 1 && (params->part_acc == nullptr || params->part_ml == nullptr))) {
+    return cudaErrorInvalidValue;
+  }
   const int group = params->q_heads / params->kv_heads;
   const int warps = verify_tc::verify_warps_for(params->q_len, group);
   const int slice_rows = warps * verify_tc::VERIFY_ROWS_PER_WARP;
   const int h_slices = (params->q_len * group + slice_rows - 1) / slice_rows;
-  const dim3 tc_grid(params->n_seqs, params->kv_heads * h_slices, params->splits);
-  if (warps == verify_tc::VERIFY_WARPS_6) {
-    verify_tc::launch_verify_tc<verify_tc::VERIFY_WARPS_6>(*params, tc_grid, group, h_slices, s);
-  } else {
-    verify_tc::launch_verify_tc<verify_tc::VERIFY_WARPS_4>(*params, tc_grid, group, h_slices, s);
+  const long long base_ctas = static_cast<long long>(params->n_seqs) * params->kv_heads * h_slices;
+  const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  uint32_t *barrier =
+      (params->splits > 1) ? verify_tc::get_verify_fused_barrier(s) : nullptr;
+  if (base_ctas * params->splits > verify_tc::VERIFY_FUSED_MAX_CTAS ||
+      (params->splits > 1 &&
+       (base_ctas > verify_tc::VERIFY_FUSED_MAX_GROUPS || barrier == nullptr))) {
+    return mistralrs_v100_qsa_verify_plan_and_attn(params, stream);
   }
-  if (params->splits > 1) {
-    const dim3 red_grid(static_cast<unsigned int>(params->n_seqs * params->q_len * params->q_heads),
-                        HEAD_DIM / verify_tc::VERIFY_REDUCE_DIMS);
-    verify_tc::qsa_verify_reduce_kernel<<<red_grid, verify_tc::VERIFY_REDUCE_THREADS, 0, s>>>(
-        params->part_acc, params->part_ml, params->splits, static_cast<__half *>(params->out));
+  MistralrsQsaVerifyTcParams lp = *params;
+  lp.union_desc = nullptr;
+  lp.union_mask = nullptr;
+  lp.union_count = nullptr;
+  const dim3 tc_grid(lp.n_seqs, lp.kv_heads * h_slices, lp.splits);
+  if (warps == verify_tc::VERIFY_WARPS_8) {
+    verify_tc::launch_verify_tc_fused<verify_tc::VERIFY_WARPS_8>(
+        lp, tc_grid, group, h_slices, barrier, s);
+  } else if (warps == verify_tc::VERIFY_WARPS_6) {
+    verify_tc::launch_verify_tc_fused<verify_tc::VERIFY_WARPS_6>(
+        lp, tc_grid, group, h_slices, barrier, s);
+  } else {
+    verify_tc::launch_verify_tc_fused<verify_tc::VERIFY_WARPS_4>(
+        lp, tc_grid, group, h_slices, barrier, s);
   }
   return cudaGetLastError();
 }

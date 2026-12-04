@@ -46,6 +46,29 @@ constexpr uint32_t REJECT_STATUS_OK = 0u;
 constexpr uint32_t REJECT_STATUS_ERR = 1u;
 constexpr int REJECT_OUT_WORDS = 3;
 
+constexpr int W4_GROUP = 64;
+constexpr uint32_t W4_MASK_LO = 0x000f000fu;
+constexpr uint32_t W4_MASK_HI = 0x00f000f0u;
+constexpr uint32_t W4_EXP_1024 = 0x64006400u;
+constexpr uint32_t W4_BIAS_1032 = 0x64086408u;
+constexpr uint32_t W4_INV16_F16 = 0x2c002c00u;
+constexpr uint32_t W4_NEG72_F16 = 0xd480d480u;
+constexpr int HEAD_WARPS = 8;
+constexpr int HEAD_THREADS = HEAD_WARPS * WARP;
+constexpr int HEAD_M_TILE = 8;
+constexpr int HEAD_CTA_N = 16;
+constexpr int HEAD_STAGE_LD = 16 + VEC_HALVES;
+constexpr uint32_t P2P_TOPK_TAG_PREFIX = 0xd0000000u;
+constexpr uint32_t P2P_TOPK_TAG_MASK = 0x0fffffffu;
+constexpr int P2P_TOPK_WIDE_PER_ROW = 2 * TOPK;
+constexpr int P2P_TOPK_WIDE_TOTAL = MAX_TOPK_ROWS * P2P_TOPK_WIDE_PER_ROW;
+
+constexpr int VERIFY_PACKED_COLS = 128;
+constexpr int VERIFY_TOP1_COL = 64;
+constexpr int VERIFY_PREP_OUT_WORDS = 3 + MAX_ROWS + MAX_SEL_STEPS;
+constexpr uint32_t VERIFY_PREP_STATUS_BOUNDS = 5u;
+constexpr int DFLASH_WINDOW = 2048;
+
 constexpr uint32_t F32_SIGN = 0x80000000u;
 constexpr uint32_t F32_MAG = 0x7fffffffu;
 constexpr uint32_t LOW_ALL = 0xffffffffu;
@@ -575,6 +598,7 @@ struct SelectorMultiArgs {
   float *lattice;
   uint32_t *drafts;
   float *probs;
+  uint32_t *next_input_ids;
   int32_t slots;
   int32_t steps;
   int32_t uniform_stride;
@@ -623,6 +647,9 @@ __global__ void __launch_bounds__(SEL_THREADS) selector_lattice_multi_kernel(con
 __global__ void __launch_bounds__(WARP) selector_walk_greedy_multi_kernel(const SelectorMultiArgs a) {
   const int slot = blockIdx.x;
   const int lane = threadIdx.x;
+  if (lane == 0 && a.next_input_ids != nullptr) {
+    a.next_input_ids[slot * (a.steps + 1)] = a.anchors[slot];
+  }
   int prev = 0;
   for (int s = 0; s < a.steps; ++s) {
     const int row = slot * a.steps + s;
@@ -644,7 +671,11 @@ __global__ void __launch_bounds__(WARP) selector_walk_greedy_multi_kernel(const 
       }
     }
     if (lane == 0) {
-      a.drafts[slot * a.steps + s] = a.ids[row * TOPK + idx];
+      const uint32_t tok = a.ids[row * TOPK + idx];
+      a.drafts[slot * a.steps + s] = tok;
+      if (a.next_input_ids != nullptr) {
+        a.next_input_ids[slot * (a.steps + 1) + 1 + s] = tok;
+      }
     }
     prev = idx;
   }
@@ -665,6 +696,9 @@ __global__ void __launch_bounds__(WARP) selector_walk_sampled_multi_kernel(const
 
   const int slot = blockIdx.x;
   const int lane = threadIdx.x;
+  if (lane == 0 && a.next_input_ids != nullptr) {
+    a.next_input_ids[slot * (a.steps + 1)] = a.anchors[slot];
+  }
   const float inv_t_f32 = a.specs[slot * SAMPLE_SPEC_FIELDS + 0];
   const int top_k_raw = static_cast<int>(a.specs[slot * SAMPLE_SPEC_FIELDS + 1] + 0.5f);
   const float top_p_f32 = a.specs[slot * SAMPLE_SPEC_FIELDS + 2];
@@ -803,7 +837,11 @@ __global__ void __launch_bounds__(WARP) selector_walk_sampled_multi_kernel(const
           }
         }
       }
-      a.drafts[slot * a.steps + step] = s_ids[chosen_slot];
+      const uint32_t chosen_tok = s_ids[chosen_slot];
+      a.drafts[slot * a.steps + step] = chosen_tok;
+      if (a.next_input_ids != nullptr) {
+        a.next_input_ids[slot * (a.steps + 1) + 1 + step] = chosen_tok;
+      }
     }
     prev_choice = __shfl_sync(FULL_MASK, chosen_slot, 0);
     __syncwarp();
@@ -1202,6 +1240,506 @@ __global__ void __launch_bounds__(KEY_THREADS) pack_sampled_drafter_out_kernel(c
   a.packed[idx] = val;
 }
 
+struct SelectGatherPeers {
+  uint64_t packets[MAX_WORLD];
+  uint64_t wide[MAX_WORLD];
+  uint64_t counters;
+  uint64_t globals;
+  int32_t rank;
+  int32_t world;
+  int32_t slot_elems;
+  int32_t wide_elems;
+  int32_t max_ctas;
+  int32_t max_globals;
+};
+
+struct W4HeadTopkArgs {
+  const void *x;
+  const uint8_t *w;
+  const __half *scales;
+  uint64_t *keys;
+  float *vals;
+  uint32_t *ids;
+  float *packed;
+  int32_t rows;
+  int32_t local_vocab;
+  int32_t k;
+  int32_t chunk_v;
+  int32_t num_chunks;
+  int32_t x_dt;
+  uint32_t vocab_base;
+  int32_t rank;
+  int32_t world;
+  int32_t pad;
+};
+
+__device__ __forceinline__ void mma_m8n8k4_sel(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+  asm volatile(
+      "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
+      "{%0,%1,%2,%3,%4,%5,%6,%7};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+      : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#else
+  __trap();
+#endif
+}
+
+__device__ __forceinline__ int tc_slot_sel(int lane) { return (lane & 3) + 4 * (lane >> 4); }
+__device__ __forceinline__ int tc_acc_row_sel(int lane, int i) { return (lane & 1) + (i & 2) + 4 * (lane >> 4); }
+__device__ __forceinline__ int tc_acc_col_sel(int lane, int i) {
+  return ((lane >> 1) & 1) * 2 + (i & 1) + ((i >> 2) & 1) * 4;
+}
+
+__device__ __forceinline__ uint32_t lop3_and_or_sel(uint32_t a, uint32_t b, uint32_t c) {
+  uint32_t r;
+  asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+  return r;
+}
+
+__device__ __forceinline__ uint4 dequant_w4_vec_sel(uint32_t packed, __half sc) {
+  const uint32_t b_u = W4_BIAS_1032;
+  const uint32_t inv16_u = W4_INV16_F16;
+  const uint32_t neg72_u = W4_NEG72_F16;
+  const __half2 bias = *reinterpret_cast<const __half2 *>(&b_u);
+  const __half2 inv16 = *reinterpret_cast<const __half2 *>(&inv16_u);
+  const __half2 neg72 = *reinterpret_cast<const __half2 *>(&neg72_u);
+  const __half2 sc2 = __half2half2(sc);
+
+  const uint32_t p0 = lop3_and_or_sel(packed, W4_MASK_LO, W4_EXP_1024);
+  const uint32_t p1 = lop3_and_or_sel(packed, W4_MASK_HI, W4_EXP_1024);
+  const uint32_t hi = packed >> 8;
+  const uint32_t p2 = lop3_and_or_sel(hi, W4_MASK_LO, W4_EXP_1024);
+  const uint32_t p3 = lop3_and_or_sel(hi, W4_MASK_HI, W4_EXP_1024);
+
+  uint4 out;
+  __half2 *h = reinterpret_cast<__half2 *>(&out);
+  h[0] = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p0), bias), sc2);
+  h[1] = __hmul2(__hfma2(*reinterpret_cast<const __half2 *>(&p1), inv16, neg72), sc2);
+  h[2] = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p2), bias), sc2);
+  h[3] = __hmul2(__hfma2(*reinterpret_cast<const __half2 *>(&p3), inv16, neg72), sc2);
+  return out;
+}
+
+__device__ __forceinline__ uint2 load_x_vec_w4_sel(const void *x, int32_t x_dt, int32_t m, int32_t k, int row_base,
+                                                   int grp, int pass, int lane) {
+  const int row = row_base + (lane >> 2);
+  if (row >= m) {
+    return make_uint2(0u, 0u);
+  }
+  const int k_in_grp = ((lane & 2) ? 32 : 0) + pass * 8 + (lane & 1) * 4;
+  const size_t off = static_cast<size_t>(row) * k + static_cast<size_t>(grp) * W4_GROUP + k_in_grp;
+  if (x_dt == DT_F32) {
+    const float4 v = *reinterpret_cast<const float4 *>(static_cast<const float *>(x) + off);
+    uint2 raw;
+    *reinterpret_cast<__half2 *>(&raw.x) = __floats2half2_rn(v.x, v.y);
+    *reinterpret_cast<__half2 *>(&raw.y) = __floats2half2_rn(v.z, v.w);
+    return raw;
+  }
+  return *reinterpret_cast<const uint2 *>(static_cast<const __half *>(x) + off);
+}
+
+template <int MT> struct HeadW4Smem {
+  union {
+    struct {
+      __half w[HEAD_WARPS][HEAD_CTA_N * HEAD_STAGE_LD];
+      __half x[HEAD_WARPS][MT * HEAD_M_TILE * HEAD_STAGE_LD];
+    } stage;
+    float red[HEAD_WARPS][MT * HEAD_M_TILE * HEAD_CTA_N];
+  } tc;
+  uint64_t topk[MT * HEAD_M_TILE][TOPK];
+};
+
+static_assert(sizeof(HeadW4Smem<8>) <= 48 * 1024, "HeadW4Smem<8> fits static 48 KB SMEM on SM70");
+static_assert(P2P_TOPK_WIDE_TOTAL == 2048, "P2P topk16 tail reservation is 2048 wide slots");
+
+template <int MT> __global__ void __launch_bounds__(HEAD_THREADS) w4_lm_head_topk16_kernel(const W4HeadTopkArgs a) {
+  __shared__ __align__(32) HeadW4Smem<MT> smem;
+  const int warp = threadIdx.x / WARP;
+  const int lane = threadIdx.x % WARP;
+  const int v_begin = blockIdx.x * a.chunk_v;
+  const int v_end = min(a.local_vocab, v_begin + a.chunk_v);
+  if (v_begin >= v_end) {
+    return;
+  }
+  const int groups = a.k / W4_GROUP;
+  const int w_row = lane >> 1;
+  const int w_half = lane & 1;
+  const int w_col = w_half * VEC_HALVES;
+  const int x_row = lane >> 2;
+  const int x_col = (lane & 3) * 4;
+  const int qp = (lane >> 2) & 3;
+  const int n_sub = qp & 1;
+  const int k_sub = qp >> 1;
+  const int slot = tc_slot_sel(lane);
+  __half *ws = smem.tc.stage.w[warp];
+  __half *xs = smem.tc.stage.x[warp];
+
+  uint64_t reg_list = 0ull;
+  if constexpr (MT > 1) {
+    for (int idx = threadIdx.x; idx < MT * HEAD_M_TILE * TOPK; idx += HEAD_THREADS) {
+      smem.topk[idx / TOPK][idx % TOPK] = 0ull;
+    }
+    __syncthreads();
+  }
+
+  for (int n0 = v_begin; n0 < v_end; n0 += HEAD_CTA_N) {
+    float acc[MT][8];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        acc[mt][i] = 0.0f;
+      }
+    }
+
+    const int v_row = min(n0 + w_row, a.local_vocab - 1);
+    const uint8_t *w_row_ptr = a.w + static_cast<size_t>(v_row) * (a.k / 2) + static_cast<size_t>(w_half) * 16;
+    const __half *sc_row_ptr = a.scales + static_cast<size_t>(v_row) * groups;
+
+    int grp = warp;
+    if (grp < groups) {
+      uint4 wp = __ldg(reinterpret_cast<const uint4 *>(w_row_ptr + static_cast<size_t>(grp) * 32));
+      __half sc = __ldg(sc_row_ptr + grp);
+      for (; grp < groups; grp += HEAD_WARPS) {
+        const int next_grp = grp + HEAD_WARPS;
+        uint4 next_wp = {};
+        __half next_sc = __float2half_rn(0.0f);
+        if constexpr (MT <= 4) {
+          if (next_grp < groups) {
+            next_wp = __ldg(reinterpret_cast<const uint4 *>(w_row_ptr + static_cast<size_t>(next_grp) * 32));
+            next_sc = __ldg(sc_row_ptr + next_grp);
+          }
+        }
+        const uint32_t words[4] = {wp.x, wp.y, wp.z, wp.w};
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+          const uint4 wd = dequant_w4_vec_sel(words[pass], sc);
+          *reinterpret_cast<uint4 *>(ws + w_row * HEAD_STAGE_LD + w_col) = wd;
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            *reinterpret_cast<uint2 *>(xs + (mt * HEAD_M_TILE + x_row) * HEAD_STAGE_LD + x_col) =
+                load_x_vec_w4_sel(a.x, a.x_dt, a.rows, a.k, mt * HEAD_M_TILE, grp, pass, lane);
+          }
+          __syncwarp();
+          const uint4 av = *reinterpret_cast<const uint4 *>(
+              ws + (n_sub * HEAD_M_TILE + slot) * HEAD_STAGE_LD + k_sub * VEC_HALVES);
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            const uint4 bv = *reinterpret_cast<const uint4 *>(
+                xs + (mt * HEAD_M_TILE + slot) * HEAD_STAGE_LD + k_sub * VEC_HALVES);
+            mma_m8n8k4_sel(acc[mt], av.x, av.y, bv.x, bv.y);
+            mma_m8n8k4_sel(acc[mt], av.z, av.w, bv.z, bv.w);
+          }
+          __syncwarp();
+        }
+        if constexpr (MT <= 4) {
+          wp = next_wp;
+          sc = next_sc;
+        } else if (next_grp < groups) {
+          wp = __ldg(reinterpret_cast<const uint4 *>(w_row_ptr + static_cast<size_t>(next_grp) * 32));
+          sc = __ldg(sc_row_ptr + next_grp);
+        }
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        acc[mt][i] += __shfl_xor_sync(FULL_MASK, acc[mt][i], 8);
+        if (k_sub == 0) {
+          const int m_idx = mt * HEAD_M_TILE + tc_acc_col_sel(lane, i);
+          const int n_idx = n_sub * HEAD_M_TILE + tc_acc_row_sel(lane, i);
+          smem.tc.red[warp][m_idx * HEAD_CTA_N + n_idx] = acc[mt][i];
+        }
+      }
+    }
+    __syncthreads();
+    if constexpr (MT == 1) {
+      if (warp < a.rows) {
+        uint64_t cand = 0ull;
+        if (lane < HEAD_CTA_N && n0 + lane < v_end) {
+          float sum = 0.0f;
+#pragma unroll
+          for (int w = 0; w < HEAD_WARPS; ++w) {
+            sum += smem.tc.red[w][warp * HEAD_CTA_N + lane];
+          }
+          cand = topk_key(sum, a.vocab_base + static_cast<uint32_t>(n0 + lane));
+        }
+        warp_topk_offer(reg_list, cand, lane);
+      }
+    } else {
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        const int r = mt * HEAD_M_TILE + warp;
+        if (r < a.rows) {
+          uint64_t list = lane < TOPK ? smem.topk[r][lane] : 0ull;
+          uint64_t cand = 0ull;
+          if (lane < HEAD_CTA_N && n0 + lane < v_end) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < HEAD_WARPS; ++w) {
+              sum += smem.tc.red[w][r * HEAD_CTA_N + lane];
+            }
+            cand = topk_key(sum, a.vocab_base + static_cast<uint32_t>(n0 + lane));
+          }
+          warp_topk_offer(list, cand, lane);
+          if (lane < TOPK) {
+            smem.topk[r][lane] = list;
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if constexpr (MT == 1) {
+    if (warp < a.rows && lane < TOPK) {
+      a.keys[(static_cast<size_t>(warp) * a.num_chunks + blockIdx.x) * TOPK + lane] = reg_list;
+    }
+  } else {
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const int r = mt * HEAD_M_TILE + warp;
+      if (r < a.rows && lane < TOPK) {
+        a.keys[(static_cast<size_t>(r) * a.num_chunks + blockIdx.x) * TOPK + lane] = smem.topk[r][lane];
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ uint64_t merge_chunk_keys_warp0(const uint64_t *keys, int n, uint64_t *best, int warp,
+                                                           int lane) {
+  uint64_t list = 0ull;
+  for (int i0 = warp * WARP; i0 < n; i0 += TK_THREADS) {
+    const int i = i0 + lane;
+    warp_topk_offer(list, i < n ? keys[i] : 0ull, lane);
+  }
+  if (lane < TOPK) {
+    best[warp * TOPK + lane] = list;
+  }
+  __syncthreads();
+  if (warp != 0) {
+    return 0ull;
+  }
+  list = 0ull;
+  for (int i0 = 0; i0 < TK_WARPS * TOPK; i0 += WARP) {
+    warp_topk_offer(list, best[i0 + lane], lane);
+  }
+  return list;
+}
+
+__global__ void __launch_bounds__(TK_THREADS) w4_head_topk16_merge_local_kernel(const W4HeadTopkArgs a) {
+  __shared__ uint64_t best[TK_WARPS * TOPK];
+  const int warp = threadIdx.x / WARP;
+  const int lane = threadIdx.x % WARP;
+  const int row = blockIdx.x;
+  const int n = a.num_chunks * TOPK;
+  const uint64_t list = merge_chunk_keys_warp0(a.keys + static_cast<size_t>(row) * n, n, best, warp, lane);
+  if (warp == 0 && lane < TOPK) {
+    float v;
+    uint32_t id;
+    topk_unkey(list, v, id);
+    a.vals[row * TOPK + lane] = v;
+    a.ids[row * TOPK + lane] = id;
+  }
+}
+
+__global__ void __launch_bounds__(TK_THREADS) w4_head_topk16_merge_pack_kernel(const W4HeadTopkArgs a) {
+  __shared__ uint64_t best[TK_WARPS * TOPK];
+  const int warp = threadIdx.x / WARP;
+  const int lane = threadIdx.x % WARP;
+  const int row = blockIdx.x;
+  const int n = a.num_chunks * TOPK;
+  for (int idx = threadIdx.x; idx < a.world * TOPK; idx += TK_THREADS) {
+    const int r = idx / TOPK;
+    const int k = idx % TOPK;
+    if (r != a.rank) {
+      float *dst = a.packed + ((static_cast<size_t>(r) * a.rows + row) * TOPK + k) * LIMBS;
+      store_limbs(dst, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
+    }
+  }
+  const uint64_t list = merge_chunk_keys_warp0(a.keys + static_cast<size_t>(row) * n, n, best, warp, lane);
+  if (warp == 0 && lane < TOPK) {
+    float *dst = a.packed + ((static_cast<size_t>(a.rank) * a.rows + row) * TOPK + lane) * LIMBS;
+    store_limbs(dst, pack_u64_limbs(list));
+  }
+}
+
+// Tail wide[wide_elems-2048..wide_elems] and counters[max_ctas-64..max_ctas] are disjoint from hc_mix.
+__global__ void __launch_bounds__(TK_THREADS)
+    w4_head_topk16_merge_p2p_kernel(const W4HeadTopkArgs a, const SelectGatherPeers p) {
+  __shared__ uint64_t best[TK_WARPS * TOPK];
+  const int warp = threadIdx.x / WARP;
+  const int lane = threadIdx.x % WARP;
+  const int row = blockIdx.x;
+  const int n = a.num_chunks * TOPK;
+  uint64_t list = merge_chunk_keys_warp0(a.keys + static_cast<size_t>(row) * n, n, best, warp, lane);
+  if (warp != 0) {
+    return;
+  }
+  const int ctr_idx = p.max_ctas - 1 - row;
+  uint32_t gen = 0u;
+  if (lane == 0) {
+    gen = reinterpret_cast<uint32_t *>(p.counters)[ctr_idx] + 1u;
+    reinterpret_cast<uint32_t *>(p.counters)[ctr_idx] = gen;
+  }
+  gen = __shfl_sync(FULL_MASK, gen, 0);
+  const int slot = static_cast<int>(gen & 1u);
+  const uint32_t tag = P2P_TOPK_TAG_PREFIX | (gen & P2P_TOPK_TAG_MASK);
+  const int base = p.wide_elems - P2P_TOPK_WIDE_TOTAL + row * P2P_TOPK_WIDE_PER_ROW;
+  const uint32_t lo = static_cast<uint32_t>(list & LOW_ALL);
+  const uint32_t hi = static_cast<uint32_t>(list >> KEY_SHIFT);
+  const uint32_t hi_shifted = __shfl_sync(FULL_MASK, hi, lane & (TOPK - 1));
+  const uint32_t my_word = lane < TOPK ? lo : hi_shifted;
+  const uint2 pkt = make_uint2(tag, my_word);
+  for (int peer = 0; peer < p.world; ++peer) {
+    if (peer != p.rank) {
+      uint2 *dst = reinterpret_cast<uint2 *>(p.wide[peer]) +
+                   (static_cast<size_t>(slot) * p.world + p.rank) * p.wide_elems + base + lane;
+      asm volatile("st.volatile.global.v2.u32 [%0], {%1, %2};" ::"l"(dst), "r"(pkt.x), "r"(pkt.y) : "memory");
+    }
+  }
+  for (int src = 0; src < p.world; ++src) {
+    if (src == p.rank) {
+      continue;
+    }
+    const uint2 *src_ptr = reinterpret_cast<const uint2 *>(p.wide[p.rank]) +
+                           (static_cast<size_t>(slot) * p.world + src) * p.wide_elems + base + lane;
+    uint2 got;
+    do {
+      asm volatile("ld.volatile.global.v2.u32 {%0, %1}, [%2];"
+                   : "=r"(got.x), "=r"(got.y)
+                   : "l"(src_ptr)
+                   : "memory");
+    } while (got.x != tag);
+    const uint32_t peer_hi = __shfl_sync(FULL_MASK, got.y, (lane & (TOPK - 1)) + TOPK);
+    const uint64_t cand = lane < TOPK
+                              ? (static_cast<uint64_t>(got.y) | (static_cast<uint64_t>(peer_hi) << KEY_SHIFT))
+                              : 0ull;
+    warp_topk_offer(list, cand, lane);
+  }
+  if (lane < TOPK) {
+    float v;
+    uint32_t id;
+    topk_unkey(list, v, id);
+    a.vals[row * TOPK + lane] = v;
+    a.ids[row * TOPK + lane] = id;
+  }
+}
+
+void launch_w4_head_stage1(const W4HeadTopkArgs &a, cudaStream_t st) {
+  const int mt = (a.rows + HEAD_M_TILE - 1) / HEAD_M_TILE;
+  switch (mt) {
+    case 1: w4_lm_head_topk16_kernel<1><<<a.num_chunks, HEAD_THREADS, 0, st>>>(a); break;
+    case 2: w4_lm_head_topk16_kernel<2><<<a.num_chunks, HEAD_THREADS, 0, st>>>(a); break;
+    case 3: w4_lm_head_topk16_kernel<3><<<a.num_chunks, HEAD_THREADS, 0, st>>>(a); break;
+    case 4: w4_lm_head_topk16_kernel<4><<<a.num_chunks, HEAD_THREADS, 0, st>>>(a); break;
+    case 5: w4_lm_head_topk16_kernel<5><<<a.num_chunks, HEAD_THREADS, 0, st>>>(a); break;
+    case 6: w4_lm_head_topk16_kernel<6><<<a.num_chunks, HEAD_THREADS, 0, st>>>(a); break;
+    case 7: w4_lm_head_topk16_kernel<7><<<a.num_chunks, HEAD_THREADS, 0, st>>>(a); break;
+    default: w4_lm_head_topk16_kernel<8><<<a.num_chunks, HEAD_THREADS, 0, st>>>(a); break;
+  }
+}
+
+bool valid_w4_head_args(const W4HeadTopkArgs *a) {
+  return a->rows >= 1 && a->rows <= MAX_TOPK_ROWS && a->local_vocab >= TOPK && a->local_vocab % HEAD_CTA_N == 0 &&
+         a->k >= W4_GROUP && a->k % W4_GROUP == 0 && a->chunk_v >= HEAD_CTA_N && a->chunk_v % HEAD_CTA_N == 0 &&
+         a->num_chunks == (a->local_vocab + a->chunk_v - 1) / a->chunk_v;
+}
+
+struct SpecVerifyPrepArgs {
+  const float *packed_logits;
+  const uint32_t *prev_drafts;
+  int32_t *drafter_scalars;
+  uint32_t *drafter_anchor;
+  uint32_t *verify_out;
+  int32_t staged_len;
+  int32_t base_len;
+  int32_t prev_valid_len;
+  uint32_t vocab_bound;
+};
+
+__global__ void __launch_bounds__(WARP) spec_verify_and_prep_kernel(const SpecVerifyPrepArgs a) {
+  const int lane = threadIdx.x;
+  const int rows = a.staged_len + 1;
+  const float raw_f = lane < rows ? a.packed_logits[lane * VERIFY_PACKED_COLS + VERIFY_TOP1_COL] : 0.0f;
+  const uint32_t prev_d = lane < a.staged_len ? a.prev_drafts[lane] : 0u;
+  bool ok = true;
+  uint32_t tok = 0u;
+  if (lane < rows) {
+    if (!isfinite(raw_f) || raw_f < 0.0f || floorf(raw_f) != raw_f) {
+      ok = false;
+    } else {
+      tok = static_cast<uint32_t>(raw_f);
+      if (tok >= a.vocab_bound) {
+        ok = false;
+      }
+    }
+  }
+  const unsigned bad_mask = __ballot_sync(FULL_MASK, lane < rows && !ok);
+  const unsigned mismatch_mask = __ballot_sync(FULL_MASK, lane < a.staged_len && tok != prev_d);
+  const int accepted = bad_mask != 0u ? 0 : (mismatch_mask != 0u ? (__ffs(mismatch_mask) - 1) : a.staged_len);
+  const uint32_t bonus_raw = __shfl_sync(FULL_MASK, tok, accepted);
+  const uint32_t bonus = bad_mask != 0u ? 0u : bonus_raw;
+  const int keep_rows = accepted + 1;
+  if (lane == 0) {
+    a.verify_out[0] = bad_mask != 0u ? REJECT_STATUS_ERR : REJECT_STATUS_OK;
+    a.verify_out[1] = static_cast<uint32_t>(accepted);
+    a.verify_out[2] = bonus;
+    a.drafter_scalars[0] = a.base_len;
+    a.drafter_scalars[1] = a.base_len + keep_rows;
+    a.drafter_scalars[2] = min(a.prev_valid_len + keep_rows, DFLASH_WINDOW - 1);
+    a.drafter_anchor[0] = bonus;
+  }
+  if (lane < rows) {
+    a.verify_out[3 + lane] = ok ? tok : __float_as_uint(raw_f);
+  }
+  if (lane < a.staged_len) {
+    a.verify_out[3 + MAX_ROWS + lane] = prev_d;
+  }
+}
+
+struct SpecPrepVerifiedArgs {
+  const uint32_t *outcomes;
+  const uint32_t *prev_drafts;
+  int32_t *drafter_scalars;
+  uint32_t *drafter_anchor;
+  uint32_t *verify_out;
+  int32_t staged_len;
+  int32_t base_len;
+  int32_t prev_valid_len;
+  uint32_t vocab_bound;
+};
+
+__global__ void __launch_bounds__(WARP) spec_prep_from_verified_kernel(const SpecPrepVerifiedArgs a) {
+  const int lane = threadIdx.x;
+  if (lane == 0) {
+    const uint32_t acc_raw = a.outcomes[0];
+    const uint32_t bonus_raw = a.outcomes[1];
+    const uint32_t st_raw = a.outcomes[2];
+    const bool valid =
+        st_raw == REJECT_STATUS_OK && acc_raw <= static_cast<uint32_t>(a.staged_len) && bonus_raw < a.vocab_bound;
+    const int accepted = valid ? static_cast<int>(acc_raw) : 0;
+    const uint32_t bonus = valid ? bonus_raw : 0u;
+    const int keep_rows = accepted + 1;
+    a.verify_out[0] = valid ? REJECT_STATUS_OK : (st_raw != REJECT_STATUS_OK ? st_raw : VERIFY_PREP_STATUS_BOUNDS);
+    a.verify_out[1] = static_cast<uint32_t>(accepted);
+    a.verify_out[2] = bonus;
+    a.drafter_scalars[0] = a.base_len;
+    a.drafter_scalars[1] = a.base_len + keep_rows;
+    a.drafter_scalars[2] = min(a.prev_valid_len + keep_rows, DFLASH_WINDOW - 1);
+    a.drafter_anchor[0] = bonus;
+  }
+  if (lane < MAX_ROWS) {
+    a.verify_out[3 + lane] = 0u;
+  }
+  if (lane < a.staged_len) {
+    a.verify_out[3 + MAX_ROWS + lane] = a.prev_drafts[lane];
+  }
+}
+
 } // namespace
 
 extern "C" int32_t mistralrs_glm5_drafter_select_shard_topk16_pack(const ShardTopkPackArgs *a, int64_t stream) {
@@ -1311,5 +1849,72 @@ extern "C" int32_t mistralrs_glm5_drafter_select_sparse_topk_reject_multi(const 
   }
   const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
   sparse_topk_reject_multi_kernel<<<a->n_slots, WARP, 0, st>>>(*a);
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_select_w4_head_topk16_local(const W4HeadTopkArgs *a, int64_t stream) {
+  if (!valid_w4_head_args(a)) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+  launch_w4_head_stage1(*a, st);
+  w4_head_topk16_merge_local_kernel<<<a->rows, TK_THREADS, 0, st>>>(*a);
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_select_w4_head_topk16_pack(const W4HeadTopkArgs *a, int64_t stream) {
+  if (!valid_w4_head_args(a) || a->world < 1 || a->world > MAX_WORLD || a->rank < 0 || a->rank >= a->world) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+  launch_w4_head_stage1(*a, st);
+  w4_head_topk16_merge_pack_kernel<<<a->rows, TK_THREADS, 0, st>>>(*a);
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_select_w4_head_topk16_p2p(const W4HeadTopkArgs *a,
+                                                                    const SelectGatherPeers *peers,
+                                                                    int64_t stream) {
+  if (!valid_w4_head_args(a) || peers == nullptr || peers->world < 2 || peers->world > MAX_WORLD ||
+      peers->rank < 0 || peers->rank >= peers->world || peers->wide_elems < P2P_TOPK_WIDE_TOTAL ||
+      peers->max_ctas < MAX_TOPK_ROWS) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+  launch_w4_head_stage1(*a, st);
+  w4_head_topk16_merge_p2p_kernel<<<a->rows, TK_THREADS, 0, st>>>(*a, *peers);
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_select_topk16_p2p_merge_only(const W4HeadTopkArgs *a,
+                                                                       const SelectGatherPeers *peers,
+                                                                       int64_t stream) {
+  if (a->rows < 1 || a->rows > MAX_TOPK_ROWS || a->num_chunks < 1 || peers == nullptr || peers->world < 2 ||
+      peers->world > MAX_WORLD || peers->rank < 0 || peers->rank >= peers->world ||
+      peers->wide_elems < P2P_TOPK_WIDE_TOTAL || peers->max_ctas < MAX_TOPK_ROWS) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+  w4_head_topk16_merge_p2p_kernel<<<a->rows, TK_THREADS, 0, st>>>(*a, *peers);
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_select_spec_verify_prep(const SpecVerifyPrepArgs *a, int64_t stream) {
+  if (a->staged_len < 1 || a->staged_len > MAX_SEL_STEPS || a->vocab_bound == 0u || a->base_len < 0 ||
+      a->prev_valid_len < 0) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+  spec_verify_and_prep_kernel<<<1, WARP, 0, st>>>(*a);
+  return static_cast<int32_t>(cudaGetLastError());
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_select_spec_prep_verified(const SpecPrepVerifiedArgs *a, int64_t stream) {
+  if (a->staged_len < 1 || a->staged_len > MAX_SEL_STEPS || a->vocab_bound == 0u || a->base_len < 0 ||
+      a->prev_valid_len < 0) {
+    return static_cast<int32_t>(cudaErrorInvalidValue);
+  }
+  const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+  spec_prep_from_verified_kernel<<<1, WARP, 0, st>>>(*a);
   return static_cast<int32_t>(cudaGetLastError());
 }

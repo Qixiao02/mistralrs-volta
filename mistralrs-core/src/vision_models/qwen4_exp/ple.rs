@@ -43,7 +43,11 @@ fn resident_bytes(rows: usize, head_dim: usize, bits: usize) -> usize {
 #[cfg(feature = "cuda")]
 pub(crate) fn planned_resident_table_bytes(cfg: &TextConfig, ple: &PleConfig) -> usize {
     #[cfg(feature = "v100")]
-    if crate::v100::models::qwen4_exp::table_in_host_memory(cfg.ple_embedding_dtype.as_deref()) {
+    if crate::v100::models::qwen4_exp::table_in_host_memory(
+        cfg.ple_embedding_dtype.as_deref(),
+        cfg.quantization_config.as_ref(),
+        ple.layer_idx,
+    ) {
         return 0;
     }
     let rows = PleHash::new(cfg, ple, 0).vocab_sizes.iter().sum::<u64>() as usize;
@@ -1057,7 +1061,9 @@ fn verify_hash_buffers(raw: &MmapedSafetensors, prefix: &str, hash: &PleHash) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vision_models::qwen4_exp::config::tests::flash_next_text_config;
+    use crate::vision_models::qwen4_exp::config::tests::{
+        flash_next_text_config, qwen4_35b_a3b_text_config,
+    };
 
     #[cfg(feature = "cuda")]
     #[test]
@@ -1161,5 +1167,76 @@ mod tests {
         hash.rows(&tokens[5..], 0, &[Some(248044), Some(553)], &mut split);
         hash.rows(&tokens, 5, &[None, None], &mut rows);
         assert_eq!(split, rows);
+    }
+
+    #[test]
+    fn qwen4_35b_a3b_ple_hash_matches_checkpoint_rows() {
+        const CHECKPOINT_ROWS: u64 = 160_003_584;
+        const CHECKPOINT_SHARDS: u64 = 128;
+        let cfg = qwen4_35b_a3b_text_config(4);
+        let ple = cfg.ple().unwrap().unwrap();
+        let hash = PleHash::new(&cfg, &ple, 0);
+        assert_eq!(hash.num_heads(), 16);
+        assert_eq!(ple.head_dim(), 128);
+        assert_eq!(
+            &hash.vocab_sizes[..3],
+            &[10_000_019, 10_000_079, 10_000_103]
+        );
+        assert_eq!(&hash.offsets[..3], &[0, 10_000_019, 20_000_098]);
+        let sum: u64 = hash.vocab_sizes.iter().sum();
+        assert_eq!(sum, 160_003_086);
+        let div = cfg.make_ngram_vocab_size_divisible_by.unwrap() as u64;
+        let padded = sum.div_ceil(div) * div;
+        assert_eq!(padded, CHECKPOINT_ROWS);
+        assert_eq!(padded / CHECKPOINT_SHARDS, 1_250_028);
+
+        let tokens = [9707, 11, 1879, 248044, 553, 1024];
+        let mut rows = vec![0u64; hash.num_heads()];
+        let mut split = vec![0u64; hash.num_heads()];
+        hash.rows(&tokens, 5, &[None, None], &mut rows);
+        hash.rows(&tokens[5..], 0, &[Some(248044), Some(553)], &mut split);
+        assert_eq!(rows, split);
+    }
+
+    #[cfg(all(feature = "cuda", feature = "v100"))]
+    #[test]
+    fn planned_table_bytes_zero_for_v100_quantized_fp8_ple() {
+        if !crate::v100::enabled() {
+            return;
+        }
+        let mut cfg = qwen4_35b_a3b_text_config(4);
+        let ple = cfg.ple().unwrap().unwrap();
+        assert!(planned_resident_table_bytes(&cfg, &ple) > 0);
+
+        cfg.quantization_config = Some(
+            serde_json::from_value(serde_json::json!({
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "config_groups": {
+                    "group_0": {
+                        "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
+                        "targets": ["model.language_model.layers.0.mlp.experts"]
+                    },
+                    "group_1": {
+                        "weights": {"dynamic": false, "num_bits": 8, "type": "float"},
+                        "input_activations": {"dynamic": false, "num_bits": 8, "type": "float"},
+                        "targets": ["model.language_model.layers.1.ple.ple_embedding.ngram_embedding"]
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        assert_eq!(planned_resident_table_bytes(&cfg, &ple), 0);
+
+        cfg.quantization_config = Some(
+            serde_json::from_value(serde_json::json!({
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [128, 128],
+                "modules_to_not_convert": ["lm_head", "model.language_model.layers.1.ple.key_proj"]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(planned_resident_table_bytes(&cfg, &ple), 0);
     }
 }

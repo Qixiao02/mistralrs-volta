@@ -2,19 +2,29 @@
 
 发布标签按语义化版本 `v0.x.y` 维护；底层 Rust CLI crate 沿用上游 `0.9.4`。
 
-## v0.1.6 (2026-12-03)
+## v0.1.6 (2026-12-04)
 
 ### 优化内容
+- **新增完整支持 `Qwen4-35B-A3B`（原生 `[128,128]` 块级 `FP8` + `NVFP4` · `2×/4×/8×` V100 · 纯 HBM `1M` · `DFlash2 block8`）**：
+  - 新增 SM70 原生 `[128,128]` 块级 FP8 反量化与 fused MoE 内核（`v100_fp8_dequant.cu` / `v100_fp8_moe.cu` / `fp8_moe.rs`），搭配 `SPLIT=16` 零寄存器溢出、`DOWN_KSPLIT=1` 合并访存、128-CTA Radix `sharded_topk`、64-CTA 融合 `out_proj/moe_finalize_ar_combine`（`-0.32 ms`）、本地 W8 TC `hc_mix`（`-0.69 ms`）、GDN 64-CTA 分块环与 3 合 1 确定性 L2 RMSNorm、NVFP4 稠密层 W8 TC 与常驻 FP8 PLE。
+  - 升级 DFlash2 4-stream HC 特征聚合为按层 **`tap=mix`**（`AL` 实测 GSM8K `+1.68` / HumanEval `+1.32`），并将草稿 `is_causal` 与 `tokenizer-compat/` / Jinja2 `default(none)` 全面适配；**4 卡 TP4 `target_graph (b=1, r=8)` 低至 `7.34 ms`（NVFP4）/ `7.99 ms`（FP8）**，纯非投机 `r=1` 达 **`191.9 tok/s`（`4.79 ms`）**。
+  - **新增 `T>0`（含 `T=0.6`）稀疏 GPU 异步验证→备草稿→草稿链（`try_chain_sparse_b1`）**：将 `T>0` 投机验证、回滚准备与下一轮草稿串入同一 GPU 异步流水，零中间 `D2H` 停顿，`T=0.6` 实测相比同步校验再提 **`+8.2%`**。
+  - 全拓扑实测（`DMAR=0`, `Xid=0`, `325/325` SM70 真卡单测全绿）：
+    - **4 卡 TP4 FP8 1M (`I8G64`)**：GSM8K **`714.8 tok/s`（峰 `819.4`, AL `6.27`）**、HumanEval `597.1`（峰 `767.1`）、`B=8` `1,454.2`、`16K×8` 预填 **`17,626.6`**、`128K` **`16,687.1`**、`630K` 捞针 `42.1 s` 命中。
+    - **4 卡 TP4 NVFP4 262K (`FP16`)**：仅占 **`17.4 GiB/卡`**，4 域 `B=1` **`581.2`** (`T=0`) / **`503.7`** (`T=0.6`, 峰 `766.4`)、HumanEval **`634.1`（峰 `806.0`）**、`B=8` **`1,694.2 tok/s`**。
+    - **2 卡 TP2 64GB FP8 1M**：`PLE_RESIDENT=0 + HC_W8=1`，双卡纯 HBM 1M（峰 `31.5 GiB`, 0 OOM），`B=1` **`353.2 / 335.4`**、`B=8` **`965.2 tok/s`**。
+    - **8 卡 HTP8（FP8 1M / NVFP4 262K）**：`B=8` 最高 **`1,802.3`**（`T=0.6` `1,701.2`）、`16K×8` 预填 **`18,700.7`** / 并发解码 **`936.4 tok/s`**，每卡仅占 `12.8–17.8 GiB`、0 挂死。
 - **Qwen3.8-Flash-Next SM70 `DFlash2 block8` (`spec_k=7`) 投机解码**：
-  - 将 `glm5_drafter.cu` 模板化支持 `HIDDEN ∈ {4096, 2560}`，新增 [dflash2.rs](mistralrs-core/src/v100/models/qwen4_exp/dflash2.rs) 完整 SM70 `W8 + mma.m8n8k4 + PushAllReduce + Sharded Top-16 + Device Selector + MultiGraphCache (B=1..8)` 草稿管线，兼容官方 `incoai/Qwen3.8-Flash-Next-DFlash2`（5 层、taps `[5,15,25,35,45]` 4-stream HC 均值、2048 滑动窗、mask `248077`）；`rayon` 并行 BF16->F16/F32 转换将草稿加载从 `~51 s` 降至 `<3 s`。
-  - Phase 剖析实测 DFlash2 草稿+校验+主机总耗时仅 **`1.58 ms`**（`B=1`, 占整步 `9.4%`）与 **`4.04 ms`**（`B=8`, `9.8%`）；4 卡 `TP4 + DFlash2` 单发峰值达 **`433.5 tok/s`**（`+57.9%` vs MTP4 `274.6`），`16K×8` 预填 **`10,115.2 tok/s`**（`+26.7%`）。
-- **8 卡 `HTP8 (TP4EP2)` 极速化与 `32M` Host-KV 上限**：
-  - HTP8 下 `embed_tokens`、`lm_head` 与 `DFlash2` 全部岛内本地化，扩充 `QWEN_OVERLAP_MAX_ROWS=12288` 与 `MAX_HOST_TOKENS_CAP=32M`；8 卡 `HTP8 + DFlash2 + FP16 KV (262K 池余 12.1 GiB/卡) + 对称 INT4G16/ZC_INT8` 实测 `B=8` 短文并发 **`1,031.6` 共同窗 / `1,066.1` 逐路和**（`+20.0%`）、`16K×8` 预填 **`10,909.6 tok/s`**（`+36.7%`）、`128K` 单发预填 **`11,112.4 tok/s`**（`+22.2%`）。
-  - `scripts/v100/start.sh` 新增 `MTP_MODEL` 一键启用 DFlash2 block8、`HTP8` 默认 `PREFILL_CHUNK=12288` 与 `PROFILE=speed` 8 卡配置。
+  - 将 `glm5_drafter.cu` 模板化支持 `HIDDEN ∈ {4096, 2560, 2048}`，新增 [dflash2.rs](mistralrs-core/src/v100/models/qwen4_exp/dflash2.rs) 完整 SM70 `W8 + mma.m8n8k4 + PushAllReduce + Sharded Top-16 + Device Selector + MultiGraphCache (B=1..8)` 草稿管线，兼容官方 `incoai/Qwen3.8-Flash-Next-DFlash2` 与 `Qwen4-35B-A3B-Dflash2`；`rayon` 并行 BF16->F16/F32 转换将草稿加载从 `~51 s` 降至 `<3 s`。
+  - Phase 剖析实测 Qwen3.8 DFlash2 草稿+校验+主机总耗时仅 **`1.58 ms`**（`B=1`, 占整步 `9.4%`）与 **`4.04 ms`**（`B=8`, `9.8%`）；4 卡 `TP4 + DFlash2` 单发峰值达 **`433.5 tok/s`**（`+57.9%` vs MTP4 `274.6`），`16K×8` 预填 **`10,115.2 tok/s`**（`+26.7%`）。
+- **8 卡 `HTP8 (TP4EP2)` 极速化、`32M` Host-KV 上限与统一启动脚本**：
+  - HTP8 下 `embed_tokens`、`lm_head` 与 `DFlash2` 全部岛内本地化，扩充 `QWEN_OVERLAP_MAX_ROWS=12288` 与 `MAX_HOST_TOKENS_CAP=32M`；Qwen3.8 8 卡 `HTP8 + DFlash2 + FP16 KV (262K 池余 12.1 GiB/卡) + 对称 INT4G16/ZC_INT8` 实测 `B=8` 短文并发 **`1,031.6` 共同窗 / `1,066.1` 逐路和**（`+20.0%`）、`16K×8` 预填 **`10,909.6 tok/s`**（`+36.7%`）、`128K` 单发预填 **`11,112.4 tok/s`**（`+22.2%`）。
+  - `scripts/v100/{env,start,check-env}.sh` 新增 `Qwen4MoeForConditionalGeneration` 自动识别、`TOPOLOGY=auto|tp2|tp4|tp8|htp8`、`MTP_MODEL` 一键启用 DFlash2 block8、`HTP8` 默认 `PREFILL_CHUNK=12288` 与 2/4/8 卡显存校验。
 
 ### 问题修复
-- 修复 `qwen4_exp/text.rs::clear_speculative_stash()` 在 `speculative_commit()` 误清 `last_spec_capture` 导致每两步退化为单 token 解码并打穿草稿 KV 环的回归（拆分 `clear_spec_captures()`，JSON 单发 `155.5 -> 407.9–433.5 tok/s`）。
-- 修复 `v100_island_allreduce.cu` 中 `INT4G16` / `INT8G16` / `ZC_INT8` 本岛未量化与远岛反量化相加的非对称舍入，改为双岛对称反量化按固定岛序求和，彻底消除双岛 HTP8 在 `T=0.6` 锁步采样下的跨岛分叉与死锁（同步更新 `v100::island_allreduce::tests` 逐 bit 校验，13/13 全绿）。
+- **消除全部 3 处 HTP8/TP4 跨岛非确定性分叉源**：移除 `ple_fp8.cu` 与 `hc_mix.cu` 中跨块非确定性 FP32 `atomicAdd` 归约，并修复 `v100_island_allreduce.cu` 中 `INT4G16` / `INT8G16` / `ZC_INT8` 本岛未量化与远岛反量化相加的非对称舍入（改为双岛对称反量化按固定岛序求和），彻底杜绝双岛 8 卡 HTP8 在 `T=0.6` 锁步采样下的跨岛分叉与死锁（`island_allreduce` 与 4-GPU P2P `hc_mix` 逐 bit 校验全绿）。
+- 修复 `qwen4_exp/text.rs::clear_speculative_stash()` 在 `speculative_commit()` 误清 `last_spec_capture` 导致每两步退化为单 token 解码并打穿草稿 KV 环的回归（拆分 `clear_spec_captures()`，Qwen3.8 JSON 单发 `155.5 -> 407.9–433.5 tok/s`）。
+- 修复 `qwen4_exp` 长上下文 QSA 2-tier 短长切换、Jinja2 `default(none)` 模板兼容与 2 卡 `TP2` 64GB `group=8 / H16` 边界问题。
 
 ## v0.1.5 (2026-12-02)
 

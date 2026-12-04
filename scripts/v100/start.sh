@@ -8,6 +8,10 @@
 #   tp8  (8 GPUs, flat TP8 / NVSwitch): I8G64 KV 262,144 tokens, MAX_SEQS=8, PREFIX_CACHE_N=16, chunk 8,192, MTP4, adaptive.
 #   htp8 (8 GPUs, dual-NV2-island default for 8 cards): I8G64 KV 262,144 tokens, MAX_SEQS=8, PREFIX_CACHE_N=16, chunk 12,288, MTP5+EMA (or DFlash2 block8 with MTP_MODEL), hybrid_ep2 + symmetric island AR.
 #   PROFILE=speed: f16 KV cache (tp4: 614,400 tokens / 4 seqs / chunk 8,192; htp8: 262,144 tokens / 8 seqs / chunk 12,288); text only.
+# Qwen4-35B-A3B (FP8 & NVFP4, tuned and validated), TOPOLOGY=auto|tp2|tp4|tp8|htp8:
+#   tp2  (2 GPUs / 64GB): I8G64 KV 1M tokens, PLE_RESIDENT=0 + HC_W8=1, DFlash2 block8 with MTP_MODEL.
+#   tp4  (4 GPUs): PROFILE=capacity (I8G64 KV 1M) or PROFILE=speed (native f16 KV 262K), PLE_RESIDENT=auto, DFlash2 block8.
+#   htp8 (8 GPUs, dual-NV2-island default for 8 cards): hybrid_ep2 + symmetric island AR, I8G64 KV 1M or native f16 KV 262K.
 # Any other model: conservative defaults, CUDA graphs off, KV pool sized by the engine unless KV_TOKENS is set.
 # GGUF (0.0.5, README 11): MODEL_DIR holds the .gguf files (prepare-model.sh builds it). Qwen3.8-27B GSQ-RCO IQ3_S loads with its
 #   vision projector (gguf-dense), Qwen3.8-Flash-Next GSQ-RCO IQ3_S loads from its two shards (gguf-moe); f16 KV cache, 4 GPUs.
@@ -28,6 +32,7 @@ if [ -z "${GPUS:-}" ]; then
     GPUS="$CUDA_VISIBLE_DEVICES"
   else
     case "$TOPOLOGY" in
+      tp2) GPUS="0,1" ;;
       tp8|htp8) GPUS="0,1,2,3,4,5,6,7" ;;
       *) GPUS="0,1,2,3" ;;
     esac
@@ -135,6 +140,52 @@ if [ "$FAMILY" = swift ]; then
     [ "$KV_TOKENS" -ge 262144 ] || { echo "KV_AUTO: only $free_mib MiB free on the fullest GPU, $KV_TOKENS tokens would fit" >&2; exit 1; }
     echo "KV_AUTO: $free_mib MiB free on the fullest GPU -> KV_TOKENS=$KV_TOKENS" >&2
   fi
+elif [ "$FAMILY" = qwen4-moe ]; then
+  PROFILE="${PROFILE:-capacity}"
+  GRAPHS_DEFAULT=1
+  if [ "$TOPOLOGY" = auto ]; then
+    if [ "$gpu_count" -eq 8 ]; then
+      SWIFT_TOPOLOGY=htp8
+    elif [ "$gpu_count" -eq 2 ]; then
+      SWIFT_TOPOLOGY=tp2
+    else
+      SWIFT_TOPOLOGY=tp4
+    fi
+  else
+    case "$TOPOLOGY" in
+      tp2|tp4|tp8|htp8) SWIFT_TOPOLOGY="$TOPOLOGY" ;;
+      *) echo "TOPOLOGY must be auto, tp2, tp4, tp8, or htp8, got $TOPOLOGY" >&2; exit 2 ;;
+    esac
+  fi
+  case "$SWIFT_TOPOLOGY" in
+    tp2) [ "$gpu_count" -eq 2 ] || echo "warning: TOPOLOGY=tp2 expects 2 GPUs, GPUS=$GPUS selects $gpu_count" >&2 ;;
+    tp4) [ "$gpu_count" -eq 4 ] || echo "warning: TOPOLOGY=tp4 expects 4 GPUs, GPUS=$GPUS selects $gpu_count" >&2 ;;
+    tp8|htp8) [ "$gpu_count" -eq 8 ] || echo "warning: TOPOLOGY=$SWIFT_TOPOLOGY expects 8 GPUs, GPUS=$GPUS selects $gpu_count" >&2 ;;
+  esac
+  MAX_SEQS="${MAX_SEQS:-8}"
+  MAX_BATCH_SIZE="${MAX_BATCH_SIZE:-8}"
+  PREFIX_CACHE_N="${PREFIX_CACHE_N:-0}"
+  MTP_ENABLE="${MTP_ENABLE:-$([ -n "${MTP_MODEL:-}" ] && echo 1 || echo 0)}"
+  MTP_N_PREDICT="${MTP_N_PREDICT:-7}"
+  PREFILL_POLICY_DEFAULT="adaptive"
+  case "$SWIFT_TOPOLOGY" in
+    tp2|tp8) PREFILL_CHUNK="${PREFILL_CHUNK:-8192}" ;;
+    tp4|htp8) PREFILL_CHUNK="${PREFILL_CHUNK:-12288}" ;;
+  esac
+  MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-$PREFILL_CHUNK}"
+  case "$PROFILE" in
+    capacity)
+      CACHE_TYPE="${CACHE_TYPE:-i8g64}"
+      MAX_SEQ_LEN="${MAX_SEQ_LEN:-1048576}"
+      KV_TOKENS="${KV_TOKENS:-1048576}"
+      ;;
+    speed)
+      CACHE_TYPE="${CACHE_TYPE:-native}"
+      MAX_SEQ_LEN="${MAX_SEQ_LEN:-262144}"
+      KV_TOKENS="${KV_TOKENS:-262144}"
+      ;;
+    *) echo "PROFILE must be capacity or speed, got $PROFILE" >&2; exit 2 ;;
+  esac
 elif is_gguf_family "$FAMILY"; then
   PROFILE="$FAMILY"
   # the f16 KV cache is what the GGUF paths were validated with; the pool is a size in MiB per GPU
@@ -209,7 +260,7 @@ export MISTRALRS_V100_WORKER_LOG_DIR="${MISTRALRS_V100_WORKER_LOG_DIR:-$LOG_DIR}
 export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 export MISTRALRS_ENGINE_STALL_REPORT_S="$STALL_REPORT"
 export MISTRALRS_ENGINE_STALL_STOP_S="$STALL_STOP"
-if [ "$FAMILY" = swift ]; then
+if [ "$FAMILY" = swift ] || [ "$FAMILY" = qwen4-moe ]; then
   export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-32}"
   export MISTRALRS_V100="${MISTRALRS_V100:-1}"
   # PLE pinned in host RAM (no DEVICEMAP) avoids strict VT-d IOMMU DMAR faults.
@@ -229,6 +280,14 @@ if [ "$FAMILY" = swift ]; then
   export MISTRALRS_POOL_WASH_HARD_AVAIL_MIB="${MISTRALRS_POOL_WASH_HARD_AVAIL_MIB:-1024}"
   export MISTRALRS_POOL_WASH_TOKENS="${MISTRALRS_POOL_WASH_TOKENS:-50000000}"
   export MISTRALRS_VRAM_ADMISSION_MARGIN_MIB="${MISTRALRS_VRAM_ADMISSION_MARGIN_MIB:-768}"
+  if [ "$FAMILY" = qwen4-moe ]; then
+    if [ "$SWIFT_TOPOLOGY" = tp2 ]; then
+      export MISTRALRS_V100_PLE_RESIDENT="${MISTRALRS_V100_PLE_RESIDENT:-0}"
+      export MISTRALRS_V100_HC_W8="${MISTRALRS_V100_HC_W8:-1}"
+    else
+      export MISTRALRS_V100_PLE_RESIDENT="${MISTRALRS_V100_PLE_RESIDENT:-auto}"
+    fi
+  fi
   case "$SWIFT_TOPOLOGY" in
     htp8)
       export QWEN_HIERARCHICAL_TP8="${QWEN_HIERARCHICAL_TP8:-1}"
@@ -239,7 +298,7 @@ if [ "$FAMILY" = swift ]; then
       export MISTRALRS_V100_ISLAND_AR_ZC_INT8="${MISTRALRS_V100_ISLAND_AR_ZC_INT8:-1}"
       export MISTRALRS_V100_QWEN4_MOE_MODE="${MISTRALRS_V100_QWEN4_MOE_MODE:-hybrid_ep2}"
       export MISTRALRS_V100_QWEN4_COMM_OVERLAP="${MISTRALRS_V100_QWEN4_COMM_OVERLAP:-1}"
-      if [ -n "${MTP_MODEL:-}" ]; then
+      if [ "$FAMILY" = qwen4-moe ] || [ -n "${MTP_MODEL:-}" ]; then
         unset MISTRALRS_V100_MTP5_EMA || true
       else
         export MISTRALRS_V100_MTP5_EMA="${MISTRALRS_V100_MTP5_EMA:-1}"
@@ -252,12 +311,13 @@ if [ "$FAMILY" = swift ]; then
       export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-NVL}"
       unset MISTRALRS_V100_MTP5_EMA || true
       ;;
-    tp4)
+    tp2|tp4)
       unset QWEN_HIERARCHICAL_TP8 MISTRALRS_V100_ISLAND_AR MISTRALRS_V100_ISLAND_ALLREDUCE MISTRALRS_V100_QWEN4_MOE_MODE MISTRALRS_V100_MTP5_EMA || true
       ;;
   esac
   if [ -n "${MTP_MODEL:-}" ] && [ "${MTP_ENABLE:-0}" = 1 ]; then
     export MISTRALRS_V100_DFLASH_GRAPHS="${MISTRALRS_V100_DFLASH_GRAPHS:-1}"
+    export MISTRALRS_DRAFTER_CAUSAL="${MISTRALRS_DRAFTER_CAUSAL:-auto}"
     export MISTRALRS_DRAFTER_TP="${MISTRALRS_DRAFTER_TP:-1}"
     export MISTRALRS_DRAFTER_W8="${MISTRALRS_DRAFTER_W8:-1}"
   fi
@@ -296,6 +356,7 @@ else
   cmd=("$BIN" serve -p "$LISTEN_PORT" --host "$LISTEN_HOST" -m "$MODEL_DIR" --dtype f16 --pa-cache-type "$CACHE_TYPE"
     --max-seq-len "$MAX_SEQ_LEN" --max-batch-size "${MAX_BATCH_SIZE:-1}" --max-seqs "$MAX_SEQS"
     --prefix-cache-n "$PREFIX_CACHE_N" --max-prefill-chunk-tokens "${PREFILL_CHUNK:-4096}")
+  [ "$FAMILY" != qwen4-moe ] || cmd+=(--max-model-len "$MAX_SEQ_LEN")
   [ -z "${MAX_BATCHED_TOKENS:-}" ] || cmd+=(--max-num-batched-tokens "$MAX_BATCHED_TOKENS")
   [ -z "$KV_TOKENS" ] || cmd+=(--pa-context-len "$KV_TOKENS")
   if [ "$FAMILY" = swift ] && [ "${MTP_ENABLE:-0}" = 1 ]; then
@@ -304,6 +365,8 @@ else
     else
       cmd+=(--mtp --mtp-n-predict "${MTP_N_PREDICT:-4}")
     fi
+  elif [ "$FAMILY" = qwen4-moe ] && [ "${MTP_ENABLE:-0}" = 1 ] && [ -n "${MTP_MODEL:-}" ]; then
+    cmd+=(--mtp-model "$MTP_MODEL" --mtp-n-predict "${MTP_N_PREDICT:-7}")
   fi
   # bounded bytes instead of the default 32 entries; the cap counts toward the startup memory check
   [ "$VISION" = 0 ] || cmd+=(--encoder-cache-memory-mb "${ENCODER_CACHE_MB:-256}")
@@ -322,7 +385,7 @@ for limit in "$STALL_REPORT" "$STALL_STOP"; do
 done
 if is_gguf_family "$FAMILY"; then kv_label="kv_pool_mib=$KV_MB"; else kv_label="kv_tokens=${KV_TOKENS:-auto}"; fi
 topo_label=""
-[ "$FAMILY" != swift ] || topo_label=" topology=$SWIFT_TOPOLOGY"
+if [ "$FAMILY" = swift ] || [ "$FAMILY" = qwen4-moe ]; then topo_label=" topology=$SWIFT_TOPOLOGY"; fi
 echo "family=$FAMILY profile=$PROFILE$topo_label vision=$VISION kv_cache=$CACHE_TYPE $kv_label max_seqs=$MAX_SEQS cuda_graphs=$MISTRALRS_CUDA_GRAPHS gpus=$GPUS listen=$LISTEN_HOST:$LISTEN_PORT model=$MODEL_DIR restart=$RESTART startup_timeout=$STARTUP_TIMEOUT stall_report=$STALL_REPORT stall_stop=$STALL_STOP" >&2
 if [ "${DRY_RUN:-0}" = 1 ]; then
   env | grep -E '^(MISTRALRS_|CUDA_|NCCL_|QWEN_)' | sort

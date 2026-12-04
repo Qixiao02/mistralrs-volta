@@ -198,20 +198,30 @@ fn dedup_paged_metadata(
     Ok(dedup)
 }
 
-/// `cfg` without quantization when the checkpoint's ignore list leaves the MTP experts unquantized, so they
-/// load from the fused `gate_up_proj` / `down_proj` stacks instead of per-expert quantized tensors.
-#[cfg(feature = "v100")]
+/// `cfg` without quantization when the checkpoint leaves the MTP experts unquantized, so they
+/// load via the unquantized / W8 path instead of quantized per-expert tensors.
+#[cfg_attr(not(feature = "v100"), allow(dead_code))]
 fn unquantized_experts_cfg(cfg: &TextConfig, experts: &ShardedVarBuilder) -> Option<TextConfig> {
     use mistralrs_quant::QuantizedConfig;
     let quant = cfg.quantization_config.as_ref()?;
-    if !matches!(
-        quant,
-        QuantizedConfig::ModelOpt { .. } | QuantizedConfig::CompressedTensors { .. }
-    ) {
-        return None;
-    }
-    let probe = format!("{}.0.gate_proj", experts.prefix());
-    matches!(quant.resolve_checkpoint(&probe), Ok(None)).then(|| TextConfig {
+    let unquantized = match quant {
+        QuantizedConfig::ModelOpt { .. } | QuantizedConfig::CompressedTensors { .. } => {
+            let probe = format!("{}.0.gate_proj", experts.prefix());
+            matches!(quant.resolve_checkpoint(&probe), Ok(None))
+        }
+        QuantizedConfig::Fp8 { .. } => {
+            let probe = format!("{}.0.gate_proj", experts.prefix());
+            let has_scales = experts.contains_tensor("gate_up_proj.weight_scale_inv")
+                || experts.contains_tensor("gate_up_proj_scale_inv")
+                || experts
+                    .pp("0")
+                    .contains_tensor("gate_proj.weight_scale_inv")
+                || experts.pp("0").contains_tensor("gate_proj.weight_scale");
+            matches!(quant.resolve_checkpoint(&probe), Ok(None)) || !has_scales
+        }
+        _ => false,
+    };
+    unquantized.then(|| TextConfig {
         quantization_config: None,
         ..cfg.clone()
     })
@@ -902,8 +912,14 @@ impl Qwen4ExpMtpHead {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use candle_core::{DType, Device, Tensor};
+    use mistralrs_quant::{Fp8ActivationScheme, QuantizedConfig, ShardedSafeTensors};
+
     use super::{
         prefill_effective_ranges, reconstruct_mtp_prefill_row_spans, reconstruct_mtp_refresh_spans,
+        unquantized_experts_cfg,
     };
 
     #[test]
@@ -947,5 +963,42 @@ mod tests {
         assert_eq!(spans, vec![(0, 2), (2, 2)]);
         assert_eq!(kv_lens, vec![6, 10]);
         assert_eq!(last_rows, vec![1, 3]);
+    }
+
+    #[test]
+    fn unquantized_experts_cfg_handles_fp8_with_and_without_scales() {
+        let mut cfg = super::super::config::tests::qwen4_35b_a3b_text_config(4);
+        cfg.quantization_config = Some(QuantizedConfig::Fp8 {
+            weight_block_size: Some(vec![128, 128]),
+            activation_scheme: Some(Fp8ActivationScheme::Dynamic),
+            fmt: None,
+            modules_to_not_convert: vec![],
+        });
+
+        let empty_vb = ShardedSafeTensors::wrap(HashMap::new(), DType::F32, Device::Cpu)
+            .pp("mtp.layers.0.mlp.experts");
+        let stripped = unquantized_experts_cfg(&cfg, &empty_vb);
+        assert!(stripped
+            .as_ref()
+            .is_some_and(|c| c.quantization_config.is_none()));
+
+        let mut scaled = HashMap::new();
+        scaled.insert(
+            "mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv".to_string(),
+            Tensor::ones((4, 16), DType::F32, &Device::Cpu).unwrap(),
+        );
+        let scaled_vb = ShardedSafeTensors::wrap(scaled, DType::F32, Device::Cpu)
+            .pp("mtp.layers.0.mlp.experts");
+        assert!(unquantized_experts_cfg(&cfg, &scaled_vb).is_none());
+
+        cfg.quantization_config = Some(QuantizedConfig::Fp8 {
+            weight_block_size: Some(vec![128, 128]),
+            activation_scheme: Some(Fp8ActivationScheme::Dynamic),
+            fmt: None,
+            modules_to_not_convert: vec!["mtp.layers.0.mlp.experts.0.gate_proj".to_string()],
+        });
+        assert!(unquantized_experts_cfg(&cfg, &scaled_vb)
+            .as_ref()
+            .is_some_and(|c| c.quantization_config.is_none()));
     }
 }

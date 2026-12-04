@@ -6,8 +6,9 @@ use candle_core::{
 
 use crate::{
     models::glm5_next::drafter::{BLOCK_ROWS, CANDIDATES, DRAFTS},
-    v100::glm5_drafter::SELECTOR_RANK,
+    v100::glm5_drafter::{DrafterW4Weight, SELECTOR_RANK, W4_GROUP},
 };
+use mistralrs_quant::{distributed::SumAllReduce, V100GatherPeers};
 
 pub const KEY_LIMBS: usize = 4;
 pub const MAX_WORLD: usize = 8;
@@ -16,15 +17,24 @@ pub const SPARSE_TOPK: usize = 128;
 pub const MAX_SPARSE_TOPK_ROWS: usize = 64;
 pub const MAX_MULTI_SLOTS: usize = 8;
 pub const SAMPLE_SPEC_FIELDS: usize = 4;
+pub const VERIFY_PREP_OUT_WORDS: usize = 3 + BLOCK_ROWS + DRAFTS;
+pub const VERIFY_PREP_STATUS_OK: u32 = 0;
+pub const VERIFY_PREP_STATUS_BOUNDS: u32 = 5;
+pub const VERIFY_PREP_TARGETS_OFF: usize = 3;
+pub const VERIFY_PREP_DRAFTS_OFF: usize = 3 + BLOCK_ROWS;
 
 const KEY_WORDS: usize = 2;
 const TOPK_CHUNK: usize = 4096;
 const TOPK_WARPS: usize = 8;
+const HEAD_CTA_N: usize = 16;
+const HEAD_TARGET_CHUNKS: usize = 160;
+const P2P_TOPK_WIDE_TOTAL: usize = MAX_TOPK_ROWS * 2 * CANDIDATES;
 const VEC_ALIGN: u64 = 16;
 const FLOATS: &[DType] = &[DType::F16, DType::F32];
 const REJECT_SLOT_WORDS: usize = 8 + 2 * DRAFTS + 2 * DRAFTS * CANDIDATES;
 const REJECT_OUT_WORDS: usize = 3;
 const REJECT_STATUS_OK: u32 = 0;
+const VERIFY_PACKED_COLS: usize = 128;
 
 mod ffi {
     #[repr(C)]
@@ -77,6 +87,7 @@ mod ffi {
         pub lattice: u64,
         pub drafts: u64,
         pub probs: u64,
+        pub next_input_ids: u64,
         pub slots: i32,
         pub steps: i32,
         pub uniform_stride: i32,
@@ -117,6 +128,53 @@ mod ffi {
         pub packed: u64,
         pub drafts_elems: i32,
         pub cand_elems: i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct W4HeadTopkArgs {
+        pub x: u64,
+        pub w: u64,
+        pub scales: u64,
+        pub keys: u64,
+        pub vals: u64,
+        pub ids: u64,
+        pub packed: u64,
+        pub rows: i32,
+        pub local_vocab: i32,
+        pub k: i32,
+        pub chunk_v: i32,
+        pub num_chunks: i32,
+        pub x_dt: i32,
+        pub vocab_base: u32,
+        pub rank: i32,
+        pub world: i32,
+        pub pad: i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct SpecVerifyPrepArgs {
+        pub packed_logits: u64,
+        pub prev_drafts: u64,
+        pub drafter_scalars: u64,
+        pub drafter_anchor: u64,
+        pub verify_out: u64,
+        pub staged_len: i32,
+        pub base_len: i32,
+        pub prev_valid_len: i32,
+        pub vocab_bound: u32,
+    }
+
+    #[repr(C)]
+    pub(super) struct SpecPrepVerifiedArgs {
+        pub outcomes: u64,
+        pub prev_drafts: u64,
+        pub drafter_scalars: u64,
+        pub drafter_anchor: u64,
+        pub verify_out: u64,
+        pub staged_len: i32,
+        pub base_len: i32,
+        pub prev_valid_len: i32,
+        pub vocab_bound: u32,
     }
 
     extern "C" {
@@ -164,6 +222,33 @@ mod ffi {
             a: *const KeyUnpackArgs,
             stream: i64,
         ) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_select_w4_head_topk16_local(
+            a: *const W4HeadTopkArgs,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_select_w4_head_topk16_pack(
+            a: *const W4HeadTopkArgs,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_select_w4_head_topk16_p2p(
+            a: *const W4HeadTopkArgs,
+            peers: *const mistralrs_quant::V100GatherPeers,
+            stream: i64,
+        ) -> i32;
+        #[cfg(test)]
+        pub(super) fn mistralrs_glm5_drafter_select_topk16_p2p_merge_only(
+            a: *const W4HeadTopkArgs,
+            peers: *const mistralrs_quant::V100GatherPeers,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_select_spec_verify_prep(
+            a: *const SpecVerifyPrepArgs,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_select_spec_prep_verified(
+            a: *const SpecPrepVerifiedArgs,
+            stream: i64,
+        ) -> i32;
     }
 }
 
@@ -183,6 +268,7 @@ fn ptr(t: &Tensor) -> Result<u64> {
         }};
     }
     Ok(match t.dtype() {
+        DType::U8 => dev_ptr!(u8),
         DType::F16 => dev_ptr!(half::f16),
         DType::F32 => dev_ptr!(f32),
         DType::I32 => dev_ptr!(i32),
@@ -663,11 +749,12 @@ fn validate_multi_selector(
     Ok((dev, vocab))
 }
 
-pub fn selector_walk_multi_greedy_into(
+pub fn selector_walk_multi_greedy_into_with_next(
     a: &MultiSelectorInputs<'_>,
     slots: usize,
     steps: usize,
     drafts_out: &Tensor,
+    next_input_ids: Option<&Tensor>,
 ) -> Result<()> {
     let (dev, vocab) = validate_multi_selector(a, slots, steps)?;
     check(
@@ -679,6 +766,21 @@ pub fn selector_walk_multi_greedy_into(
     if !drafts_out.device().same_device(&dev) {
         candle_core::bail!("glm5 drafter multi selector drafts_out device mismatch");
     }
+    let next_ptr = match next_input_ids {
+        Some(next) => {
+            check(
+                "multi selector next_input_ids",
+                next,
+                &[DType::U32],
+                &[slots, steps + 1],
+            )?;
+            if !next.device().same_device(&dev) {
+                candle_core::bail!("glm5 drafter multi selector next_input_ids device mismatch");
+            }
+            ptr(next)?
+        }
+        None => 0,
+    };
     // Safety: lattice kernel writes every element before the walk reads it.
     let lattice =
         unsafe { Tensor::empty((slots * steps, CANDIDATES, CANDIDATES), DType::F32, &dev)? };
@@ -694,6 +796,7 @@ pub fn selector_walk_multi_greedy_into(
         lattice: ptr(&lattice)?,
         drafts: ptr(drafts_out)?,
         probs: 0,
+        next_input_ids: next_ptr,
         slots: int(slots)?,
         steps: int(steps)?,
         uniform_stride: int(steps)?,
@@ -704,18 +807,28 @@ pub fn selector_walk_multi_greedy_into(
     })
 }
 
+pub fn selector_walk_multi_greedy_into(
+    a: &MultiSelectorInputs<'_>,
+    slots: usize,
+    steps: usize,
+    drafts_out: &Tensor,
+) -> Result<()> {
+    selector_walk_multi_greedy_into_with_next(a, slots, steps, drafts_out, None)
+}
+
 pub struct MultiSampledWalkOut<'a> {
     pub drafts: &'a Tensor,
     pub probs: &'a Tensor,
 }
 
-pub fn selector_walk_multi_sampled_into(
+pub fn selector_walk_multi_sampled_into_with_next(
     a: &MultiSelectorInputs<'_>,
     specs: &Tensor,
     uniforms: &Tensor,
     slots: usize,
     steps: usize,
     out: MultiSampledWalkOut<'_>,
+    next_input_ids: Option<&Tensor>,
 ) -> Result<()> {
     let drafts_out = out.drafts;
     let probs_out = out.probs;
@@ -760,6 +873,21 @@ pub fn selector_walk_multi_sampled_into(
             candle_core::bail!("glm5 drafter multi sampled {what} device mismatch");
         }
     }
+    let next_ptr = match next_input_ids {
+        Some(next) => {
+            check(
+                "multi selector next_input_ids",
+                next,
+                &[DType::U32],
+                &[slots, steps + 1],
+            )?;
+            if !next.device().same_device(&dev) {
+                candle_core::bail!("glm5 drafter multi sampled next_input_ids device mismatch");
+            }
+            ptr(next)?
+        }
+        None => 0,
+    };
     // Safety: lattice kernel writes every element before the walk reads it.
     let lattice =
         unsafe { Tensor::empty((slots * steps, CANDIDATES, CANDIDATES), DType::F32, &dev)? };
@@ -775,6 +903,7 @@ pub fn selector_walk_multi_sampled_into(
         lattice: ptr(&lattice)?,
         drafts: ptr(drafts_out)?,
         probs: ptr(probs_out)?,
+        next_input_ids: next_ptr,
         slots: int(slots)?,
         steps: int(steps)?,
         uniform_stride: int(uniform_stride)?,
@@ -783,6 +912,17 @@ pub fn selector_walk_multi_sampled_into(
     status("selector_walk_multi_sampled", unsafe {
         ffi::mistralrs_glm5_drafter_select_walk_multi_sampled(&args, stream(&dev)?)
     })
+}
+
+pub fn selector_walk_multi_sampled_into(
+    a: &MultiSelectorInputs<'_>,
+    specs: &Tensor,
+    uniforms: &Tensor,
+    slots: usize,
+    steps: usize,
+    out: MultiSampledWalkOut<'_>,
+) -> Result<()> {
+    selector_walk_multi_sampled_into_with_next(a, specs, uniforms, slots, steps, out, None)
 }
 
 pub fn selector_walk_multi_sampled(
@@ -866,6 +1006,304 @@ pub fn pack_sampled_drafter_out_into(
     };
     status("pack_sampled_drafter_out", unsafe {
         ffi::mistralrs_glm5_drafter_select_pack_sampled_out(&args, stream(dev)?)
+    })
+}
+
+pub struct W4HeadShard<'a> {
+    pub all_reduce: &'a SumAllReduce,
+    pub peers: Option<&'a V100GatherPeers>,
+    pub rank: usize,
+    pub world_size: usize,
+}
+
+/// Fused W4G64 draft `lm_head` GEMM + per-CTA warp Top-16 + optional P2P gather across vocab shards.
+pub fn w4_head_topk16(
+    x: &Tensor,
+    w: &DrafterW4Weight,
+    shard: Option<W4HeadShard<'_>>,
+) -> Result<(Tensor, Tensor)> {
+    let (rows, xk) = x.dims2()?;
+    check("w4_head_topk16 x", x, FLOATS, &[rows, xk])?;
+    if !(1..=MAX_TOPK_ROWS).contains(&rows)
+        || xk != w.k
+        || w.k == 0
+        || !w.k.is_multiple_of(W4_GROUP)
+        || w.n < CANDIDATES
+        || !w.n.is_multiple_of(HEAD_CTA_N)
+    {
+        candle_core::bail!(
+            "glm5 drafter w4_head_topk16 invalid dims rows={rows} xk={xk} n={} k={}",
+            w.n,
+            w.k
+        );
+    }
+    check("w4_head_topk16 q", &w.q, &[DType::U8], &[w.n, w.k / 2])?;
+    check(
+        "w4_head_topk16 scales",
+        &w.scales,
+        &[DType::F16],
+        &[w.n, w.k / W4_GROUP],
+    )?;
+    let dev = x.device();
+    if !w.q.device().same_device(dev) || !w.scales.device().same_device(dev) {
+        candle_core::bail!("glm5 drafter w4_head_topk16 weight device mismatch");
+    }
+    let chunk_v =
+        w.n.div_ceil(HEAD_TARGET_CHUNKS)
+            .next_multiple_of(HEAD_CTA_N)
+            .max(HEAD_CTA_N);
+    let num_chunks = w.n.div_ceil(chunk_v);
+    let (rank, world, vocab_base) = match &shard {
+        Some(s) => {
+            if !(1..=MAX_WORLD).contains(&s.world_size) || s.rank >= s.world_size {
+                candle_core::bail!(
+                    "glm5 drafter w4_head_topk16 invalid shard rank={} world={}",
+                    s.rank,
+                    s.world_size
+                );
+            }
+            let base = s.rank.checked_mul(w.n).ok_or_else(|| {
+                candle_core::Error::Msg("w4_head_topk16 vocab_base overflow".into())
+            })?;
+            if base
+                .checked_add(w.n)
+                .is_none_or(|end| end > u32::MAX as usize)
+            {
+                candle_core::bail!("glm5 drafter w4_head_topk16 global vocab range exceeds u32");
+            }
+            (s.rank, s.world_size, base as u32)
+        }
+        None => (0, 1, 0),
+    };
+    // Safety: stage 1 writes every key before stage 2 reads it.
+    let keys = unsafe { Tensor::empty((rows, num_chunks * CANDIDATES), DType::I64, dev)? };
+    let use_p2p = shard.as_ref().and_then(|s| s.peers).filter(|p| {
+        world > 1
+            && p.world as usize == world
+            && p.rank as usize == rank
+            && p.wide_elems as usize >= P2P_TOPK_WIDE_TOTAL
+            && p.max_ctas as usize >= MAX_TOPK_ROWS
+    });
+    if world == 1 || use_p2p.is_some() {
+        // Safety: stage 2 writes every element of vals and ids.
+        let vals = unsafe { Tensor::empty((rows, CANDIDATES), DType::F32, dev)? };
+        let ids = unsafe { Tensor::empty((rows, CANDIDATES), DType::U32, dev)? };
+        let args = ffi::W4HeadTopkArgs {
+            x: aligned_ptr("w4_head_topk16 x", x, VEC_ALIGN)?,
+            w: aligned_ptr("w4_head_topk16 q", &w.q, VEC_ALIGN)?,
+            scales: ptr(&w.scales)?,
+            keys: ptr(&keys)?,
+            vals: ptr(&vals)?,
+            ids: ptr(&ids)?,
+            packed: 0,
+            rows: int(rows)?,
+            local_vocab: int(w.n)?,
+            k: int(w.k)?,
+            chunk_v: int(chunk_v)?,
+            num_chunks: int(num_chunks)?,
+            x_dt: dt_code(x),
+            vocab_base,
+            rank: int(rank)?,
+            world: int(world)?,
+            pad: 0,
+        };
+        if let Some(peers) = use_p2p {
+            status("w4_head_topk16_p2p", unsafe {
+                ffi::mistralrs_glm5_drafter_select_w4_head_topk16_p2p(
+                    &args,
+                    peers as *const V100GatherPeers,
+                    stream(dev)?,
+                )
+            })?;
+        } else {
+            status("w4_head_topk16_local", unsafe {
+                ffi::mistralrs_glm5_drafter_select_w4_head_topk16_local(&args, stream(dev)?)
+            })?;
+        }
+        return Ok((vals, ids));
+    }
+    let shard = shard.expect("world > 1 requires shard");
+    // Safety: merge_pack writes every slice of packed before all_reduce reads it.
+    let packed = unsafe { Tensor::empty((world, rows, CANDIDATES, KEY_LIMBS), DType::F32, dev)? };
+    let args = ffi::W4HeadTopkArgs {
+        x: aligned_ptr("w4_head_topk16 x", x, VEC_ALIGN)?,
+        w: aligned_ptr("w4_head_topk16 q", &w.q, VEC_ALIGN)?,
+        scales: ptr(&w.scales)?,
+        keys: ptr(&keys)?,
+        vals: 0,
+        ids: 0,
+        packed: ptr(&packed)?,
+        rows: int(rows)?,
+        local_vocab: int(w.n)?,
+        k: int(w.k)?,
+        chunk_v: int(chunk_v)?,
+        num_chunks: int(num_chunks)?,
+        x_dt: dt_code(x),
+        vocab_base,
+        rank: int(rank)?,
+        world: int(world)?,
+        pad: 0,
+    };
+    status("w4_head_topk16_pack", unsafe {
+        ffi::mistralrs_glm5_drafter_select_w4_head_topk16_pack(&args, stream(dev)?)
+    })?;
+    let summed = shard.all_reduce.sum_all_reduce(&packed)?;
+    shard_topk16_merge(&summed, world, rows)
+}
+
+pub struct SpecVerifyPrepInputs<'a> {
+    pub packed_logits: &'a Tensor,
+    pub prev_drafts: &'a Tensor,
+    pub drafter_scalars: &'a Tensor,
+    pub drafter_anchor: &'a Tensor,
+    pub verify_out: &'a Tensor,
+    pub staged_len: usize,
+    pub base_len: usize,
+    pub prev_valid_len: usize,
+    pub vocab_bound: usize,
+}
+
+/// GPU-side greedy verify + drafter scalar/anchor prep for b=1 (0 CPU sync before drafter_graph).
+pub fn spec_verify_and_prep(inp: &SpecVerifyPrepInputs<'_>) -> Result<()> {
+    if !(1..=DRAFTS).contains(&inp.staged_len)
+        || inp.vocab_bound == 0
+        || inp.vocab_bound > u32::MAX as usize
+    {
+        candle_core::bail!(
+            "glm5 spec_verify_and_prep invalid staged_len={} vocab_bound={}",
+            inp.staged_len,
+            inp.vocab_bound
+        );
+    }
+    check(
+        "spec_verify_and_prep packed_logits",
+        inp.packed_logits,
+        &[DType::F32],
+        &[inp.staged_len + 1, VERIFY_PACKED_COLS],
+    )?;
+    check(
+        "spec_verify_and_prep prev_drafts",
+        inp.prev_drafts,
+        &[DType::U32],
+        &[inp.staged_len],
+    )?;
+    check(
+        "spec_verify_and_prep drafter_scalars",
+        inp.drafter_scalars,
+        &[DType::I32],
+        &[3],
+    )?;
+    check(
+        "spec_verify_and_prep drafter_anchor",
+        inp.drafter_anchor,
+        &[DType::U32],
+        &[1],
+    )?;
+    check(
+        "spec_verify_and_prep verify_out",
+        inp.verify_out,
+        &[DType::U32],
+        &[VERIFY_PREP_OUT_WORDS],
+    )?;
+    let dev = inp.verify_out.device();
+    if !inp.packed_logits.device().same_device(dev)
+        || !inp.prev_drafts.device().same_device(dev)
+        || !inp.drafter_scalars.device().same_device(dev)
+        || !inp.drafter_anchor.device().same_device(dev)
+    {
+        candle_core::bail!("glm5 spec_verify_and_prep device mismatch");
+    }
+    let args = ffi::SpecVerifyPrepArgs {
+        packed_logits: ptr(inp.packed_logits)?,
+        prev_drafts: ptr(inp.prev_drafts)?,
+        drafter_scalars: ptr(inp.drafter_scalars)?,
+        drafter_anchor: ptr(inp.drafter_anchor)?,
+        verify_out: ptr(inp.verify_out)?,
+        staged_len: int(inp.staged_len)?,
+        base_len: int(inp.base_len)?,
+        prev_valid_len: int(inp.prev_valid_len)?,
+        vocab_bound: inp.vocab_bound as u32,
+    };
+    status("spec_verify_and_prep", unsafe {
+        ffi::mistralrs_glm5_drafter_select_spec_verify_prep(&args, stream(dev)?)
+    })
+}
+
+pub struct SpecPrepVerifiedInputs<'a> {
+    pub outcomes: &'a Tensor,
+    pub prev_drafts: &'a Tensor,
+    pub drafter_scalars: &'a Tensor,
+    pub drafter_anchor: &'a Tensor,
+    pub verify_out: &'a Tensor,
+    pub staged_len: usize,
+    pub base_len: usize,
+    pub prev_valid_len: usize,
+    pub vocab_bound: usize,
+}
+
+/// Prepares drafter scalars/anchor and compact host readback from `sparse_rejection_topk_f32` outcomes.
+pub fn spec_prep_from_verified(inp: &SpecPrepVerifiedInputs<'_>) -> Result<()> {
+    if !(1..=DRAFTS).contains(&inp.staged_len)
+        || inp.vocab_bound == 0
+        || inp.vocab_bound > u32::MAX as usize
+    {
+        candle_core::bail!(
+            "glm5 spec_prep_from_verified invalid staged_len={} vocab_bound={}",
+            inp.staged_len,
+            inp.vocab_bound
+        );
+    }
+    check(
+        "spec_prep_from_verified outcomes",
+        inp.outcomes,
+        &[DType::U32],
+        &[REJECT_OUT_WORDS],
+    )?;
+    check(
+        "spec_prep_from_verified prev_drafts",
+        inp.prev_drafts,
+        &[DType::U32],
+        &[inp.staged_len],
+    )?;
+    check(
+        "spec_prep_from_verified drafter_scalars",
+        inp.drafter_scalars,
+        &[DType::I32],
+        &[3],
+    )?;
+    check(
+        "spec_prep_from_verified drafter_anchor",
+        inp.drafter_anchor,
+        &[DType::U32],
+        &[1],
+    )?;
+    check(
+        "spec_prep_from_verified verify_out",
+        inp.verify_out,
+        &[DType::U32],
+        &[VERIFY_PREP_OUT_WORDS],
+    )?;
+    let dev = inp.verify_out.device();
+    if !inp.outcomes.device().same_device(dev)
+        || !inp.prev_drafts.device().same_device(dev)
+        || !inp.drafter_scalars.device().same_device(dev)
+        || !inp.drafter_anchor.device().same_device(dev)
+    {
+        candle_core::bail!("glm5 spec_prep_from_verified device mismatch");
+    }
+    let args = ffi::SpecPrepVerifiedArgs {
+        outcomes: ptr(inp.outcomes)?,
+        prev_drafts: ptr(inp.prev_drafts)?,
+        drafter_scalars: ptr(inp.drafter_scalars)?,
+        drafter_anchor: ptr(inp.drafter_anchor)?,
+        verify_out: ptr(inp.verify_out)?,
+        staged_len: int(inp.staged_len)?,
+        base_len: int(inp.base_len)?,
+        prev_valid_len: int(inp.prev_valid_len)?,
+        vocab_bound: inp.vocab_bound as u32,
+    };
+    status("spec_prep_from_verified", unsafe {
+        ffi::mistralrs_glm5_drafter_select_spec_prep_verified(&args, stream(dev)?)
     })
 }
 
@@ -1200,8 +1638,15 @@ mod tests {
     use half::f16;
 
     use super::{
-        pack_u64_keys_f32, ptr, selector_walk_device, shard_topk16_merge, shard_topk16_pack,
-        unpack_u64_keys_u32, DeviceSelectorInputs, BLOCK_ROWS, DRAFTS, SELECTOR_RANK,
+        ffi, pack_u64_keys_f32, ptr, selector_walk_device,
+        selector_walk_multi_greedy_into_with_next, selector_walk_multi_sampled_into,
+        selector_walk_multi_sampled_into_with_next, shard_topk16_merge, shard_topk16_pack,
+        spec_prep_from_verified, spec_verify_and_prep, status, stream, unpack_u64_keys_u32,
+        w4_head_topk16, DeviceSelectorInputs, MultiSampledWalkOut, MultiSelectorInputs,
+        SpecPrepVerifiedInputs, SpecVerifyPrepInputs, BLOCK_ROWS, CANDIDATES, DRAFTS,
+        MAX_TOPK_ROWS, P2P_TOPK_WIDE_TOTAL, REJECT_OUT_WORDS, SAMPLE_SPEC_FIELDS, SELECTOR_RANK,
+        VERIFY_PACKED_COLS, VERIFY_PREP_DRAFTS_OFF, VERIFY_PREP_OUT_WORDS,
+        VERIFY_PREP_STATUS_BOUNDS, VERIFY_PREP_STATUS_OK, VERIFY_PREP_TARGETS_OFF,
     };
     use crate::{
         pipeline::cuda_graph::{
@@ -1209,10 +1654,14 @@ mod tests {
             prepare_cuda_graph_memory_pool, restore_event_tracking_after_capture, CudaGraphHandle,
         },
         v100::{
-            glm5_drafter::{selector_walk, topk16_rows, SelectorInputs},
+            glm5_drafter::{
+                linear_m8_w4, linear_m8_w8, selector_walk, topk16_rows, DrafterW4Weight,
+                DrafterW8Weight, SelectorInputs, HIDDEN_2048,
+            },
             glm5_embed::{combine_tokens, shard_argmax},
         },
     };
+    use mistralrs_quant::V100GatherPeers;
 
     const SEED: u64 = 0x5345_4c45_4354_3730;
     const VOCAB: usize = 154_880;
@@ -1686,6 +2135,652 @@ mod tests {
         for (i, &w) in host[68..].iter().enumerate() {
             assert_eq!(w, probs_vec[i].to_bits());
         }
+        Ok(())
+    }
+
+    fn test_topk_key(v: f32, id: u32) -> u64 {
+        let ord = if v.is_nan() {
+            0u32
+        } else {
+            let b = if v == 0.0 { 0u32 } else { v.to_bits() };
+            if (b & 0x8000_0000) != 0 {
+                !b
+            } else {
+                b | 0x8000_0000
+            }
+        };
+        (u64::from(ord) << 32) | u64::from(u32::MAX - id)
+    }
+
+    #[test]
+    fn w4_head_topk16_local_matches_w4_linear_and_w8_recall() -> Result<()> {
+        let dev = dev()?;
+        let k = HIDDEN_2048;
+        let small_v = 2048usize;
+        let w = Tensor::randn(0f32, 0.25, (small_v, k), &dev)?.to_dtype(DType::F16)?;
+        let w4 = DrafterW4Weight::quantize(&w)?;
+        for rows in [1usize, DRAFTS, BLOCK_ROWS, 14, 28, 56] {
+            let x = Tensor::randn(0f32, 1.0, (rows, k), &dev)?.to_dtype(DType::F16)?;
+            let (got_v, got_i) = w4_head_topk16(&x, &w4, None)?;
+            let ref_logits = linear_m8_w4(&x, &w4, 1.0, None, DType::F32)?;
+            let (want_v, want_i) = topk16_rows(&ref_logits)?;
+            let gv = got_v.to_vec2::<f32>()?;
+            let gi = got_i.to_vec2::<u32>()?;
+            let wv = want_v.to_vec2::<f32>()?;
+            let wi = want_i.to_vec2::<u32>()?;
+            for r in 0..rows {
+                for c in 0..CANDIDATES {
+                    let diff = (gv[r][c] - wv[r][c]).abs();
+                    assert!(
+                        diff <= 2e-3 * wv[r][c].abs().max(1.0),
+                        "w4_head_topk16 rows={rows} r={r} c={c} val {} vs {}",
+                        gv[r][c],
+                        wv[r][c]
+                    );
+                    if gi[r][c] != wi[r][c] {
+                        assert!(
+                            diff <= 1e-3,
+                            "w4_head_topk16 rows={rows} r={r} c={c} id {} vs {} val {} vs {}",
+                            gi[r][c],
+                            wi[r][c],
+                            gv[r][c],
+                            wv[r][c]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Top-16 recall >= 99% vs W8 head on TP4 shard shape (62080 x 2048, 7 rows).
+        let local_vocab = 62_080usize;
+        let rows = DRAFTS;
+        let mut rng = Rng(SEED ^ 0xbeef);
+        let mut x_host = vec![0.0f32; rows * k];
+        for r in 0..rows {
+            let mut norm2 = 0.0f32;
+            for j in 0..k {
+                let v = rng.normal();
+                x_host[r * k + j] = v;
+                norm2 += v * v;
+            }
+            let inv = 1.0 / norm2.sqrt();
+            for j in 0..k {
+                x_host[r * k + j] *= inv;
+            }
+        }
+        let mut w_host: Vec<f16> = (0..local_vocab * k)
+            .map(|_| f16::from_f32(rng.normal() * 0.05))
+            .collect();
+        // Plant 24 distinct Zipfian candidate rows per draft row (top-16 above 62k background noise).
+        for r in 0..rows {
+            for c in 0..24usize {
+                let tok = r * 1024 + c * 37 + 11;
+                let gain = if c < CANDIDATES {
+                    1.60 - 0.04 * c as f32
+                } else {
+                    0.88 - 0.03 * (c - CANDIDATES) as f32
+                };
+                for j in 0..k {
+                    let base = w_host[tok * k + j].to_f32();
+                    w_host[tok * k + j] = f16::from_f32(base + gain * x_host[r * k + j]);
+                }
+            }
+        }
+        let x_f16 = Tensor::from_vec(x_host, (rows, k), &dev)?.to_dtype(DType::F16)?;
+        let w_f16 = Tensor::from_vec(w_host, (local_vocab, k), &dev)?;
+        let w8 = DrafterW8Weight::quantize(&w_f16)?;
+        let w4 = DrafterW4Weight::quantize(&w_f16)?;
+        let (_, w8_ids) = topk16_rows(&linear_m8_w8(&x_f16, &w8, 1.0, None, DType::F32)?)?;
+        let (_, w4_ids) = w4_head_topk16(&x_f16, &w4, None)?;
+        let ref_ids = w8_ids.to_vec2::<u32>()?;
+        let got_ids = w4_ids.to_vec2::<u32>()?;
+        let mut hits = 0usize;
+        for r in 0..rows {
+            for &id in &ref_ids[r] {
+                if got_ids[r].contains(&id) {
+                    hits += 1;
+                }
+            }
+        }
+        let recall = hits as f64 / (rows * CANDIDATES) as f64;
+        assert!(
+            recall >= 0.99,
+            "W4 draft head top-16 recall vs W8 was {:.4} ({hits}/{}), expected >= 0.99",
+            recall,
+            rows * CANDIDATES
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn w4_head_topk16_p2p_merge_only_matches_full_topk16() -> Result<()> {
+        let dev = dev()?;
+        let world = 4usize;
+        let rows = DRAFTS;
+        let local_vocab = 1024usize;
+        let full_vocab = local_vocab * world;
+        let logits = Tensor::randn(0f32, LOGIT_STD, (rows, full_vocab), &dev)?;
+        let (want_vals, want_ids) = topk16_rows(&logits)?;
+
+        let wide_elems = P2P_TOPK_WIDE_TOTAL;
+        let mut wide_host = vec![0u32; 2 * world * wide_elems * 2];
+        let mut rank0_keys = vec![0i64; rows * CANDIDATES];
+        let tag: u32 = 0xd000_0001;
+        let slot = 1usize;
+        for src in 0..world {
+            let base = src * local_vocab;
+            let shard = logits.narrow(1, base, local_vocab)?.contiguous()?;
+            let (sv, si) = topk16_rows(&shard)?;
+            let sv = sv.to_vec2::<f32>()?;
+            let si = si.to_vec2::<u32>()?;
+            for r in 0..rows {
+                for lane in 0..CANDIDATES {
+                    let key = test_topk_key(sv[r][lane], base as u32 + si[r][lane]);
+                    if src == 0 {
+                        rank0_keys[r * CANDIDATES + lane] = key as i64;
+                    } else {
+                        let lo = (key & 0xffff_ffff) as u32;
+                        let hi = (key >> 32) as u32;
+                        let row_base =
+                            ((slot * world + src) * wide_elems + r * (2 * CANDIDATES)) * 2;
+                        wide_host[row_base + lane * 2] = tag;
+                        wide_host[row_base + lane * 2 + 1] = lo;
+                        wide_host[row_base + (lane + CANDIDATES) * 2] = tag;
+                        wide_host[row_base + (lane + CANDIDATES) * 2 + 1] = hi;
+                    }
+                }
+            }
+        }
+        let keys_dev = Tensor::from_vec(rank0_keys, (rows, CANDIDATES), &dev)?;
+        let wide_dev = Tensor::from_vec(wide_host, 2 * world * wide_elems * 2, &dev)?;
+        let counters_dev = Tensor::zeros(MAX_TOPK_ROWS, DType::U32, &dev)?;
+        let sink_dev = Tensor::zeros(2 * world * wide_elems * 2, DType::U32, &dev)?;
+        let vals_out = Tensor::zeros((rows, CANDIDATES), DType::F32, &dev)?;
+        let ids_out = Tensor::zeros((rows, CANDIDATES), DType::U32, &dev)?;
+
+        let wide_ptr0 = ptr(&wide_dev)?;
+        let sink_ptr = ptr(&sink_dev)?;
+        let mut wide_ptrs = [0u64; 8];
+        wide_ptrs[0] = wide_ptr0;
+        for slot_p in wide_ptrs.iter_mut().take(world).skip(1) {
+            *slot_p = sink_ptr;
+        }
+        let peers = V100GatherPeers {
+            packets: [0u64; 8],
+            wide: wide_ptrs,
+            counters: ptr(&counters_dev)?,
+            globals: 0,
+            rank: 0,
+            world: world as i32,
+            slot_elems: 0,
+            wide_elems: wide_elems as i32,
+            max_ctas: MAX_TOPK_ROWS as i32,
+            max_globals: 0,
+        };
+        let args = ffi::W4HeadTopkArgs {
+            x: 0,
+            w: 0,
+            scales: 0,
+            keys: ptr(&keys_dev)?,
+            vals: ptr(&vals_out)?,
+            ids: ptr(&ids_out)?,
+            packed: 0,
+            rows: rows as i32,
+            local_vocab: local_vocab as i32,
+            k: 0,
+            chunk_v: 0,
+            num_chunks: 1,
+            x_dt: 0,
+            vocab_base: 0,
+            rank: 0,
+            world: world as i32,
+            pad: 0,
+        };
+        status("topk16_p2p_merge_only", unsafe {
+            ffi::mistralrs_glm5_drafter_select_topk16_p2p_merge_only(&args, &peers, stream(&dev)?)
+        })?;
+        assert_same(&ids_out, &want_ids, "p2p merge ids")?;
+        assert_same(&vals_out, &want_vals, "p2p merge vals")
+    }
+
+    #[test]
+    fn selector_walk_multi_greedy_writes_resident_next_input_ids() -> Result<()> {
+        let dev = dev()?;
+        let mut rng = Rng(SEED ^ 0x1234);
+        let small_vocab = 2048usize;
+        let pred =
+            Tensor::randn(0f32, 1.0, (small_vocab, SELECTOR_RANK), &dev)?.to_dtype(DType::F16)?;
+        let succ =
+            Tensor::randn(0f32, 1.0, (small_vocab, SELECTOR_RANK), &dev)?.to_dtype(DType::F16)?;
+        for n_slots in [1usize, 4] {
+            let steps = DRAFTS;
+            let logits = Tensor::randn(0f32, LOGIT_STD, (n_slots * steps, small_vocab), &dev)?
+                .to_dtype(DType::F16)?;
+            let (vals, ids) = topk16_rows(&logits)?;
+            let g = Tensor::randn(0f32, SELECTOR_G_STD, (n_slots * steps, SELECTOR_RANK), &dev)?;
+            let anchor_vec: Vec<u32> = (0..n_slots)
+                .map(|_| rng.below(small_vocab) as u32)
+                .collect();
+            let anchors = Tensor::from_vec(anchor_vec.clone(), n_slots, &dev)?;
+            let drafts_out = Tensor::zeros((n_slots, steps), DType::U32, &dev)?;
+            let next_ids = Tensor::zeros((n_slots, steps + 1), DType::U32, &dev)?;
+            selector_walk_multi_greedy_into_with_next(
+                &MultiSelectorInputs {
+                    vals: &vals,
+                    ids: &ids,
+                    g: &g,
+                    pred: &pred,
+                    succ: &succ,
+                    anchors: &anchors,
+                },
+                n_slots,
+                steps,
+                &drafts_out,
+                Some(&next_ids),
+            )?;
+            let d = drafts_out.to_vec2::<u32>()?;
+            let n = next_ids.to_vec2::<u32>()?;
+            for s in 0..n_slots {
+                assert_eq!(n[s][0], anchor_vec[s], "slot {s} anchor");
+                assert_eq!(&n[s][1..], d[s].as_slice(), "slot {s} drafts");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spec_verify_and_prep_all_accept_partial_zero_bad_and_clamp() -> Result<()> {
+        let dev = dev()?;
+        let staged_len = DRAFTS;
+        let rows = staged_len + 1;
+        let vocab_bound = 248_320usize;
+        let make_packed = |top1: &[f32]| -> Result<Tensor> {
+            let mut buf = vec![0.0f32; rows * VERIFY_PACKED_COLS];
+            for (r, &v) in top1.iter().enumerate() {
+                buf[r * VERIFY_PACKED_COLS + 64] = v;
+            }
+            Tensor::from_vec(buf, (rows, VERIFY_PACKED_COLS), &dev)
+        };
+        let drafts_vec = [10u32, 20, 30, 40, 50, 60, 70];
+        let prev_drafts = Tensor::from_slice(&drafts_vec, staged_len, &dev)?;
+        let scalars = Tensor::zeros(3, DType::I32, &dev)?;
+        let anchor = Tensor::zeros(1, DType::U32, &dev)?;
+        let verify_out = Tensor::zeros(VERIFY_PREP_OUT_WORDS, DType::U32, &dev)?;
+
+        // (a) All 7 accepted + window clamp (prev_valid_len=2045 + keep=8 -> 2047).
+        let packed_all = make_packed(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 999.0])?;
+        spec_verify_and_prep(&SpecVerifyPrepInputs {
+            packed_logits: &packed_all,
+            prev_drafts: &prev_drafts,
+            drafter_scalars: &scalars,
+            drafter_anchor: &anchor,
+            verify_out: &verify_out,
+            staged_len,
+            base_len: 3000,
+            prev_valid_len: 2045,
+            vocab_bound,
+        })?;
+        assert_eq!(scalars.to_vec1::<i32>()?, vec![3000, 3008, 2047]);
+        assert_eq!(anchor.to_vec1::<u32>()?, vec![999]);
+        let out = verify_out.to_vec1::<u32>()?;
+        assert_eq!((out[0], out[1], out[2]), (VERIFY_PREP_STATUS_OK, 7, 999));
+        assert_eq!(
+            &out[VERIFY_PREP_TARGETS_OFF..VERIFY_PREP_TARGETS_OFF + rows],
+            &[10, 20, 30, 40, 50, 60, 70, 999]
+        );
+        assert_eq!(
+            &out[VERIFY_PREP_DRAFTS_OFF..VERIFY_PREP_DRAFTS_OFF + staged_len],
+            &drafts_vec
+        );
+
+        // (b) Partial accept (3 accepted, mismatch at idx 3 -> bonus = 777).
+        let packed_part = make_packed(&[10.0, 20.0, 30.0, 777.0, 50.0, 60.0, 70.0, 888.0])?;
+        spec_verify_and_prep(&SpecVerifyPrepInputs {
+            packed_logits: &packed_part,
+            prev_drafts: &prev_drafts,
+            drafter_scalars: &scalars,
+            drafter_anchor: &anchor,
+            verify_out: &verify_out,
+            staged_len,
+            base_len: 100,
+            prev_valid_len: 100,
+            vocab_bound,
+        })?;
+        assert_eq!(scalars.to_vec1::<i32>()?, vec![100, 104, 104]);
+        assert_eq!(anchor.to_vec1::<u32>()?, vec![777]);
+        let out = verify_out.to_vec1::<u32>()?;
+        assert_eq!((out[0], out[1], out[2]), (VERIFY_PREP_STATUS_OK, 3, 777));
+
+        // (c) Zero accepted (mismatch at idx 0 -> bonus = 555).
+        let packed_zero = make_packed(&[555.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 888.0])?;
+        spec_verify_and_prep(&SpecVerifyPrepInputs {
+            packed_logits: &packed_zero,
+            prev_drafts: &prev_drafts,
+            drafter_scalars: &scalars,
+            drafter_anchor: &anchor,
+            verify_out: &verify_out,
+            staged_len,
+            base_len: 50,
+            prev_valid_len: 50,
+            vocab_bound,
+        })?;
+        assert_eq!(scalars.to_vec1::<i32>()?, vec![50, 51, 51]);
+        assert_eq!(anchor.to_vec1::<u32>()?, vec![555]);
+        let out = verify_out.to_vec1::<u32>()?;
+        assert_eq!((out[0], out[1], out[2]), (VERIFY_PREP_STATUS_OK, 0, 555));
+
+        // (d) Invalid logits (NaN, out-of-range, fractional) flag error status while preserving prev_drafts.
+        for bad_val in [f32::NAN, vocab_bound as f32, 3.5] {
+            let packed_bad = make_packed(&[10.0, bad_val, 30.0, 40.0, 50.0, 60.0, 70.0, 888.0])?;
+            spec_verify_and_prep(&SpecVerifyPrepInputs {
+                packed_logits: &packed_bad,
+                prev_drafts: &prev_drafts,
+                drafter_scalars: &scalars,
+                drafter_anchor: &anchor,
+                verify_out: &verify_out,
+                staged_len,
+                base_len: 50,
+                prev_valid_len: 50,
+                vocab_bound,
+            })?;
+            let out = verify_out.to_vec1::<u32>()?;
+            assert_ne!(out[0], VERIFY_PREP_STATUS_OK);
+            assert_eq!(
+                &out[VERIFY_PREP_DRAFTS_OFF..VERIFY_PREP_DRAFTS_OFF + staged_len],
+                &drafts_vec
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selector_walk_multi_sampled_writes_resident_next_input_ids() -> Result<()> {
+        let dev = dev()?;
+        let mut rng = Rng(SEED ^ 0x5678);
+        let small_vocab = 2048usize;
+        let pred =
+            Tensor::randn(0f32, 1.0, (small_vocab, SELECTOR_RANK), &dev)?.to_dtype(DType::F16)?;
+        let succ =
+            Tensor::randn(0f32, 1.0, (small_vocab, SELECTOR_RANK), &dev)?.to_dtype(DType::F16)?;
+        for n_slots in [1usize, 4] {
+            let steps = DRAFTS;
+            let logits = Tensor::randn(0f32, LOGIT_STD, (n_slots * steps, small_vocab), &dev)?
+                .to_dtype(DType::F16)?;
+            let (vals, ids) = topk16_rows(&logits)?;
+            let g = Tensor::randn(0f32, SELECTOR_G_STD, (n_slots * steps, SELECTOR_RANK), &dev)?;
+            let anchor_vec: Vec<u32> = (0..n_slots)
+                .map(|_| rng.below(small_vocab) as u32)
+                .collect();
+            let anchors = Tensor::from_vec(anchor_vec.clone(), n_slots, &dev)?;
+            let mut specs_vec = Vec::with_capacity(n_slots * SAMPLE_SPEC_FIELDS);
+            let mut u_vec = Vec::with_capacity(n_slots * steps);
+            for _ in 0..n_slots {
+                specs_vec.extend_from_slice(&[1.0f32 / 0.6, 20.0, 0.95, 0.0]);
+                for _ in 0..steps {
+                    u_vec.push((rng.below(10_000) as f32) / 10_000.0);
+                }
+            }
+            let specs = Tensor::from_vec(specs_vec, (n_slots, SAMPLE_SPEC_FIELDS), &dev)?;
+            let uniforms = Tensor::from_vec(u_vec, (n_slots, steps), &dev)?;
+            let sel_in = MultiSelectorInputs {
+                vals: &vals,
+                ids: &ids,
+                g: &g,
+                pred: &pred,
+                succ: &succ,
+                anchors: &anchors,
+            };
+            let ref_drafts = Tensor::zeros((n_slots, steps), DType::U32, &dev)?;
+            let ref_probs = Tensor::zeros((n_slots * steps, CANDIDATES), DType::F32, &dev)?;
+            selector_walk_multi_sampled_into(
+                &sel_in,
+                &specs,
+                &uniforms,
+                n_slots,
+                steps,
+                MultiSampledWalkOut {
+                    drafts: &ref_drafts,
+                    probs: &ref_probs,
+                },
+            )?;
+            let drafts_out = Tensor::zeros((n_slots, steps), DType::U32, &dev)?;
+            let probs_out = Tensor::zeros((n_slots * steps, CANDIDATES), DType::F32, &dev)?;
+            let next_ids = Tensor::zeros((n_slots, steps + 1), DType::U32, &dev)?;
+            selector_walk_multi_sampled_into_with_next(
+                &sel_in,
+                &specs,
+                &uniforms,
+                n_slots,
+                steps,
+                MultiSampledWalkOut {
+                    drafts: &drafts_out,
+                    probs: &probs_out,
+                },
+                Some(&next_ids),
+            )?;
+            assert_eq!(drafts_out.to_vec2::<u32>()?, ref_drafts.to_vec2::<u32>()?);
+            assert_eq!(probs_out.to_vec2::<f32>()?, ref_probs.to_vec2::<f32>()?);
+            let d = drafts_out.to_vec2::<u32>()?;
+            let n = next_ids.to_vec2::<u32>()?;
+            for s in 0..n_slots {
+                assert_eq!(n[s][0], anchor_vec[s], "slot {s} anchor");
+                assert_eq!(&n[s][1..], d[s].as_slice(), "slot {s} drafts");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_rejection_and_spec_prep_verified_parity() -> Result<()> {
+        use crate::cuda::speculative_rejection::{
+            SPARSE_REJECTION_STATUS_INVALID_TARGET, SPARSE_REJECTION_STATUS_OK,
+        };
+
+        let dev = dev()?;
+        let staged_len = DRAFTS;
+        let rows = staged_len + 1;
+        let packed_k = VERIFY_PACKED_COLS / 2;
+        let vocab_bound = 248_320usize;
+        let drafts_vec = [10u32, 20, 30, 40, 50, 60, 70];
+        let prev_drafts = Tensor::from_slice(&drafts_vec, staged_len, &dev)?;
+        let det_q_probs = Tensor::ones(staged_len, DType::F32, &dev)?;
+        let mut q_ids_host = vec![0u32; staged_len * CANDIDATES];
+        let mut q_probs_host = vec![0.0f32; staged_len * CANDIDATES];
+        for (pos, &d) in drafts_vec.iter().enumerate() {
+            q_ids_host[pos * CANDIDATES] = d;
+            q_probs_host[pos * CANDIDATES] = 0.7f32;
+            for c in 1..CANDIDATES {
+                q_ids_host[pos * CANDIDATES + c] = 1000 + (pos * CANDIDATES + c) as u32;
+                q_probs_host[pos * CANDIDATES + c] = 0.3f32 / (CANDIDATES - 1) as f32;
+            }
+        }
+        let q_ids_16 = Tensor::from_vec(q_ids_host, (staged_len, CANDIDATES), &dev)?;
+        let q_probs_16 = Tensor::from_vec(q_probs_host, (staged_len, CANDIDATES), &dev)?;
+
+        let make_packed_rows = |top_tokens: &[u32; BLOCK_ROWS], bad_row0: bool| -> Result<Tensor> {
+            let mut buf = vec![0.0f32; rows * VERIFY_PACKED_COLS];
+            for (r, &top_id) in top_tokens.iter().enumerate() {
+                let row = &mut buf[r * VERIFY_PACKED_COLS..(r + 1) * VERIFY_PACKED_COLS];
+                row[0] = if bad_row0 && r == 0 { f32::NAN } else { 12.0 };
+                row[packed_k] = top_id as f32;
+                for k in 1..packed_k {
+                    row[k] = 4.0 - 0.1 * (k as f32);
+                    row[packed_k + k] = (2000 + r * packed_k + k) as f32;
+                }
+            }
+            Tensor::from_vec(buf, (rows, VERIFY_PACKED_COLS), &dev)
+        };
+
+        let inv_t = Tensor::from_slice(&[1.0f32 / 0.6], 1, &dev)?;
+        let top_k = Tensor::from_slice(&[20u32], 1, &dev)?;
+        let top_p = Tensor::from_slice(&[0.95f32], 1, &dev)?;
+        let min_p = Tensor::from_slice(&[0.0f32], 1, &dev)?;
+        let sample_u = Tensor::from_slice(&[0.125f32], 1, &dev)?;
+        let outcomes = Tensor::zeros(REJECT_OUT_WORDS, DType::U32, &dev)?;
+        let scalars = Tensor::zeros(3, DType::I32, &dev)?;
+        let anchor = Tensor::zeros(1, DType::U32, &dev)?;
+        let verify_out = Tensor::zeros(VERIFY_PREP_OUT_WORDS, DType::U32, &dev)?;
+        let st_i64 = stream(&dev)?;
+
+        let cases: [(&str, [u32; BLOCK_ROWS], [f32; DRAFTS], usize, usize, usize); 3] = [
+            (
+                "accept_0",
+                [555, 20, 30, 40, 50, 60, 70, 888],
+                [0.5; DRAFTS],
+                50,
+                50,
+                0,
+            ),
+            (
+                "accept_partial",
+                [10, 20, 30, 777, 50, 60, 70, 888],
+                [0.1, 0.1, 0.1, 0.99, 0.1, 0.1, 0.1],
+                100,
+                100,
+                3,
+            ),
+            (
+                "accept_all_clamp",
+                [10, 20, 30, 40, 50, 60, 70, 999],
+                [0.01; DRAFTS],
+                3000,
+                2045,
+                DRAFTS,
+            ),
+        ];
+
+        for q_width in [1usize, CANDIDATES] {
+            let (q_ids_p, q_probs_p) = if q_width == 1 {
+                (ptr(&prev_drafts)?, ptr(&det_q_probs)?)
+            } else {
+                (ptr(&q_ids_16)?, ptr(&q_probs_16)?)
+            };
+            for (name, top_toks, acc_u_arr, base_len, prev_valid_len, want_acc) in &cases {
+                let packed = make_packed_rows(top_toks, false)?;
+                let accept_u = Tensor::from_slice(acc_u_arr, staged_len, &dev)?;
+                unsafe {
+                    crate::cuda::ffi::sparse_rejection_topk_f32(
+                        ptr(&packed)? as *const f32,
+                        ptr(&prev_drafts)? as *const u32,
+                        q_ids_p as *const u32,
+                        q_probs_p as *const f32,
+                        ptr(&inv_t)? as *const f32,
+                        ptr(&top_k)? as *const u32,
+                        ptr(&top_p)? as *const f32,
+                        ptr(&min_p)? as *const f32,
+                        ptr(&accept_u)? as *const f32,
+                        ptr(&sample_u)? as *const f32,
+                        ptr(&outcomes)? as *mut u32,
+                        1,
+                        staged_len as i32,
+                        vocab_bound as i32,
+                        q_width as i32,
+                        packed_k as i32,
+                        st_i64,
+                    );
+                }
+                spec_prep_from_verified(&SpecPrepVerifiedInputs {
+                    outcomes: &outcomes,
+                    prev_drafts: &prev_drafts,
+                    drafter_scalars: &scalars,
+                    drafter_anchor: &anchor,
+                    verify_out: &verify_out,
+                    staged_len,
+                    base_len: *base_len,
+                    prev_valid_len: *prev_valid_len,
+                    vocab_bound,
+                })?;
+                let raw_out = outcomes.to_vec1::<u32>()?;
+                let out = verify_out.to_vec1::<u32>()?;
+                assert_eq!(raw_out[2], SPARSE_REJECTION_STATUS_OK, "{name} q={q_width}");
+                assert_eq!(raw_out[0] as usize, *want_acc, "{name} q={q_width} acc");
+                assert_eq!(
+                    (out[0], out[1], out[2]),
+                    (SPARSE_REJECTION_STATUS_OK, raw_out[0], raw_out[1]),
+                    "{name} q={q_width} verify_out"
+                );
+                let keep = want_acc + 1;
+                let want_ctx = (*prev_valid_len + keep).min(2047) as i32;
+                assert_eq!(
+                    scalars.to_vec1::<i32>()?,
+                    vec![*base_len as i32, (*base_len + keep) as i32, want_ctx],
+                    "{name} q={q_width} scalars"
+                );
+                assert_eq!(
+                    anchor.to_vec1::<u32>()?,
+                    vec![raw_out[1]],
+                    "{name} q={q_width} anchor"
+                );
+                assert_eq!(
+                    &out[VERIFY_PREP_DRAFTS_OFF..VERIFY_PREP_DRAFTS_OFF + staged_len],
+                    &drafts_vec,
+                    "{name} q={q_width} prev_drafts"
+                );
+            }
+        }
+
+        // Invalid target logit (NaN) preserves status, clamps scalars/anchor safely to 0, keeps prev_drafts.
+        let packed_bad = make_packed_rows(&[10, 20, 30, 40, 50, 60, 70, 888], true)?;
+        let accept_u = Tensor::from_slice(&[0.5f32; DRAFTS], staged_len, &dev)?;
+        unsafe {
+            crate::cuda::ffi::sparse_rejection_topk_f32(
+                ptr(&packed_bad)? as *const f32,
+                ptr(&prev_drafts)? as *const u32,
+                ptr(&q_ids_16)? as *const u32,
+                ptr(&q_probs_16)? as *const f32,
+                ptr(&inv_t)? as *const f32,
+                ptr(&top_k)? as *const u32,
+                ptr(&top_p)? as *const f32,
+                ptr(&min_p)? as *const f32,
+                ptr(&accept_u)? as *const f32,
+                ptr(&sample_u)? as *const f32,
+                ptr(&outcomes)? as *mut u32,
+                1,
+                staged_len as i32,
+                vocab_bound as i32,
+                CANDIDATES as i32,
+                packed_k as i32,
+                st_i64,
+            );
+        }
+        spec_prep_from_verified(&SpecPrepVerifiedInputs {
+            outcomes: &outcomes,
+            prev_drafts: &prev_drafts,
+            drafter_scalars: &scalars,
+            drafter_anchor: &anchor,
+            verify_out: &verify_out,
+            staged_len,
+            base_len: 50,
+            prev_valid_len: 50,
+            vocab_bound,
+        })?;
+        let out = verify_out.to_vec1::<u32>()?;
+        assert_eq!(out[0], SPARSE_REJECTION_STATUS_INVALID_TARGET);
+        assert_eq!((out[1], out[2]), (0, 0));
+        assert_eq!(scalars.to_vec1::<i32>()?, vec![50, 51, 51]);
+        assert_eq!(anchor.to_vec1::<u32>()?, vec![0]);
+        assert_eq!(
+            &out[VERIFY_PREP_DRAFTS_OFF..VERIFY_PREP_DRAFTS_OFF + staged_len],
+            &drafts_vec
+        );
+
+        // Out-of-bounds outcome with OK status is flagged with VERIFY_PREP_STATUS_BOUNDS.
+        let bad_bounds = Tensor::from_slice(&[0u32, vocab_bound as u32, 0u32], 3, &dev)?;
+        spec_prep_from_verified(&SpecPrepVerifiedInputs {
+            outcomes: &bad_bounds,
+            prev_drafts: &prev_drafts,
+            drafter_scalars: &scalars,
+            drafter_anchor: &anchor,
+            verify_out: &verify_out,
+            staged_len,
+            base_len: 50,
+            prev_valid_len: 50,
+            vocab_bound,
+        })?;
+        let out = verify_out.to_vec1::<u32>()?;
+        assert_eq!(out[0], VERIFY_PREP_STATUS_BOUNDS);
+        assert_eq!((out[1], out[2]), (0, 0));
+        assert_eq!(anchor.to_vec1::<u32>()?, vec![0]);
         Ok(())
     }
 }

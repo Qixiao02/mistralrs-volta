@@ -1,6 +1,7 @@
 //! NVFP4 routed experts on SM70 as weight-only W4A16, repacked once at load into lane-major tiles.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     sync::{Mutex, OnceLock},
 };
@@ -18,6 +19,7 @@ use super::moe_front::MoeFront;
 use crate::QuantMethod;
 
 pub(crate) const K_ALIGN: usize = 32;
+pub(crate) const DECODE_ATOMIC_MAX_TOKENS: usize = 16;
 pub const GEMV_MAX_ROUTES: usize = 800;
 pub const V100_MOE_FRONT_MAX_TOKENS: usize = 80;
 pub const V100_MOE_SHARED_TC_HANDOFF_TOKENS: usize = 24;
@@ -26,10 +28,14 @@ const X_ALIGN_HALVES: usize = 8;
 const W8_VEC_HALVES: usize = 8;
 const DECODE_TILE_BYTES: usize = 32;
 const MAX_DECODE_EXPERTS: usize = 1024;
+const ACC_BUF_HANDOFF_MAX_TOKENS: usize = 8;
+const DECODE_ACC_BUF_INIT_ELEMS: usize = DECODE_ATOMIC_MAX_TOKENS * 2560;
+const FRONT_PROJ_MIXED_MAX_TOKENS: usize = 8;
+const FRONT_MERGED_NARROW_MAX_ROWS: usize = 1024;
 const PREFILL_MAX_EXPERTS: usize = 1024;
 const MERGE_ROW_ALIGN: usize = 8;
 const PREFILL_WORKSPACE_INIT_TOKENS: usize = 20_480;
-const PREFILL_WORKSPACE_MIN_COLS: usize = 640;
+const PREFILL_WORKSPACE_MIN_COLS: usize = 512;
 const PREFILL_WORKSPACE_WARM_MIN_FREE_BYTES: usize = 4 << 30;
 
 mod ffi {
@@ -47,6 +53,7 @@ mod ffi {
         pub(super) shared_gate_weight: *const core::ffi::c_void,
         pub(super) shared_gate: *mut core::ffi::c_void,
         pub(super) act: *mut core::ffi::c_void,
+        pub(super) acc_buf: *mut f32,
         pub(super) ys: *mut core::ffi::c_void,
         pub(super) tiles: *mut core::ffi::c_void,
         pub(super) num_tiles: *mut i32,
@@ -57,6 +64,8 @@ mod ffi {
         pub(super) hidden: i32,
         pub(super) inter: i32,
         pub(super) expert_base: i32,
+        pub(super) prebinned: i32,
+        pub(super) skip_finalize: i32,
     }
 
     #[repr(C)]
@@ -210,6 +219,127 @@ mod ffi {
     }
 }
 
+type DecodeAccBufMap = Mutex<HashMap<(DeviceLocation, usize), Tensor>>;
+
+static DECODE_ACC_BUFS: OnceLock<DecodeAccBufMap> = OnceLock::new();
+
+pub(crate) fn decode_acc_buf(dev: &Device, cuda_dev: &CudaDevice, elems: usize) -> Result<Tensor> {
+    let key = (dev.location(), cuda_dev.cuda_stream().cu_stream() as usize);
+    let map = DECODE_ACC_BUFS.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = map.lock().expect("v100 decode acc_buf lock");
+        if let Some(buf) = guard.get(&key) {
+            if buf.elem_count() >= elems {
+                return Ok(buf.clone());
+            }
+        }
+    }
+    if is_capturing(cuda_dev) {
+        // Never cache a capture-only tensor: its memset only runs when this graph replays.
+        return Tensor::zeros(elems, DType::F32, dev);
+    }
+    // Zeroed once on creation; finalize self-zeroes [0..tokens*hidden] after each MoE layer.
+    let alloc_elems = elems.max(DECODE_ACC_BUF_INIT_ELEMS);
+    let buf = Tensor::zeros(alloc_elems, DType::F32, dev)?;
+    map.lock()
+        .expect("v100 decode acc_buf lock")
+        .insert(key, buf.clone());
+    Ok(buf)
+}
+
+#[cfg(test)]
+pub(crate) fn zero_acc_buf_for_test(acc: &Tensor) -> Result<()> {
+    let Device::Cuda(dev) = acc.device() else {
+        candle_core::bail!("acc_buf must be on CUDA");
+    };
+    let ptr = device_ptr::<f32>(acc)?;
+    unsafe {
+        candle_core::cuda::cudarc::driver::result::memset_d8_async(
+            ptr,
+            0u8,
+            acc.elem_count() * std::mem::size_of::<f32>(),
+            dev.cuda_stream().cu_stream(),
+        )
+        .map_err(|e| candle_core::Error::Msg(format!("memset_d8_async failed: {e:?}")))?;
+    }
+    Ok(())
+}
+
+struct FrontHandoff {
+    device_loc: DeviceLocation,
+    ids_ptr: u64,
+    shared_out_ptr: u64,
+    gate_weight_ptr: Option<u64>,
+    tokens: usize,
+    topk: usize,
+    n_experts: usize,
+    tiles: Option<Tensor>,
+    num_tiles: Option<Tensor>,
+    shared_gate: Option<Tensor>,
+    // Guards prevent allocator pointer reuse before the immediate downstream MoE decode call.
+    _ids_guard: Tensor,
+    _shared_out_guard: Tensor,
+    _gate_weight_guard: Option<Tensor>,
+}
+
+pub(crate) struct MatchedFrontHandoff {
+    pub(crate) tiles: Option<(Tensor, Tensor)>,
+    pub(crate) shared_gate: Option<Tensor>,
+}
+
+thread_local! {
+    static FRONT_HANDOFF: RefCell<Option<FrontHandoff>> = const { RefCell::new(None) };
+}
+
+fn publish_front_handoff(handoff: FrontHandoff) {
+    FRONT_HANDOFF.with(|cell| {
+        *cell.borrow_mut() = Some(handoff);
+    });
+}
+
+pub(crate) struct FrontHandoffQuery {
+    pub(crate) device_loc: DeviceLocation,
+    pub(crate) ids_ptr: u64,
+    pub(crate) shared_ptrs: Option<(u64, u64)>,
+    pub(crate) tokens: usize,
+    pub(crate) topk: usize,
+    pub(crate) num_experts: usize,
+    pub(crate) expert_base: usize,
+}
+
+pub(crate) fn take_front_handoff(q: FrontHandoffQuery) -> MatchedFrontHandoff {
+    let Some(h) = FRONT_HANDOFF.with(|cell| cell.borrow_mut().take()) else {
+        return MatchedFrontHandoff {
+            tiles: None,
+            shared_gate: None,
+        };
+    };
+    if h.device_loc != q.device_loc
+        || h.ids_ptr != q.ids_ptr
+        || h.tokens != q.tokens
+        || h.topk != q.topk
+    {
+        return MatchedFrontHandoff {
+            tiles: None,
+            shared_gate: None,
+        };
+    }
+    let tiles = if q.expert_base == 0 && q.num_experts == h.n_experts {
+        h.tiles.zip(h.num_tiles)
+    } else {
+        None
+    };
+    let shared_gate = match q.shared_ptrs {
+        Some((s_out_ptr, s_gw_ptr))
+            if s_out_ptr == h.shared_out_ptr && h.gate_weight_ptr == Some(s_gw_ptr) =>
+        {
+            h.shared_gate
+        }
+        _ => None,
+    };
+    MatchedFrontHandoff { tiles, shared_gate }
+}
+
 /// Fused MoE router + shared-expert decode helper for SM70 (`M <= 80`), handing off `shared_expert`
 /// to `W8A16` (or `FP16`) Tensor Cores above [`V100_MOE_SHARED_TC_HANDOFF_TOKENS`].
 #[derive(Clone, Debug)]
@@ -220,6 +350,7 @@ pub struct V100MoeDecodeFront {
     shared_gate_up_w8: Option<V100W8Linear>,
     shared_down_w8: Option<V100W8Linear>,
     router_shared_merged_f16: Option<Tensor>,
+    shared_gate_weight: Option<Tensor>,
     n_experts: usize,
     shared_inter: usize,
 }
@@ -280,29 +411,35 @@ impl V100MoeDecodeFront {
         {
             return Ok(None);
         }
-        let router_and_shared_f16 = Tensor::cat(&[router_weight, shared_gate, shared_up], 0)?;
+        let (router_and_shared_f16, router_shared_merged_f16, shared_gate_weight) =
+            match shared_expert_gate {
+                Some(sg)
+                    if sg.dtype() == DType::F16
+                        && sg.elem_count() == hidden
+                        && sg.device().same_device(router_weight.device()) =>
+                {
+                    let sg_row = sg.reshape((1, hidden))?;
+                    let raw_rows = n_experts + 2 * shared_inter + 1;
+                    let pad_rows = raw_rows.next_multiple_of(MERGE_ROW_ALIGN) - raw_rows;
+                    let merged = if pad_rows > 0 {
+                        let pad =
+                            Tensor::zeros((pad_rows, hidden), DType::F16, router_weight.device())?;
+                        Tensor::cat(&[router_weight, shared_gate, shared_up, &sg_row, &pad], 0)?
+                    } else {
+                        Tensor::cat(&[router_weight, shared_gate, shared_up, &sg_row], 0)?
+                    };
+                    let base = merged.narrow(0, 0, n_experts + 2 * shared_inter)?;
+                    let shared_gate_guard = sg.is_contiguous().then(|| sg.clone());
+                    (base, Some(merged), shared_gate_guard)
+                }
+                _ => (
+                    Tensor::cat(&[router_weight, shared_gate, shared_up], 0)?,
+                    None,
+                    None,
+                ),
+            };
         let router_w_f16 = router_and_shared_f16.narrow(0, 0, n_experts)?;
         let shared_down_f16 = shared_down.contiguous()?;
-        let router_shared_merged_f16 = match shared_expert_gate {
-            Some(sg)
-                if sg.dtype() == DType::F16
-                    && sg.elem_count() == hidden
-                    && sg.device().same_device(router_weight.device()) =>
-            {
-                let sg_row = sg.reshape((1, hidden))?;
-                let raw_rows = n_experts + 2 * shared_inter + 1;
-                let pad_rows = raw_rows.next_multiple_of(MERGE_ROW_ALIGN) - raw_rows;
-                let merged = if pad_rows > 0 {
-                    let pad =
-                        Tensor::zeros((pad_rows, hidden), DType::F16, router_weight.device())?;
-                    Tensor::cat(&[&router_and_shared_f16, &sg_row, &pad], 0)?
-                } else {
-                    Tensor::cat(&[&router_and_shared_f16, &sg_row], 0)?
-                };
-                Some(merged)
-            }
-            _ => None,
-        };
         let (shared_gate_up_w8, shared_down_w8) = if super::gemv::w8_enabled() {
             let gu_f16 = router_and_shared_f16.narrow(0, n_experts, 2 * shared_inter)?;
             (
@@ -312,6 +449,13 @@ impl V100MoeDecodeFront {
         } else {
             (None, None)
         };
+        if let Device::Cuda(cuda_dev) = router_weight.device() {
+            let _ = decode_acc_buf(
+                router_weight.device(),
+                cuda_dev,
+                DECODE_ATOMIC_MAX_TOKENS * hidden,
+            )?;
+        }
         Ok(Some(Self {
             router_and_shared_f16,
             router_w_f16,
@@ -319,6 +463,7 @@ impl V100MoeDecodeFront {
             shared_gate_up_w8,
             shared_down_w8,
             router_shared_merged_f16,
+            shared_gate_weight,
             n_experts,
             shared_inter,
         }))
@@ -406,6 +551,31 @@ impl V100MoeDecodeFront {
         )
     }
 
+    /// Runs FP8/NVFP4 decode into the L2-hot FP32 `acc_buf` (`tokens in 1..=8`) and skips `finalize`, returning
+    /// `(acc_buf: [tokens, hidden] f32, shared_gate: Option<[tokens] f32>)` for fused AR-combine which reads and zeroes it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_forward_ep_acc_buf(
+        gate: &dyn QuantMethod,
+        up: &dyn QuantMethod,
+        down: &dyn QuantMethod,
+        x: &Tensor,
+        indices: &Tensor,
+        topk_weights: &Tensor,
+        shared: Option<&SharedExpert>,
+        expert_base: usize,
+    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        moe_decode_layers_ep_acc_buf(
+            gate,
+            up,
+            down,
+            x,
+            indices,
+            topk_weights,
+            shared,
+            expert_base,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn moe_prefill_ep_col_bands(
         gate: &dyn QuantMethod,
@@ -419,19 +589,61 @@ impl V100MoeDecodeFront {
         num_bands: usize,
         mut on_band_ready: impl FnMut(usize, u64, usize, sys::CUstream) -> Result<bool>,
     ) -> Result<bool> {
-        fn stacked(layer: &dyn QuantMethod) -> Option<Experts<'_>> {
-            layer
-                .v100_nvfp4_experts()
-                .map(|(weight, scales, global_scales)| Experts {
-                    weight,
-                    scales,
-                    global_scales,
-                })
-        }
-        let (Some(gate), Some(up), Some(down)) = (stacked(gate), stacked(up), stacked(down)) else {
+        let (Some((gw, gs, gg)), Some((uw, us, ug)), Some((dw, ds, dg))) = (
+            gate.v100_nvfp4_experts(),
+            up.v100_nvfp4_experts(),
+            down.v100_nvfp4_experts(),
+        ) else {
             return Ok(false);
         };
-        let mlp = ExpertMlp { gate, up, down };
+        if gw.dtype() == DType::F8E4M3
+            && uw.dtype() == DType::F8E4M3
+            && dw.dtype() == DType::F8E4M3
+            && gs.dtype() == DType::F32
+            && us.dtype() == DType::F32
+            && ds.dtype() == DType::F32
+        {
+            return super::fp8_moe::moe_prefill_ep_col_bands(
+                &super::fp8_moe::Fp8ExpertMlp {
+                    gate: super::fp8_moe::Fp8Experts {
+                        weight: gw,
+                        scales: gs,
+                    },
+                    up: super::fp8_moe::Fp8Experts {
+                        weight: uw,
+                        scales: us,
+                    },
+                    down: super::fp8_moe::Fp8Experts {
+                        weight: dw,
+                        scales: ds,
+                    },
+                },
+                x,
+                indices,
+                topk_weights,
+                shared,
+                expert_base,
+                num_bands,
+                on_band_ready,
+            );
+        }
+        let mlp = ExpertMlp {
+            gate: Experts {
+                weight: gw,
+                scales: gs,
+                global_scales: gg,
+            },
+            up: Experts {
+                weight: uw,
+                scales: us,
+                global_scales: ug,
+            },
+            down: Experts {
+                weight: dw,
+                scales: ds,
+                global_scales: dg,
+            },
+        };
         let (tokens, hidden) = x.dims2()?;
         let (_, topk) = indices.dims2()?;
         let (num_experts, inter, gate_k) = mlp.gate.weight.dims3()?;
@@ -626,6 +838,33 @@ impl V100MoeDecodeFront {
         Ok(true)
     }
 
+    fn publish_handoff(&self, front: &MoeFront, tokens: usize, topk: usize) -> Result<()> {
+        if front.tiles.is_none() && front.shared_gate.is_none() {
+            return Ok(());
+        }
+        let gate_weight_ptr = self
+            .shared_gate_weight
+            .as_ref()
+            .map(device_ptr::<f16>)
+            .transpose()?;
+        publish_front_handoff(FrontHandoff {
+            device_loc: front.ids.device().location(),
+            ids_ptr: device_ptr::<u32>(&front.ids)?,
+            shared_out_ptr: device_ptr::<f16>(&front.shared_out)?,
+            gate_weight_ptr,
+            tokens,
+            topk,
+            n_experts: self.n_experts,
+            tiles: front.tiles.clone(),
+            num_tiles: front.num_tiles.clone(),
+            shared_gate: front.shared_gate.clone(),
+            _ids_guard: front.ids.clone(),
+            _shared_out_guard: front.shared_out.clone(),
+            _gate_weight_guard: self.shared_gate_weight.clone(),
+        });
+        Ok(())
+    }
+
     pub fn forward(
         &self,
         xs_flat: &Tensor,
@@ -639,23 +878,13 @@ impl V100MoeDecodeFront {
         if tokens == 0 || tokens > V100_MOE_FRONT_MAX_TOKENS {
             return Ok(None);
         }
-        if tokens > V100_MOE_SHARED_TC_HANDOFF_TOKENS {
+        if tokens > V100_DENSE_MAX_TOKENS {
             if let (Some(gu_w8), Some(down_w8)) = (&self.shared_gate_up_w8, &self.shared_down_w8) {
-                let router_logits = if tokens <= V100_DENSE_MAX_TOKENS {
-                    let Some(logits) = super::gemv::forward(xs_flat, &self.router_w_f16, None)?
-                    else {
-                        return Ok(None);
-                    };
-                    logits
-                } else {
-                    if xs_flat.dtype() != DType::F16 {
-                        return Ok(None);
-                    }
-                    let xs_c = xs_flat.contiguous()?;
-                    let logits = xs_c.matmul(&self.router_w_f16.t()?)?;
-                    retain_graph_tensors([&xs_c])?;
-                    logits
-                };
+                if xs_flat.dtype() != DType::F16 {
+                    return Ok(None);
+                }
+                let xs_c = xs_flat.contiguous()?;
+                let router_logits = xs_c.matmul(&self.router_w_f16.t()?)?;
                 let Some((weights, ids)) = super::moe_front::router_topk_softmax(
                     &router_logits,
                     top_k,
@@ -673,51 +902,10 @@ impl V100MoeDecodeFront {
                 };
                 retain_graph_tensors([
                     xs_flat,
-                    &self.router_w_f16,
-                    &router_logits,
-                    &gate_up,
-                    &weights,
-                    &ids,
-                    &shared_out,
-                ])?;
-                return Ok(Some(MoeFront {
-                    weights,
-                    ids,
-                    shared_out,
-                }));
-            }
-            if tokens > V100_DENSE_MAX_TOKENS {
-                if xs_flat.dtype() != DType::F16 {
-                    return Ok(None);
-                }
-                let xs_c = xs_flat.contiguous()?;
-                let router_logits = xs_c.matmul(&self.router_w_f16.t()?)?;
-                let Some((weights, ids)) = super::moe_front::router_topk_softmax(
-                    &router_logits,
-                    top_k,
-                    renormalize,
-                    output_scale,
-                )?
-                else {
-                    return Ok(None);
-                };
-                let shared_gu_w =
-                    self.router_and_shared_f16
-                        .narrow(0, self.n_experts, 2 * self.shared_inter)?;
-                let gate_up = xs_c.matmul(&shared_gu_w.t()?)?;
-                let gate = gate_up.narrow(1, 0, self.shared_inter)?;
-                let up = gate_up.narrow(1, self.shared_inter, self.shared_inter)?;
-                let act = (candle_nn::ops::silu(&gate)? * up)?;
-                let shared_out = act.matmul(&self.shared_down_f16.t()?)?;
-                retain_graph_tensors([
-                    xs_flat,
                     &xs_c,
                     &self.router_w_f16,
-                    &self.router_and_shared_f16,
-                    &self.shared_down_f16,
                     &router_logits,
                     &gate_up,
-                    &act,
                     &weights,
                     &ids,
                     &shared_out,
@@ -726,29 +914,144 @@ impl V100MoeDecodeFront {
                     weights,
                     ids,
                     shared_out,
+                    shared_gate: None,
+                    tiles: None,
+                    num_tiles: None,
                 }));
             }
+            if xs_flat.dtype() != DType::F16 {
+                return Ok(None);
+            }
+            let xs_c = xs_flat.contiguous()?;
+            let router_logits = xs_c.matmul(&self.router_w_f16.t()?)?;
+            let Some((weights, ids)) = super::moe_front::router_topk_softmax(
+                &router_logits,
+                top_k,
+                renormalize,
+                output_scale,
+            )?
+            else {
+                return Ok(None);
+            };
+            let shared_gu_w =
+                self.router_and_shared_f16
+                    .narrow(0, self.n_experts, 2 * self.shared_inter)?;
+            let gate_up = xs_c.matmul(&shared_gu_w.t()?)?;
+            let gate = gate_up.narrow(1, 0, self.shared_inter)?;
+            let up = gate_up.narrow(1, self.shared_inter, self.shared_inter)?;
+            let act = (candle_nn::ops::silu(&gate)? * up)?;
+            let shared_out = act.matmul(&self.shared_down_f16.t()?)?;
+            retain_graph_tensors([
+                xs_flat,
+                &xs_c,
+                &self.router_w_f16,
+                &self.router_and_shared_f16,
+                &self.shared_down_f16,
+                &router_logits,
+                &gate_up,
+                &act,
+                &weights,
+                &ids,
+                &shared_out,
+            ])?;
+            return Ok(Some(MoeFront {
+                weights,
+                ids,
+                shared_out,
+                shared_gate: None,
+                tiles: None,
+                num_tiles: None,
+            }));
         }
-        let Some(mut parts) = super::gemv::forward_split(
-            xs_flat,
-            &self.router_and_shared_f16,
-            None,
-            &[self.n_experts, 2 * self.shared_inter],
-        )?
-        else {
-            return Ok(None);
+
+        // Launch 1: single-launch mixed F16 router (+ optional shared_gate) + W8 shared_gate_up at tokens <= 8.
+        let mixed_launch1 = if tokens <= FRONT_PROJ_MIXED_MAX_TOKENS {
+            if let Some(gu_w8) = &self.shared_gate_up_w8 {
+                let sg_ok =
+                    self.router_shared_merged_f16.is_none() || self.shared_gate_weight.is_some();
+                if sg_ok {
+                    super::moe_front::moe_front_proj_mixed(
+                        xs_flat,
+                        &self.router_w_f16,
+                        self.shared_gate_weight.as_ref(),
+                        gu_w8,
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        let (Some(gate_up), Some(router_logits)) = (parts.pop(), parts.pop()) else {
-            return Ok(None);
+        let use_merged_launch1 = match &self.router_shared_merged_f16 {
+            Some(m) => {
+                tokens <= V100_MOE_SHARED_TC_HANDOFF_TOKENS
+                    || m.dim(0)? <= FRONT_MERGED_NARROW_MAX_ROWS
+            }
+            None => false,
         };
-        if let Some(front) = super::moe_front::moe_front(
-            &router_logits,
-            &gate_up,
-            &self.shared_down_f16,
-            top_k,
-            renormalize,
-            output_scale,
-        )? {
+        let (router_logits, gate_up, sg_raw) = if let Some(mixed) = mixed_launch1 {
+            mixed
+        } else if use_merged_launch1 {
+            let merged = self.router_shared_merged_f16.as_ref().expect("merged");
+            let pad_tail = merged.dim(0)? - (self.n_experts + 2 * self.shared_inter);
+            let Some(mut parts) = super::gemv::forward_split(
+                xs_flat,
+                merged,
+                None,
+                &[self.n_experts, 2 * self.shared_inter, pad_tail],
+            )?
+            else {
+                return Ok(None);
+            };
+            let (Some(sg_raw), Some(gate_up), Some(router_logits)) =
+                (parts.pop(), parts.pop(), parts.pop())
+            else {
+                return Ok(None);
+            };
+            (router_logits, gate_up, Some(sg_raw))
+        } else if tokens > V100_MOE_SHARED_TC_HANDOFF_TOKENS && self.shared_gate_up_w8.is_some() {
+            let gu_w8 = self.shared_gate_up_w8.as_ref().expect("gu_w8");
+            let Some(router_logits) = super::gemv::forward(xs_flat, &self.router_w_f16, None)?
+            else {
+                return Ok(None);
+            };
+            let Some(gate_up) = gu_w8.forward_w8(xs_flat)? else {
+                return Ok(None);
+            };
+            (router_logits, gate_up, None)
+        } else {
+            let Some(mut parts) = super::gemv::forward_split(
+                xs_flat,
+                &self.router_and_shared_f16,
+                None,
+                &[self.n_experts, 2 * self.shared_inter],
+            )?
+            else {
+                return Ok(None);
+            };
+            let (Some(gate_up), Some(router_logits)) = (parts.pop(), parts.pop()) else {
+                return Ok(None);
+            };
+            (router_logits, gate_up, None)
+        };
+
+        // Launch 2 for tokens <= 8: fuse router + fast bin + shared_gate_sigmoid with TC W8/F16 shared_down.
+        if let Some(front) =
+            super::moe_front::moe_front_fused(super::moe_front::MoeFrontFusedParams {
+                router_logits: &router_logits,
+                gate_up: &gate_up,
+                shared_down_f16: &self.shared_down_f16,
+                shared_down_w8: self.shared_down_w8.as_ref(),
+                shared_gate_logits: sg_raw.as_ref(),
+                bin_tiles: tokens > 1,
+                top_k,
+                renormalize,
+                output_scale,
+            })?
+        {
             retain_graph_tensors([
                 xs_flat,
                 &self.router_and_shared_f16,
@@ -759,10 +1062,24 @@ impl V100MoeDecodeFront {
                 &front.ids,
                 &front.shared_out,
             ])?;
+            if let Some(m) = &self.router_shared_merged_f16 {
+                retain_graph_tensors([m])?;
+            }
+            if let Some(sg) = &sg_raw {
+                retain_graph_tensors([sg])?;
+            }
+            for opt in [&front.shared_gate, &front.tiles, &front.num_tiles] {
+                if let Some(t) = opt {
+                    retain_graph_tensors([t])?;
+                }
+            }
+            self.publish_handoff(&front, tokens, top_k)?;
             return Ok(Some(front));
         }
-        let Some((weights, ids)) = super::moe_front::router_topk_softmax(
+
+        let Some((weights, ids, shared_gate)) = super::moe_front::router_topk_softmax_with_gate(
             &router_logits,
+            sg_raw.as_ref(),
             top_k,
             renormalize,
             output_scale,
@@ -770,11 +1087,23 @@ impl V100MoeDecodeFront {
         else {
             return Ok(None);
         };
-        let Some(shared_out) = super::gemv::glu_forward(&gate_up, &self.shared_down_f16)? else {
-            return Ok(None);
+        let shared_out = if let Some(down_w8) = &self.shared_down_w8 {
+            match down_w8.glu_forward_w8(&gate_up)? {
+                Some(out) => out,
+                None => match super::gemv::glu_forward(&gate_up, &self.shared_down_f16)? {
+                    Some(out) => out,
+                    None => return Ok(None),
+                },
+            }
+        } else {
+            let Some(out) = super::gemv::glu_forward(&gate_up, &self.shared_down_f16)? else {
+                return Ok(None);
+            };
+            out
         };
         retain_graph_tensors([
             xs_flat,
+            &self.router_w_f16,
             &self.router_and_shared_f16,
             &self.shared_down_f16,
             &router_logits,
@@ -783,11 +1112,25 @@ impl V100MoeDecodeFront {
             &ids,
             &shared_out,
         ])?;
-        Ok(Some(MoeFront {
+        if let Some(m) = &self.router_shared_merged_f16 {
+            retain_graph_tensors([m])?;
+        }
+        if let Some(sg) = &sg_raw {
+            retain_graph_tensors([sg])?;
+        }
+        if let Some(sg) = &shared_gate {
+            retain_graph_tensors([sg])?;
+        }
+        let front = MoeFront {
             weights,
             ids,
             shared_out,
-        }))
+            shared_gate,
+            tiles: None,
+            num_tiles: None,
+        };
+        self.publish_handoff(&front, tokens, top_k)?;
+        Ok(Some(front))
     }
 }
 
@@ -894,6 +1237,11 @@ pub struct SharedExpert<'a> {
     pub precomputed_gate: Option<&'a Tensor>,
 }
 
+enum Nvfp4MoeDecodeOutput {
+    Finalized(Tensor),
+    AccBuf(Tensor, Option<Tensor>),
+}
+
 #[allow(dead_code)]
 pub(crate) fn moe_decode(
     x: &Tensor,
@@ -913,11 +1261,43 @@ pub(crate) fn moe_decode_ep(
     shared: Option<&SharedExpert>,
     expert_base: usize,
 ) -> Result<Option<Tensor>> {
+    match moe_decode_ep_inner(x, indices, topk_weights, mlp, shared, expert_base, false)? {
+        Some(Nvfp4MoeDecodeOutput::Finalized(out)) => Ok(Some(out)),
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn moe_decode_ep_acc_buf(
+    x: &Tensor,
+    indices: &Tensor,
+    topk_weights: &Tensor,
+    mlp: &ExpertMlp,
+    shared: Option<&SharedExpert>,
+    expert_base: usize,
+) -> Result<Option<(Tensor, Option<Tensor>)>> {
+    match moe_decode_ep_inner(x, indices, topk_weights, mlp, shared, expert_base, true)? {
+        Some(Nvfp4MoeDecodeOutput::AccBuf(acc, sg)) => Ok(Some((acc, sg))),
+        _ => Ok(None),
+    }
+}
+
+fn moe_decode_ep_inner(
+    x: &Tensor,
+    indices: &Tensor,
+    topk_weights: &Tensor,
+    mlp: &ExpertMlp,
+    shared: Option<&SharedExpert>,
+    expert_base: usize,
+    skip_finalize: bool,
+) -> Result<Option<Nvfp4MoeDecodeOutput>> {
     let (tokens, hidden) = x.dims2()?;
-    let (_, topk) = indices.dims2()?;
+    let (idx_tokens, topk) = indices.dims2()?;
     let (num_experts, inter, gate_k) = mlp.gate.weight.dims3()?;
     let (_, down_n, down_k) = mlp.down.weight.dims3()?;
-    if gate_k * 2 != hidden
+    if tokens == 0
+        || idx_tokens != tokens
+        || topk == 0
+        || gate_k * 2 != hidden
         || mlp.up.weight.dims() != mlp.gate.weight.dims()
         || down_n != hidden
         || down_k * 2 != inter
@@ -931,29 +1311,76 @@ pub(crate) fn moe_decode_ep(
         });
         return Ok(None);
     }
-    let precomputed_gate = match shared.and_then(|s| s.precomputed_gate) {
-        Some(pg) if pg.dtype() == DType::F32 && pg.elem_count() == tokens => Some(pg.contiguous()?),
-        _ => None,
-    };
-    let shared = match shared {
-        Some(s)
-            if s.out.dims() == [tokens, hidden]
-                && s.gate_weight.elem_count() == hidden
-                && s.out.dtype() == DType::F16
-                && s.gate_weight.dtype() == DType::F16 =>
+    let routes = tokens * topk;
+    // Validate all skip_finalize constraints before touching FRONT_HANDOFF or acc_buf.
+    if skip_finalize
+        && (tokens > ACC_BUF_HANDOFF_MAX_TOKENS
+            || routes > GEMV_MAX_ROUTES
+            || num_experts > MAX_DECODE_EXPERTS)
+    {
+        return Ok(None);
+    }
+    if let Some(s) = shared {
+        if s.out.dims() != [tokens, hidden]
+            || s.gate_weight.elem_count() != hidden
+            || s.out.dtype() != DType::F16
+            || s.gate_weight.dtype() != DType::F16
         {
-            let gate_weight = f16_rows(&s.gate_weight.reshape((1, 1, hidden))?)?;
-            Some((s.out.contiguous()?, gate_weight))
-        }
-        Some(_) => {
             super::warn_fallback_once("NVFP4 moe_decode shared", tokens, || {
                 "shared expert shape or dtype mismatch".to_string()
             });
             return Ok(None);
         }
+    }
+    let supported = unsafe {
+        ffi::mistralrs_v100_nvfp4_moe_decode_supported(topk as i32, hidden as i32, inter as i32)
+    };
+    if skip_finalize && !supported {
+        return Ok(None);
+    }
+    let Device::Cuda(dev) = x.device() else {
+        return Ok(None);
+    };
+    let raw_ids_ptr = if indices.is_contiguous() && indices.dtype() == DType::U32 {
+        Some(device_ptr::<u32>(indices)?)
+    } else {
+        None
+    };
+    let raw_shared_ptrs = match shared {
+        Some(s) if s.out.is_contiguous() && s.gate_weight.is_contiguous() => {
+            Some((device_ptr::<f16>(s.out)?, device_ptr::<f16>(s.gate_weight)?))
+        }
+        _ => None,
+    };
+    let handoff = match raw_ids_ptr {
+        Some(ids_ptr) => take_front_handoff(FrontHandoffQuery {
+            device_loc: x.device().location(),
+            ids_ptr,
+            shared_ptrs: raw_shared_ptrs,
+            tokens,
+            topk,
+            num_experts,
+            expert_base,
+        }),
+        None => MatchedFrontHandoff {
+            tiles: None,
+            shared_gate: None,
+        },
+    };
+    let precomputed_gate = match shared.and_then(|s| s.precomputed_gate) {
+        Some(pg) if pg.dtype() == DType::F32 && pg.elem_count() == tokens => {
+            Some(pg.contiguous()?.reshape(tokens)?)
+        }
+        _ => handoff.shared_gate,
+    };
+    let shared = match shared {
+        Some(s) => {
+            let s_out = f16_rows(&s.out.reshape((tokens, 1, hidden))?)?;
+            let gate_weight = f16_rows(&s.gate_weight.reshape((1, 1, hidden))?)?;
+            Some((s_out, gate_weight))
+        }
         None => None,
     };
-    let routes = tokens * topk;
     if routes > GEMV_MAX_ROUTES || num_experts > MAX_DECODE_EXPERTS {
         super::warn_fallback_once("NVFP4 moe_decode routes", tokens, || {
             routes_past_limit(tokens, topk)
@@ -967,39 +1394,56 @@ pub(crate) fn moe_decode_ep(
             precomputed_gate.as_ref(),
             expert_base,
         )
-        .map(Some);
+        .map(|out| Some(Nvfp4MoeDecodeOutput::Finalized(out)));
     }
-    let supported = unsafe {
-        ffi::mistralrs_v100_nvfp4_moe_decode_supported(topk as i32, hidden as i32, inter as i32)
-    };
     if !supported {
         super::warn_fallback_once("NVFP4 moe_decode kernel", tokens, || {
             format!("no fused kernel for topk={topk} hidden={hidden} inter={inter}")
         });
         return Ok(None);
     }
-    let Device::Cuda(dev) = x.device() else {
-        return Ok(None);
-    };
+    let stream = dev.cuda_stream().cu_stream();
     let x = f16_rows(&x.reshape((tokens, 1, hidden))?)?;
     let indices = indices.contiguous()?;
     let topk_weights = topk_weights.to_dtype(DType::F32)?.contiguous()?;
     let use_grouped = tokens > 1;
-    let (act, out, shared_gate, ys, tiles, num_tiles) = unsafe {
+    let use_atomic_acc = tokens <= DECODE_ATOMIC_MAX_TOKENS;
+    let use_m1_fused = tokens == 1;
+    let acc_buf = if use_atomic_acc {
+        Some(decode_acc_buf(x.device(), dev, tokens * hidden)?)
+    } else {
+        None
+    };
+    let ys = if use_grouped && !use_atomic_acc {
+        Some(unsafe { Tensor::empty((routes, hidden), DType::F16, x.device())? })
+    } else {
+        None
+    };
+    let (tiles, num_tiles, prebinned) = if use_grouped {
+        if let Some((t, nt)) = handoff.tiles {
+            (Some(t), Some(nt), 1i32)
+        } else {
+            let (t, nt) = unsafe {
+                (
+                    Tensor::empty(routes * DECODE_TILE_BYTES, DType::U8, x.device())?,
+                    Tensor::empty(1, DType::U32, x.device())?,
+                )
+            };
+            (Some(t), Some(nt), 0i32)
+        }
+    } else {
+        (None, None, 0i32)
+    };
+    let (act, out, shared_gate_scratch) = unsafe {
         (
-            Tensor::empty((routes, inter), DType::F16, x.device())?,
-            Tensor::empty((tokens, hidden), DType::F16, x.device())?,
-            (!use_grouped && shared.is_some())
+            (!use_m1_fused)
+                .then(|| Tensor::empty((routes, inter), DType::F16, x.device()))
+                .transpose()?,
+            (!skip_finalize)
+                .then(|| Tensor::empty((tokens, hidden), DType::F16, x.device()))
+                .transpose()?,
+            (shared.is_some() && precomputed_gate.is_none() && (!use_grouped || use_atomic_acc))
                 .then(|| Tensor::empty(tokens, DType::F32, x.device()))
-                .transpose()?,
-            use_grouped
-                .then(|| Tensor::empty((routes, hidden), DType::F16, x.device()))
-                .transpose()?,
-            use_grouped
-                .then(|| Tensor::empty(routes * DECODE_TILE_BYTES, DType::U8, x.device()))
-                .transpose()?,
-            use_grouped
-                .then(|| Tensor::empty(1, DType::U32, x.device()))
                 .transpose()?,
         )
     };
@@ -1007,8 +1451,6 @@ pub(crate) fn moe_decode_ep(
         &x,
         &indices,
         &topk_weights,
-        &act,
-        &out,
         mlp.gate.weight,
         mlp.gate.scales,
         mlp.gate.global_scales,
@@ -1022,7 +1464,16 @@ pub(crate) fn moe_decode_ep(
     if let Some((s_out, s_gw)) = &shared {
         retain_graph_tensors([s_out, s_gw])?;
     }
-    for opt in [&shared_gate, &ys, &tiles, &num_tiles] {
+    for opt in [
+        &act,
+        &out,
+        &shared_gate_scratch,
+        &precomputed_gate,
+        &acc_buf,
+        &ys,
+        &tiles,
+        &num_tiles,
+    ] {
         if let Some(t) = opt {
             retain_graph_tensors([t])?;
         }
@@ -1037,6 +1488,21 @@ pub(crate) fn moe_decode_ep(
         scales[i] = device_ptr::<F8E4M3>(e.scales)? as *const u8;
         global_scales[i] = device_ptr::<f32>(e.global_scales)? as *const f32;
     }
+    let (sg_weight_ptr, sg_buf_ptr) = match (&shared, &precomputed_gate, &shared_gate_scratch) {
+        (Some(_), Some(pg), _) => (
+            std::ptr::null(),
+            device_ptr::<f32>(pg)? as *mut core::ffi::c_void,
+        ),
+        (Some((_, w)), None, Some(sg)) => (
+            device_ptr::<f16>(w)? as *const core::ffi::c_void,
+            device_ptr::<f32>(sg)? as *mut core::ffi::c_void,
+        ),
+        (Some((_, w)), None, None) => (
+            device_ptr::<f16>(w)? as *const core::ffi::c_void,
+            std::ptr::null_mut(),
+        ),
+        _ => (std::ptr::null(), std::ptr::null_mut()),
+    };
     let args = ffi::Nvfp4MoeDecodeArgs {
         x: device_ptr::<f16>(&x)? as *const core::ffi::c_void,
         weight,
@@ -1048,30 +1514,114 @@ pub(crate) fn moe_decode_ep(
             .as_ref()
             .map_or(Ok(0), |(out, _)| device_ptr::<f16>(out))?
             as *const core::ffi::c_void,
-        shared_gate_weight: shared
-            .as_ref()
-            .map_or(Ok(0), |(_, w)| device_ptr::<f16>(w))?
-            as *const core::ffi::c_void,
-        shared_gate: shared_gate.as_ref().map_or(Ok(0), device_ptr::<f32>)?
-            as *mut core::ffi::c_void,
-        act: device_ptr::<f16>(&act)? as *mut core::ffi::c_void,
+        shared_gate_weight: sg_weight_ptr,
+        shared_gate: sg_buf_ptr,
+        act: act.as_ref().map_or(Ok(0), device_ptr::<f16>)? as *mut core::ffi::c_void,
+        acc_buf: acc_buf.as_ref().map_or(Ok(0), device_ptr::<f32>)? as *mut f32,
         ys: ys.as_ref().map_or(Ok(0), device_ptr::<f16>)? as *mut core::ffi::c_void,
         tiles: tiles.as_ref().map_or(Ok(0), device_ptr::<u8>)? as *mut core::ffi::c_void,
         num_tiles: num_tiles.as_ref().map_or(Ok(0), device_ptr::<u32>)? as *mut i32,
-        out: device_ptr::<f16>(&out)? as *mut core::ffi::c_void,
+        out: out.as_ref().map_or(Ok(0), device_ptr::<f16>)? as *mut core::ffi::c_void,
         tokens: tokens as i32,
         experts: num_experts as i32,
         topk: topk as i32,
         hidden: hidden as i32,
         inter: inter as i32,
         expert_base: expert_base as i32,
+        prebinned,
+        skip_finalize: i32::from(skip_finalize),
     };
-    let status =
-        unsafe { ffi::mistralrs_v100_nvfp4_moe_decode(&args, dev.cuda_stream().cu_stream()) };
+    let status = unsafe { ffi::mistralrs_v100_nvfp4_moe_decode(&args, stream) };
     if status != 0 {
         candle_core::bail!("v100 NVFP4 MoE decode failed with CUDA status {status}");
     }
-    Ok(Some(out))
+    if skip_finalize {
+        let acc_view = acc_buf
+            .expect("acc_buf")
+            .narrow(0, 0, tokens * hidden)?
+            .reshape((tokens, hidden))?;
+        let sg_out = if shared.is_some() {
+            precomputed_gate.or(shared_gate_scratch)
+        } else {
+            None
+        };
+        Ok(Some(Nvfp4MoeDecodeOutput::AccBuf(acc_view, sg_out)))
+    } else {
+        Ok(Some(Nvfp4MoeDecodeOutput::Finalized(out.expect("out"))))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_decode_layers_ep_acc_buf(
+    gate: &dyn QuantMethod,
+    up: &dyn QuantMethod,
+    down: &dyn QuantMethod,
+    x: &Tensor,
+    indices: &Tensor,
+    topk_weights: &Tensor,
+    shared: Option<&SharedExpert>,
+    expert_base: usize,
+) -> Result<Option<(Tensor, Option<Tensor>)>> {
+    let (Some((gw, gs, gg)), Some((uw, us, ug)), Some((dw, ds, dg))) = (
+        gate.v100_nvfp4_experts(),
+        up.v100_nvfp4_experts(),
+        down.v100_nvfp4_experts(),
+    ) else {
+        return Ok(None);
+    };
+    if gw.dtype() == DType::F8E4M3
+        && uw.dtype() == DType::F8E4M3
+        && dw.dtype() == DType::F8E4M3
+        && gs.dtype() == DType::F32
+        && us.dtype() == DType::F32
+        && ds.dtype() == DType::F32
+    {
+        return super::fp8_moe::moe_decode_ep_acc_buf(
+            x,
+            indices,
+            topk_weights,
+            &super::fp8_moe::Fp8ExpertMlp {
+                gate: super::fp8_moe::Fp8Experts {
+                    weight: gw,
+                    scales: gs,
+                },
+                up: super::fp8_moe::Fp8Experts {
+                    weight: uw,
+                    scales: us,
+                },
+                down: super::fp8_moe::Fp8Experts {
+                    weight: dw,
+                    scales: ds,
+                },
+            },
+            shared,
+            expert_base,
+        );
+    }
+    moe_decode_ep_acc_buf(
+        x,
+        indices,
+        topk_weights,
+        &ExpertMlp {
+            gate: Experts {
+                weight: gw,
+                scales: gs,
+                global_scales: gg,
+            },
+            up: Experts {
+                weight: uw,
+                scales: us,
+                global_scales: ug,
+            },
+            down: Experts {
+                weight: dw,
+                scales: ds,
+                global_scales: dg,
+            },
+        },
+        shared,
+        expert_base,
+    )
 }
 
 pub fn moe_decode_layers(
@@ -1096,23 +1646,63 @@ pub fn moe_decode_layers_ep(
     shared: Option<&SharedExpert>,
     expert_base: usize,
 ) -> Result<Option<Tensor>> {
-    fn stacked(layer: &dyn QuantMethod) -> Option<Experts<'_>> {
-        layer
-            .v100_nvfp4_experts()
-            .map(|(weight, scales, global_scales)| Experts {
-                weight,
-                scales,
-                global_scales,
-            })
-    }
-    let (Some(gate), Some(up), Some(down)) = (stacked(gate), stacked(up), stacked(down)) else {
+    let (Some((gw, gs, gg)), Some((uw, us, ug)), Some((dw, ds, dg))) = (
+        gate.v100_nvfp4_experts(),
+        up.v100_nvfp4_experts(),
+        down.v100_nvfp4_experts(),
+    ) else {
         return Ok(None);
     };
+    if gw.dtype() == DType::F8E4M3
+        && uw.dtype() == DType::F8E4M3
+        && dw.dtype() == DType::F8E4M3
+        && gs.dtype() == DType::F32
+        && us.dtype() == DType::F32
+        && ds.dtype() == DType::F32
+    {
+        return super::fp8_moe::moe_decode_ep(
+            x,
+            indices,
+            topk_weights,
+            &super::fp8_moe::Fp8ExpertMlp {
+                gate: super::fp8_moe::Fp8Experts {
+                    weight: gw,
+                    scales: gs,
+                },
+                up: super::fp8_moe::Fp8Experts {
+                    weight: uw,
+                    scales: us,
+                },
+                down: super::fp8_moe::Fp8Experts {
+                    weight: dw,
+                    scales: ds,
+                },
+            },
+            shared,
+            expert_base,
+        );
+    }
     moe_decode_ep(
         x,
         indices,
         topk_weights,
-        &ExpertMlp { gate, up, down },
+        &ExpertMlp {
+            gate: Experts {
+                weight: gw,
+                scales: gs,
+                global_scales: gg,
+            },
+            up: Experts {
+                weight: uw,
+                scales: us,
+                global_scales: ug,
+            },
+            down: Experts {
+                weight: dw,
+                scales: ds,
+                global_scales: dg,
+            },
+        },
         shared,
         expert_base,
     )
@@ -1535,6 +2125,7 @@ pub fn purge_prefill_workspaces(device: &Device) {
             guard.remove(&device.location());
         }
     }
+    super::fp8_moe::purge_prefill_workspaces(device);
 }
 
 struct PrefillWorkspaceLease {
@@ -2295,6 +2886,649 @@ mod tests {
         }
         let x81 = Tensor::randn(0f32, 1.0, (81, HIDDEN), &dev)?.to_dtype(DType::F16)?;
         assert!(front.forward(&x81, TOP_K, true, 1.0)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn nvfp4_qwen4_front_prebinned_l2_atomic_and_split16_parity() -> Result<()> {
+        const QWEN_EXPERTS: usize = 256;
+        const QWEN_TOPK: usize = 8;
+        const HIDDEN: usize = 2048;
+        const SHARED_INTER: usize = 128;
+        const SCALE_SPAN: u32 = 6;
+        let Some(dev) = sm70_device() else {
+            return Ok(());
+        };
+        let mut state = 0x51a7_900du64;
+        let make_f16 =
+            |state: &mut u64, shape: &[usize], scale: f32| -> Result<(Vec<f16>, Tensor)> {
+                let n: usize = shape.iter().product();
+                let v: Vec<f16> = (0..n)
+                    .map(|_| f16::from_f32(((lcg(state) % 2001) as f32 / 1000.0 - 1.0) * scale))
+                    .collect();
+                let t = Tensor::from_vec(v.clone(), shape, &Device::Cpu)?.to_device(&dev)?;
+                Ok((v, t))
+            };
+        let (_, router_w) = make_f16(&mut state, &[QWEN_EXPERTS, HIDDEN], 0.06)?;
+        let (_, sh_g) = make_f16(&mut state, &[SHARED_INTER, HIDDEN], 0.05)?;
+        let (_, sh_u) = make_f16(&mut state, &[SHARED_INTER, HIDDEN], 0.05)?;
+        let (_, sh_d) = make_f16(&mut state, &[HIDDEN, SHARED_INTER], 0.08)?;
+        let (sh_eg_v, sh_eg_t) = make_f16(&mut state, &[1, HIDDEN], 0.08)?;
+        let front_exec =
+            V100MoeDecodeFront::new_with_shared_gate(&router_w, &sh_g, &sh_u, &sh_d, &sh_eg_t)?
+                .expect("SM70 front");
+
+        let make_proj = |state: &mut u64,
+                         experts: usize,
+                         rows: usize,
+                         k: usize|
+         -> Result<(HostProj, (Tensor, Tensor, Tensor))> {
+            let p = HostProj {
+                rows,
+                k,
+                packed: (0..experts * rows * k / 2)
+                    .map(|_| lcg(state) as u8)
+                    .collect(),
+                scales: (0..experts * rows * k / GROUP)
+                    .map(|_| F8E4M3::from_f32(0.01 + (lcg(state) % SCALE_SPAN) as f32 / 256.0))
+                    .collect(),
+                global: (0..experts * rows)
+                    .map(|_| 0.5 + (lcg(state) % 100) as f32 / 100.0)
+                    .collect(),
+            };
+            let w = Tensor::from_vec(p.packed.clone(), (experts, rows, k / 2), &Device::Cpu)?
+                .to_device(&dev)?;
+            let s = Tensor::from_vec(p.scales.clone(), (experts, rows, k / GROUP), &Device::Cpu)?
+                .to_device(&dev)?;
+            let g = Tensor::from_vec(p.global.clone(), (experts, rows), &Device::Cpu)?
+                .to_device(&dev)?;
+            let (w, s) = lane_major(&w, &s)?;
+            Ok((p, (w, s, g)))
+        };
+        let run_ref = |gate: &HostProj,
+                       up: &HostProj,
+                       down: &HostProj,
+                       x_f32: &[f32],
+                       ids: &[u32],
+                       rweights: &[f32],
+                       sh_out: Option<&[f16]>,
+                       sh_gw: &[f16],
+                       tokens: usize,
+                       topk: usize,
+                       hidden: usize|
+         -> Vec<f32> {
+            let mut want = vec![0f32; tokens * hidden];
+            for t in 0..tokens {
+                let xt = &x_f32[t * hidden..][..hidden];
+                for j in 0..topk {
+                    let e = ids[t * topk + j] as usize;
+                    let (g, u) = (proj_reference(gate, e, xt), proj_reference(up, e, xt));
+                    let act: Vec<f32> = g
+                        .iter()
+                        .zip(&u)
+                        .map(|(g, u)| f16::from_f32(g / (1.0 + (-g).exp()) * u).to_f32())
+                        .collect();
+                    let y = proj_reference(down, e, &act);
+                    let w = rweights[t * topk + j];
+                    for h in 0..hidden {
+                        want[t * hidden + h] += w * y[h];
+                    }
+                }
+                if let Some(sh) = sh_out {
+                    let logit: f32 = xt
+                        .iter()
+                        .zip(sh_gw.iter())
+                        .map(|(&xv, &gw)| xv * gw.to_f32())
+                        .sum();
+                    let gate_prob = 1.0f32 / (1.0f32 + (-logit).exp());
+                    for h in 0..hidden {
+                        want[t * hidden + h] += gate_prob * sh[t * hidden + h].to_f32();
+                    }
+                }
+            }
+            want
+        };
+        let check_close = |got: &[f32], want: &[f32], tol: f32, label: &str| {
+            let max_rel = got
+                .iter()
+                .zip(want)
+                .map(|(g, w)| {
+                    assert!(g.is_finite(), "{label}: non-finite output {g}");
+                    (g - w).abs() / w.abs().max(1.0)
+                })
+                .fold(0f32, f32::max);
+            assert!(max_rel <= tol, "{label}: max_rel={max_rel} (limit {tol})");
+        };
+
+        // Cover inter in [64, 128, 256] (L2-atomic DOWN_KSPLIT=1 + SPLIT=16 + m1 <4>/<8>) and tokens in [1, 8, 64].
+        for inter in [64usize, 128, 256] {
+            let (gate_h, gate_t) = make_proj(&mut state, QWEN_EXPERTS, inter, HIDDEN)?;
+            let (up_h, up_t) = make_proj(&mut state, QWEN_EXPERTS, inter, HIDDEN)?;
+            let (down_h, down_t) = make_proj(&mut state, QWEN_EXPERTS, HIDDEN, inter)?;
+            let mlp = ExpertMlp {
+                gate: Experts {
+                    weight: &gate_t.0,
+                    scales: &gate_t.1,
+                    global_scales: &gate_t.2,
+                },
+                up: Experts {
+                    weight: &up_t.0,
+                    scales: &up_t.1,
+                    global_scales: &up_t.2,
+                },
+                down: Experts {
+                    weight: &down_t.0,
+                    scales: &down_t.1,
+                    global_scales: &down_t.2,
+                },
+            };
+
+            for tokens in [1usize, 8, 16, 64] {
+                let (x_v, x_t) = make_f16(&mut state, &[tokens, HIDDEN], 0.5)?;
+                let x_f32: Vec<f32> = x_v.iter().map(|v| v.to_f32()).collect();
+                let front = front_exec
+                    .forward(&x_t, QWEN_TOPK, true, 1.0)?
+                    .expect("front supported");
+                assert!(
+                    front.shared_gate.is_some(),
+                    "inter={inter} tokens={tokens}: folded shared_gate missing"
+                );
+                assert_eq!(
+                    front.tiles.is_some(),
+                    tokens == 8,
+                    "inter={inter} tokens={tokens}: prebinned tiles mismatch"
+                );
+                let sg_got = front
+                    .shared_gate
+                    .as_ref()
+                    .unwrap()
+                    .to_device(&Device::Cpu)?
+                    .to_vec1::<f32>()?;
+                for (t, &sg) in sg_got.iter().enumerate() {
+                    let logit: f32 = x_f32[t * HIDDEN..(t + 1) * HIDDEN]
+                        .iter()
+                        .zip(&sh_eg_v)
+                        .map(|(&xv, &gw)| xv * gw.to_f32())
+                        .sum();
+                    let want_sg = 1.0f32 / (1.0f32 + (-logit).exp());
+                    assert!(
+                        (sg - want_sg).abs() <= 2e-2,
+                        "shared_gate tokens={tokens} t={t}: got={sg} want={want_sg}"
+                    );
+                }
+
+                let shared = SharedExpert {
+                    out: &front.shared_out,
+                    gate_weight: &sh_eg_t,
+                    precomputed_gate: None,
+                };
+                let got = moe_decode_ep(&x_t, &front.ids, &front.weights, &mlp, Some(&shared), 0)?
+                    .expect("moe_decode_ep supported")
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let ids_v = front
+                    .ids
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<u32>()?;
+                let rw_v = front
+                    .weights
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let sh_out_v = front
+                    .shared_out
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f16>()?;
+                let want = run_ref(
+                    &gate_h,
+                    &up_h,
+                    &down_h,
+                    &x_f32,
+                    &ids_v,
+                    &rw_v,
+                    Some(&sh_out_v),
+                    &sh_eg_v,
+                    tokens,
+                    QWEN_TOPK,
+                    HIDDEN,
+                );
+                let tol = if tokens > 1 {
+                    GROUPED_MLP_TOLERANCE
+                } else {
+                    TOLERANCE
+                };
+                check_close(
+                    &got,
+                    &want,
+                    tol,
+                    &format!("nvfp4_front_inter{inter}_M{tokens}"),
+                );
+
+                // Second call on new input without front handoff checks prebinned=0 and acc_buf self-zeroing.
+                let (x2_v, x2_t) = make_f16(&mut state, &[tokens, HIDDEN], 0.5)?;
+                let x2_f32: Vec<f32> = x2_v.iter().map(|v| v.to_f32()).collect();
+                let use_shared = !(inter == 128 && tokens == 8);
+                let got2 = moe_decode_ep(
+                    &x2_t,
+                    &front.ids,
+                    &front.weights,
+                    &mlp,
+                    use_shared.then_some(&shared),
+                    0,
+                )?
+                .expect("moe_decode_ep second call")
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+                let want2 = run_ref(
+                    &gate_h,
+                    &up_h,
+                    &down_h,
+                    &x2_f32,
+                    &ids_v,
+                    &rw_v,
+                    use_shared.then_some(sh_out_v.as_slice()),
+                    &sh_eg_v,
+                    tokens,
+                    QWEN_TOPK,
+                    HIDDEN,
+                );
+                check_close(
+                    &got2,
+                    &want2,
+                    tol,
+                    &format!("nvfp4_reuse_inter{inter}_M{tokens}"),
+                );
+            }
+        }
+
+        // Also cover inter=320 (> DOWN_ATOMIC_MAX_INTER) for DOWN_KSPLIT=2 L2-atomic acc_buf path.
+        const WIDE_EXPERTS: usize = 16;
+        const WIDE_TOPK: usize = 4;
+        const WIDE_HIDDEN: usize = 512;
+        const WIDE_INTER: usize = 320;
+        let (gw_h, gw_t) = make_proj(&mut state, WIDE_EXPERTS, WIDE_INTER, WIDE_HIDDEN)?;
+        let (uw_h, uw_t) = make_proj(&mut state, WIDE_EXPERTS, WIDE_INTER, WIDE_HIDDEN)?;
+        let (dw_h, dw_t) = make_proj(&mut state, WIDE_EXPERTS, WIDE_HIDDEN, WIDE_INTER)?;
+        let wide_mlp = ExpertMlp {
+            gate: Experts {
+                weight: &gw_t.0,
+                scales: &gw_t.1,
+                global_scales: &gw_t.2,
+            },
+            up: Experts {
+                weight: &uw_t.0,
+                scales: &uw_t.1,
+                global_scales: &uw_t.2,
+            },
+            down: Experts {
+                weight: &dw_t.0,
+                scales: &dw_t.1,
+                global_scales: &dw_t.2,
+            },
+        };
+        let (xw_v, xw_t) = make_f16(&mut state, &[8, WIDE_HIDDEN], 0.5)?;
+        let xw_f32: Vec<f32> = xw_v.iter().map(|v| v.to_f32()).collect();
+        let ids_w: Vec<u32> = (0..8 * WIDE_TOPK)
+            .map(|i| ((i * 5 + 1) % WIDE_EXPERTS) as u32)
+            .collect();
+        let rw_w = vec![1.0f32 / WIDE_TOPK as f32; 8 * WIDE_TOPK];
+        let ids_wt =
+            Tensor::from_vec(ids_w.clone(), (8, WIDE_TOPK), &Device::Cpu)?.to_device(&dev)?;
+        let rw_wt =
+            Tensor::from_vec(rw_w.clone(), (8, WIDE_TOPK), &Device::Cpu)?.to_device(&dev)?;
+        let got_w = moe_decode_ep(&xw_t, &ids_wt, &rw_wt, &wide_mlp, None, 0)?
+            .expect("wide inter decode")
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let want_w = run_ref(
+            &gw_h,
+            &uw_h,
+            &dw_h,
+            &xw_f32,
+            &ids_w,
+            &rw_w,
+            None,
+            &[],
+            8,
+            WIDE_TOPK,
+            WIDE_HIDDEN,
+        );
+        check_close(&got_w, &want_w, GROUPED_MLP_TOLERANCE, "nvfp4_inter320_M8");
+        Ok(())
+    }
+
+    #[test]
+    fn dense_tc_wide_w8_and_narrow_batch64_parity() -> Result<()> {
+        let Some(dev) = sm70_device() else {
+            return Ok(());
+        };
+        let mut state = 0x9182_7364u64;
+        let rand_f16 = |state: &mut u64, rows: usize, cols: usize, scale: f32| -> Result<Tensor> {
+            let v: Vec<f16> = (0..rows * cols)
+                .map(|_| f16::from_f32(((lcg(state) % 2001) as f32 / 1000.0 - 1.0) * scale))
+                .collect();
+            Tensor::from_vec(v, (rows, cols), &Device::Cpu)?.to_device(&dev)
+        };
+        let assert_tensor_close =
+            |got: &Tensor, want: &Tensor, tol: f32, label: &str| -> Result<()> {
+                let g = got
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let w = want
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let max_rel = g
+                    .iter()
+                    .zip(&w)
+                    .map(|(a, b)| (a - b).abs() / b.abs().max(1.0))
+                    .fold(0f32, f32::max);
+                assert!(max_rel <= tol, "{label}: max_rel={max_rel} (limit {tol})");
+                Ok(())
+            };
+
+        // Wide W8 shapes including CTA_ROWS=40 single-wave (N in (2560, 4096)) and non-40-multiple tail 2625.
+        for (n, k) in [
+            (2048usize, 2048usize),
+            (2624, 2048),
+            (2625, 2048),
+            (3088, 2048),
+            (3136, 2064),
+            (3200, 2048),
+        ] {
+            let w = rand_f16(&mut state, n, k, 0.08)?;
+            let bias = (n == 2624 || n == 2625)
+                .then(|| rand_f16(&mut state, 1, n, 0.1).and_then(|b| b.reshape(n)))
+                .transpose()?;
+            let w8 = V100W8Linear::from_weight(&w, bias.clone())?;
+            let w_deq = w8.dequantize_w()?.to_dtype(DType::F32)?;
+            let b_f32 = bias
+                .as_ref()
+                .map(|b| b.to_dtype(DType::F32)?.reshape((1, n)))
+                .transpose()?;
+            for tokens in [1usize, 2, 5, 8, 32] {
+                let x = rand_f16(&mut state, tokens, k, 0.5)?;
+                let got = w8.forward_w8(&x)?.expect("W8 forward supported");
+                let mut want = x.to_dtype(DType::F32)?.matmul(&w_deq.t()?)?;
+                if let Some(ref b) = b_f32 {
+                    want = want.broadcast_add(b)?;
+                }
+                assert_tensor_close(&got, &want, 1e-2, &format!("w8_N{n}_K{k}_M{tokens}"))?;
+            }
+            if n == 3088 && k == 2048 {
+                let x = rand_f16(&mut state, 5, k, 0.5)?;
+                let parts = w8
+                    .forward_split_w8(&x, &[1536, 1536, 8, 8])?
+                    .expect("CTA_ROWS=40 split supported");
+                let got = Tensor::cat(&parts, 1)?;
+                let want = x.to_dtype(DType::F32)?.matmul(&w_deq.t()?)?;
+                assert_tensor_close(&got, &want, 1e-2, "w8_wide40_split_N3088_M5")?;
+            }
+        }
+
+        // Narrow Front [520, 2048] (dense_tc_64 at 48/64) and [256, 2048] (grid.y=2 narrow split at 48/64).
+        for (narrow_n, split_rows) in [(520usize, &[256usize, 256, 8][..]), (256, &[256][..])] {
+            let narrow_k = 2048usize;
+            let w = rand_f16(&mut state, narrow_n, narrow_k, 0.08)?;
+            let w8 = V100W8Linear::from_weight(&w, None)?;
+            let w_f32 = w.to_dtype(DType::F32)?;
+            let w8_deq = w8.dequantize_w()?.to_dtype(DType::F32)?;
+            for tokens in [1usize, 8, 32, 48, 64] {
+                let x = rand_f16(&mut state, tokens, narrow_k, 0.5)?;
+                let x_f32 = x.to_dtype(DType::F32)?;
+                let parts = crate::v100::gemv::forward_split(&x, &w, None, split_rows)?
+                    .expect("narrow F16 forward_split");
+                let got_f16 = Tensor::cat(&parts, 1)?;
+                let want_f16 = x_f32.matmul(&w_f32.t()?)?;
+                assert_tensor_close(
+                    &got_f16,
+                    &want_f16,
+                    1e-2,
+                    &format!("narrow_f16_N{narrow_n}_M{tokens}"),
+                )?;
+
+                let got_w8 = w8.forward_w8(&x)?.expect("narrow W8 forward");
+                let want_w8 = x_f32.matmul(&w8_deq.t()?)?;
+                assert_tensor_close(
+                    &got_w8,
+                    &want_w8,
+                    1e-2,
+                    &format!("narrow_w8_N{narrow_n}_M{tokens}"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nvfp4_m1_fused_sram_and_acc_buf_handoff_parity() -> Result<()> {
+        let Some(dev) = sm70_device() else {
+            return Ok(());
+        };
+        const EXPERTS: usize = 16;
+        const TOPK: usize = 4;
+        const HIDDEN: usize = 256;
+        const SCALE_SPAN: u32 = 6;
+        let mut state = 0x55aa_1337u64;
+
+        let make_proj = |state: &mut u64,
+                         experts: usize,
+                         rows: usize,
+                         k: usize|
+         -> Result<(HostProj, (Tensor, Tensor, Tensor))> {
+            let p = HostProj {
+                rows,
+                k,
+                packed: (0..experts * rows * k / 2)
+                    .map(|_| lcg(state) as u8)
+                    .collect(),
+                scales: (0..experts * rows * k / GROUP)
+                    .map(|_| F8E4M3::from_f32(0.02 + (lcg(state) % SCALE_SPAN) as f32 / 256.0))
+                    .collect(),
+                global: (0..experts * rows)
+                    .map(|_| 0.4 + (lcg(state) % 100) as f32 / 100.0)
+                    .collect(),
+            };
+            let w = Tensor::from_vec(p.packed.clone(), (experts, rows, k / 2), &Device::Cpu)?
+                .to_device(&dev)?;
+            let s = Tensor::from_vec(p.scales.clone(), (experts, rows, k / GROUP), &Device::Cpu)?
+                .to_device(&dev)?;
+            let g = Tensor::from_vec(p.global.clone(), (experts, rows), &Device::Cpu)?
+                .to_device(&dev)?;
+            let (w, s) = lane_major(&w, &s)?;
+            Ok((p, (w, s, g)))
+        };
+        let routed_ref = |gate: &HostProj,
+                          up: &HostProj,
+                          down: &HostProj,
+                          x_f32: &[f32],
+                          ids: &[u32],
+                          rweights: &[f32],
+                          tokens: usize,
+                          expert_base: usize|
+         -> Vec<f32> {
+            let mut want = vec![0f32; tokens * HIDDEN];
+            for t in 0..tokens {
+                let xt = &x_f32[t * HIDDEN..][..HIDDEN];
+                for j in 0..TOPK {
+                    let gid = ids[t * TOPK + j] as usize;
+                    if gid < expert_base || gid >= expert_base + EXPERTS {
+                        continue;
+                    }
+                    let e = gid - expert_base;
+                    let (g, u) = (proj_reference(gate, e, xt), proj_reference(up, e, xt));
+                    let act: Vec<f32> = g
+                        .iter()
+                        .zip(&u)
+                        .map(|(g, u)| f16::from_f32(g / (1.0 + (-g).exp()) * u).to_f32())
+                        .collect();
+                    let y = proj_reference(down, e, &act);
+                    let w = rweights[t * TOPK + j];
+                    for h in 0..HIDDEN {
+                        want[t * HIDDEN + h] += w * y[h];
+                    }
+                }
+            }
+            want
+        };
+        let assert_vec_close = |got: &[f32], want: &[f32], tol: f32, label: &str| {
+            let max_rel = got
+                .iter()
+                .zip(want)
+                .map(|(g, w)| {
+                    assert!(g.is_finite(), "{label}: non-finite {g}");
+                    (g - w).abs() / w.abs().max(1.0)
+                })
+                .fold(0f32, f32::max);
+            assert!(max_rel <= tol, "{label}: max_rel={max_rel} (limit {tol})");
+        };
+
+        // Cover m1 fused-SRAM (tokens == 1), grouped down_atomic (tokens in 2..=16), and non-atomic route_sum (64).
+        for inter in [32usize, 64, 96, 128, 160, 256] {
+            let (gate_h, gate_t) = make_proj(&mut state, EXPERTS, inter, HIDDEN)?;
+            let (up_h, up_t) = make_proj(&mut state, EXPERTS, inter, HIDDEN)?;
+            let (down_h, down_t) = make_proj(&mut state, EXPERTS, HIDDEN, inter)?;
+            let mlp = ExpertMlp {
+                gate: Experts {
+                    weight: &gate_t.0,
+                    scales: &gate_t.1,
+                    global_scales: &gate_t.2,
+                },
+                up: Experts {
+                    weight: &up_t.0,
+                    scales: &up_t.1,
+                    global_scales: &up_t.2,
+                },
+                down: Experts {
+                    weight: &down_t.0,
+                    scales: &down_t.1,
+                    global_scales: &down_t.2,
+                },
+            };
+
+            for tokens in [1usize, 2, 8, 16, 64] {
+                let x_v: Vec<f16> = (0..tokens * HIDDEN)
+                    .map(|_| f16::from_f32(((lcg(&mut state) % 2001) as f32 / 1000.0 - 1.0) * 0.5))
+                    .collect();
+                let x_f32: Vec<f32> = x_v.iter().map(|v| v.to_f32()).collect();
+                let x_t = Tensor::from_vec(x_v, (tokens, HIDDEN), &Device::Cpu)?.to_device(&dev)?;
+                let ids_v: Vec<u32> = (0..tokens * TOPK)
+                    .map(|i| ((i * 5 + 3) % EXPERTS) as u32)
+                    .collect();
+                let rw_v = vec![1.0f32 / TOPK as f32; tokens * TOPK];
+                let ids_t = Tensor::from_vec(ids_v.clone(), (tokens, TOPK), &Device::Cpu)?
+                    .to_device(&dev)?;
+                let rw_t = Tensor::from_vec(rw_v.clone(), (tokens, TOPK), &Device::Cpu)?
+                    .to_device(&dev)?;
+
+                let want = routed_ref(&gate_h, &up_h, &down_h, &x_f32, &ids_v, &rw_v, tokens, 0);
+                let got = moe_decode_ep(&x_t, &ids_t, &rw_t, &mlp, None, 0)?
+                    .expect("nvfp4 decode supported")
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                assert_vec_close(
+                    &got,
+                    &want,
+                    GROUPED_MLP_TOLERANCE,
+                    &format!("nvfp4_inter{inter}_M{tokens}"),
+                );
+            }
+
+            // Raw acc_buf handoff (skip_finalize) for tokens in [1, 2, 8], with and without shared expert + EP.
+            if matches!(inter, 64 | 128 | 256) {
+                let sh_gw_v: Vec<f16> = (0..HIDDEN)
+                    .map(|_| f16::from_f32(((lcg(&mut state) % 2001) as f32 / 1000.0 - 1.0) * 0.08))
+                    .collect();
+                let sh_gw_t = Tensor::from_vec(sh_gw_v.clone(), (1, HIDDEN), &Device::Cpu)?
+                    .to_device(&dev)?;
+                for tokens in [1usize, 2, 8] {
+                    let x_v: Vec<f16> = (0..tokens * HIDDEN)
+                        .map(|_| {
+                            f16::from_f32(((lcg(&mut state) % 2001) as f32 / 1000.0 - 1.0) * 0.5)
+                        })
+                        .collect();
+                    let x_f32: Vec<f32> = x_v.iter().map(|v| v.to_f32()).collect();
+                    let x_t =
+                        Tensor::from_vec(x_v, (tokens, HIDDEN), &Device::Cpu)?.to_device(&dev)?;
+                    let sh_out_t = Tensor::zeros((tokens, HIDDEN), DType::F16, &dev)?;
+                    let ids_v: Vec<u32> = (0..tokens * TOPK)
+                        .map(|i| (EXPERTS + (i * 3 + 1) % (EXPERTS * 2)) as u32)
+                        .collect();
+                    let rw_v = vec![1.0f32 / TOPK as f32; tokens * TOPK];
+                    let ids_t = Tensor::from_vec(ids_v.clone(), (tokens, TOPK), &Device::Cpu)?
+                        .to_device(&dev)?;
+                    let rw_t = Tensor::from_vec(rw_v.clone(), (tokens, TOPK), &Device::Cpu)?
+                        .to_device(&dev)?;
+                    let shared = SharedExpert {
+                        out: &sh_out_t,
+                        gate_weight: &sh_gw_t,
+                        precomputed_gate: None,
+                    };
+
+                    let (acc, sg) =
+                        moe_decode_ep_acc_buf(&x_t, &ids_t, &rw_t, &mlp, Some(&shared), EXPERTS)?
+                            .expect("nvfp4 acc_buf handoff supported");
+                    assert_eq!(acc.dims(), &[tokens, HIDDEN]);
+                    assert_eq!(acc.dtype(), DType::F32);
+                    assert_eq!(acc.layout().start_offset(), 0);
+                    let got_acc = acc
+                        .to_device(&Device::Cpu)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let want_acc = routed_ref(
+                        &gate_h, &up_h, &down_h, &x_f32, &ids_v, &rw_v, tokens, EXPERTS,
+                    );
+                    assert_vec_close(
+                        &got_acc,
+                        &want_acc,
+                        GROUPED_MLP_TOLERANCE,
+                        &format!("nvfp4_acc_buf_inter{inter}_M{tokens}"),
+                    );
+                    let sg_v = sg
+                        .expect("shared_gate returned")
+                        .to_device(&Device::Cpu)?
+                        .to_vec1::<f32>()?;
+                    assert_eq!(sg_v.len(), tokens);
+                    for (t, &g) in sg_v.iter().enumerate() {
+                        let logit: f32 = x_f32[t * HIDDEN..(t + 1) * HIDDEN]
+                            .iter()
+                            .zip(&sh_gw_v)
+                            .map(|(&xv, &gw)| xv * gw.to_f32())
+                            .sum();
+                        let want_sg = 1.0f32 / (1.0f32 + (-logit).exp());
+                        assert!((g - want_sg).abs() <= 2e-2, "sg mismatch: {g} vs {want_sg}");
+                    }
+                    // Simulate fused AR-combine self-zeroing acc_buf and verify next finalized decode is clean.
+                    zero_acc_buf_for_test(&acc)?;
+                    let got_fin = moe_decode_ep(&x_t, &ids_t, &rw_t, &mlp, None, EXPERTS)?
+                        .expect("finalized decode after zeroing")
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    assert_vec_close(
+                        &got_fin,
+                        &want_acc,
+                        GROUPED_MLP_TOLERANCE,
+                        &format!("nvfp4_post_zero_inter{inter}_M{tokens}"),
+                    );
+                }
+
+                // tokens > 8 must return Ok(None) without touching acc_buf.
+                let x9 = Tensor::zeros((9, HIDDEN), DType::F16, &dev)?;
+                let ids9 = Tensor::zeros((9, TOPK), DType::U32, &dev)?;
+                let rw9 = Tensor::zeros((9, TOPK), DType::F32, &dev)?;
+                assert!(moe_decode_ep_acc_buf(&x9, &ids9, &rw9, &mlp, None, 0)?.is_none());
+            }
+        }
         Ok(())
     }
 }

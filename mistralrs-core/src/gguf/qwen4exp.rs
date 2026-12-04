@@ -11,9 +11,23 @@ use crate::gdn::GDN_V_HEAD_LAYOUT_CONFIG_KEY;
 use crate::vision_models::qwen4_exp::Config as Qwen4ExpConfig;
 
 pub(crate) const ARCHITECTURE: &str = "qwen4exp";
+const ALT_ARCHITECTURE: &str = "qwen4moe";
 const NATIVE_ROOT: &str = "model.language_model";
 const CAUSAL_LM_ARCHITECTURE: &str = "Qwen4ExpForConditionalGeneration";
 const MODEL_TYPE: &str = "qwen4_exp";
+
+pub(crate) fn is_qwen4exp_gguf_arch(arch: &str) -> bool {
+    arch.eq_ignore_ascii_case(ARCHITECTURE) || arch.eq_ignore_ascii_case(ALT_ARCHITECTURE)
+}
+
+fn arch_prefix(archive: &GgufArchive) -> &str {
+    match archive.metadata_value("general.architecture") {
+        Some(Value::String(arch)) if arch.eq_ignore_ascii_case(ALT_ARCHITECTURE) => {
+            ALT_ARCHITECTURE
+        }
+        _ => ARCHITECTURE,
+    }
+}
 const TOKENS_KEY: &str = "tokenizer.ggml.tokens";
 const VIDEO_PAD_TOKEN: &str = "<|video_pad|>";
 const VISION_START_TOKEN: &str = "<|vision_start|>";
@@ -122,7 +136,8 @@ pub(crate) fn build_qwen4exp_bindings(archive: &GgufArchive) -> Result<GgufBindi
         format!("{mixer}.input_mix_weight_up.weight"),
         "output_hc_up.weight",
     );
-    for layer in 0..metadata_usize(archive, &format!("{ARCHITECTURE}.block_count"))? {
+    let arch = arch_prefix(archive);
+    for layer in 0..metadata_usize(archive, &format!("{arch}.block_count"))? {
         let native = format!("{NATIVE_ROOT}.layers.{layer}");
         let source = format!("blk.{layer}");
         for (target, role) in LAYER_TENSORS {
@@ -231,7 +246,8 @@ pub(crate) fn prepare_qwen4exp_config(
 
 #[allow(clippy::cast_precision_loss)]
 fn synthesize_config(archive: &GgufArchive) -> Result<JsonValue> {
-    let key = |suffix: &str| format!("{ARCHITECTURE}.{suffix}");
+    let arch = arch_prefix(archive);
+    let key = |suffix: &str| format!("{arch}.{suffix}");
     let usize_at = |suffix: &str| metadata_usize(archive, &key(suffix));
     let head_dim = usize_at("attention.key_length")?;
     let layers = usize_at("block_count")?;
@@ -467,7 +483,8 @@ fn f64_array(archive: &GgufArchive, key: &str) -> Result<Vec<f64>> {
 }
 
 fn ple_hash(archive: &GgufArchive) -> Result<JsonValue> {
-    let key = |suffix: &str| format!("{ARCHITECTURE}.ple.{suffix}");
+    let arch = arch_prefix(archive);
+    let key = |suffix: &str| format!("{arch}.ple.{suffix}");
     Ok(json!({
         "layer_multipliers": u64_array(archive, &key("layer_multipliers"))?,
         "head_vocab_sizes": u64_array(archive, &key("head_vocab_sizes"))?,
@@ -641,5 +658,13 @@ mod tests {
             assert!(bindings.get(native).is_some(), "missing binding {native}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn gguf_arch_matches_qwen4exp_and_qwen4moe() {
+        assert!(is_qwen4exp_gguf_arch("qwen4exp"));
+        assert!(is_qwen4exp_gguf_arch("qwen4moe"));
+        assert!(is_qwen4exp_gguf_arch("Qwen4Moe"));
+        assert!(!is_qwen4exp_gguf_arch("qwen35moe"));
     }
 }

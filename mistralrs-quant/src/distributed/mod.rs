@@ -1170,6 +1170,8 @@ mod nccl_ops {
     #[cfg(feature = "v100")]
     const P2P_RS_PACK_BYTES: usize = 16;
     #[cfg(feature = "v100")]
+    const P2P_RS_WORLD_2: usize = 2;
+    #[cfg(feature = "v100")]
     const P2P_RS_WORLD_4: usize = 4;
     #[cfg(feature = "v100")]
     const P2P_RS_WORLD_8: usize = 8;
@@ -1199,7 +1201,7 @@ mod nccl_ops {
                 return None;
             };
             let world = nccl_comm.world_size();
-            if !(world == P2P_RS_WORLD_4 || world == P2P_RS_WORLD_8)
+            if !(world == P2P_RS_WORLD_2 || world == P2P_RS_WORLD_4 || world == P2P_RS_WORLD_8)
                 || total_bytes == 0
                 || total_bytes > P2P_RS_MAX_BYTES
                 || !total_bytes.is_multiple_of(world * P2P_RS_PACK_BYTES)
@@ -1309,27 +1311,31 @@ mod nccl_ops {
                     let src = s.as_cuda_slice::<f16>()?.slice(o1..o2);
                     let mut dst = unsafe { dev.alloc::<f16>(out_shape.elem_count()) }?;
                     #[cfg(feature = "v100")]
-                    let used_p2p =
-                        if (world == 4 || world == 8) && o2 > o1 && crate::v100::enabled() {
-                            if let Some(push) = nccl_comm.v100_push() {
-                                use candle_core::cuda::cudarc::driver::{DevicePtr, DevicePtrMut};
-                                let stream = dev.cuda_stream();
-                                let (src_ptr, _sg) = src.device_ptr(&stream);
-                                let (dst_ptr, _dg) = dst.device_ptr_mut(&stream);
-                                unsafe {
-                                    push.p2p_reduce_scatter_f16(
-                                        src_ptr,
-                                        dst_ptr,
-                                        (o2 - o1) * std::mem::size_of::<f16>(),
-                                        stream.cu_stream(),
-                                    )?
-                                }
-                            } else {
-                                false
+                    let used_p2p = if (world == P2P_RS_WORLD_2
+                        || world == P2P_RS_WORLD_4
+                        || world == P2P_RS_WORLD_8)
+                        && o2 > o1
+                        && crate::v100::enabled()
+                    {
+                        if let Some(push) = nccl_comm.v100_push() {
+                            use candle_core::cuda::cudarc::driver::{DevicePtr, DevicePtrMut};
+                            let stream = dev.cuda_stream();
+                            let (src_ptr, _sg) = src.device_ptr(&stream);
+                            let (dst_ptr, _dg) = dst.device_ptr_mut(&stream);
+                            unsafe {
+                                push.p2p_reduce_scatter_f16(
+                                    src_ptr,
+                                    dst_ptr,
+                                    (o2 - o1) * std::mem::size_of::<f16>(),
+                                    stream.cu_stream(),
+                                )?
                             }
                         } else {
                             false
-                        };
+                        }
+                    } else {
+                        false
+                    };
                     #[cfg(not(feature = "v100"))]
                     let used_p2p = false;
                     if !used_p2p {
@@ -2369,7 +2375,9 @@ mod nccl_ops {
                             }
                             let mut dst = unsafe { dev.alloc::<f16>(elem_count) }?;
                             #[cfg(feature = "v100")]
-                            let used_p2p = if (world == 4 || world == 8)
+                            let used_p2p = if (world == P2P_RS_WORLD_2
+                                || world == P2P_RS_WORLD_4
+                                || world == P2P_RS_WORLD_8)
                                 && local_count > 0
                                 && crate::v100::enabled()
                             {

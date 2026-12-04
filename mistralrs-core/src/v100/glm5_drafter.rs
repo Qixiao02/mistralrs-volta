@@ -23,12 +23,15 @@ pub const SELECTOR_RANK: usize = 256;
 pub const LINEAR_MAX_ROWS: usize = 64;
 pub const MAX_MULTI_SLOTS: usize = 8;
 pub const W8_GROUP: usize = 64;
+pub const W4_GROUP: usize = 64;
 
+pub const GQA_2: usize = 2;
+pub const GQA_8: usize = 8;
 const GQA: usize = HEADS / KV_HEADS;
-const TAP_COUNT: usize = TAP_LAYERS.len();
+pub const TAP_COUNT: usize = TAP_LAYERS.len();
+const TAP_PACK_ALIGN: usize = 4;
 const F16_BYTES: usize = 2;
 const ATTN_KEYS_PER_SPLIT: usize = 32;
-const ATTN_ROWS_PER_BLOCK: usize = GQA * BLOCK_ROWS;
 const ML_FLOATS: usize = 2;
 const TOPK_CHUNK: usize = 4096;
 const TOPK_WARPS: usize = 8;
@@ -38,6 +41,9 @@ const LIN_K_STEP: usize = 16;
 // Enough CTAs for two per SM on the 80-SM V100; fewer k-steps than this per split do not pay for the reduce.
 const LIN_TARGET_CTAS: usize = 160;
 const LIN_MIN_STEPS_PER_SPLIT: usize = 16;
+const LIN_W4_MIN_GROUPS_PER_SPLIT: usize = 4;
+const LIN_W4_NOSPLIT_MIN_TILES: usize = 80;
+const LIN_W4_NOSPLIT_MAX_GROUPS: usize = 32;
 const WMMA_ALIGN: u64 = 32;
 const VEC_ALIGN: u64 = 16;
 
@@ -194,7 +200,7 @@ mod ffi {
         pub q_rows: i32,
         pub splits: i32,
         pub scale: f32,
-        pub pad: i32,
+        pub is_causal: i32,
     }
 
     #[repr(C)]
@@ -204,6 +210,9 @@ mod ffi {
         pub row_offset: i32,
         pub rows: i32,
         pub dt: [i32; TAP_COUNT],
+        pub col_start: i32,
+        pub col_len: i32,
+        pub pad: i32,
     }
 
     #[repr(C)]
@@ -304,6 +313,8 @@ mod ffi {
         pub kv_heads: i32,
         pub splits: i32,
         pub scale: f32,
+        pub is_causal: i32,
+        pub pad: i32,
         pub slots: [MultiAttnSlot; super::MAX_MULTI_SLOTS],
     }
 
@@ -317,6 +328,8 @@ mod ffi {
         pub src_offsets: [i32; super::MAX_MULTI_SLOTS],
         pub dst_offsets: [i32; super::MAX_MULTI_SLOTS],
         pub rows: [i32; super::MAX_MULTI_SLOTS],
+        pub col_start: i32,
+        pub col_len: i32,
         pub pad: i32,
     }
 
@@ -327,6 +340,18 @@ mod ffi {
         pub dst: u64,
         pub n_slots: i32,
         pub anchor_dt: i32,
+        pub mask_dt: i32,
+        pub pad: i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct EmbedPackBlockArgs {
+        pub table: u64,
+        pub anchor_ids: u64,
+        pub mask: u64,
+        pub dst: u64,
+        pub vocab: u32,
+        pub n_slots: i32,
         pub mask_dt: i32,
         pub pad: i32,
     }
@@ -347,18 +372,30 @@ mod ffi {
             hidden: i32,
             stream: i64,
         ) -> i32;
-        pub(super) fn mistralrs_glm5_drafter_qk_norm_rope(a: *const QkArgs, stream: i64) -> i32;
-        pub(super) fn mistralrs_glm5_drafter_qk_norm_rope_multi(
-            a: *const QkMultiArgs,
+        pub(super) fn mistralrs_glm5_drafter_qk_norm_rope_theta(
+            a: *const QkArgs,
+            rope_mode: i32,
             stream: i64,
         ) -> i32;
-        pub(super) fn mistralrs_glm5_drafter_qkv_split(a: *const QkvSplitArgs, stream: i64) -> i32;
-        pub(super) fn mistralrs_glm5_drafter_qkv_split_multi(
+        pub(super) fn mistralrs_glm5_drafter_qk_norm_rope_multi_theta(
+            a: *const QkMultiArgs,
+            rope_mode: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_qkv_split_theta(
+            a: *const QkvSplitArgs,
+            rope_mode: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_qkv_split_multi_theta(
             a: *const QkvSplitMultiArgs,
+            rope_mode: i32,
             stream: i64,
         ) -> i32;
         pub(super) fn mistralrs_glm5_drafter_w8_quantize(a: *const QuantArgs, stream: i64) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_w4_quantize(a: *const QuantArgs, stream: i64) -> i32;
         pub(super) fn mistralrs_glm5_drafter_linear_m8(a: *const LinArgs, stream: i64) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_linear_m8_w4(a: *const LinArgs, stream: i64) -> i32;
         pub(super) fn mistralrs_glm5_drafter_swiglu_scaled(
             a: *const GluArgs,
             rows: i32,
@@ -374,9 +411,14 @@ mod ffi {
             walk: i32,
             stream: i64,
         ) -> i32;
-        pub(super) fn mistralrs_glm5_drafter_block_attn(a: *const AttnArgs, stream: i64) -> i32;
-        pub(super) fn mistralrs_glm5_drafter_block_attn_multi(
+        pub(super) fn mistralrs_glm5_drafter_block_attn_gqa(
+            a: *const AttnArgs,
+            gqa: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_block_attn_multi_gqa(
             a: *const MultiAttnArgs,
+            gqa: i32,
             stream: i64,
         ) -> i32;
         pub(super) fn mistralrs_glm5_drafter_pack_taps_h(
@@ -396,6 +438,11 @@ mod ffi {
         ) -> i32;
         pub(super) fn mistralrs_glm5_drafter_pack_multi_embeds_h(
             a: *const PackMultiEmbedsArgs,
+            hidden: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_embed_pack_h(
+            a: *const EmbedPackBlockArgs,
             hidden: i32,
             stream: i64,
         ) -> i32;
@@ -451,6 +498,47 @@ impl DrafterW8Weight {
         };
         status("w8_quantize", unsafe {
             ffi::mistralrs_glm5_drafter_w8_quantize(&args, stream(dev)?)
+        })?;
+        Ok(Self { q, scales, n, k })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.q.elem_count() + F16_BYTES * self.scales.elem_count()
+    }
+}
+
+/// Symmetric per-64-element packed int4 weight matrix for SM70 Tensor Core projections.
+#[derive(Clone, Debug)]
+pub struct DrafterW4Weight {
+    pub q: Tensor,
+    pub scales: Tensor,
+    pub n: usize,
+    pub k: usize,
+}
+
+impl DrafterW4Weight {
+    /// Quantizes contiguous 16-byte aligned CUDA f16 `[n, k]` (`n % 16 == 0`, `k % 64 == 0`) on device.
+    pub fn quantize(w_f16: &Tensor) -> Result<Self> {
+        let (n, k) = w_f16.dims2()?;
+        check("w4 quantize w", w_f16, &[DType::F16], &[n, k])?;
+        if n == 0 || k == 0 || !n.is_multiple_of(LIN_CTA_N) || !k.is_multiple_of(W4_GROUP) {
+            candle_core::bail!(
+                "glm5 drafter DrafterW4Weight::quantize needs N % {LIN_CTA_N} == 0 and K % {W4_GROUP} == 0, got N={n} K={k}"
+            );
+        }
+        let dev = w_f16.device();
+        // Safety: the kernel writes every element of both tensors.
+        let q = unsafe { Tensor::empty((n, k / 2), DType::U8, dev)? };
+        let scales = unsafe { Tensor::empty((n, k / W4_GROUP), DType::F16, dev)? };
+        let args = ffi::QuantArgs {
+            w: aligned_ptr("w4 quantize w", w_f16, VEC_ALIGN)?,
+            q: aligned_ptr("w4 quantize q", &q, VEC_ALIGN)?,
+            scales: ptr(&scales)?,
+            n: int(n)?,
+            k: int(k)?,
+        };
+        status("w4_quantize", unsafe {
+            ffi::mistralrs_glm5_drafter_w4_quantize(&args, stream(dev)?)
         })?;
         Ok(Self { q, scales, n, k })
     }
@@ -562,11 +650,55 @@ struct ConvLaunch<'a> {
 }
 
 pub const HIDDEN_2560: usize = 2560;
+pub const HIDDEN_2048: usize = 2048;
+
+const ROPE_THETA_1E4_F64: f64 = 10_000.0;
+const ROPE_THETA_1E7_F64: f64 = 10_000_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrafterRopeTheta {
+    Theta1e4 = 0,
+    Theta1e7 = 1,
+}
+
+impl DrafterRopeTheta {
+    pub fn from_theta(rope_theta: f64) -> Result<Self> {
+        if (rope_theta - ROPE_THETA_1E4_F64).abs() <= 1e-3 {
+            Ok(Self::Theta1e4)
+        } else if (rope_theta - ROPE_THETA_1E7_F64).abs() <= 1.0 {
+            Ok(Self::Theta1e7)
+        } else {
+            candle_core::bail!(
+                "glm5 drafter unsupported rope_theta {rope_theta} (expected {ROPE_THETA_1E4_F64} or {ROPE_THETA_1E7_F64})"
+            )
+        }
+    }
+
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::Theta1e4 => ROPE_THETA_1E4_F64,
+            Self::Theta1e7 => ROPE_THETA_1E7_F64,
+        }
+    }
+}
+
+pub fn is_supported_gqa(gqa: usize) -> bool {
+    matches!(gqa, GQA_2 | GQA | GQA_8)
+}
+
+fn check_supported_gqa(what: &str, gqa: usize) -> Result<()> {
+    if !is_supported_gqa(gqa) {
+        candle_core::bail!(
+            "glm5 drafter {what}: unsupported GQA {gqa} (expected {GQA_2}, {GQA}, or {GQA_8})"
+        );
+    }
+    Ok(())
+}
 
 fn check_supported_hidden(what: &str, hidden: usize) -> Result<()> {
-    if hidden != HIDDEN && hidden != HIDDEN_2560 {
+    if hidden != HIDDEN && hidden != HIDDEN_2560 && hidden != HIDDEN_2048 {
         candle_core::bail!(
-            "glm5 drafter {what}: unsupported hidden {hidden} (expected {HIDDEN} or {HIDDEN_2560})"
+            "glm5 drafter {what}: unsupported hidden {hidden} (expected {HIDDEN}, {HIDDEN_2560}, or {HIDDEN_2048})"
         );
     }
     Ok(())
@@ -733,9 +865,15 @@ pub fn dyn_conv_add_rms_norm(inp: &ConvAddNormInputs<'_>) -> Result<Tensor> {
     Ok(norm_out)
 }
 
-/// Per-head RMSNorm (w f32 `[128]`) then neox RoPE (theta 1e4, 128 dims) at position `pos0[0] + row`. x f16/f32
+/// Per-head RMSNorm (w f32 `[128]`) then neox RoPE at position `pos0[0] + row`. x f16/f32
 /// `[rows, heads * 128]`; f16 `[rows, heads, 128]` out.
-pub fn qk_norm_rope(x: &Tensor, w: &Tensor, pos0: &Tensor, eps: f32) -> Result<Tensor> {
+pub fn qk_norm_rope_with_theta(
+    x: &Tensor,
+    w: &Tensor,
+    pos0: &Tensor,
+    eps: f32,
+    rope_theta: DrafterRopeTheta,
+) -> Result<Tensor> {
     let (rows, width) = x.dims2()?;
     if !width.is_multiple_of(HEAD_DIM) {
         candle_core::bail!("glm5 drafter qk_norm_rope: width {width} is not whole heads");
@@ -763,21 +901,45 @@ pub fn qk_norm_rope(x: &Tensor, w: &Tensor, pos0: &Tensor, eps: f32) -> Result<T
         eps,
     };
     status("qk_norm_rope", unsafe {
-        ffi::mistralrs_glm5_drafter_qk_norm_rope(&args, stream(x.device())?)
+        ffi::mistralrs_glm5_drafter_qk_norm_rope_theta(
+            &args,
+            rope_theta as i32,
+            stream(x.device())?,
+        )
     })?;
     Ok(out)
 }
 
+/// Per-head RMSNorm (w f32 `[128]`) then neox RoPE (theta 1e4, 128 dims) at position `pos0[0] + row`.
+pub fn qk_norm_rope(x: &Tensor, w: &Tensor, pos0: &Tensor, eps: f32) -> Result<Tensor> {
+    qk_norm_rope_with_theta(x, w, pos0, eps, DrafterRopeTheta::Theta1e4)
+}
+
+pub struct QkvSplitInputs<'a> {
+    pub qkv: &'a Tensor,
+    pub q_w: &'a Tensor,
+    pub k_w: &'a Tensor,
+    pub pos0: &'a Tensor,
+    pub q_heads: usize,
+    pub kv_heads: usize,
+    pub eps: f32,
+    pub rope_theta: DrafterRopeTheta,
+}
+
 /// Fused strided QKV split, per-head Q/K RMSNorm + RoPE, and V cast into f16 `([rows, q_heads, 128], [rows, kv_heads, 128], [rows, kv_heads, 128])`.
-pub fn qkv_norm_rope_split(
-    qkv: &Tensor,
-    q_w: &Tensor,
-    k_w: &Tensor,
-    pos0: &Tensor,
-    q_heads: usize,
-    kv_heads: usize,
-    eps: f32,
+pub fn qkv_norm_rope_split_with_theta(
+    inp: &QkvSplitInputs<'_>,
 ) -> Result<(Tensor, Tensor, Tensor)> {
+    let QkvSplitInputs {
+        qkv,
+        q_w,
+        k_w,
+        pos0,
+        q_heads,
+        kv_heads,
+        eps,
+        rope_theta,
+    } = *inp;
     let rows = qkv.dim(0)?;
     if rows == 0 || q_heads == 0 || kv_heads == 0 {
         candle_core::bail!(
@@ -814,9 +976,31 @@ pub fn qkv_norm_rope_split(
         eps,
     };
     status("qkv_norm_rope_split", unsafe {
-        ffi::mistralrs_glm5_drafter_qkv_split(&args, stream(dev)?)
+        ffi::mistralrs_glm5_drafter_qkv_split_theta(&args, rope_theta as i32, stream(dev)?)
     })?;
     Ok((q_out, k_out, v_out))
+}
+
+/// Fused strided QKV split, per-head Q/K RMSNorm + RoPE (theta 1e4), and V cast.
+pub fn qkv_norm_rope_split(
+    qkv: &Tensor,
+    q_w: &Tensor,
+    k_w: &Tensor,
+    pos0: &Tensor,
+    q_heads: usize,
+    kv_heads: usize,
+    eps: f32,
+) -> Result<(Tensor, Tensor, Tensor)> {
+    qkv_norm_rope_split_with_theta(&QkvSplitInputs {
+        qkv,
+        q_w,
+        k_w,
+        pos0,
+        q_heads,
+        kv_heads,
+        eps,
+        rope_theta: DrafterRopeTheta::Theta1e4,
+    })
 }
 
 /// Context K/V append: row j (position `first_pos[0] + j`) gets k_norm + RoPE on `k[j]` and is stored with `v[j]` at
@@ -873,19 +1057,35 @@ pub fn kv_store(
         eps,
     };
     status("kv_store", unsafe {
-        ffi::mistralrs_glm5_drafter_qk_norm_rope(&args, stream(k.device())?)
+        ffi::mistralrs_glm5_drafter_qk_norm_rope_theta(
+            &args,
+            DrafterRopeTheta::Theta1e4 as i32,
+            stream(k.device())?,
+        )
     })
 }
 
+pub struct KvStorePackedInputs<'a> {
+    pub kv: &'a Tensor,
+    pub k_w: &'a Tensor,
+    pub ring_k: &'a Tensor,
+    pub ring_v: &'a Tensor,
+    pub first_pos: &'a Tensor,
+    pub eps: f32,
+    pub rope_theta: DrafterRopeTheta,
+}
+
 /// Fused strided context K/V append from packed `kv` f16/f32 `[rows, 2 * kv_heads * 128]` directly into `ring_k` and `ring_v`.
-pub fn kv_store_packed(
-    kv: &Tensor,
-    k_w: &Tensor,
-    ring_k: &Tensor,
-    ring_v: &Tensor,
-    first_pos: &Tensor,
-    eps: f32,
-) -> Result<()> {
+pub fn kv_store_packed_with_theta(inp: &KvStorePackedInputs<'_>) -> Result<()> {
+    let KvStorePackedInputs {
+        kv,
+        k_w,
+        ring_k,
+        ring_v,
+        first_pos,
+        eps,
+        rope_theta,
+    } = *inp;
     let rows = kv.dim(0)?;
     let cap = ring_k.dim(0)?;
     let kv_heads = ring_k.dim(1)?;
@@ -932,7 +1132,31 @@ pub fn kv_store_packed(
         eps,
     };
     status("kv_store_packed", unsafe {
-        ffi::mistralrs_glm5_drafter_qk_norm_rope(&args, stream(kv.device())?)
+        ffi::mistralrs_glm5_drafter_qk_norm_rope_theta(
+            &args,
+            rope_theta as i32,
+            stream(kv.device())?,
+        )
+    })
+}
+
+/// Fused strided context K/V append (theta 1e4) from packed `kv` into `ring_k` and `ring_v`.
+pub fn kv_store_packed(
+    kv: &Tensor,
+    k_w: &Tensor,
+    ring_k: &Tensor,
+    ring_v: &Tensor,
+    first_pos: &Tensor,
+    eps: f32,
+) -> Result<()> {
+    kv_store_packed_with_theta(&KvStorePackedInputs {
+        kv,
+        k_w,
+        ring_k,
+        ring_v,
+        first_pos,
+        eps,
+        rope_theta: DrafterRopeTheta::Theta1e4,
     })
 }
 
@@ -1074,6 +1298,83 @@ pub fn linear_m8_w8(
         out_dtype,
         op: "linear_m8_w8",
     })
+}
+
+/// Weight-only int4g64 SM70 mma.m8n8k4 projection (fp32 accumulation) for `x` f16/f32 `[1..=64, K]` and `w` `[N, K]`.
+pub fn linear_m8_w4(
+    x: &Tensor,
+    w: &DrafterW4Weight,
+    scale: f32,
+    row_scale: Option<&Tensor>,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    let (m, xk) = x.dims2()?;
+    check("linear_w4 x", x, FLOATS, &[m, xk])?;
+    if xk != w.k
+        || !(1..=LINEAR_MAX_ROWS).contains(&m)
+        || w.k == 0
+        || !w.k.is_multiple_of(W4_GROUP)
+        || w.n == 0
+        || !w.n.is_multiple_of(LIN_N_TILE)
+    {
+        candle_core::bail!(
+            "glm5 drafter linear_m8_w4 takes 1..={LINEAR_MAX_ROWS} rows, K % {W4_GROUP} == 0, N % {LIN_N_TILE} == 0, got m={m} xK={xk} K={} N={}",
+            w.k,
+            w.n
+        );
+    }
+    check("linear_w4 q", &w.q, &[DType::U8], &[w.n, w.k / 2])?;
+    check(
+        "linear_w4 scales",
+        &w.scales,
+        &[DType::F16],
+        &[w.n, w.k / W4_GROUP],
+    )?;
+    if let Some(s) = row_scale {
+        check("linear_w4 row_scale", s, &[DType::F32], &[m])?;
+    }
+    if !matches!(out_dtype, DType::F16 | DType::F32) {
+        candle_core::bail!("glm5 drafter linear_m8_w4 writes f16 or f32, not {out_dtype:?}");
+    }
+    let groups = w.k / W4_GROUP;
+    let tiles = w.n / LIN_CTA_N;
+    let splits = if tiles >= LIN_W4_NOSPLIT_MIN_TILES && groups <= LIN_W4_NOSPLIT_MAX_GROUPS {
+        1
+    } else {
+        let wanted = LIN_TARGET_CTAS.div_ceil(tiles);
+        let most = (groups / LIN_W4_MIN_GROUPS_PER_SPLIT).max(1);
+        let per_split = groups.div_ceil(wanted.clamp(1, most));
+        groups.div_ceil(per_split)
+    };
+    let groups_per_split = groups.div_ceil(splits);
+    let dev = x.device();
+    // Safety: kernel writes every element of out (and part before reduce when splits > 1).
+    let out = unsafe { Tensor::empty((m, w.n), out_dtype, dev)? };
+    let part = if splits > 1 {
+        Some(unsafe { Tensor::empty((splits, m, w.n), DType::F32, dev)? })
+    } else {
+        None
+    };
+    let args = ffi::LinArgs {
+        x: aligned_ptr("linear_w4 x", x, VEC_ALIGN)?,
+        w: aligned_ptr("linear_w4 q", &w.q, VEC_ALIGN)?,
+        scales: ptr(&w.scales)?,
+        row_scale: row_scale.map(ptr).transpose()?.unwrap_or(0),
+        out: ptr(&out)?,
+        part: part.as_ref().map(ptr).transpose()?.unwrap_or(0),
+        m: int(m)?,
+        n: int(w.n)?,
+        k: int(w.k)?,
+        steps_per_split: int(groups_per_split)?,
+        splits: int(splits)?,
+        x_dt: dt_code(x),
+        out_dt: if out_dtype == DType::F32 { 1 } else { 0 },
+        scale,
+    };
+    status("linear_m8_w4", unsafe {
+        ffi::mistralrs_glm5_drafter_linear_m8_w4(&args, stream(dev)?)
+    })?;
+    Ok(out)
 }
 
 /// SwiGLU with a power-of-two row scale: gu f16/f32 `[rows, 2 * I]` = `[gate | up]`; a = silu(g) * u in fp32,
@@ -1221,9 +1522,8 @@ fn attn_splits(cap: usize, q_rows: usize) -> usize {
     (cap.min(WINDOW - 1) + q_rows).div_ceil(ATTN_KEYS_PER_SPLIT)
 }
 
-/// Non-causal block attention: query row r (position P + r) sees the context positions kp with `P + r - kp < WINDOW` and
-/// all `q_rows` block rows; GQA 4:1 (`q_heads = 4 * kv_heads`), scale 128^-0.5, fp32 softmax. Returns f16 `[q_rows, 4 * kv_heads, 128]`.
-pub fn block_attention(a: &BlockAttnInputs) -> Result<Tensor> {
+/// Windowed block attention with explicit `is_causal` mask over block rows; GQA in `{2, 4, 8}`, scale 128^-0.5.
+pub fn block_attention_with_causal(a: &BlockAttnInputs, is_causal: bool) -> Result<Tensor> {
     let q_rows = a.q.dim(0)?;
     if !(1..=LINEAR_MAX_ROWS).contains(&q_rows) {
         candle_core::bail!(
@@ -1231,11 +1531,15 @@ pub fn block_attention(a: &BlockAttnInputs) -> Result<Tensor> {
         );
     }
     let cap = a.ring_k.dim(0)?;
+    let q_heads = a.q.dim(1)?;
     let kv_heads = a.k_blk.dim(1)?;
-    if kv_heads == 0 {
-        candle_core::bail!("glm5 drafter block_attention needs kv_heads >= 1");
+    if kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
+        candle_core::bail!(
+            "glm5 drafter block_attention needs kv_heads >= 1 and q_heads % kv_heads == 0, got q={q_heads} kv={kv_heads}"
+        );
     }
-    let q_heads = GQA * kv_heads;
+    let gqa = q_heads / kv_heads;
+    check_supported_gqa("block_attention", gqa)?;
     check("attn q", a.q, &[DType::F16], &[q_rows, q_heads, HEAD_DIM])?;
     check(
         "attn k_blk",
@@ -1268,7 +1572,7 @@ pub fn block_attention(a: &BlockAttnInputs) -> Result<Tensor> {
     }
     let splits = attn_splits(cap, q_rows);
     let q_blocks = q_rows.div_ceil(BLOCK_ROWS);
-    let part_rows = q_blocks * ATTN_ROWS_PER_BLOCK;
+    let part_rows = q_blocks * gqa * BLOCK_ROWS;
     let dev = a.q.device();
     // Safety: active splits write their (m, l) and partial outputs; the merge reads only splits < active_splits.
     let part_o =
@@ -1292,27 +1596,59 @@ pub fn block_attention(a: &BlockAttnInputs) -> Result<Tensor> {
         q_rows: int(q_rows)?,
         splits: int(splits)?,
         scale: (HEAD_DIM as f32).powf(-0.5),
-        pad: 0,
+        is_causal: i32::from(is_causal),
     };
     status("block_attention", unsafe {
-        ffi::mistralrs_glm5_drafter_block_attn(&args, stream(dev)?)
+        ffi::mistralrs_glm5_drafter_block_attn_gqa(&args, int(gqa)?, stream(dev)?)
     })?;
     Ok(out)
 }
 
-/// Gathers `rows` rows starting at `row_offset` from 5 target tap tensors into f16 `[rows, 5 * hidden]`.
-pub fn pack_taps_rows_h(
-    taps: &[&Tensor; TAP_COUNT],
-    row_offset: usize,
-    rows: usize,
-    hidden: usize,
-    dst: Option<&Tensor>,
-) -> Result<Tensor> {
+/// Non-causal block attention: query row r (position P + r) sees the context positions kp with `P + r - kp < WINDOW` and
+/// all `q_rows` block rows; GQA in `{2, 4, 8}`, scale 128^-0.5, fp32 softmax. Returns f16 `[q_rows, q_heads, 128]`.
+pub fn block_attention(a: &BlockAttnInputs) -> Result<Tensor> {
+    block_attention_with_causal(a, false)
+}
+
+pub struct PackTapsSlice<'a> {
+    pub taps: &'a [&'a Tensor; TAP_COUNT],
+    pub row_offset: usize,
+    pub rows: usize,
+    pub hidden: usize,
+    pub col_start: usize,
+    pub col_len: usize,
+}
+
+fn check_tap_col_slice(what: &str, hidden: usize, col_start: usize, col_len: usize) -> Result<()> {
+    let full_cols = TAP_COUNT * hidden;
+    if col_len < TAP_PACK_ALIGN
+        || !col_start.is_multiple_of(TAP_PACK_ALIGN)
+        || !col_len.is_multiple_of(TAP_PACK_ALIGN)
+        || col_len > full_cols
+        || col_start > full_cols - col_len
+    {
+        candle_core::bail!(
+            "glm5 drafter {what}: invalid tap slice col_start={col_start} col_len={col_len} for full_cols={full_cols}"
+        );
+    }
+    Ok(())
+}
+
+/// Gathers `rows` rows of column slice `[col_start..col_start + col_len]` from 5 tap tensors into f16 `[rows, col_len]`.
+pub fn pack_taps_rows_slice_h(inp: &PackTapsSlice<'_>, dst: Option<&Tensor>) -> Result<Tensor> {
+    let PackTapsSlice {
+        taps,
+        row_offset,
+        rows,
+        hidden,
+        col_start,
+        col_len,
+    } = *inp;
     if rows == 0 {
         candle_core::bail!("glm5 drafter pack_taps_rows needs rows >= 1");
     }
     check_supported_hidden("pack_taps_rows", hidden)?;
-    let tap_width = TAP_COUNT * hidden;
+    check_tap_col_slice("pack_taps_rows", hidden, col_start, col_len)?;
     let need_elems = row_offset
         .checked_add(rows)
         .and_then(|r| r.checked_mul(hidden))
@@ -1341,7 +1677,7 @@ pub fn pack_taps_rows_h(
     let owned_out = match dst {
         Some(d) => {
             let cap_rows = d.dim(0)?;
-            check("pack_taps dst", d, &[DType::F16], &[cap_rows, tap_width])?;
+            check("pack_taps dst", d, &[DType::F16], &[cap_rows, col_len])?;
             if cap_rows < rows || !d.device().same_device(dev) {
                 candle_core::bail!(
                     "glm5 drafter pack_taps_rows dst: expected >= {rows} rows on same CUDA device, got {cap_rows}"
@@ -1349,8 +1685,8 @@ pub fn pack_taps_rows_h(
             }
             None
         }
-        // Safety: the kernel writes every element of `[rows, tap_width]`.
-        None => Some(unsafe { Tensor::empty((rows, tap_width), DType::F16, dev)? }),
+        // Safety: the kernel writes every element of `[rows, col_len]`.
+        None => Some(unsafe { Tensor::empty((rows, col_len), DType::F16, dev)? }),
     };
     let target = match dst {
         Some(d) => d,
@@ -1362,6 +1698,9 @@ pub fn pack_taps_rows_h(
         row_offset: int(row_offset)?,
         rows: int(rows)?,
         dt: tap_dts,
+        col_start: int(col_start)?,
+        col_len: int(col_len)?,
+        pad: 0,
     };
     status("pack_taps_rows", unsafe {
         ffi::mistralrs_glm5_drafter_pack_taps_h(&args, int(hidden)?, stream(dev)?)
@@ -1370,6 +1709,27 @@ pub fn pack_taps_rows_h(
         Some(out) => Ok(out),
         None => target.narrow(0, 0, rows),
     }
+}
+
+/// Gathers `rows` rows starting at `row_offset` from 5 target tap tensors into f16 `[rows, 5 * hidden]`.
+pub fn pack_taps_rows_h(
+    taps: &[&Tensor; TAP_COUNT],
+    row_offset: usize,
+    rows: usize,
+    hidden: usize,
+    dst: Option<&Tensor>,
+) -> Result<Tensor> {
+    pack_taps_rows_slice_h(
+        &PackTapsSlice {
+            taps,
+            row_offset,
+            rows,
+            hidden,
+            col_start: 0,
+            col_len: TAP_COUNT * hidden,
+        },
+        dst,
+    )
 }
 
 /// Gathers `rows` rows starting at `row_offset` from 5 target tap tensors into f16 `[rows, 20480]`.
@@ -1417,6 +1777,62 @@ pub fn pack_block_embeds_into(
     })
 }
 
+/// Fused embedding lookup from device `anchor_ids` `[n_slots]` + mask block pack into f32 `[n_slots * 8, hidden]`.
+pub fn embed_and_pack_block_into(
+    table: &Tensor,
+    anchor_ids: &Tensor,
+    mask_embed: &Tensor,
+    dst: &Tensor,
+) -> Result<()> {
+    let (vocab, hidden) = table.dims2()?;
+    check_supported_hidden("embed_and_pack_block_into", hidden)?;
+    if vocab == 0 || vocab > u32::MAX as usize {
+        candle_core::bail!("glm5 drafter embed_and_pack_block_into invalid vocab {vocab}");
+    }
+    let n_slots = anchor_ids.dim(0)?;
+    if !(1..=MAX_MULTI_SLOTS).contains(&n_slots) {
+        candle_core::bail!(
+            "glm5 drafter embed_and_pack_block_into takes 1..={MAX_MULTI_SLOTS} slots, got {n_slots}"
+        );
+    }
+    check("embed_pack table", table, &[DType::F16], &[vocab, hidden])?;
+    check(
+        "embed_pack anchor_ids",
+        anchor_ids,
+        &[DType::U32],
+        &[n_slots],
+    )?;
+    check(
+        "embed_pack dst",
+        dst,
+        &[DType::F32],
+        &[n_slots * BLOCK_ROWS, hidden],
+    )?;
+    let dev = dst.device();
+    if !table.device().same_device(dev)
+        || !anchor_ids.device().same_device(dev)
+        || !mask_embed.device().same_device(dev)
+        || !FLOATS.contains(&mask_embed.dtype())
+        || !mask_embed.is_contiguous()
+        || mask_embed.elem_count() != hidden
+    {
+        candle_core::bail!("glm5 drafter embed_and_pack_block_into input device or mask mismatch");
+    }
+    let args = ffi::EmbedPackBlockArgs {
+        table: aligned_ptr("embed_pack table", table, VEC_ALIGN)?,
+        anchor_ids: ptr(anchor_ids)?,
+        mask: aligned_ptr("embed_pack mask", mask_embed, VEC_ALIGN)?,
+        dst: aligned_ptr("embed_pack dst", dst, VEC_ALIGN)?,
+        vocab: vocab as u32,
+        n_slots: int(n_slots)?,
+        mask_dt: dt_code(mask_embed),
+        pad: 0,
+    };
+    status("embed_and_pack_block_into", unsafe {
+        ffi::mistralrs_glm5_drafter_embed_pack_h(&args, int(hidden)?, stream(dev)?)
+    })
+}
+
 pub struct MultiKvStoreSlot<'a> {
     pub ring_k: &'a Tensor,
     pub ring_v: &'a Tensor,
@@ -1425,11 +1841,12 @@ pub struct MultiKvStoreSlot<'a> {
     pub rows: usize,
 }
 
-pub fn kv_store_packed_multi(
+pub fn kv_store_packed_multi_with_theta(
     kv: &Tensor,
     k_w: &Tensor,
     slots: &[MultiKvStoreSlot<'_>],
     eps: f32,
+    rope_theta: DrafterRopeTheta,
 ) -> Result<()> {
     let n_slots = slots.len();
     if !(1..=MAX_MULTI_SLOTS).contains(&n_slots) {
@@ -1509,8 +1926,21 @@ pub fn kv_store_packed_multi(
         slots: ffi_slots,
     };
     status("kv_store_packed_multi", unsafe {
-        ffi::mistralrs_glm5_drafter_qk_norm_rope_multi(&args, stream(kv.device())?)
+        ffi::mistralrs_glm5_drafter_qk_norm_rope_multi_theta(
+            &args,
+            rope_theta as i32,
+            stream(kv.device())?,
+        )
     })
+}
+
+pub fn kv_store_packed_multi(
+    kv: &Tensor,
+    k_w: &Tensor,
+    slots: &[MultiKvStoreSlot<'_>],
+    eps: f32,
+) -> Result<()> {
+    kv_store_packed_multi_with_theta(kv, k_w, slots, eps, DrafterRopeTheta::Theta1e4)
 }
 
 pub struct MultiQkvSplitInputs<'a, 't> {
@@ -1523,8 +1953,9 @@ pub struct MultiQkvSplitInputs<'a, 't> {
     pub eps: f32,
 }
 
-pub fn qkv_norm_rope_split_multi(
+pub fn qkv_norm_rope_split_multi_with_theta(
     inp: &MultiQkvSplitInputs<'_, '_>,
+    rope_theta: DrafterRopeTheta,
 ) -> Result<(Tensor, Tensor, Tensor)> {
     let MultiQkvSplitInputs {
         qkv,
@@ -1577,9 +2008,15 @@ pub fn qkv_norm_rope_split_multi(
         pad: 0,
     };
     status("qkv_norm_rope_split_multi", unsafe {
-        ffi::mistralrs_glm5_drafter_qkv_split_multi(&args, stream(dev)?)
+        ffi::mistralrs_glm5_drafter_qkv_split_multi_theta(&args, rope_theta as i32, stream(dev)?)
     })?;
     Ok((q_out, k_out, v_out))
+}
+
+pub fn qkv_norm_rope_split_multi(
+    inp: &MultiQkvSplitInputs<'_, '_>,
+) -> Result<(Tensor, Tensor, Tensor)> {
+    qkv_norm_rope_split_multi_with_theta(inp, DrafterRopeTheta::Theta1e4)
 }
 
 pub struct MultiBlockAttnSlot<'a> {
@@ -1589,11 +2026,12 @@ pub struct MultiBlockAttnSlot<'a> {
     pub block_pos: &'a Tensor,
 }
 
-pub fn block_attention_multi(
+pub fn block_attention_multi_with_causal(
     q: &Tensor,
     k_blk: &Tensor,
     v_blk: &Tensor,
     slots: &[MultiBlockAttnSlot<'_>],
+    is_causal: bool,
 ) -> Result<Tensor> {
     let n_slots = slots.len();
     if !(1..=MAX_MULTI_SLOTS).contains(&n_slots) {
@@ -1602,11 +2040,15 @@ pub fn block_attention_multi(
         );
     }
     let total_rows = n_slots * BLOCK_ROWS;
+    let q_heads = q.dim(1)?;
     let kv_heads = k_blk.dim(1)?;
-    if kv_heads == 0 {
-        candle_core::bail!("glm5 drafter block_attention_multi needs kv_heads >= 1");
+    if kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
+        candle_core::bail!(
+            "glm5 drafter block_attention_multi needs kv_heads >= 1 and q_heads % kv_heads == 0, got q={q_heads} kv={kv_heads}"
+        );
     }
-    let q_heads = GQA * kv_heads;
+    let gqa = q_heads / kv_heads;
+    check_supported_gqa("block_attention_multi", gqa)?;
     check(
         "multi_attn q",
         q,
@@ -1657,7 +2099,7 @@ pub fn block_attention_multi(
         max_cap = max_cap.max(cap);
     }
     let splits = attn_splits(max_cap, BLOCK_ROWS);
-    let part_rows = n_slots * ATTN_ROWS_PER_BLOCK;
+    let part_rows = n_slots * gqa * BLOCK_ROWS;
     let dev = q.device();
     // Safety: active splits write their (m, l) and partial outputs; merge reads only splits < active_splits.
     let part_o =
@@ -1676,12 +2118,23 @@ pub fn block_attention_multi(
         kv_heads: int(kv_heads)?,
         splits: int(splits)?,
         scale: (HEAD_DIM as f32).powf(-0.5),
+        is_causal: i32::from(is_causal),
+        pad: 0,
         slots: ffi_slots,
     };
     status("block_attention_multi", unsafe {
-        ffi::mistralrs_glm5_drafter_block_attn_multi(&args, stream(dev)?)
+        ffi::mistralrs_glm5_drafter_block_attn_multi_gqa(&args, int(gqa)?, stream(dev)?)
     })?;
     Ok(out)
+}
+
+pub fn block_attention_multi(
+    q: &Tensor,
+    k_blk: &Tensor,
+    v_blk: &Tensor,
+    slots: &[MultiBlockAttnSlot<'_>],
+) -> Result<Tensor> {
+    block_attention_multi_with_causal(q, k_blk, v_blk, slots, false)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1768,6 +2221,8 @@ pub fn pack_multi_taps_rows_h(
         src_offsets,
         dst_offsets,
         rows: rows_arr,
+        col_start: 0,
+        col_len: int(tap_width)?,
         pad: 0,
     };
     status("pack_multi_taps_rows", unsafe {
@@ -1787,13 +2242,27 @@ pub fn pack_multi_taps_rows(
     pack_multi_taps_rows_h(taps, ranges, HIDDEN, dst)
 }
 
-pub fn pack_multi_taps_rows_strided_h(
-    taps: &[&Tensor; TAP_COUNT],
-    ranges: &[MultiTapRange],
-    slot_stride_rows: usize,
-    hidden: usize,
+pub struct PackMultiTapsSlice<'a> {
+    pub taps: &'a [&'a Tensor; TAP_COUNT],
+    pub ranges: &'a [MultiTapRange],
+    pub slot_stride_rows: usize,
+    pub hidden: usize,
+    pub col_start: usize,
+    pub col_len: usize,
+}
+
+pub fn pack_multi_taps_rows_strided_slice_h(
+    inp: &PackMultiTapsSlice<'_>,
     dst: &Tensor,
 ) -> Result<()> {
+    let PackMultiTapsSlice {
+        taps,
+        ranges,
+        slot_stride_rows,
+        hidden,
+        col_start,
+        col_len,
+    } = *inp;
     let n_slots = ranges.len();
     if !(1..=MAX_MULTI_SLOTS).contains(&n_slots) || slot_stride_rows == 0 {
         candle_core::bail!(
@@ -1801,7 +2270,7 @@ pub fn pack_multi_taps_rows_strided_h(
         );
     }
     check_supported_hidden("pack_multi_taps_rows_strided", hidden)?;
-    let tap_width = TAP_COUNT * hidden;
+    check_tap_col_slice("pack_multi_taps_rows_strided", hidden, col_start, col_len)?;
     let dev = taps[0].device();
     if !dev.is_cuda() {
         candle_core::bail!("glm5 drafter pack_multi_taps_rows_strided expects CUDA tensors");
@@ -1814,7 +2283,7 @@ pub fn pack_multi_taps_rows_strided_h(
         "pack_multi_taps dst",
         dst,
         &[DType::F16],
-        &[cap_rows, tap_width],
+        &[cap_rows, col_len],
     )?;
     if cap_rows < total_rows || !dst.device().same_device(dev) {
         candle_core::bail!("glm5 drafter pack_multi_taps_rows_strided dst too small");
@@ -1862,11 +2331,33 @@ pub fn pack_multi_taps_rows_strided_h(
         src_offsets,
         dst_offsets,
         rows: rows_arr,
+        col_start: int(col_start)?,
+        col_len: int(col_len)?,
         pad: 0,
     };
     status("pack_multi_taps_rows_strided", unsafe {
         ffi::mistralrs_glm5_drafter_pack_multi_taps_h(&args, int(hidden)?, stream(dev)?)
     })
+}
+
+pub fn pack_multi_taps_rows_strided_h(
+    taps: &[&Tensor; TAP_COUNT],
+    ranges: &[MultiTapRange],
+    slot_stride_rows: usize,
+    hidden: usize,
+    dst: &Tensor,
+) -> Result<()> {
+    pack_multi_taps_rows_strided_slice_h(
+        &PackMultiTapsSlice {
+            taps,
+            ranges,
+            slot_stride_rows,
+            hidden,
+            col_start: 0,
+            col_len: TAP_COUNT * hidden,
+        },
+        dst,
+    )
 }
 
 pub fn pack_multi_taps_rows_strided(
@@ -1944,14 +2435,21 @@ mod tests {
     use half::f16;
 
     use super::{
-        block_attention, dyn_conv, dyn_conv_add, dyn_conv_add_rms_norm, kv_store, kv_store_packed,
-        linear_m8, linear_m8_w8, pack_block_embeds_into, pack_multi_block_embeds_into,
-        pack_multi_taps_rows_h, pack_taps_rows, pack_taps_rows_h, ptr, qk_norm_rope,
-        qkv_norm_rope_split, rms_norm, selector_lattice, selector_walk, swiglu_scaled, topk16_rows,
-        BlockAttnInputs, ConvAddNormInputs, ConvSide, DrafterW8Weight, MultiTapRange,
-        SelectorInputs, BLOCK_ROWS, CANDIDATES, COEFF_WIDTH, CONV_GROUP, CONV_GROUPS, CONV_SIDES,
-        CONV_TAPS, DRAFTS, GQA, HEADS, HEAD_DIM, HIDDEN, HIDDEN_2560, KV_HEADS, SELECTOR_RANK,
-        W8_GROUP, WINDOW,
+        block_attention, block_attention_multi, block_attention_multi_with_causal,
+        block_attention_with_causal, dyn_conv, dyn_conv_add, dyn_conv_add_rms_norm,
+        embed_and_pack_block_into, kv_store, kv_store_packed, kv_store_packed_multi_with_theta,
+        kv_store_packed_with_theta, linear_m8, linear_m8_w4, linear_m8_w8, pack_block_embeds_into,
+        pack_multi_block_embeds_into, pack_multi_taps_rows_h, pack_multi_taps_rows_strided_h,
+        pack_multi_taps_rows_strided_slice_h, pack_taps_rows, pack_taps_rows_h,
+        pack_taps_rows_slice_h, ptr, qk_norm_rope, qk_norm_rope_with_theta, qkv_norm_rope_split,
+        qkv_norm_rope_split_multi_with_theta, qkv_norm_rope_split_with_theta, rms_norm,
+        selector_lattice, selector_walk, swiglu_scaled, topk16_rows, BlockAttnInputs,
+        ConvAddNormInputs, ConvSide, DrafterRopeTheta, DrafterW4Weight, DrafterW8Weight,
+        KvStorePackedInputs, MultiBlockAttnSlot, MultiKvStoreSlot, MultiQkvSplitInputs,
+        MultiTapRange, PackMultiTapsSlice, PackTapsSlice, QkvSplitInputs, SelectorInputs,
+        BLOCK_ROWS, CANDIDATES, COEFF_WIDTH, CONV_GROUP, CONV_GROUPS, CONV_SIDES, CONV_TAPS,
+        DRAFTS, GQA, GQA_2, GQA_8, HEADS, HEAD_DIM, HIDDEN, HIDDEN_2048, HIDDEN_2560, KV_HEADS,
+        SELECTOR_RANK, TAP_COUNT, W4_GROUP, W8_GROUP, WINDOW,
     };
     use crate::models::glm5_next::drafter::TAP_WIDTH;
     use crate::pipeline::cuda_graph::{
@@ -1977,6 +2475,8 @@ mod tests {
     const F16_OUT_TOL: f64 = 2e-3;
     const LINEAR_F32_TOL: f64 = 1e-4;
     const LINEAR_W8_TOL: f64 = 2e-2;
+    const LINEAR_W4_GRID_TOL: f64 = 1e-3;
+    const LINEAR_W4_GAUSS_TOL: f64 = 0.13;
     const ATTN_TOL: f64 = 5e-3;
     const LATTICE_TOL: f64 = 1e-5;
     // Walks on the reference lattice may differ from the device walk only where two scores are this close.
@@ -2197,7 +2697,14 @@ mod tests {
         Ok(())
     }
 
-    fn rope_ref(x: &[f64], w: &[f64], rows: usize, heads: usize, pos0: i64) -> Vec<f64> {
+    fn rope_ref_with_theta(
+        x: &[f64],
+        w: &[f64],
+        rows: usize,
+        heads: usize,
+        pos0: i64,
+        theta: f64,
+    ) -> Vec<f64> {
         let half = HEAD_DIM / 2;
         let mut out = vec![0f64; rows * heads * HEAD_DIM];
         for row in 0..rows {
@@ -2209,7 +2716,7 @@ mod tests {
                 let inv = 1.0 / (ss + EPS as f64).sqrt();
                 let y: Vec<f64> = (0..HEAD_DIM).map(|d| xs[d] * inv * w[d]).collect();
                 for i in 0..half {
-                    let f = (1.0 / ROPE_THETA.powf((2 * i) as f64 / HEAD_DIM as f64)) as f32;
+                    let f = (1.0 / theta.powf((2 * i) as f64 / HEAD_DIM as f64)) as f32;
                     let ang = (pos * f) as f64;
                     let (s, c) = ang.sin_cos();
                     out[base + i] = y[i] * c - y[i + half] * s;
@@ -2218,6 +2725,10 @@ mod tests {
             }
         }
         out
+    }
+
+    fn rope_ref(x: &[f64], w: &[f64], rows: usize, heads: usize, pos0: i64) -> Vec<f64> {
+        rope_ref_with_theta(x, w, rows, heads, pos0, ROPE_THETA)
     }
 
     #[test]
@@ -2882,6 +3393,10 @@ mod tests {
     }
 
     fn attn_ref(d: &AttnData) -> Result<Vec<f64>> {
+        attn_ref_with_causal(d, false)
+    }
+
+    fn attn_ref_with_causal(d: &AttnData, is_causal: bool) -> Result<Vec<f64>> {
         let q_rows = d.q.dim(0)?;
         let cap = d.ring_k.dim(0)?;
         let kv_heads = d.k_blk.dim(1)?;
@@ -2901,10 +3416,12 @@ mod tests {
         let row = |i: usize, kvh: usize| {
             (i * kv_heads + kvh) * HEAD_DIM..(i * kv_heads + kvh + 1) * HEAD_DIM
         };
+        let gqa = q_heads / kv_heads;
         for r in 0..q_rows {
             let qp = pos + r as i64;
+            let blk_end = if is_causal { r + 1 } else { q_rows };
             for h in 0..q_heads {
-                let kvh = h / GQA;
+                let kvh = h / gqa;
                 let qs = &q[(r * q_heads + h) * HEAD_DIM..(r * q_heads + h + 1) * HEAD_DIM];
                 let mut keys: Vec<(&[f64], &[f64])> = Vec::new();
                 for kp in pos - n..pos {
@@ -2913,7 +3430,7 @@ mod tests {
                         keys.push((&rk[row(slot, kvh)], &rv[row(slot, kvh)]));
                     }
                 }
-                for j in 0..q_rows {
+                for j in 0..blk_end {
                     keys.push((&kb[row(j, kvh)], &vb[row(j, kvh)]));
                 }
                 let scores: Vec<f64> = keys
@@ -3484,6 +4001,744 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert_eq!(e_diff, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_2048_kernels_match_reference() -> Result<()> {
+        let dev = dev()?;
+        let h = HIDDEN_2048;
+        let groups = h / CONV_GROUP;
+        let coeff_w = CONV_SIDES * CONV_TAPS * groups;
+        let rows = BLOCK_ROWS * 2;
+        let x = randn(&dev, 0.5, &[rows, h], DType::F32)?;
+        let x_f16 = x.to_dtype(DType::F16)?;
+        let coeff = randn(&dev, 0.3, &[rows, coeff_w], DType::F32)?;
+        let base = randn(&dev, 0.25, &[CONV_SIDES, CONV_TAPS, h], DType::F32)?;
+        let res = randn(&dev, 0.4, &[rows, h], DType::F32)?;
+        let nw = (randn(&dev, 0.2, &[h], DType::F32)? + 1.0)?;
+
+        let x_v = x.flatten_all()?.to_vec1::<f32>()?;
+        let c_v = coeff.flatten_all()?.to_vec1::<f32>()?;
+        let b_v = base.flatten_all()?.to_vec1::<f32>()?;
+        let nw_v = nw.flatten_all()?.to_vec1::<f32>()?;
+
+        // Dynamic conv Pre + Post for hidden=2048.
+        for side in [ConvSide::Pre, ConvSide::Post] {
+            let side_idx = side.index() as usize;
+            let cside = side_idx * CONV_TAPS * groups;
+            let got = dyn_conv(&x, &coeff, &base, side, DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let mut max_err = 0.0f32;
+            for r in 0..rows {
+                for ch in 0..h {
+                    let g = ch / CONV_GROUP;
+                    let mut want = (b_v[side_idx * CONV_TAPS * h + ch]
+                        + c_v[r * coeff_w + cside + g])
+                        * x_v[r * h + ch];
+                    if r % BLOCK_ROWS != 0 {
+                        want += (b_v[(side_idx * CONV_TAPS + 1) * h + ch]
+                            + c_v[r * coeff_w + cside + groups + g])
+                            * x_v[(r - 1) * h + ch];
+                    }
+                    max_err = max_err.max((got[r * h + ch] - want).abs());
+                }
+            }
+            assert!(max_err < 1e-4, "dyn_conv 2048 {side:?} max_err={max_err}");
+        }
+
+        // Fast vectorized rms_norm for hidden=2048 (F32 and F16 inputs).
+        for (tag, inp) in [("f32", &x), ("f16", &x_f16)] {
+            let inp_v = inp.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let got_rn = rms_norm(inp, &nw, EPS)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let mut rn_err = 0.0f32;
+            for r in 0..rows {
+                let ss: f32 = inp_v[r * h..(r + 1) * h].iter().map(|v| v * v).sum();
+                let inv = (ss / h as f32 + EPS).sqrt().recip();
+                for ch in 0..h {
+                    let want = f16::from_f32(inp_v[r * h + ch] * inv * nw_v[ch]).to_f32();
+                    rn_err = rn_err.max((got_rn[r * h + ch] - want).abs());
+                }
+            }
+            assert!(rn_err < 2e-3, "rms_norm 2048 {tag} rn_err={rn_err}");
+        }
+
+        // Fused dyn_conv_add_rms_norm for hidden=2048 matches separate conv_add + rms_norm (F32 and F16).
+        for (tag, inp) in [("f32", &x), ("f16", &x_f16)] {
+            let res_ref = res.copy()?;
+            let res_got = res.copy()?;
+            dyn_conv_add(inp, &coeff, &base, ConvSide::Post, 1.0, &res_ref)?;
+            let norm_ref = rms_norm(&res_ref, &nw, EPS)?;
+            let norm_got = dyn_conv_add_rms_norm(&ConvAddNormInputs {
+                x: inp,
+                coeff: &coeff,
+                base: &base,
+                residual: &res_got,
+                norm_w: &nw,
+                scale: 1.0,
+                eps: EPS,
+            })?;
+            assert_same(
+                &res_got,
+                &res_ref,
+                &format!("conv_add_rms_norm 2048 {tag} residual"),
+            )?;
+            assert_same(
+                &norm_got,
+                &norm_ref,
+                &format!("conv_add_rms_norm 2048 {tag} out"),
+            )?;
+        }
+
+        // Tap and embed packers for hidden=2048 (full width and TP4 column slices).
+        let taps: Vec<Tensor> = (0..5)
+            .map(|_| randn(&dev, 0.5, &[6, h], DType::F16))
+            .collect::<Result<_>>()?;
+        let tap_refs = [&taps[0], &taps[1], &taps[2], &taps[3], &taps[4]];
+        let packed = pack_taps_rows_h(&tap_refs, 1, 3, h, None)?;
+        assert_eq!(packed.dims(), [3, 5 * h]);
+        let expected = Tensor::cat(
+            &tap_refs
+                .iter()
+                .map(|t| t.narrow(0, 1, 3))
+                .collect::<Result<Vec<_>>>()?,
+            1,
+        )?;
+        assert_same(&packed, &expected, "pack_taps_rows_h 2048")?;
+
+        let tp4_cols = (TAP_COUNT * h) / 4;
+        for rank in 0..4usize {
+            let col_start = rank * tp4_cols;
+            let sliced = pack_taps_rows_slice_h(
+                &PackTapsSlice {
+                    taps: &tap_refs,
+                    row_offset: 1,
+                    rows: 3,
+                    hidden: h,
+                    col_start,
+                    col_len: tp4_cols,
+                },
+                None,
+            )?;
+            let want = expected.narrow(1, col_start, tp4_cols)?.contiguous()?;
+            assert_same(
+                &sliced,
+                &want,
+                &format!("pack_taps_rows_slice_h 2048 rank={rank}"),
+            )?;
+        }
+
+        let ranges = [
+            MultiTapRange {
+                src_offset: 0,
+                rows: 2,
+            },
+            MultiTapRange {
+                src_offset: 3,
+                rows: 2,
+            },
+        ];
+        let mpacked = pack_multi_taps_rows_h(&tap_refs, &ranges, h, None)?;
+        assert_eq!(mpacked.dims(), [4, 5 * h]);
+        let strided = Tensor::zeros((2 * BLOCK_ROWS, 5 * h), DType::F16, &dev)?;
+        pack_multi_taps_rows_strided_h(&tap_refs, &ranges, BLOCK_ROWS, h, &strided)?;
+        assert_same(
+            &strided.narrow(0, 0, 2)?,
+            &mpacked.narrow(0, 0, 2)?,
+            "pack_multi_taps_rows_strided_h 2048 slot 0",
+        )?;
+        assert_same(
+            &strided.narrow(0, BLOCK_ROWS, 2)?,
+            &mpacked.narrow(0, 2, 2)?,
+            "pack_multi_taps_rows_strided_h 2048 slot 1",
+        )?;
+        for rank in 0..4usize {
+            let col_start = rank * tp4_cols;
+            let strided_slice = Tensor::zeros((2 * BLOCK_ROWS, tp4_cols), DType::F16, &dev)?;
+            pack_multi_taps_rows_strided_slice_h(
+                &PackMultiTapsSlice {
+                    taps: &tap_refs,
+                    ranges: &ranges,
+                    slot_stride_rows: BLOCK_ROWS,
+                    hidden: h,
+                    col_start,
+                    col_len: tp4_cols,
+                },
+                &strided_slice,
+            )?;
+            assert_same(
+                &strided_slice.narrow(0, 0, 2)?,
+                &mpacked
+                    .narrow(0, 0, 2)?
+                    .narrow(1, col_start, tp4_cols)?
+                    .contiguous()?,
+                &format!("pack_multi_taps_rows_strided_slice_h 2048 rank={rank} slot 0"),
+            )?;
+            assert_same(
+                &strided_slice.narrow(0, BLOCK_ROWS, 2)?,
+                &mpacked
+                    .narrow(0, 2, 2)?
+                    .narrow(1, col_start, tp4_cols)?
+                    .contiguous()?,
+                &format!("pack_multi_taps_rows_strided_slice_h 2048 rank={rank} slot 1"),
+            )?;
+        }
+
+        let anchor = randn(&dev, 0.5, &[2, h], DType::F16)?;
+        let mask = randn(&dev, 0.5, &[1, h], DType::F16)?;
+        let emb1 = Tensor::zeros((BLOCK_ROWS, h), DType::F32, &dev)?;
+        pack_block_embeds_into(&anchor.narrow(0, 0, 1)?.contiguous()?, &mask, &emb1)?;
+        let emb2 = Tensor::zeros((2 * BLOCK_ROWS, h), DType::F32, &dev)?;
+        pack_multi_block_embeds_into(&anchor, &mask, 2, &emb2)?;
+        assert_same(
+            &emb1,
+            &emb2.narrow(0, 0, BLOCK_ROWS)?,
+            "pack_block_embeds 2048",
+        )?;
+
+        // RoPE theta = 1e7: qk_norm_rope, qkv_split (single + multi), kv_store_packed (single + multi).
+        let q_w = (randn(&dev, 0.1, &[HEAD_DIM], DType::F32)? + 1.0)?;
+        let k_w = (randn(&dev, 0.1, &[HEAD_DIM], DType::F32)? + 1.0)?;
+        let qw_h = host(&q_w)?;
+        let theta_1e7 = DrafterRopeTheta::Theta1e7;
+        for (heads, pos0, dt) in [
+            (16usize, 0i32, DType::F32),
+            (2, 7, DType::F16),
+            (16, 1_000_003, DType::F32),
+        ] {
+            let rx = randn(&dev, 2.5, &[BLOCK_ROWS, heads * HEAD_DIM], dt)?;
+            let pos = i32_scalar(&dev, pos0)?;
+            let got = qk_norm_rope_with_theta(&rx, &q_w, &pos, EPS, theta_1e7)?;
+            let want = rope_ref_with_theta(
+                &host(&rx)?,
+                &qw_h,
+                BLOCK_ROWS,
+                heads,
+                pos0 as i64,
+                theta_1e7.as_f64(),
+            );
+            assert_close(
+                &format!("qk_norm_rope 1e7 heads={heads} pos0={pos0}"),
+                &host(&got)?,
+                &want,
+                F16_OUT_TOL,
+            );
+            if pos0 > 0 {
+                let got_1e4 = qk_norm_rope(&rx, &q_w, &pos, EPS)?;
+                assert_ne!(
+                    bits(&got)?,
+                    bits(&got_1e4)?,
+                    "theta 1e7 must differ from 1e4 at pos0={pos0}"
+                );
+            }
+        }
+
+        for (q_heads, kv_heads) in [(16usize, 2usize), (8, 1), (4, 1), (2, 1)] {
+            let q_cols = q_heads * HEAD_DIM;
+            let kv_cols = kv_heads * HEAD_DIM;
+            let qkv = randn(&dev, 2.0, &[BLOCK_ROWS, q_cols + 2 * kv_cols], DType::F32)?;
+            let pos = i32_scalar(&dev, 4_099)?;
+            let (q, k, v) = qkv_norm_rope_split_with_theta(&QkvSplitInputs {
+                qkv: &qkv,
+                q_w: &q_w,
+                k_w: &k_w,
+                pos0: &pos,
+                q_heads,
+                kv_heads,
+                eps: EPS,
+                rope_theta: theta_1e7,
+            })?;
+            let q_ref = qk_norm_rope_with_theta(
+                &qkv.narrow(1, 0, q_cols)?.contiguous()?,
+                &q_w,
+                &pos,
+                EPS,
+                theta_1e7,
+            )?;
+            let k_ref = qk_norm_rope_with_theta(
+                &qkv.narrow(1, q_cols, kv_cols)?.contiguous()?,
+                &k_w,
+                &pos,
+                EPS,
+                theta_1e7,
+            )?;
+            let v_ref = qkv
+                .narrow(1, q_cols + kv_cols, kv_cols)?
+                .contiguous()?
+                .to_dtype(DType::F16)?
+                .reshape((BLOCK_ROWS, kv_heads, HEAD_DIM))?;
+            assert_same(&q, &q_ref, &format!("qkv_split 1e7 q={q_heads} q"))?;
+            assert_same(&k, &k_ref, &format!("qkv_split 1e7 q={q_heads} k"))?;
+            assert_same(&v, &v_ref, &format!("qkv_split 1e7 q={q_heads} v"))?;
+        }
+
+        // Multi-slot qkv_split + kv_store_packed with theta = 1e7.
+        let (q_heads_m, kv_heads_m) = (16usize, 2usize);
+        let qkv_cols_m = (q_heads_m + 2 * kv_heads_m) * HEAD_DIM;
+        let qkv0 = randn(&dev, 1.5, &[BLOCK_ROWS, qkv_cols_m], DType::F32)?;
+        let qkv1 = randn(&dev, 1.5, &[BLOCK_ROWS, qkv_cols_m], DType::F32)?;
+        let qkv_m = Tensor::cat(&[&qkv0, &qkv1], 0)?.contiguous()?;
+        let p0 = i32_scalar(&dev, 13)?;
+        let p1 = i32_scalar(&dev, 100_005)?;
+        let (qm, km, vm) = qkv_norm_rope_split_multi_with_theta(
+            &MultiQkvSplitInputs {
+                qkv: &qkv_m,
+                q_w: &q_w,
+                k_w: &k_w,
+                pos0_list: &[&p0, &p1],
+                q_heads: q_heads_m,
+                kv_heads: kv_heads_m,
+                eps: EPS,
+            },
+            theta_1e7,
+        )?;
+        for (slot, (qkv_s, ps)) in [(&qkv0, &p0), (&qkv1, &p1)].into_iter().enumerate() {
+            let (qs, ks, vs) = qkv_norm_rope_split_with_theta(&QkvSplitInputs {
+                qkv: qkv_s,
+                q_w: &q_w,
+                k_w: &k_w,
+                pos0: ps,
+                q_heads: q_heads_m,
+                kv_heads: kv_heads_m,
+                eps: EPS,
+                rope_theta: theta_1e7,
+            })?;
+            let off = slot * BLOCK_ROWS;
+            assert_same(
+                &qm.narrow(0, off, BLOCK_ROWS)?,
+                &qs,
+                &format!("qkv_split_multi 1e7 slot {slot} q"),
+            )?;
+            assert_same(
+                &km.narrow(0, off, BLOCK_ROWS)?,
+                &ks,
+                &format!("qkv_split_multi 1e7 slot {slot} k"),
+            )?;
+            assert_same(
+                &vm.narrow(0, off, BLOCK_ROWS)?,
+                &vs,
+                &format!("qkv_split_multi 1e7 slot {slot} v"),
+            )?;
+        }
+
+        let cap_ring = 16usize;
+        let kv_w_m = kv_heads_m * HEAD_DIM;
+        let kv_s0 = randn(&dev, 1.0, &[5, 2 * kv_w_m], DType::F32)?;
+        let kv_s1 = randn(&dev, 1.0, &[3, 2 * kv_w_m], DType::F32)?;
+        let kv_all = Tensor::cat(&[&kv_s0, &kv_s1], 0)?.contiguous()?;
+        let rk0 = Tensor::zeros((cap_ring, kv_heads_m, HEAD_DIM), DType::F16, &dev)?;
+        let rv0 = Tensor::zeros((cap_ring, kv_heads_m, HEAD_DIM), DType::F16, &dev)?;
+        let rk1 = Tensor::zeros((cap_ring, kv_heads_m, HEAD_DIM), DType::F16, &dev)?;
+        let rv1 = Tensor::zeros((cap_ring, kv_heads_m, HEAD_DIM), DType::F16, &dev)?;
+        let rk0_ref = Tensor::zeros((cap_ring, kv_heads_m, HEAD_DIM), DType::F16, &dev)?;
+        let rv0_ref = Tensor::zeros((cap_ring, kv_heads_m, HEAD_DIM), DType::F16, &dev)?;
+        let rk1_ref = Tensor::zeros((cap_ring, kv_heads_m, HEAD_DIM), DType::F16, &dev)?;
+        let rv1_ref = Tensor::zeros((cap_ring, kv_heads_m, HEAD_DIM), DType::F16, &dev)?;
+        kv_store_packed_with_theta(&KvStorePackedInputs {
+            kv: &kv_s0,
+            k_w: &k_w,
+            ring_k: &rk0_ref,
+            ring_v: &rv0_ref,
+            first_pos: &p0,
+            eps: EPS,
+            rope_theta: theta_1e7,
+        })?;
+        kv_store_packed_with_theta(&KvStorePackedInputs {
+            kv: &kv_s1,
+            k_w: &k_w,
+            ring_k: &rk1_ref,
+            ring_v: &rv1_ref,
+            first_pos: &p1,
+            eps: EPS,
+            rope_theta: theta_1e7,
+        })?;
+        kv_store_packed_multi_with_theta(
+            &kv_all,
+            &k_w,
+            &[
+                MultiKvStoreSlot {
+                    ring_k: &rk0,
+                    ring_v: &rv0,
+                    first_pos: &p0,
+                    row_offset: 0,
+                    rows: 5,
+                },
+                MultiKvStoreSlot {
+                    ring_k: &rk1,
+                    ring_v: &rv1,
+                    first_pos: &p1,
+                    row_offset: 5,
+                    rows: 3,
+                },
+            ],
+            EPS,
+            theta_1e7,
+        )?;
+        assert_same(&rk0, &rk0_ref, "kv_store_packed_multi 1e7 slot 0 k")?;
+        assert_same(&rv0, &rv0_ref, "kv_store_packed_multi 1e7 slot 0 v")?;
+        assert_same(&rk1, &rk1_ref, "kv_store_packed_multi 1e7 slot 1 k")?;
+        assert_same(&rv1, &rv1_ref, "kv_store_packed_multi 1e7 slot 1 v")?;
+
+        // GQA=8 (TP1 16Q/2KV, TP2 8Q/1KV), GQA=4 (TP4/HTP8 4Q/1KV), and GQA=2 (TP8 2Q/1KV) attention.
+        let w = WINDOW as i32;
+        for (gqa, kv_heads) in [(GQA_8, 2usize), (GQA_8, 1), (GQA, 1), (GQA_2, 1)] {
+            let q_heads = gqa * kv_heads;
+            for (cap, ctx, pos, q_rows) in [
+                (WINDOW, 0i32, 0i32, BLOCK_ROWS),
+                (WINDOW, 7, 7, BLOCK_ROWS),
+                (WINDOW, w, 5000, BLOCK_ROWS),
+                (16, 20, 100, BLOCK_ROWS),
+                (WINDOW, 1024, 2500, 12),
+            ] {
+                let d = AttnData {
+                    q: randn(&dev, 1.0, &[q_rows, q_heads, HEAD_DIM], DType::F16)?,
+                    k_blk: randn(&dev, 1.0, &[q_rows, kv_heads, HEAD_DIM], DType::F16)?,
+                    v_blk: randn(&dev, 1.0, &[q_rows, kv_heads, HEAD_DIM], DType::F16)?,
+                    ring_k: randn(&dev, 1.0, &[cap, kv_heads, HEAD_DIM], DType::F16)?,
+                    ring_v: randn(&dev, 1.0, &[cap, kv_heads, HEAD_DIM], DType::F16)?,
+                    ctx_len: i32_scalar(&dev, ctx)?,
+                    block_pos: i32_scalar(&dev, pos)?,
+                };
+                let got = block_attention(&d.inputs())?;
+                assert_eq!(got.dims(), [q_rows, q_heads, HEAD_DIM]);
+                assert_close(
+                    &format!(
+                        "block_attention gqa={gqa} kv={kv_heads} cap={cap} ctx={ctx} rows={q_rows}"
+                    ),
+                    &host(&got)?,
+                    &attn_ref(&d)?,
+                    ATTN_TOL,
+                );
+            }
+
+            // Multi-slot block attention for the same GQA geometry.
+            let slot_specs = [(WINDOW, 0i32, 0i32), (WINDOW, 35, 35), (WINDOW, w, 5000)];
+            let mut slot_data = Vec::with_capacity(slot_specs.len());
+            for (cap, ctx, pos) in slot_specs {
+                slot_data.push(AttnData {
+                    q: randn(&dev, 1.0, &[BLOCK_ROWS, q_heads, HEAD_DIM], DType::F16)?,
+                    k_blk: randn(&dev, 1.0, &[BLOCK_ROWS, kv_heads, HEAD_DIM], DType::F16)?,
+                    v_blk: randn(&dev, 1.0, &[BLOCK_ROWS, kv_heads, HEAD_DIM], DType::F16)?,
+                    ring_k: randn(&dev, 1.0, &[cap, kv_heads, HEAD_DIM], DType::F16)?,
+                    ring_v: randn(&dev, 1.0, &[cap, kv_heads, HEAD_DIM], DType::F16)?,
+                    ctx_len: i32_scalar(&dev, ctx)?,
+                    block_pos: i32_scalar(&dev, pos)?,
+                });
+            }
+            let q_cat = Tensor::cat(&slot_data.iter().map(|s| &s.q).collect::<Vec<_>>(), 0)?
+                .contiguous()?;
+            let k_cat = Tensor::cat(&slot_data.iter().map(|s| &s.k_blk).collect::<Vec<_>>(), 0)?
+                .contiguous()?;
+            let v_cat = Tensor::cat(&slot_data.iter().map(|s| &s.v_blk).collect::<Vec<_>>(), 0)?
+                .contiguous()?;
+            let m_slots: Vec<MultiBlockAttnSlot<'_>> = slot_data
+                .iter()
+                .map(|s| MultiBlockAttnSlot {
+                    ring_k: &s.ring_k,
+                    ring_v: &s.ring_v,
+                    ctx_len: &s.ctx_len,
+                    block_pos: &s.block_pos,
+                })
+                .collect();
+            let got_m = block_attention_multi(&q_cat, &k_cat, &v_cat, &m_slots)?;
+            for (si, sd) in slot_data.iter().enumerate() {
+                let single = block_attention(&sd.inputs())?;
+                let slice = got_m.narrow(0, si * BLOCK_ROWS, BLOCK_ROWS)?;
+                assert_same(
+                    &slice,
+                    &single,
+                    &format!("block_attention_multi gqa={gqa} kv={kv_heads} slot {si}"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_drafter_block_attention_causal_matches_reference() -> Result<()> {
+        let dev = dev()?;
+        let w = WINDOW as i32;
+        for (gqa, kv_heads) in [(GQA_8, 2usize), (GQA_8, 1), (GQA, 1), (GQA_2, 1)] {
+            let q_heads = gqa * kv_heads;
+            // ctx=31 and ctx=32 straddle the 32-key split boundary so causal row 0 has an empty trailing split.
+            for (cap, ctx, pos, q_rows) in [
+                (WINDOW, 0i32, 0i32, BLOCK_ROWS),
+                (WINDOW, 1, 1, BLOCK_ROWS),
+                (WINDOW, 7, 7, BLOCK_ROWS),
+                (WINDOW, 31, 31, BLOCK_ROWS),
+                (WINDOW, 32, 32, BLOCK_ROWS),
+                (WINDOW, w - 1, w - 1, BLOCK_ROWS),
+                (WINDOW, w, 5000, BLOCK_ROWS),
+                (WINDOW, 1024, 2500, 12),
+            ] {
+                let d = AttnData {
+                    q: randn(&dev, 1.0, &[q_rows, q_heads, HEAD_DIM], DType::F16)?,
+                    k_blk: randn(&dev, 1.0, &[q_rows, kv_heads, HEAD_DIM], DType::F16)?,
+                    v_blk: randn(&dev, 1.0, &[q_rows, kv_heads, HEAD_DIM], DType::F16)?,
+                    ring_k: randn(&dev, 1.0, &[cap, kv_heads, HEAD_DIM], DType::F16)?,
+                    ring_v: randn(&dev, 1.0, &[cap, kv_heads, HEAD_DIM], DType::F16)?,
+                    ctx_len: i32_scalar(&dev, ctx)?,
+                    block_pos: i32_scalar(&dev, pos)?,
+                };
+                let got_noncausal = block_attention_with_causal(&d.inputs(), false)?;
+                let got_causal = block_attention_with_causal(&d.inputs(), true)?;
+                assert_close(
+                    &format!(
+                        "block_attn noncausal gqa={gqa} kv={kv_heads} ctx={ctx} rows={q_rows}"
+                    ),
+                    &host(&got_noncausal)?,
+                    &attn_ref_with_causal(&d, false)?,
+                    ATTN_TOL,
+                );
+                assert_close(
+                    &format!("block_attn causal gqa={gqa} kv={kv_heads} ctx={ctx} rows={q_rows}"),
+                    &host(&got_causal)?,
+                    &attn_ref_with_causal(&d, true)?,
+                    ATTN_TOL,
+                );
+                // The final block row sees every block key in both causal and non-causal modes.
+                assert_same(
+                    &got_causal.narrow(0, q_rows - 1, 1)?,
+                    &got_noncausal.narrow(0, q_rows - 1, 1)?,
+                    &format!("block_attn final row gqa={gqa} ctx={ctx} rows={q_rows}"),
+                )?;
+                assert_ne!(
+                    bits(&got_causal.narrow(0, 0, 1)?)?,
+                    bits(&got_noncausal.narrow(0, 0, 1)?)?,
+                    "causal mask must restrict row 0 for gqa={gqa} ctx={ctx}"
+                );
+            }
+
+            let slot_specs = [
+                (WINDOW, 0i32, 0i32),
+                (WINDOW, 31, 31),
+                (WINDOW, 35, 35),
+                (WINDOW, w, 5000),
+            ];
+            let mut slot_data = Vec::with_capacity(slot_specs.len());
+            for (cap, ctx, pos) in slot_specs {
+                slot_data.push(AttnData {
+                    q: randn(&dev, 1.0, &[BLOCK_ROWS, q_heads, HEAD_DIM], DType::F16)?,
+                    k_blk: randn(&dev, 1.0, &[BLOCK_ROWS, kv_heads, HEAD_DIM], DType::F16)?,
+                    v_blk: randn(&dev, 1.0, &[BLOCK_ROWS, kv_heads, HEAD_DIM], DType::F16)?,
+                    ring_k: randn(&dev, 1.0, &[cap, kv_heads, HEAD_DIM], DType::F16)?,
+                    ring_v: randn(&dev, 1.0, &[cap, kv_heads, HEAD_DIM], DType::F16)?,
+                    ctx_len: i32_scalar(&dev, ctx)?,
+                    block_pos: i32_scalar(&dev, pos)?,
+                });
+            }
+            let q_cat = Tensor::cat(&slot_data.iter().map(|s| &s.q).collect::<Vec<_>>(), 0)?
+                .contiguous()?;
+            let k_cat = Tensor::cat(&slot_data.iter().map(|s| &s.k_blk).collect::<Vec<_>>(), 0)?
+                .contiguous()?;
+            let v_cat = Tensor::cat(&slot_data.iter().map(|s| &s.v_blk).collect::<Vec<_>>(), 0)?
+                .contiguous()?;
+            let m_slots: Vec<MultiBlockAttnSlot<'_>> = slot_data
+                .iter()
+                .map(|s| MultiBlockAttnSlot {
+                    ring_k: &s.ring_k,
+                    ring_v: &s.ring_v,
+                    ctx_len: &s.ctx_len,
+                    block_pos: &s.block_pos,
+                })
+                .collect();
+            for is_causal in [false, true] {
+                let got_m =
+                    block_attention_multi_with_causal(&q_cat, &k_cat, &v_cat, &m_slots, is_causal)?;
+                for (si, sd) in slot_data.iter().enumerate() {
+                    let single = block_attention_with_causal(&sd.inputs(), is_causal)?;
+                    let slice = got_m.narrow(0, si * BLOCK_ROWS, BLOCK_ROWS)?;
+                    assert_same(
+                        &slice,
+                        &single,
+                        &format!(
+                            "block_attention_multi causal={is_causal} gqa={gqa} kv={kv_heads} slot {si}"
+                        ),
+                    )?;
+                    assert_close(
+                        &format!(
+                            "block_attention_multi ref causal={is_causal} gqa={gqa} kv={kv_heads} slot {si}"
+                        ),
+                        &host(&slice)?,
+                        &attn_ref_with_causal(sd, is_causal)?,
+                        ATTN_TOL,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn dequantize_w4_host(w4: &DrafterW4Weight) -> Result<Tensor> {
+        let q = w4.q.flatten_all()?.to_vec1::<u8>()?;
+        let s = w4.scales.flatten_all()?.to_vec1::<f16>()?;
+        let groups = w4.k / W4_GROUP;
+        let words_per_row = w4.k / 8;
+        let mut out = Vec::with_capacity(w4.n * w4.k);
+        for row in 0..w4.n {
+            for w_idx in 0..words_per_row {
+                let byte_off = (row * words_per_row + w_idx) * 4;
+                let word = u32::from_le_bytes([
+                    q[byte_off],
+                    q[byte_off + 1],
+                    q[byte_off + 2],
+                    q[byte_off + 3],
+                ]);
+                let sc = s[row * groups + (w_idx * 8) / W4_GROUP];
+                let qs = [
+                    (word & 0xf) as i32 - 8,
+                    ((word >> 16) & 0xf) as i32 - 8,
+                    ((word >> 4) & 0xf) as i32 - 8,
+                    ((word >> 20) & 0xf) as i32 - 8,
+                    ((word >> 8) & 0xf) as i32 - 8,
+                    ((word >> 24) & 0xf) as i32 - 8,
+                    ((word >> 12) & 0xf) as i32 - 8,
+                    ((word >> 28) & 0xf) as i32 - 8,
+                ];
+                for qv in qs {
+                    out.push(f16::from_f32(qv as f32) * sc);
+                }
+            }
+        }
+        Tensor::from_vec(out, (w4.n, w4.k), w4.q.device())
+    }
+
+    #[test]
+    fn glm5_drafter_linear_m8_w4_matches_dequant_and_f32() -> Result<()> {
+        let dev = dev()?;
+        let zero_w = Tensor::zeros((32, W4_GROUP), DType::F16, &dev)?;
+        let zero_w4 = DrafterW4Weight::quantize(&zero_w)?;
+        assert_eq!(zero_w4.bytes(), 32 * (W4_GROUP / 2) + 2 * 32);
+        let zero_scales = zero_w4.scales.flatten_all()?.to_vec1::<f16>()?;
+        assert!(zero_scales
+            .iter()
+            .all(|&s| s == f16::from_f32(W8_MIN_SCALE_F32)));
+        let zx = randn(&dev, 1.0, &[4, W4_GROUP], DType::F32)?;
+        let zout = linear_m8_w4(&zx, &zero_w4, 1.0, None, DType::F32)?;
+        assert!(host(&zout)?.iter().all(|&v| v == 0.0));
+
+        // Exact 4-bit grid weights must round-trip with near-machine precision (< 1e-3 rel L2 vs F16).
+        let mut rng = Rng(SEED ^ 0x4444);
+        let (gm, gk, gn) = (8usize, HIDDEN_2048, HIDDEN_2048);
+        let mut grid_w = Vec::with_capacity(gn * gk);
+        for row in 0..gn {
+            for grp in 0..(gk / W4_GROUP) {
+                let sc = 0.0625f32 * (1 + ((row + grp) % 4)) as f32;
+                for j in 0..W4_GROUP {
+                    let qv = if j == 0 {
+                        -8i32
+                    } else if j == 1 {
+                        7i32
+                    } else {
+                        (rng.below(16) as i32) - 8
+                    };
+                    grid_w.push(f16::from_f32(qv as f32 * sc));
+                }
+            }
+        }
+        let grid_wt = Tensor::from_vec(grid_w, (gn, gk), &dev)?;
+        let grid_w4 = DrafterW4Weight::quantize(&grid_wt)?;
+        let gx = randn(&dev, 1.0, &[gm, gk], DType::F16)?;
+        let got_grid = linear_m8_w4(&gx, &grid_w4, 1.0, None, DType::F32)?;
+        let want_grid = linear_m8(&gx, &grid_wt, 1.0, None, DType::F32)?;
+        assert_close(
+            "linear_w4 exact 4-bit grid",
+            &host(&got_grid)?,
+            &host(&want_grid)?,
+            LINEAR_W4_GRID_TOL,
+        );
+
+        for (m, k, n) in [
+            (1usize, HIDDEN_2048, HIDDEN_2048),
+            (7, HIDDEN_2048, HIDDEN_2048),
+            (8, HIDDEN_2048, 2560),
+            (8, HIDDEN_2048, 12_288),
+            (8, 6144, HIDDEN_2048),
+            (8, 10_240, HIDDEN_2048),
+            (8, W4_GROUP, 32),
+            (16, HIDDEN_2048, HIDDEN_2048),
+            (64, HIDDEN_2048, HIDDEN_2048),
+        ] {
+            let x_f32 = randn(&dev, LIN_X_STD, &[m, k], DType::F32)?;
+            let x_f16 = x_f32.to_dtype(DType::F16)?;
+            let w = randn(&dev, 1.0, &[n, k], DType::F16)?;
+            let w4 = DrafterW4Weight::quantize(&w)?;
+            assert_eq!(w4.bytes(), n * (k / 2) + 2 * n * (k / W4_GROUP));
+            let w_deq = dequantize_w4_host(&w4)?;
+            let rs = Tensor::rand(0.5f32, 2.0, m, &dev)?;
+            let what = format!("linear_w4 m={m} K={k} N={n}");
+
+            let got_f32_in = linear_m8_w4(&x_f32, &w4, LIN_SCALE, Some(&rs), DType::F32)?;
+            let got_f16_in = linear_m8_w4(&x_f16, &w4, LIN_SCALE, Some(&rs), DType::F32)?;
+            let want_deq = linear_m8(&x_f16, &w_deq, LIN_SCALE, Some(&rs), DType::F32)?;
+            assert_same(
+                &got_f32_in,
+                &got_f16_in,
+                &format!("{what} f32-in vs f16-in"),
+            )?;
+            let r_deq = assert_close(
+                &format!("{what} vs dequant wmma"),
+                &host(&got_f16_in)?,
+                &host(&want_deq)?,
+                LINEAR_F32_TOL,
+            );
+
+            let plain = x_f16
+                .to_dtype(DType::F32)?
+                .matmul(&w.to_dtype(DType::F32)?.t()?)?;
+            let scaled = (plain.broadcast_mul(&rs.unsqueeze(1)?)? * LIN_SCALE as f64)?;
+            let r_f16 = assert_close(
+                &format!("{what} vs f16 weight"),
+                &host(&got_f16_in)?,
+                &host(&scaled)?,
+                LINEAR_W4_GAUSS_TOL,
+            );
+
+            let got_h = linear_m8_w4(&x_f32, &w4, LIN_F16_SCALE, None, DType::F16)?;
+            let want_h = linear_m8(&x_f16, &w_deq, LIN_F16_SCALE, None, DType::F16)?;
+            assert_close(
+                &format!("{what} f16 out"),
+                &host(&got_h)?,
+                &host(&want_h)?,
+                F16_OUT_TOL,
+            );
+            println!("{what}: rel vs deq {r_deq:.2e}, vs f16 {r_f16:.2e}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_drafter_embed_and_pack_block_matches_pack_block_embeds() -> Result<()> {
+        let dev = dev()?;
+        let vocab = 1024usize;
+        for hidden in [HIDDEN_2048, HIDDEN_2560, HIDDEN] {
+            let table = randn(&dev, 1.0, &[vocab, hidden], DType::F16)?;
+            let mask = randn(&dev, 1.0, &[1, hidden], DType::F16)?;
+            for n_slots in [1usize, 4] {
+                let ids: Vec<u32> = (0..n_slots)
+                    .map(|i| ((i * 137 + 19) % vocab) as u32)
+                    .collect();
+                let anchor_ids = Tensor::from_vec(ids, n_slots, &dev)?;
+                let anchor_embeds = table.index_select(&anchor_ids, 0)?.contiguous()?;
+                let want = Tensor::zeros((n_slots * BLOCK_ROWS, hidden), DType::F32, &dev)?;
+                let got = Tensor::zeros((n_slots * BLOCK_ROWS, hidden), DType::F32, &dev)?;
+                if n_slots == 1 {
+                    pack_block_embeds_into(&anchor_embeds, &mask, &want)?;
+                } else {
+                    pack_multi_block_embeds_into(&anchor_embeds, &mask, n_slots, &want)?;
+                }
+                embed_and_pack_block_into(&table, &anchor_ids, &mask, &got)?;
+                assert_same(
+                    &got,
+                    &want,
+                    &format!("embed_and_pack_block H={hidden} slots={n_slots}"),
+                )?;
+            }
+        }
         Ok(())
     }
 }

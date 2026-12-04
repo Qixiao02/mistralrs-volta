@@ -44,12 +44,73 @@ const CUTLASS_OUTPUT_F16: i32 = 0;
 #[cfg(all(feature = "cuda", has_cutlass_fp8_sm90_kernels))]
 const CUTLASS_OUTPUT_BF16: i32 = 1;
 
+#[cfg(feature = "v100")]
+const V100_DEQUANT_F32: i32 = 0;
+#[cfg(feature = "v100")]
+const V100_DEQUANT_F16: i32 = 1;
+#[cfg(feature = "v100")]
+const V100_DEQUANT_BF16: i32 = 2;
+
+#[cfg(feature = "v100")]
+extern "C" {
+    fn mistralrs_v100_dequant_fp8_blockwise(
+        weight: *const F8E4M3,
+        scale: *const f32,
+        out: *mut core::ffi::c_void,
+        batch: i32,
+        height: i32,
+        width: i32,
+        scale_h: i32,
+        scale_w: i32,
+        block_y: i32,
+        block_x: i32,
+        out_dtype: i32,
+        stream: candle_core::cuda::cudarc::driver::sys::CUstream,
+    ) -> i32;
+}
+
 struct Fp8BlockwiseDequantize {
     weight_block_size: Vec<usize>,
     out_ty: DType,
 }
 
 impl Fp8BlockwiseDequantize {
+    fn dequant_dims(
+        &self,
+        weight_l: &candle_core::Layout,
+        scale_l: &candle_core::Layout,
+    ) -> Result<(usize, usize, usize, usize, usize)> {
+        if self.weight_block_size.len() != 2
+            || self.weight_block_size[0] == 0
+            || self.weight_block_size[1] == 0
+        {
+            candle_core::bail!(
+                "Expected 2D positive weight_block_size, got {:?}",
+                self.weight_block_size
+            );
+        }
+        let (batch, height, width, scale_h, scale_w) = match (weight_l.dims(), scale_l.dims()) {
+            (&[h, w], &[sh, sw]) => (1usize, h, w, sh, sw),
+            (&[b, h, w], &[sb, sh, sw]) if b == sb => (b, h, w, sh, sw),
+            _ => candle_core::bail!(
+                "Expected weight and scale to be rank 2 or matching rank 3, got {:?} and {:?}",
+                weight_l.dims(),
+                scale_l.dims()
+            ),
+        };
+        let grid_y = height.div_ceil(self.weight_block_size[0]);
+        let grid_x = width.div_ceil(self.weight_block_size[1]);
+        if scale_h < grid_y || scale_w < grid_x {
+            candle_core::bail!(
+                "FP8 blockwise scale {:?} too small for weight {:?} with block {:?}",
+                scale_l.dims(),
+                weight_l.dims(),
+                self.weight_block_size
+            );
+        }
+        Ok((batch, height, width, scale_h, scale_w))
+    }
+
     fn dispatch_dequant_blockwise<T: WithDType>(
         &self,
         weight: &[F8E4M3],
@@ -57,42 +118,34 @@ impl Fp8BlockwiseDequantize {
         weight_l: &candle_core::Layout,
         scale_l: &candle_core::Layout,
     ) -> candle_core::Result<Vec<T>> {
-        let grid_y = weight_l.dim(0)?.div_ceil(self.weight_block_size[0]);
-        let grid_x = weight_l.dim(1)?.div_ceil(self.weight_block_size[1]);
-
+        let (batch, height, width, scale_h, scale_w) = self.dequant_dims(weight_l, scale_l)?;
+        let by = self.weight_block_size[0];
+        let bx = self.weight_block_size[1];
+        let grid_y = height.div_ceil(by);
+        let grid_x = width.div_ceil(bx);
+        let plane_elems = height * width;
         let res = vec![T::zero(); weight_l.shape().elem_count()];
-        let output_width = weight_l.dim(1)?;
 
-        (0..grid_y).into_par_iter().for_each(|y| {
+        (0..batch * grid_y).into_par_iter().for_each(|row_block| {
+            let b = row_block / grid_y;
+            let y = row_block % grid_y;
             (0..grid_x).into_par_iter().for_each(|x| {
                 let res_ptr = res.as_ptr() as *mut T;
-
-                let scale = scale[scale_l.start_offset() + y * scale_l.stride()[0] + x];
-
-                let start_y = y * self.weight_block_size[0];
-                let end_y = start_y + self.weight_block_size[0];
-
-                let start_x = x * self.weight_block_size[1];
-                let end_x = start_x + self.weight_block_size[1];
+                let s = scale[scale_l.start_offset() + (b * scale_h + y) * scale_w + x];
+                let start_y = y * by;
+                let end_y = (start_y + by).min(height);
+                let start_x = x * bx;
+                let end_x = (start_x + bx).min(width);
+                let plane_off = b * plane_elems;
 
                 for weight_y in start_y..end_y {
-                    if weight_y >= weight_l.dims()[0] {
-                        break;
-                    }
-
-                    let row_offset = weight_y * weight_l.stride()[0];
+                    let row_off = plane_off + weight_y * width;
                     for weight_x in start_x..end_x {
-                        if weight_x >= weight_l.dims()[1] {
-                            break;
-                        }
-
-                        let weight_pos = weight_l.start_offset() + row_offset + weight_x;
-                        let output_pos = weight_y * output_width + weight_x;
-
-                        // SAFETY: We know each thread will only update indepedant values!
+                        let weight_pos = weight_l.start_offset() + row_off + weight_x;
+                        let output_pos = row_off + weight_x;
                         unsafe {
                             *res_ptr.wrapping_add(output_pos) =
-                                T::from_f64((weight[weight_pos].to_f32() * scale) as f64);
+                                T::from_f64((weight[weight_pos].to_f32() * s) as f64);
                         }
                     }
                 }
@@ -100,6 +153,144 @@ impl Fp8BlockwiseDequantize {
         });
 
         Ok(res)
+    }
+
+    #[cfg(feature = "v100")]
+    fn cuda_fwd_v100(
+        &self,
+        scale_s: &candle_core::CudaStorage,
+        scale_l: &candle_core::Layout,
+        weight_s: &candle_core::CudaStorage,
+        weight_l: &candle_core::Layout,
+    ) -> Result<(candle_core::CudaStorage, candle_core::Shape)> {
+        use candle_core::{backend::BackendStorage, CudaStorage};
+        use half::{bf16, f16};
+
+        use crate::utils::slice_ptr;
+
+        if !weight_l.is_contiguous() {
+            candle_core::bail!("Expected weight to be continuous");
+        }
+        if !scale_l.is_contiguous() {
+            candle_core::bail!("Expected scales to be continuous");
+        }
+        let (batch, height, width, scale_h, scale_w) = self.dequant_dims(weight_l, scale_l)?;
+        let dev = weight_s.device();
+        let elems = weight_l.shape().elem_count();
+
+        let (weight_ptr, _weight_guard) =
+            slice_ptr(weight_s.as_cuda_slice::<F8E4M3>()?, weight_l.start_offset());
+        let (scale_ptr, _scale_guard) =
+            slice_ptr(scale_s.as_cuda_slice::<f32>()?, scale_l.start_offset());
+
+        let batch_i32 = i32::try_from(batch)
+            .map_err(|_| candle_core::Error::msg("FP8 dequant batch exceeds i32"))?;
+        let height_i32 = i32::try_from(height)
+            .map_err(|_| candle_core::Error::msg("FP8 dequant height exceeds i32"))?;
+        let width_i32 = i32::try_from(width)
+            .map_err(|_| candle_core::Error::msg("FP8 dequant width exceeds i32"))?;
+        let scale_h_i32 = i32::try_from(scale_h)
+            .map_err(|_| candle_core::Error::msg("FP8 dequant scale_h exceeds i32"))?;
+        let scale_w_i32 = i32::try_from(scale_w)
+            .map_err(|_| candle_core::Error::msg("FP8 dequant scale_w exceeds i32"))?;
+        let by_i32 = i32::try_from(self.weight_block_size[0])
+            .map_err(|_| candle_core::Error::msg("FP8 dequant block_y exceeds i32"))?;
+        let bx_i32 = i32::try_from(self.weight_block_size[1])
+            .map_err(|_| candle_core::Error::msg("FP8 dequant block_x exceeds i32"))?;
+        let stream = dev.cuda_stream().cu_stream();
+
+        let res = match self.out_ty {
+            DType::F32 => {
+                let output = unsafe { dev.alloc::<f32>(elems)? };
+                if elems > 0 {
+                    let (output_ptr, output_guard) = slice_ptr(&output, 0);
+                    let status = unsafe {
+                        mistralrs_v100_dequant_fp8_blockwise(
+                            weight_ptr as *const F8E4M3,
+                            scale_ptr as *const f32,
+                            output_ptr as *mut core::ffi::c_void,
+                            batch_i32,
+                            height_i32,
+                            width_i32,
+                            scale_h_i32,
+                            scale_w_i32,
+                            by_i32,
+                            bx_i32,
+                            V100_DEQUANT_F32,
+                            stream,
+                        )
+                    };
+                    drop(output_guard);
+                    if status != 0 {
+                        candle_core::bail!(
+                            "mistralrs_v100_dequant_fp8_blockwise(F32) failed with CUDA error {status}"
+                        );
+                    }
+                }
+                CudaStorage::wrap_cuda_slice(output, dev.clone())
+            }
+            DType::F16 => {
+                let output = unsafe { dev.alloc::<f16>(elems)? };
+                if elems > 0 {
+                    let (output_ptr, output_guard) = slice_ptr(&output, 0);
+                    let status = unsafe {
+                        mistralrs_v100_dequant_fp8_blockwise(
+                            weight_ptr as *const F8E4M3,
+                            scale_ptr as *const f32,
+                            output_ptr as *mut core::ffi::c_void,
+                            batch_i32,
+                            height_i32,
+                            width_i32,
+                            scale_h_i32,
+                            scale_w_i32,
+                            by_i32,
+                            bx_i32,
+                            V100_DEQUANT_F16,
+                            stream,
+                        )
+                    };
+                    drop(output_guard);
+                    if status != 0 {
+                        candle_core::bail!(
+                            "mistralrs_v100_dequant_fp8_blockwise(F16) failed with CUDA error {status}"
+                        );
+                    }
+                }
+                CudaStorage::wrap_cuda_slice(output, dev.clone())
+            }
+            DType::BF16 => {
+                let output = unsafe { dev.alloc::<bf16>(elems)? };
+                if elems > 0 {
+                    let (output_ptr, output_guard) = slice_ptr(&output, 0);
+                    let status = unsafe {
+                        mistralrs_v100_dequant_fp8_blockwise(
+                            weight_ptr as *const F8E4M3,
+                            scale_ptr as *const f32,
+                            output_ptr as *mut core::ffi::c_void,
+                            batch_i32,
+                            height_i32,
+                            width_i32,
+                            scale_h_i32,
+                            scale_w_i32,
+                            by_i32,
+                            bx_i32,
+                            V100_DEQUANT_BF16,
+                            stream,
+                        )
+                    };
+                    drop(output_guard);
+                    if status != 0 {
+                        candle_core::bail!(
+                            "mistralrs_v100_dequant_fp8_blockwise(BF16) failed with CUDA error {status}"
+                        );
+                    }
+                }
+                CudaStorage::wrap_cuda_slice(output, dev.clone())
+            }
+            other => candle_core::bail!("unexpected out type of fp8 blockwise dequant {other:?}"),
+        };
+
+        Ok((res, weight_l.shape().clone()))
     }
 }
 
@@ -119,7 +310,7 @@ impl CustomOp2 for Fp8BlockwiseDequantize {
             candle_core::bail!("Expected F8E4M3 weight!");
         };
         let candle_core::CpuStorage::F32(scale) = scale_s else {
-            candle_core::bail!("Expected F8E4M3 weight!");
+            candle_core::bail!("Expected F32 scales!");
         };
         if !weight_l.is_contiguous() {
             candle_core::bail!("Expected weight to be continuous");
@@ -127,12 +318,7 @@ impl CustomOp2 for Fp8BlockwiseDequantize {
         if !scale_l.is_contiguous() {
             candle_core::bail!("Expected scales to be continuous");
         }
-        if weight_l.dims().len() != 2 {
-            candle_core::bail!("Expected weight to be rank 2");
-        }
-        if scale_l.dims().len() != 2 || self.weight_block_size.len() != 2 {
-            candle_core::bail!("Expected scale to be rank 2");
-        }
+        self.dequant_dims(weight_l, scale_l)?;
 
         match self.out_ty {
             DType::F32 => Ok((
@@ -165,6 +351,14 @@ impl CustomOp2 for Fp8BlockwiseDequantize {
         use half::{bf16, f16};
 
         use crate::{blockwise_fp8::ffi, utils::slice_ptr};
+
+        #[cfg(feature = "v100")]
+        if !ffi::HAVE_BLOCKWISE_DEQUANT_KERNELS
+            || weight_l.dims().len() == 3
+            || crate::v100::sm70_cuda(weight_s.device())
+        {
+            return self.cuda_fwd_v100(scale_s, scale_l, weight_s, weight_l);
+        }
 
         if !ffi::HAVE_BLOCKWISE_DEQUANT_KERNELS {
             candle_core::bail!("Do not have blockwise FP8 dequant kernels.");

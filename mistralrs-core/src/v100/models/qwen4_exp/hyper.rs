@@ -5,23 +5,105 @@ use mistralrs_quant::{QuantMethod, ReplicatedLayer, ShardedVarBuilder};
 
 use super::config::TextConfig;
 
-/// Set to `0` to keep the hyper-connection projections replicated on every rank.
-#[cfg(all(feature = "v100", feature = "nccl"))]
+/// Controls in-kernel NVLink gather sharding for `hc_mix`: `auto` (default), `1` (force on), `0` (force off).
+#[cfg(feature = "v100")]
 const V100_HC_GATHER_ENV: &str = "MISTRALRS_V100_HC_GATHER";
+/// Controls local per-row W8 quantization for `hc_mix`: `auto` (default on SM70), `1` (force on), `0` (force off).
+#[cfg(feature = "v100")]
+const V100_HC_W8_ENV: &str = "MISTRALRS_V100_HC_W8";
 /// Set to `0` to keep layer all-reduce and hyper-connection combine separate.
 #[cfg(feature = "v100")]
 const V100_HC_AR_COMBINE_ENV: &str = "MISTRALRS_V100_HC_AR_COMBINE";
+/// Set to `0` to disable fused 64-CTA producer-to-NVLink2 AR-combine kernels.
+#[cfg(feature = "v100")]
+const V100_HC_FUSED_AR_COMBINE_ENV: &str = "MISTRALRS_V100_HC_FUSED_AR_COMBINE";
 /// Set to `0` to keep the prefill mixers replicated instead of split by tokens over the ranks.
 #[cfg(all(feature = "v100", feature = "nccl"))]
 const V100_HC_TOKEN_SHARD_ENV: &str = "MISTRALRS_V100_HC_TOKEN_SHARD";
 // Below this many tokens the two all-gathers cost more than mixing every row on every rank.
 #[cfg(all(feature = "v100", feature = "nccl"))]
 const V100_HC_TOKEN_SHARD_MIN_TOKENS: usize = 256;
+#[cfg(feature = "v100")]
+const V100_HC_W8_ALIGN: usize = 8;
+#[cfg(feature = "v100")]
+const V100_SM70_CC: u32 = 700;
+
+#[cfg(feature = "v100")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HcTriState {
+    Auto,
+    ForceOn,
+    ForceOff,
+}
+
+#[cfg(feature = "v100")]
+fn parse_tri_state(val: Option<&str>) -> HcTriState {
+    match val {
+        Some("1") => HcTriState::ForceOn,
+        Some("0") => HcTriState::ForceOff,
+        _ => HcTriState::Auto,
+    }
+}
+
+#[cfg(feature = "v100")]
+fn hc_gather_setting() -> HcTriState {
+    static SETTING: std::sync::OnceLock<HcTriState> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| parse_tri_state(std::env::var(V100_HC_GATHER_ENV).ok().as_deref()))
+}
+
+#[cfg(feature = "v100")]
+fn hc_w8_setting() -> HcTriState {
+    static SETTING: std::sync::OnceLock<HcTriState> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| parse_tri_state(std::env::var(V100_HC_W8_ENV).ok().as_deref()))
+}
+
+// Default ON on SM70 for zero-barrier local W8 TC; MISTRALRS_V100_HC_GATHER=1 selects sharded FP16 on TP layer mixers.
+#[cfg(feature = "v100")]
+fn should_enable_hc_w8(
+    w8_setting: HcTriState,
+    gather_setting: HcTriState,
+    sharded_tp: bool,
+    v100_on: bool,
+    sm70: bool,
+) -> bool {
+    match w8_setting {
+        HcTriState::ForceOn => v100_on,
+        HcTriState::ForceOff => false,
+        HcTriState::Auto => {
+            v100_on && sm70 && !(sharded_tp && gather_setting == HcTriState::ForceOn)
+        }
+    }
+}
+
+#[cfg(feature = "v100")]
+fn hc_w8_enabled(with_inject: bool) -> bool {
+    let sm70 =
+        crate::v100::capability::min_compute_capability().is_none_or(|cc| cc == V100_SM70_CC);
+    let sharded_tp = with_inject && mistralrs_quant::distributed::use_nccl();
+    should_enable_hc_w8(
+        hc_w8_setting(),
+        hc_gather_setting(),
+        sharded_tp,
+        crate::v100::enabled(),
+        sm70,
+    )
+}
 
 #[cfg(feature = "v100")]
 fn hc_ar_combine_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| !std::env::var(V100_HC_AR_COMBINE_ENV).is_ok_and(|v| v == "0"))
+}
+
+#[cfg(feature = "v100")]
+fn hc_fused_ar_combine_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !std::env::var(V100_HC_FUSED_AR_COMBINE_ENV).is_ok_and(|v| v == "0"))
+}
+
+#[cfg(feature = "v100")]
+fn should_gather_hc_mix(setting: HcTriState, has_gather_peers: bool, is_w8: bool) -> bool {
+    has_gather_peers && !is_w8 && setting != HcTriState::ForceOff
 }
 
 /// Each rank mixes its share of a prefill's token rows; the rows are all-gathered over NCCL, and block outputs
@@ -127,12 +209,15 @@ pub(super) struct GatedResidual {
     hc: usize,
     hidden: usize,
     eps: f64,
-    // Shards the projections over the tensor-parallel ranks with in-kernel gathers.
+    // Shards `hc_mix` projections over the tensor-parallel ranks with in-kernel gathers.
     #[cfg(feature = "v100")]
     gather: Option<mistralrs_quant::V100GatherPeers>,
-    // True when `gather` spans the full reduction group for this block's output (TP=4 or intra-island QSA/MTP).
+    // Full reduction peers for `hc_allreduce_combine`, decoupled from `MISTRALRS_V100_HC_GATHER`.
     #[cfg(feature = "v100")]
-    gather_is_full_ar: bool,
+    ar_peers: Option<mistralrs_quant::V100GatherPeers>,
+    // World size for this mixer's reduction group (1 = single-GPU local, >1 = distributed).
+    #[cfg(feature = "v100")]
+    ar_world: usize,
     // Dual-island 8-GPU hierarchical all-reduce (0 flat NCCL RING_LL) paired with register-fused HC combine.
     #[cfg(all(feature = "v100", feature = "nccl"))]
     dual_island_ar: Option<Arc<mistralrs_quant::DualIslandStreamComm>>,
@@ -193,6 +278,84 @@ fn v100_merge_down_inject(
     ))
 }
 
+/// Replaces plain F16 HC weights with per-row INT8 (`V100W8Linear`) to halve HBM traffic and VRAM per GPU.
+#[cfg(feature = "v100")]
+#[allow(clippy::type_complexity)]
+fn v100_quantize_hc_w8(
+    down: Arc<dyn QuantMethod>,
+    up: Arc<dyn QuantMethod>,
+    inject: Option<Arc<dyn QuantMethod>>,
+    down_inject: Option<(Arc<dyn QuantMethod>, usize)>,
+    hc: usize,
+) -> Result<(
+    Arc<dyn QuantMethod>,
+    Arc<dyn QuantMethod>,
+    Option<Arc<dyn QuantMethod>>,
+    Option<(Arc<dyn QuantMethod>, usize)>,
+)> {
+    if !hc_w8_enabled(inject.is_some()) {
+        return Ok((down, up, inject, down_inject));
+    }
+    let plain_f16 = |layer: &Arc<dyn QuantMethod>| {
+        layer
+            .unquant_weight_bias()
+            .filter(|(w, bias)| bias.is_none() && w.dtype() == DType::F16 && w.device().is_cuda())
+            .map(|(w, _)| w)
+    };
+    let Some(up_w) = plain_f16(&up) else {
+        return Ok((down, up, inject, down_inject));
+    };
+    let (width, rank) = up_w.dims2()?;
+    if width == 0
+        || rank == 0
+        || !width.is_multiple_of(V100_HC_W8_ALIGN)
+        || !rank.is_multiple_of(V100_HC_W8_ALIGN)
+    {
+        return Ok((down, up, inject, down_inject));
+    }
+    let (new_down, new_inject, new_merged) = match &down_inject {
+        Some((merged_layer, merged_rank)) => {
+            let Some(merged_w) = plain_f16(merged_layer) else {
+                return Ok((down, up, inject, down_inject));
+            };
+            if merged_w.dim(1)? != width || *merged_rank != rank {
+                return Ok((down, up, inject, down_inject));
+            }
+            let w8_merged = mistralrs_quant::V100W8Linear::from_weight(&merged_w, None)?;
+            let w8_down: Arc<dyn QuantMethod> = Arc::new(w8_merged.narrow_rows(0, rank)?);
+            let w8_inject: Arc<dyn QuantMethod> = Arc::new(w8_merged.narrow_rows(rank, hc)?);
+            let w8_merged_arc: Arc<dyn QuantMethod> = Arc::new(w8_merged);
+            (w8_down, Some(w8_inject), Some((w8_merged_arc, rank)))
+        }
+        None => {
+            if inject.is_some() {
+                return Ok((down, up, inject, down_inject));
+            }
+            let Some(down_w) = plain_f16(&down) else {
+                return Ok((down, up, inject, down_inject));
+            };
+            if down_w.dims() != [rank, width] {
+                return Ok((down, up, inject, down_inject));
+            }
+            let w8_down: Arc<dyn QuantMethod> =
+                Arc::new(mistralrs_quant::V100W8Linear::from_weight(&down_w, None)?);
+            (w8_down, None, None)
+        }
+    };
+    let new_up: Arc<dyn QuantMethod> =
+        Arc::new(mistralrs_quant::V100W8Linear::from_weight(&up_w, None)?);
+    static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    LOGGED.get_or_init(|| {
+        tracing::info!(
+            width,
+            rank,
+            hc,
+            "[v100] local W8 hyper-connection mixer enabled (zero P2P gather barriers)"
+        );
+    });
+    Ok((new_down, new_up, new_inject, new_merged))
+}
+
 impl GatedResidual {
     pub(super) fn load(cfg: &TextConfig, vb: ShardedVarBuilder, with_inject: bool) -> Result<Self> {
         let hc_hidden = cfg.hc_hidden_size();
@@ -228,6 +391,11 @@ impl GatedResidual {
             .transpose()?;
         #[cfg(feature = "v100")]
         let (down, inject, down_inject) = v100_merge_down_inject(down, inject)?;
+        #[cfg(feature = "v100")]
+        let (down, up, inject, down_inject) =
+            v100_quantize_hc_w8(down, up, inject, down_inject, cfg.hc_count)?;
+        #[cfg(feature = "v100")]
+        crate::v100::hc_mix::prewarm_sync_buffers(norm_weight.device())?;
         Ok(Self {
             norm_weight,
             down,
@@ -239,7 +407,9 @@ impl GatedResidual {
             #[cfg(feature = "v100")]
             gather: None,
             #[cfg(feature = "v100")]
-            gather_is_full_ar: false,
+            ar_peers: None,
+            #[cfg(feature = "v100")]
+            ar_world: 1,
             #[cfg(all(feature = "v100", feature = "nccl"))]
             dual_island_ar: None,
             #[cfg(feature = "v100")]
@@ -261,8 +431,9 @@ impl GatedResidual {
             let skip_cross_island_shard = comm.world_size() == super::config::HTP8_WORLD
                 && super::config::hierarchical_tp8_enabled();
             Self {
-                gather: island_peers.filter(|_| !disabled(V100_HC_GATHER_ENV)),
-                gather_is_full_ar: full_peers.is_some(),
+                gather: island_peers.filter(|_| hc_gather_setting() != HcTriState::ForceOff),
+                ar_peers: full_peers,
+                ar_world: comm.world_size(),
                 dual_island_ar: None,
                 token_shard: (comm.world_size() > 1
                     && !skip_cross_island_shard
@@ -298,8 +469,13 @@ impl GatedResidual {
             let disabled = |env: &str| std::env::var(env).is_ok_and(|v| v == "0");
             let island_peers = island_comm.v100_gather_peers();
             Self {
-                gather: island_peers.filter(|_| !disabled(V100_HC_GATHER_ENV)),
-                gather_is_full_ar: island_only_ar && island_peers.is_some(),
+                gather: island_peers.filter(|_| hc_gather_setting() != HcTriState::ForceOff),
+                ar_peers: island_only_ar.then_some(island_peers).flatten(),
+                ar_world: if island_only_ar {
+                    island_comm.world_size()
+                } else {
+                    super::config::HTP8_WORLD
+                },
                 dual_island_ar: (!island_only_ar).then_some(dual_island_ar).flatten(),
                 token_shard: (island_comm.world_size() > 1 && !disabled(V100_HC_TOKEN_SHARD_ENV))
                     .then(|| V100TokenShard {
@@ -356,12 +532,18 @@ impl GatedResidual {
 
     #[cfg(feature = "v100")]
     fn v100_mix(&self, xn: &Tensor, with_inject: bool) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        let use_gather = should_gather_hc_mix(
+            hc_gather_setting(),
+            self.gather.is_some(),
+            self.down.v100_w8_linear().is_some(),
+        );
+        let gather = use_gather.then_some(self.gather.as_ref()).flatten();
         let layers = crate::v100::hc_mix::HcMixLayers {
             down: &*self.down,
             up: &*self.up,
             inject: self.inject.as_deref().filter(|_| with_inject),
         };
-        crate::v100::hc_mix::mix_inject(xn, &layers, self.hc, self.gather.as_ref())
+        crate::v100::hc_mix::mix_inject(xn, &layers, self.hc, gather)
     }
 
     /// `mix(xn)` and `inject(xn)` of a block's mixer.
@@ -557,14 +739,12 @@ impl GatedResidual {
         if !hc_ar_combine_enabled() {
             return false;
         }
-        if self.gather_is_full_ar
-            && crate::v100::hc_mix::can_allreduce_combine(
-                tokens,
-                self.hc,
-                self.hidden,
-                self.gather.as_ref(),
-            )
-        {
+        if crate::v100::hc_mix::can_allreduce_combine(
+            tokens,
+            self.hc,
+            self.hidden,
+            self.ar_peers.as_ref(),
+        ) {
             return true;
         }
         #[cfg(feature = "nccl")]
@@ -589,19 +769,17 @@ impl GatedResidual {
             return Ok(None);
         }
         let next = next.filter(|next| next.norm_weight.device().same_device(res.device()));
-        if self.gather_is_full_ar {
-            if let Some(peers) = self.gather.as_ref() {
-                if let Some(done) = crate::v100::hc_mix::allreduce_combine(
-                    res,
-                    partial_out,
-                    inject,
-                    next.map(|next| &next.norm_weight),
-                    self.hc,
-                    self.eps,
-                    peers,
-                )? {
-                    return Ok(Some(done));
-                }
+        if let Some(peers) = self.ar_peers.as_ref() {
+            if let Some(done) = crate::v100::hc_mix::allreduce_combine(
+                res,
+                partial_out,
+                inject,
+                next.map(|next| &next.norm_weight),
+                self.hc,
+                self.eps,
+                peers,
+            )? {
+                return Ok(Some(done));
             }
         }
         #[cfg(feature = "nccl")]
@@ -653,6 +831,113 @@ impl GatedResidual {
         let (next_h, next_inject) = next.mix_inject(&xn)?;
         Ok(Some((next_res, next_h, next_inject)))
     }
+
+    #[cfg(feature = "v100")]
+    fn fused_ar_world(&self) -> Option<usize> {
+        if !hc_ar_combine_enabled() || !hc_fused_ar_combine_enabled() {
+            return None;
+        }
+        if let Some(peers) = self.ar_peers.as_ref() {
+            return Some(peers.world as usize);
+        }
+        // Only allow local world=1 when this mixer genuinely has no cross-rank reduction group.
+        (self.ar_world == 1).then_some(1)
+    }
+
+    #[cfg(feature = "v100")]
+    #[allow(dead_code)]
+    pub(super) fn can_out_proj_w8_allreduce_combine(&self, tokens: usize, k: usize) -> bool {
+        let Some(world) = self.fused_ar_world() else {
+            return false;
+        };
+        crate::v100::hc_mix::can_out_proj_ar_combine_w8(tokens, self.hc, self.hidden, k, world)
+    }
+
+    /// Fused 64/80-CTA W8 `out_proj` + NVLink P2P AR (or local `world == 1`) + HC combine + optional `next` norm.
+    #[cfg(feature = "v100")]
+    #[allow(dead_code)]
+    pub(super) fn out_proj_w8_allreduce_combine(
+        &self,
+        args: OutProjW8CombineArgs<'_>,
+    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        if self.fused_ar_world().is_none() {
+            return Ok(None);
+        }
+        let next = args
+            .next
+            .filter(|next| next.norm_weight.device().same_device(args.res.device()));
+        crate::v100::hc_mix::out_proj_ar_combine_w8(crate::v100::hc_mix::OutProjArCombineW8Args {
+            res: args.res,
+            x: args.x,
+            weight_i8: args.weight_i8,
+            scales: args.scales,
+            inject: args.inject,
+            next_norm: next.map(|n| &n.norm_weight),
+            hc: self.hc,
+            eps: self.eps,
+            peers: self.ar_peers.as_ref(),
+        })
+    }
+
+    #[cfg(feature = "v100")]
+    #[allow(dead_code)]
+    pub(super) fn can_moe_finalize_allreduce_combine(&self, tokens: usize) -> bool {
+        let Some(world) = self.fused_ar_world() else {
+            return false;
+        };
+        crate::v100::hc_mix::can_moe_finalize_ar_combine(tokens, self.hc, self.hidden, world)
+    }
+
+    /// Fused 64/80-CTA MoE finalize (reads & self-zeroes `acc_buf` + gated `shared_out`) + NVLink P2P AR
+    /// (or local `world == 1`) + HC combine + optional `next` norm.
+    #[cfg(feature = "v100")]
+    #[allow(dead_code)]
+    pub(super) fn moe_finalize_allreduce_combine(
+        &self,
+        args: MoeFinalizeCombineArgs<'_>,
+    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        if self.fused_ar_world().is_none() {
+            return Ok(None);
+        }
+        let next = args
+            .next
+            .filter(|next| next.norm_weight.device().same_device(args.res.device()));
+        crate::v100::hc_mix::moe_finalize_ar_combine(
+            crate::v100::hc_mix::MoeFinalizeArCombineArgs {
+                res: args.res,
+                acc_buf: args.acc_buf,
+                shared_out: args.shared_out,
+                shared_gate: args.shared_gate,
+                inject: args.inject,
+                next_norm: next.map(|n| &n.norm_weight),
+                hc: self.hc,
+                eps: self.eps,
+                peers: self.ar_peers.as_ref(),
+            },
+        )
+    }
+}
+
+#[cfg(feature = "v100")]
+#[allow(dead_code)]
+pub(super) struct OutProjW8CombineArgs<'a> {
+    pub(super) res: &'a Tensor,
+    pub(super) x: &'a Tensor,
+    pub(super) weight_i8: &'a Tensor,
+    pub(super) scales: &'a Tensor,
+    pub(super) inject: &'a Tensor,
+    pub(super) next: Option<&'a GatedResidual>,
+}
+
+#[cfg(feature = "v100")]
+#[allow(dead_code)]
+pub(super) struct MoeFinalizeCombineArgs<'a> {
+    pub(super) res: &'a Tensor,
+    pub(super) acc_buf: &'a Tensor,
+    pub(super) shared_out: Option<&'a Tensor>,
+    pub(super) shared_gate: Option<&'a Tensor>,
+    pub(super) inject: &'a Tensor,
+    pub(super) next: Option<&'a GatedResidual>,
 }
 
 /// RMSNorm of each `hidden`-wide group of the last dim, times a per-group weight.
@@ -730,5 +1015,94 @@ mod tests {
         let next_reference = grouped_rms_norm(&combined, &weight, hc, eps)?;
         assert!(max_diff(&next.unwrap(), &next_reference)? < 0.05);
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "v100"))]
+mod v100_policy_tests {
+    use super::{parse_tri_state, should_enable_hc_w8, should_gather_hc_mix, HcTriState};
+
+    #[test]
+    fn hc_gather_decoupling_and_local_policy() {
+        assert_eq!(parse_tri_state(None), HcTriState::Auto);
+        assert_eq!(parse_tri_state(Some("auto")), HcTriState::Auto);
+        assert_eq!(parse_tri_state(Some("1")), HcTriState::ForceOn);
+        assert_eq!(parse_tri_state(Some("0")), HcTriState::ForceOff);
+
+        // Multi-GPU TP default on SM70: local W8 TC enabled (zero P2P gather barriers).
+        assert!(should_enable_hc_w8(
+            HcTriState::Auto,
+            HcTriState::Auto,
+            true,
+            true,
+            true
+        ));
+        assert!(!should_gather_hc_mix(HcTriState::Auto, true, true));
+        // Final mixer (sharded_tp=false) stays local W8 even when HC_GATHER=1 is forced for TP layers.
+        assert!(should_enable_hc_w8(
+            HcTriState::Auto,
+            HcTriState::ForceOn,
+            false,
+            true,
+            true
+        ));
+        // Explicit HC_GATHER=1 on multi-GPU TP selects sharded FP16 on layer mixers.
+        assert!(!should_enable_hc_w8(
+            HcTriState::Auto,
+            HcTriState::ForceOn,
+            true,
+            true,
+            true
+        ));
+        assert!(should_gather_hc_mix(HcTriState::ForceOn, true, false));
+        // HC_GATHER=0 keeps local W8 on SM70 while ar_peers stays decoupled.
+        assert!(should_enable_hc_w8(
+            HcTriState::Auto,
+            HcTriState::ForceOff,
+            true,
+            true,
+            true
+        ));
+        assert!(!should_gather_hc_mix(HcTriState::ForceOff, true, false));
+        // Single-GPU default: auto-enables local W8 on SM70.
+        assert!(should_enable_hc_w8(
+            HcTriState::Auto,
+            HcTriState::Auto,
+            false,
+            true,
+            true
+        ));
+        // Explicit HC_W8=1 forces local W8 even when HC_GATHER=1 or non-SM70.
+        assert!(should_enable_hc_w8(
+            HcTriState::ForceOn,
+            HcTriState::ForceOn,
+            true,
+            true,
+            false
+        ));
+        // Explicit HC_W8=0 disables local W8 everywhere (layer mixers fall back to sharded FP16).
+        assert!(!should_enable_hc_w8(
+            HcTriState::ForceOff,
+            HcTriState::Auto,
+            true,
+            true,
+            true
+        ));
+        assert!(should_gather_hc_mix(HcTriState::Auto, true, false));
+        assert!(!should_enable_hc_w8(
+            HcTriState::ForceOff,
+            HcTriState::ForceOff,
+            false,
+            true,
+            true
+        ));
+        // Auto stays off on non-SM70 GPUs.
+        assert!(!should_enable_hc_w8(
+            HcTriState::Auto,
+            HcTriState::Auto,
+            true,
+            true,
+            false
+        ));
     }
 }

@@ -469,6 +469,47 @@ fn strftime_now(fmt: String) -> Result<String, minijinja::Error> {
     Ok(date_string)
 }
 
+// Jinja2-compatible `default`/`d`: minijinja's built-in maps explicit `none` to `Option::None` -> `""`.
+fn default_filter(value: &Value, args: &[Value]) -> Result<Value, Error> {
+    let (positional, kwargs) = match args.split_last() {
+        Some((last, rest)) if last.is_kwargs() => {
+            let (kwargs,): (Kwargs,) = minijinja::value::from_args(std::slice::from_ref(last))?;
+            (rest, Some(kwargs))
+        }
+        _ => (args, None),
+    };
+    if positional.len() > 2 {
+        return Err(Error::from(ErrorKind::TooManyArguments));
+    }
+    let default_value = if let Some(v) = positional.first() {
+        v.clone()
+    } else if let Some(ref kw) = kwargs {
+        if kw.has("default_value") {
+            kw.get::<Value>("default_value")?
+        } else {
+            Value::from("")
+        }
+    } else {
+        Value::from("")
+    };
+    let boolean = if let Some(v) = positional.get(1) {
+        v.is_true()
+    } else if let Some(ref kw) = kwargs {
+        kw.get::<Option<Value>>("boolean")?
+            .is_some_and(|v| v.is_true())
+    } else {
+        false
+    };
+    if let Some(kw) = kwargs {
+        kw.assert_all_used()?;
+    }
+    if value.is_undefined() || (boolean && !value.is_true()) {
+        Ok(default_value)
+    } else {
+        Ok(value.clone())
+    }
+}
+
 use crate::request::{resolve_reasoning_controls, ReasoningEffort};
 
 /// Check if a chat template uses Gemma 4 tool call tokens.
@@ -892,6 +933,8 @@ pub fn apply_chat_template_to(
     env.add_template("chat_template", &template)?;
     env.add_function("raise_exception", raise_exception);
     env.add_filter("tojson", tojson);
+    env.add_filter("default", default_filter);
+    env.add_filter("d", default_filter);
     env.add_function("strftime_now", strftime_now);
     let tmpl = env.get_template("chat_template")?;
 
@@ -1884,5 +1927,77 @@ mod tests {
         assert_eq!(defaults.max_new_tokens, None);
         assert_eq!(defaults.max_length, None);
         assert_eq!(defaults.suppress_tokens, None);
+    }
+
+    #[test]
+    fn qwen4_default_none_reasoning_effort_renders_and_preserves_explicit_efforts() {
+        let qwen4_template = ChatTemplateValue(Either::Left(
+            concat!(
+                "{%- set enable_thinking = enable_thinking | default(none) -%}",
+                "{%- if enable_thinking is not none and enable_thinking is not boolean -%}",
+                "{{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking) -}}",
+                "{%- endif -%}",
+                "{%- set reasoning_effort = reasoning_effort | default(none) -%}",
+                "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}",
+                "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}",
+                "{%- endif -%}",
+                "{%- if enable_thinking is none -%}",
+                "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}",
+                "{%- elif enable_thinking -%}",
+                "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}",
+                "{%- else -%}",
+                "{%- set effort = 'off' -%}",
+                "{%- endif -%}",
+                "{%- set preserve_thinking = preserve_thinking | default(true) -%}",
+                "effort={{ effort }};preserve={{ preserve_thinking }};",
+                "{%- for m in messages -%}{{ m.get('content', '') | default('', true) }}{%- endfor -%}",
+            )
+            .to_string(),
+        ));
+
+        let render = |enable_thinking, effort| {
+            apply_chat_template_to(
+                vec![user_text_message("hi")],
+                true,
+                enable_thinking,
+                effort,
+                &qwen4_template,
+                None,
+                None,
+                None,
+                vec![],
+            )
+        };
+
+        assert_eq!(render(None, None).unwrap(), "effort=high;preserve=true;hi");
+        assert_eq!(
+            render(Some(false), None).unwrap(),
+            "effort=off;preserve=true;hi"
+        );
+        for (effort, expected) in [
+            (ReasoningEffort::XHigh, "xhigh"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Off, "off"),
+        ] {
+            assert_eq!(
+                render(None, Some(effort)).unwrap(),
+                format!("effort={expected};preserve=true;hi")
+            );
+        }
+        assert!(render(None, Some(ReasoningEffort::Medium)).is_err());
+
+        // Verify general Jinja2 default/d filter edge cases (omitted, explicit none, boolean, kwargs).
+        let filter_check = render_with_messages(
+            concat!(
+                "{{ missing | default == '' }}|",
+                "{{ missing | default(none) is none }}|",
+                "{{ missing | d(none) is none }}|",
+                "{{ '' | default('fb', true) }}|",
+                "{{ '' | default(default_value=none, boolean=true) is none }}",
+            ),
+            vec![user_text_message("hi")],
+        );
+        assert_eq!(filter_check, "true|true|true|fb|true");
     }
 }

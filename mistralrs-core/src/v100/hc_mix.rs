@@ -1,7 +1,10 @@
 //! Hyper-connection mixer for decode-sized batches: two kernels in place of the down GEMV, scale, SiLU,
 //! up GEMV, stream mix and injection GEMV.
 
-use candle_core::{DType, Result, Tensor, D};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use candle_core::{DType, Device, DeviceLocation, Result, Tensor, D};
 use mistralrs_quant::{QuantMethod, V100GatherPeers};
 
 use crate::cuda::qwen4_exp::dev_ptr;
@@ -10,6 +13,11 @@ const VEC_ALIGN_BYTES: u64 = 16;
 const U2_ALIGN_BYTES: u64 = 8;
 const MAX_GATHER_RANKS: usize = 8;
 const HC_UP_PREFILL_ENV: &str = "MISTRALRS_V100_HC_UP_PREFILL";
+
+type StreamSyncMap = Mutex<HashMap<(DeviceLocation, usize), Tensor>>;
+
+static W8_ARRIVAL_BUFS: OnceLock<StreamSyncMap> = OnceLock::new();
+static FUSED_AR_SYNC_BUFS: OnceLock<StreamSyncMap> = OnceLock::new();
 
 #[repr(C)]
 #[derive(Default)]
@@ -46,6 +54,13 @@ mod ffi {
             hc: i32,
             world: i32,
         ) -> i64;
+        pub(super) fn mistralrs_v100_hc_mix_w8_scratch_floats(
+            tokens: i32,
+            rank: i32,
+            hc: i32,
+        ) -> i64;
+        pub(super) fn mistralrs_v100_hc_mix_w8_arrival_words() -> i32;
+        pub(super) fn mistralrs_v100_fused_ar_sync_words() -> i32;
         pub(super) fn mistralrs_v100_hc_mix_push_supported(
             tokens: i32,
             hidden: i32,
@@ -65,6 +80,30 @@ mod ffi {
             rank: i32,
             hc: i32,
             peers: *const V100GatherPeers,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_hc_mix_w8_supported(
+            tokens: i32,
+            hidden: i32,
+            rank: i32,
+            hc: i32,
+        ) -> bool;
+        pub(super) fn mistralrs_v100_hc_mix_w8(
+            xn: *const c_void,
+            w_down: *const i8,
+            s_down: *const f32,
+            w_inject: *const i8,
+            s_inject: *const f32,
+            w_up: *const i8,
+            s_up: *const f32,
+            lo: *mut f32,
+            arrivals: *mut u32,
+            inject: *mut c_void,
+            out: *mut c_void,
+            tokens: i32,
+            hidden: i32,
+            rank: i32,
+            hc: i32,
             stream: i64,
         ) -> i32;
         pub(super) fn mistralrs_v100_hc_combine_supported(hidden: i32) -> bool;
@@ -94,6 +133,58 @@ mod ffi {
             res_out: *mut c_void,
             next_weight: *const f32,
             xn_out: *mut c_void,
+            tokens: i32,
+            hc: i32,
+            hidden: i32,
+            eps: f32,
+            bases: *const u64,
+            rank: i32,
+            world: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_out_proj_ar_combine_w8_supported(
+            tokens: i32,
+            hc: i32,
+            hidden: i32,
+            k: i32,
+            world: i32,
+        ) -> bool;
+        pub(super) fn mistralrs_v100_out_proj_ar_combine_w8(
+            res: *const c_void,
+            x: *const c_void,
+            w_i8: *const i8,
+            scales: *const f32,
+            inject: *const c_void,
+            res_out: *mut c_void,
+            next_weight: *const f32,
+            xn_out: *mut c_void,
+            sync_buf: *mut u32,
+            tokens: i32,
+            hc: i32,
+            hidden: i32,
+            k: i32,
+            eps: f32,
+            bases: *const u64,
+            rank: i32,
+            world: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_moe_finalize_ar_combine_supported(
+            tokens: i32,
+            hc: i32,
+            hidden: i32,
+            world: i32,
+        ) -> bool;
+        pub(super) fn mistralrs_v100_moe_finalize_ar_combine(
+            res: *const c_void,
+            acc_buf: *mut f32,
+            shared_out: *const c_void,
+            shared_gate: *const f32,
+            inject: *const c_void,
+            res_out: *mut c_void,
+            next_weight: *const f32,
+            xn_out: *mut c_void,
+            sync_buf: *mut u32,
             tokens: i32,
             hc: i32,
             hidden: i32,
@@ -143,6 +234,60 @@ mod ffi {
     }
 }
 
+fn is_capturing(device: &Device) -> bool {
+    let Ok(cuda) = device.as_cuda_device() else {
+        return false;
+    };
+    !matches!(
+        cuda.cuda_stream().capture_status(),
+        Ok(candle_core::cuda::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+    )
+}
+
+fn stream_zeroed_u32_buf(
+    cache: &OnceLock<StreamSyncMap>,
+    device: &Device,
+    words: usize,
+) -> Result<Tensor> {
+    let cuda = device.as_cuda_device()?;
+    let key = (device.location(), cuda.cuda_stream().cu_stream() as usize);
+    let map = cache.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(buf) = map.lock().expect("v100 hc_mix sync lock").get(&key) {
+        if buf.elem_count() >= words {
+            return Ok(buf.clone());
+        }
+    }
+    if is_capturing(device) {
+        // Never cache a capture-only zeroed tensor: its memset only runs when this graph replays.
+        return Tensor::zeros(words, DType::U32, device);
+    }
+    let buf = Tensor::zeros(words, DType::U32, device)?;
+    map.lock()
+        .expect("v100 hc_mix sync lock")
+        .insert(key, buf.clone());
+    Ok(buf)
+}
+
+fn w8_arrival_buf(device: &Device) -> Result<Tensor> {
+    let words = unsafe { ffi::mistralrs_v100_hc_mix_w8_arrival_words() } as usize;
+    stream_zeroed_u32_buf(&W8_ARRIVAL_BUFS, device, words)
+}
+
+fn fused_ar_sync_buf(device: &Device) -> Result<Tensor> {
+    let words = unsafe { ffi::mistralrs_v100_fused_ar_sync_words() } as usize;
+    stream_zeroed_u32_buf(&FUSED_AR_SYNC_BUFS, device, words)
+}
+
+/// Pre-allocates and zeroes persistent L2 sync buffers on `device`'s stream outside CUDA graph capture.
+pub(crate) fn prewarm_sync_buffers(device: &Device) -> Result<()> {
+    if !device.is_cuda() || is_capturing(device) {
+        return Ok(());
+    }
+    let _ = w8_arrival_buf(device)?;
+    let _ = fused_ar_sync_buf(device)?;
+    Ok(())
+}
+
 fn peer_bases(peers: &V100GatherPeers) -> [u64; MAX_GATHER_RANKS] {
     let mut layout = GatherLayout::default();
     unsafe { ffi::mistralrs_v100_push_gather_layout(peers.world, &mut layout) };
@@ -166,8 +311,22 @@ fn plain_f16_weight(layer: &dyn QuantMethod) -> Option<Tensor> {
     (bias.is_none() && weight.dtype() == DType::F16 && weight.is_contiguous()).then_some(weight)
 }
 
+fn plain_w8_weight(layer: &dyn QuantMethod) -> Option<(Tensor, Tensor)> {
+    let w8 = layer.v100_w8_linear()?;
+    (w8.bias().is_none()
+        && w8.weight_i8().dtype() == DType::U8
+        && w8.scales().dtype() == DType::F32
+        && w8.weight_i8().is_contiguous()
+        && w8.scales().is_contiguous())
+    .then(|| (w8.weight_i8().clone(), w8.scales().clone()))
+}
+
 fn vec_aligned(t: &Tensor) -> Result<bool> {
     Ok(dev_ptr(t)? % VEC_ALIGN_BYTES == 0)
+}
+
+fn u2_aligned(t: &Tensor) -> Result<bool> {
+    Ok(dev_ptr(t)?.is_multiple_of(U2_ALIGN_BYTES))
 }
 
 fn mix_fallback(reason: &'static str, tokens: usize) {
@@ -258,11 +417,30 @@ pub(crate) fn mix_inject(
     let width = xn.dim(D::Minus1)?;
     let hidden = width / hc;
     let tokens = xn.elem_count() / width;
-    let Some(rank) = plain_f16_weight(layers.down).and_then(|w| w.dim(0).ok()) else {
+    let (rank, is_w8) = if let Some(w) = plain_f16_weight(layers.down) {
+        let Ok(rank) = w.dim(0) else {
+            return mix_inject_rows(xn, layers, hc, gather);
+        };
+        (rank, false)
+    } else if let Some((w, _)) = plain_w8_weight(layers.down) {
+        let Ok(rank) = w.dim(0) else {
+            return mix_inject_rows(xn, layers, hc, gather);
+        };
+        (rank, true)
+    } else {
         return mix_inject_rows(xn, layers, hc, gather);
     };
     let supported = |rows: usize| unsafe {
-        ffi::mistralrs_v100_hc_mix_supported(rows as i32, hidden as i32, rank as i32, hc as i32)
+        if is_w8 {
+            ffi::mistralrs_v100_hc_mix_w8_supported(
+                rows as i32,
+                hidden as i32,
+                rank as i32,
+                hc as i32,
+            )
+        } else {
+            ffi::mistralrs_v100_hc_mix_supported(rows as i32, hidden as i32, rank as i32, hc as i32)
+        }
     };
     let chunk = match mistralrs_quant::v100_decode_chunk_tokens(tokens, supported) {
         Some(chunk) if chunk < tokens => chunk,
@@ -289,6 +467,125 @@ pub(crate) fn mix_inject(
     Ok(Some((mixed, injected)))
 }
 
+struct HcW8Weights {
+    down_w: Tensor,
+    down_s: Tensor,
+    up_w: Tensor,
+    up_s: Tensor,
+}
+
+fn mix_inject_w8_rows(
+    xn: &Tensor,
+    w8: &HcW8Weights,
+    inject_layer: Option<&dyn QuantMethod>,
+    hc: usize,
+) -> Result<Option<(Tensor, Option<Tensor>)>> {
+    let width = xn.dim(D::Minus1)?;
+    let hidden = width / hc;
+    let tokens = xn.elem_count() / width;
+    let inject_w8 = match inject_layer {
+        Some(layer) => match plain_w8_weight(layer) {
+            Some(pair) => Some(pair),
+            None => {
+                mix_fallback("w8_inject_weights", tokens);
+                return Ok(None);
+            }
+        },
+        None => None,
+    };
+    let rank = w8.down_w.dim(0)?;
+    let supported = unsafe {
+        ffi::mistralrs_v100_hc_mix_w8_supported(
+            tokens as i32,
+            hidden as i32,
+            rank as i32,
+            hc as i32,
+        )
+    };
+    if !supported
+        || w8.down_w.dims() != [rank, width]
+        || w8.down_s.dims() != [rank]
+        || w8.up_w.dims() != [width, rank]
+        || w8.up_s.dims() != [width]
+        || inject_w8
+            .as_ref()
+            .is_some_and(|(w, s)| w.dims() != [hc, width] || s.dims() != [hc])
+    {
+        mix_fallback("w8_unsupported_or_shape", tokens);
+        return Ok(None);
+    }
+    let mut xn = xn.contiguous()?;
+    if !vec_aligned(&xn)? {
+        xn = xn.copy()?;
+    }
+    for t in [&w8.down_w, &w8.up_w]
+        .into_iter()
+        .chain(inject_w8.as_ref().map(|(w, _)| w))
+    {
+        if !u2_aligned(t)? {
+            mix_fallback("w8_unaligned_weight", tokens);
+            return Ok(None);
+        }
+    }
+    let device = xn.device();
+    let mut out_shape = xn.dims().to_vec();
+    *out_shape.last_mut().expect("rank >= 1") = hidden;
+    let mut inject_shape = out_shape.clone();
+    *inject_shape.last_mut().expect("rank >= 1") = hc;
+    let scratch_floats = unsafe {
+        ffi::mistralrs_v100_hc_mix_w8_scratch_floats(tokens as i32, rank as i32, hc as i32)
+    } as usize;
+    let arrivals = (tokens > 1).then(|| w8_arrival_buf(device)).transpose()?;
+    // Safety: the W8 kernels write every output element before anything reads them.
+    let (lo, out, inject) = unsafe {
+        (
+            Tensor::empty(scratch_floats, DType::F32, device)?,
+            Tensor::empty(out_shape, DType::F16, device)?,
+            inject_w8
+                .as_ref()
+                .map(|_| Tensor::empty(inject_shape, DType::F16, device))
+                .transpose()?,
+        )
+    };
+    mistralrs_quant::v100_retain_capture_tensors([
+        &xn, &w8.down_w, &w8.down_s, &w8.up_w, &w8.up_s, &lo, &out,
+    ])?;
+    if let Some(arr) = &arrivals {
+        mistralrs_quant::v100_retain_capture_tensors([arr])?;
+    }
+    if let Some((w, s)) = &inject_w8 {
+        mistralrs_quant::v100_retain_capture_tensors([w, s])?;
+    }
+    if let Some(inj) = &inject {
+        mistralrs_quant::v100_retain_capture_tensors([inj])?;
+    }
+    let opt_ptr = |t: Option<&Tensor>| t.map_or(Ok(0), dev_ptr);
+    let status = unsafe {
+        ffi::mistralrs_v100_hc_mix_w8(
+            dev_ptr(&xn)? as *const _,
+            dev_ptr(&w8.down_w)? as *const i8,
+            dev_ptr(&w8.down_s)? as *const f32,
+            opt_ptr(inject_w8.as_ref().map(|(w, _)| w))? as *const i8,
+            opt_ptr(inject_w8.as_ref().map(|(_, s)| s))? as *const f32,
+            dev_ptr(&w8.up_w)? as *const i8,
+            dev_ptr(&w8.up_s)? as *const f32,
+            dev_ptr(&lo)? as *mut f32,
+            opt_ptr(arrivals.as_ref())? as *mut u32,
+            opt_ptr(inject.as_ref())? as *mut _,
+            dev_ptr(&out)? as *mut _,
+            tokens as i32,
+            hidden as i32,
+            rank as i32,
+            hc as i32,
+            device.as_cuda_device()?.cuda_stream().cu_stream() as i64,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("v100 W8 hyper-connection mix failed with CUDA status {status}");
+    }
+    Ok(Some((out, inject)))
+}
+
 fn mix_inject_rows(
     xn: &Tensor,
     layers: &HcMixLayers<'_>,
@@ -301,6 +598,17 @@ fn mix_inject_rows(
     if xn.dtype() != DType::F16 || !xn.device().is_cuda() {
         mix_fallback("dtype_or_device", tokens);
         return Ok(None);
+    }
+    if let (Some((down_w, down_s)), Some((up_w, up_s))) =
+        (plain_w8_weight(layers.down), plain_w8_weight(layers.up))
+    {
+        let w8 = HcW8Weights {
+            down_w,
+            down_s,
+            up_w,
+            up_s,
+        };
+        return mix_inject_w8_rows(xn, &w8, layers.inject, hc);
     }
     let (Some(down), Some(up)) = (plain_f16_weight(layers.down), plain_f16_weight(layers.up))
     else {
@@ -582,6 +890,305 @@ pub(crate) fn allreduce_combine(
     Ok(Some((out, xn)))
 }
 
+pub(crate) struct OutProjArCombineW8Args<'a> {
+    pub(crate) res: &'a Tensor,
+    pub(crate) x: &'a Tensor,
+    pub(crate) weight_i8: &'a Tensor,
+    pub(crate) scales: &'a Tensor,
+    pub(crate) inject: &'a Tensor,
+    pub(crate) next_norm: Option<&'a Tensor>,
+    pub(crate) hc: usize,
+    pub(crate) eps: f64,
+    pub(crate) peers: Option<&'a V100GatherPeers>,
+}
+
+pub(crate) struct MoeFinalizeArCombineArgs<'a> {
+    pub(crate) res: &'a Tensor,
+    pub(crate) acc_buf: &'a Tensor,
+    pub(crate) shared_out: Option<&'a Tensor>,
+    pub(crate) shared_gate: Option<&'a Tensor>,
+    pub(crate) inject: &'a Tensor,
+    pub(crate) next_norm: Option<&'a Tensor>,
+    pub(crate) hc: usize,
+    pub(crate) eps: f64,
+    pub(crate) peers: Option<&'a V100GatherPeers>,
+}
+
+pub(crate) fn can_out_proj_ar_combine_w8(
+    tokens: usize,
+    hc: usize,
+    hidden: usize,
+    k: usize,
+    world: usize,
+) -> bool {
+    unsafe {
+        ffi::mistralrs_v100_out_proj_ar_combine_w8_supported(
+            tokens as i32,
+            hc as i32,
+            hidden as i32,
+            k as i32,
+            world as i32,
+        )
+    }
+}
+
+/// Fused 64/80-CTA W8 `out_proj` + NVLink P2P AR (or local `world == 1`) + HC combine + optional `next_norm`.
+pub(crate) fn out_proj_ar_combine_w8(
+    args: OutProjArCombineW8Args<'_>,
+) -> Result<Option<(Tensor, Option<Tensor>)>> {
+    let width = args.res.dim(D::Minus1)?;
+    let hidden = width / args.hc;
+    let tokens = args.res.elem_count() / width;
+    let k = args.x.dim(D::Minus1)?;
+    let world = args.peers.map_or(1, |p| p.world as usize);
+    if args.res.dtype() != DType::F16
+        || args.x.dtype() != DType::F16
+        || args.weight_i8.dtype() != DType::U8
+        || args.scales.dtype() != DType::F32
+        || args.inject.dtype() != DType::F16
+        || args.next_norm.is_some_and(|w| w.dtype() != DType::F32)
+        || !args.res.device().is_cuda()
+        || !args.x.device().same_device(args.res.device())
+        || !args.weight_i8.device().same_device(args.res.device())
+        || !args.scales.device().same_device(args.res.device())
+        || !args.inject.device().same_device(args.res.device())
+        || args.x.elem_count() != tokens * k
+        || args.weight_i8.dims() != [hidden, k]
+        || !args.weight_i8.is_contiguous()
+        || args.scales.dims() != [hidden]
+        || !args.scales.is_contiguous()
+        || args.inject.elem_count() != tokens * args.hc
+        || !can_out_proj_ar_combine_w8(tokens, args.hc, hidden, k, world)
+        || !vec_aligned(args.weight_i8)?
+    {
+        return Ok(None);
+    }
+    let mut res = args.res.contiguous()?;
+    // Ranks must not diverge on alignment during an NVLink P2P collective, so unaligned views are copied.
+    if !vec_aligned(&res)? {
+        res = res.copy()?;
+    }
+    let mut x = args.x.contiguous()?;
+    if !vec_aligned(&x)? {
+        x = x.copy()?;
+    }
+    let inject = args.inject.contiguous()?;
+    let mut next_norm = args.next_norm.map(Tensor::contiguous).transpose()?;
+    if let Some(w) = &next_norm {
+        if !vec_aligned(w)? {
+            next_norm = Some(w.copy()?);
+        }
+    }
+    let device = res.device();
+    let sync_buf = next_norm
+        .as_ref()
+        .map(|_| fused_ar_sync_buf(device))
+        .transpose()?;
+    // Safety: the kernel writes every element of `out`, and of `xn` when allocated.
+    let (out, xn) = unsafe {
+        (
+            Tensor::empty(res.dims(), DType::F16, device)?,
+            next_norm
+                .as_ref()
+                .map(|_| Tensor::empty(res.dims(), DType::F16, device))
+                .transpose()?,
+        )
+    };
+    mistralrs_quant::v100_retain_capture_tensors([
+        &res,
+        &x,
+        args.weight_i8,
+        args.scales,
+        &inject,
+        &out,
+    ])?;
+    if let Some(w) = &next_norm {
+        mistralrs_quant::v100_retain_capture_tensors([w])?;
+    }
+    if let Some(x_out) = &xn {
+        mistralrs_quant::v100_retain_capture_tensors([x_out])?;
+    }
+    if let Some(sb) = &sync_buf {
+        mistralrs_quant::v100_retain_capture_tensors([sb])?;
+    }
+    let bases = args.peers.map(peer_bases);
+    let (bases_ptr, rank) = match (args.peers, bases.as_ref()) {
+        (Some(p), Some(b)) => (b.as_ptr(), p.rank),
+        _ => (std::ptr::null(), 0),
+    };
+    let opt_ptr = |t: Option<&Tensor>| t.map_or(Ok(0), dev_ptr);
+    let status = unsafe {
+        ffi::mistralrs_v100_out_proj_ar_combine_w8(
+            dev_ptr(&res)? as *const _,
+            dev_ptr(&x)? as *const _,
+            dev_ptr(args.weight_i8)? as *const i8,
+            dev_ptr(args.scales)? as *const f32,
+            dev_ptr(&inject)? as *const _,
+            dev_ptr(&out)? as *mut _,
+            opt_ptr(next_norm.as_ref())? as *const f32,
+            opt_ptr(xn.as_ref())? as *mut _,
+            opt_ptr(sync_buf.as_ref())? as *mut u32,
+            tokens as i32,
+            args.hc as i32,
+            hidden as i32,
+            k as i32,
+            args.eps as f32,
+            bases_ptr,
+            rank,
+            world as i32,
+            device.as_cuda_device()?.cuda_stream().cu_stream() as i64,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!(
+            "v100 fused W8 out_proj allreduce combine failed with CUDA status {status}"
+        );
+    }
+    Ok(Some((out, xn)))
+}
+
+pub(crate) fn can_moe_finalize_ar_combine(
+    tokens: usize,
+    hc: usize,
+    hidden: usize,
+    world: usize,
+) -> bool {
+    unsafe {
+        ffi::mistralrs_v100_moe_finalize_ar_combine_supported(
+            tokens as i32,
+            hc as i32,
+            hidden as i32,
+            world as i32,
+        )
+    }
+}
+
+/// Fused 64/80-CTA MoE finalize (reads & self-zeroes `acc_buf` in-place + gated `shared_out`) + NVLink P2P AR
+/// (or local `world == 1`) + HC combine + optional `next_norm`.
+pub(crate) fn moe_finalize_ar_combine(
+    args: MoeFinalizeArCombineArgs<'_>,
+) -> Result<Option<(Tensor, Option<Tensor>)>> {
+    let width = args.res.dim(D::Minus1)?;
+    let hidden = width / args.hc;
+    let tokens = args.res.elem_count() / width;
+    let world = args.peers.map_or(1, |p| p.world as usize);
+    let shared_ok = match (args.shared_out, args.shared_gate) {
+        (Some(so), Some(sg)) => {
+            so.dtype() == DType::F16
+                && so.elem_count() == tokens * hidden
+                && so.device().same_device(args.res.device())
+                && sg.dtype() == DType::F32
+                && sg.elem_count() == tokens
+                && sg.device().same_device(args.res.device())
+        }
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    if args.res.dtype() != DType::F16
+        || args.acc_buf.dtype() != DType::F32
+        || !args.acc_buf.is_contiguous()
+        || args.acc_buf.elem_count() < tokens * hidden
+        || args.inject.dtype() != DType::F16
+        || !shared_ok
+        || args.next_norm.is_some_and(|w| w.dtype() != DType::F32)
+        || !args.res.device().is_cuda()
+        || !args.acc_buf.device().same_device(args.res.device())
+        || !args.inject.device().same_device(args.res.device())
+        || args.inject.elem_count() != tokens * args.hc
+        || !can_moe_finalize_ar_combine(tokens, args.hc, hidden, world)
+        || !vec_aligned(args.acc_buf)?
+    {
+        return Ok(None);
+    }
+    let mut res = args.res.contiguous()?;
+    // Ranks must not diverge on alignment during an NVLink P2P collective, so unaligned views are copied.
+    if !vec_aligned(&res)? {
+        res = res.copy()?;
+    }
+    let mut shared_out = args.shared_out.map(Tensor::contiguous).transpose()?;
+    if let Some(so) = &shared_out {
+        if !vec_aligned(so)? {
+            shared_out = Some(so.copy()?);
+        }
+    }
+    let shared_gate = shared_out
+        .as_ref()
+        .and(args.shared_gate)
+        .map(Tensor::contiguous)
+        .transpose()?;
+    let inject = args.inject.contiguous()?;
+    let mut next_norm = args.next_norm.map(Tensor::contiguous).transpose()?;
+    if let Some(w) = &next_norm {
+        if !vec_aligned(w)? {
+            next_norm = Some(w.copy()?);
+        }
+    }
+    let device = res.device();
+    let sync_buf = next_norm
+        .as_ref()
+        .map(|_| fused_ar_sync_buf(device))
+        .transpose()?;
+    // Safety: the kernel writes every element of `out`, and of `xn` when allocated.
+    let (out, xn) = unsafe {
+        (
+            Tensor::empty(res.dims(), DType::F16, device)?,
+            next_norm
+                .as_ref()
+                .map(|_| Tensor::empty(res.dims(), DType::F16, device))
+                .transpose()?,
+        )
+    };
+    mistralrs_quant::v100_retain_capture_tensors([&res, args.acc_buf, &inject, &out])?;
+    if let Some(so) = &shared_out {
+        mistralrs_quant::v100_retain_capture_tensors([so])?;
+    }
+    if let Some(sg) = &shared_gate {
+        mistralrs_quant::v100_retain_capture_tensors([sg])?;
+    }
+    if let Some(w) = &next_norm {
+        mistralrs_quant::v100_retain_capture_tensors([w])?;
+    }
+    if let Some(x_out) = &xn {
+        mistralrs_quant::v100_retain_capture_tensors([x_out])?;
+    }
+    if let Some(sb) = &sync_buf {
+        mistralrs_quant::v100_retain_capture_tensors([sb])?;
+    }
+    let bases = args.peers.map(peer_bases);
+    let (bases_ptr, rank) = match (args.peers, bases.as_ref()) {
+        (Some(p), Some(b)) => (b.as_ptr(), p.rank),
+        _ => (std::ptr::null(), 0),
+    };
+    let opt_ptr = |t: Option<&Tensor>| t.map_or(Ok(0), dev_ptr);
+    let status = unsafe {
+        ffi::mistralrs_v100_moe_finalize_ar_combine(
+            dev_ptr(&res)? as *const _,
+            dev_ptr(args.acc_buf)? as *mut f32,
+            opt_ptr(shared_out.as_ref())? as *const _,
+            opt_ptr(shared_gate.as_ref())? as *const f32,
+            dev_ptr(&inject)? as *const _,
+            dev_ptr(&out)? as *mut _,
+            opt_ptr(next_norm.as_ref())? as *const f32,
+            opt_ptr(xn.as_ref())? as *mut _,
+            opt_ptr(sync_buf.as_ref())? as *mut u32,
+            tokens as i32,
+            args.hc as i32,
+            hidden as i32,
+            args.eps as f32,
+            bases_ptr,
+            rank,
+            world as i32,
+            device.as_cuda_device()?.cuda_stream().cu_stream() as i64,
+        )
+    };
+    if status != 0 {
+        candle_core::bail!(
+            "v100 fused MoE finalize allreduce combine failed with CUDA status {status}"
+        );
+    }
+    Ok(Some((out, xn)))
+}
+
 pub(crate) fn ple_push_gather_add_residual(
     residual: &Tensor,
     local_out: &Tensor,
@@ -654,7 +1261,10 @@ mod tests {
     use candle_core::{DType, Device, Result, Tensor, D};
     use mistralrs_quant::{QuantMethod, QuantMethodConfig, UnquantLinear};
 
-    use super::{combine, mix_inject, HcMixLayers};
+    use super::{
+        combine, mix_inject, moe_finalize_ar_combine, out_proj_ar_combine_w8, prewarm_sync_buffers,
+        HcMixLayers, MoeFinalizeArCombineArgs, OutProjArCombineW8Args,
+    };
 
     const HC: usize = 4;
     const HIDDEN: usize = 256;
@@ -725,6 +1335,316 @@ mod tests {
             mix_inject(&xn, &layers, HC, None)?.is_none(),
             "prompt-sized batches past DECODE_CHUNK_MAX_ROWS decline fused decode"
         );
+        Ok(())
+    }
+
+    fn rel_l2_err(a: &Tensor, b: &Tensor) -> Result<f32> {
+        let av = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let bv = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (&x, &y) in av.iter().zip(&bv) {
+            let d = (x - y) as f64;
+            num += d * d;
+            den += (y as f64) * (y as f64);
+        }
+        Ok((num.sqrt() / den.sqrt().max(1e-12)) as f32)
+    }
+
+    #[test]
+    fn fused_mix_w8_matches_fp16_reference() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        if !crate::v100::enabled() {
+            return Ok(());
+        }
+        for &(hidden, rank) in &[(2048usize, 256usize), (HIDDEN, RANK)] {
+            let width = HC * hidden;
+            let down_w =
+                (Tensor::randn(0f32, 1.0, (rank, width), &device)? * 0.02)?.to_dtype(DType::F16)?;
+            let inject_w =
+                (Tensor::randn(0f32, 1.0, (HC, width), &device)? * 0.02)?.to_dtype(DType::F16)?;
+            let up_w =
+                (Tensor::randn(0f32, 1.0, (width, rank), &device)? * 0.15)?.to_dtype(DType::F16)?;
+
+            let pad = (rank + HC).next_multiple_of(8) - (rank + HC);
+            let merged_f16 = Tensor::cat(
+                &[
+                    &down_w,
+                    &inject_w,
+                    &Tensor::zeros((pad, width), DType::F16, &device)?,
+                ],
+                0,
+            )?;
+            let w8_merged = mistralrs_quant::V100W8Linear::from_weight(&merged_f16, None)?;
+            let w8_down: Arc<dyn QuantMethod> = Arc::new(w8_merged.narrow_rows(0, rank)?);
+            let w8_inject: Arc<dyn QuantMethod> = Arc::new(w8_merged.narrow_rows(rank, HC)?);
+            let w8_up: Arc<dyn QuantMethod> =
+                Arc::new(mistralrs_quant::V100W8Linear::from_weight(&up_w, None)?);
+
+            let dq_down: Arc<dyn QuantMethod> = Arc::new(<UnquantLinear as QuantMethod>::new(
+                QuantMethodConfig::Unquantized(candle_nn::Linear::new(
+                    w8_down.dequantize_w()?,
+                    None,
+                )),
+            )?);
+            let dq_inject: Arc<dyn QuantMethod> = Arc::new(<UnquantLinear as QuantMethod>::new(
+                QuantMethodConfig::Unquantized(candle_nn::Linear::new(
+                    w8_inject.dequantize_w()?,
+                    None,
+                )),
+            )?);
+            let dq_up: Arc<dyn QuantMethod> = Arc::new(<UnquantLinear as QuantMethod>::new(
+                QuantMethodConfig::Unquantized(candle_nn::Linear::new(w8_up.dequantize_w()?, None)),
+            )?);
+
+            let ref_down: Arc<dyn QuantMethod> = Arc::new(<UnquantLinear as QuantMethod>::new(
+                QuantMethodConfig::Unquantized(candle_nn::Linear::new(down_w, None)),
+            )?);
+            let ref_inject: Arc<dyn QuantMethod> = Arc::new(<UnquantLinear as QuantMethod>::new(
+                QuantMethodConfig::Unquantized(candle_nn::Linear::new(inject_w, None)),
+            )?);
+            let ref_up: Arc<dyn QuantMethod> = Arc::new(<UnquantLinear as QuantMethod>::new(
+                QuantMethodConfig::Unquantized(candle_nn::Linear::new(up_w, None)),
+            )?);
+
+            let eval_mix = |xn: &Tensor,
+                            down_l: &dyn QuantMethod,
+                            up_l: &dyn QuantMethod,
+                            tokens: usize|
+             -> Result<Tensor> {
+                let lo = down_l.forward(xn)?.to_dtype(DType::F32)?;
+                let lo = candle_nn::ops::silu(&(lo / HC as f64)?)?;
+                let gate = up_l
+                    .forward(&lo.to_dtype(DType::F16)?)?
+                    .to_dtype(DType::F32)?;
+                (xn.to_dtype(DType::F32)? * candle_nn::ops::sigmoid(&gate)?)?
+                    .reshape((1, tokens, HC, hidden))?
+                    .mean(D::Minus2)
+            };
+
+            for tokens in [1, 2, 3, 5, 8, 9, 16, 32, 37, 40, 48, 64] {
+                let xn =
+                    Tensor::randn(0f32, 1.0, (1, tokens, width), &device)?.to_dtype(DType::F16)?;
+                for with_inject in [true, false] {
+                    let w8_layers = HcMixLayers {
+                        down: &*w8_down,
+                        up: &*w8_up,
+                        inject: with_inject.then_some(&*w8_inject),
+                    };
+                    let dq_mix = eval_mix(&xn, &*dq_down, &*dq_up, tokens)?;
+                    let ref_mix = eval_mix(&xn, &*ref_down, &*ref_up, tokens)?;
+                    let dq_inj = with_inject.then(|| dq_inject.forward(&xn)).transpose()?;
+                    let ref_inj = with_inject.then(|| ref_inject.forward(&xn)).transpose()?;
+                    // Two consecutive passes verify split-K arrival counters reset cleanly across calls.
+                    for pass in 0..2 {
+                        let (got_mix, got_inj) =
+                            mix_inject(&xn, &w8_layers, HC, None)?.expect("w8 hc_mix supported");
+                        let dq_mix_err = rel_l2_err(&got_mix, &dq_mix)?;
+                        assert!(
+                            dq_mix_err < 2e-3,
+                            "w8 mix kernel vs dequant rel_err={dq_mix_err} hidden={hidden} rank={rank} tokens={tokens} inj={with_inject} pass={pass}"
+                        );
+                        let mix_err = rel_l2_err(&got_mix, &ref_mix)?;
+                        assert!(
+                            mix_err < 1e-2,
+                            "w8 mix vs fp16 rel_err={mix_err} hidden={hidden} rank={rank} tokens={tokens} inj={with_inject} pass={pass}"
+                        );
+                        if with_inject {
+                            let got_inj = got_inj.expect("injection requested");
+                            let dq_inj = dq_inj.as_ref().expect("dequant inject");
+                            let ref_inj = ref_inj.as_ref().expect("ref inject");
+                            let dq_inj_err = rel_l2_err(&got_inj, dq_inj)?;
+                            assert!(
+                                dq_inj_err < 2e-3,
+                                "w8 inject kernel vs dequant rel_err={dq_inj_err} hidden={hidden} rank={rank} tokens={tokens} pass={pass}"
+                            );
+                            let got_gate = (candle_nn::ops::sigmoid(
+                                &(got_inj.to_dtype(DType::F32)? / HC as f64)?,
+                            )? * 2.0)?;
+                            let ref_gate = (candle_nn::ops::sigmoid(
+                                &(ref_inj.to_dtype(DType::F32)? / HC as f64)?,
+                            )? * 2.0)?;
+                            let gate_err = rel_l2_err(&got_gate, &ref_gate)?;
+                            assert!(
+                                gate_err < 1e-2,
+                                "w8 inject gate vs fp16 rel_err={gate_err} hidden={hidden} rank={rank} tokens={tokens} pass={pass}"
+                            );
+                            // Per-row INT8 over K=8192 Gaussian weights has ~0.96% RMS floor; 4..8-elem L2 has small-sample variance.
+                            let inj_err = rel_l2_err(&got_inj, ref_inj)?;
+                            assert!(
+                                inj_err < 3e-2,
+                                "w8 inject vs fp16 rel_err={inj_err} hidden={hidden} rank={rank} tokens={tokens} pass={pass}"
+                            );
+                        } else {
+                            assert!(got_inj.is_none());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_out_proj_ar_combine_w8_single_rank_parity() -> Result<()> {
+        const EPS: f64 = 1e-6;
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        if !crate::v100::enabled() {
+            return Ok(());
+        }
+        prewarm_sync_buffers(&device)?;
+        for &(hidden, k) in &[(2048usize, 1024usize), (2560, 1024), (2048, 16)] {
+            let w_f16 =
+                (Tensor::randn(0f32, 1.0, (hidden, k), &device)? * 0.04)?.to_dtype(DType::F16)?;
+            let w8 = mistralrs_quant::V100W8Linear::from_weight(&w_f16, None)?;
+            let dq_layer: Arc<dyn QuantMethod> = Arc::new(<UnquantLinear as QuantMethod>::new(
+                QuantMethodConfig::Unquantized(candle_nn::Linear::new(w8.dequantize_w()?, None)),
+            )?);
+            let next_w = Tensor::randn(1f32, 0.1, HC * hidden, &device)?;
+            for tokens in [1, 2, 5, 8] {
+                let res = Tensor::randn(0f32, 1.0, (1, tokens, HC * hidden), &device)?
+                    .to_dtype(DType::F16)?;
+                let x = Tensor::randn(0f32, 1.0, (1, tokens, k), &device)?.to_dtype(DType::F16)?;
+                let inject =
+                    Tensor::randn(0f32, 1.0, (1, tokens, HC), &device)?.to_dtype(DType::F16)?;
+                let part_ref = dq_layer.forward(&x)?;
+                for with_norm in [true, false] {
+                    let (want_res, want_xn) = combine(
+                        &res,
+                        &part_ref,
+                        &inject,
+                        with_norm.then_some(&next_w),
+                        HC,
+                        EPS,
+                    )?
+                    .expect("reference combine supported");
+                    let passes = if with_norm { 3 } else { 1 };
+                    for pass in 0..passes {
+                        let (got_res, got_xn) = out_proj_ar_combine_w8(OutProjArCombineW8Args {
+                            res: &res,
+                            x: &x,
+                            weight_i8: w8.weight_i8(),
+                            scales: w8.scales(),
+                            inject: &inject,
+                            next_norm: with_norm.then_some(&next_w),
+                            hc: HC,
+                            eps: EPS,
+                            peers: None,
+                        })?
+                        .expect("fused out_proj_ar_combine_w8 supported");
+                        let res_err = rel_l2_err(&got_res, &want_res)?;
+                        assert!(
+                            res_err < 2e-3,
+                            "single-rank out_proj_ar_combine res rel_err={res_err} hidden={hidden} k={k} tokens={tokens} norm={with_norm} pass={pass}"
+                        );
+                        match (got_xn, want_xn.as_ref()) {
+                            (Some(g), Some(w)) => {
+                                let xn_err = rel_l2_err(&g, w)?;
+                                assert!(
+                                    xn_err < 2e-3,
+                                    "single-rank out_proj_ar_combine xn rel_err={xn_err} hidden={hidden} k={k} tokens={tokens} pass={pass}"
+                                );
+                            }
+                            (None, None) => {}
+                            _ => panic!("norm output presence mismatch"),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_moe_finalize_ar_combine_single_rank_parity() -> Result<()> {
+        const EPS: f64 = 1e-6;
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        if !crate::v100::enabled() {
+            return Ok(());
+        }
+        prewarm_sync_buffers(&device)?;
+        for &hidden in &[2048usize, 2560usize] {
+            let next_w = Tensor::randn(1f32, 0.1, HC * hidden, &device)?;
+            for tokens in [1, 2, 5, 8] {
+                let res = Tensor::randn(0f32, 1.0, (1, tokens, HC * hidden), &device)?
+                    .to_dtype(DType::F16)?;
+                let acc_src = Tensor::randn(0f32, 0.5, (tokens, hidden), &device)?;
+                let shared_out =
+                    Tensor::randn(0f32, 0.5, (tokens, hidden), &device)?.to_dtype(DType::F16)?;
+                let shared_gate =
+                    candle_nn::ops::sigmoid(&Tensor::randn(0f32, 1.0, tokens, &device)?)?;
+                let inject =
+                    Tensor::randn(0f32, 1.0, (1, tokens, HC), &device)?.to_dtype(DType::F16)?;
+                for with_shared in [true, false] {
+                    let part_f32 = if with_shared {
+                        let gated = shared_out
+                            .to_dtype(DType::F32)?
+                            .broadcast_mul(&shared_gate.reshape((tokens, 1))?)?;
+                        (&acc_src + &gated)?
+                    } else {
+                        acc_src.clone()
+                    };
+                    let part_ref = part_f32
+                        .to_dtype(DType::F16)?
+                        .reshape((1, tokens, hidden))?;
+                    for with_norm in [true, false] {
+                        let (want_res, want_xn) = combine(
+                            &res,
+                            &part_ref,
+                            &inject,
+                            with_norm.then_some(&next_w),
+                            HC,
+                            EPS,
+                        )?
+                        .expect("reference combine supported");
+                        let passes = if with_norm { 3 } else { 1 };
+                        for pass in 0..passes {
+                            let acc_buf = acc_src.copy()?;
+                            let (got_res, got_xn) =
+                                moe_finalize_ar_combine(MoeFinalizeArCombineArgs {
+                                    res: &res,
+                                    acc_buf: &acc_buf,
+                                    shared_out: with_shared.then_some(&shared_out),
+                                    shared_gate: with_shared.then_some(&shared_gate),
+                                    inject: &inject,
+                                    next_norm: with_norm.then_some(&next_w),
+                                    hc: HC,
+                                    eps: EPS,
+                                    peers: None,
+                                })?
+                                .expect("fused moe_finalize_ar_combine supported");
+                            let residual_acc =
+                                acc_buf.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+                            assert_eq!(
+                                residual_acc, 0.0,
+                                "acc_buf must be self-zeroed hidden={hidden} tokens={tokens} shared={with_shared} norm={with_norm} pass={pass}"
+                            );
+                            let res_err = rel_l2_err(&got_res, &want_res)?;
+                            assert!(
+                                res_err < 1e-3,
+                                "single-rank moe_finalize res rel_err={res_err} hidden={hidden} tokens={tokens} shared={with_shared} norm={with_norm} pass={pass}"
+                            );
+                            match (got_xn, want_xn.as_ref()) {
+                                (Some(g), Some(w)) => {
+                                    let xn_err = rel_l2_err(&g, w)?;
+                                    assert!(
+                                        xn_err < 2e-3,
+                                        "single-rank moe_finalize xn rel_err={xn_err} hidden={hidden} tokens={tokens} shared={with_shared} pass={pass}"
+                                    );
+                                }
+                                (None, None) => {}
+                                _ => panic!("norm output presence mismatch"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1140,89 +2060,469 @@ mod tests {
                 .map(|r| Device::new_cuda_with_stream(r % GPUS))
                 .collect::<Result<Vec<_>>>()?;
             let buffers = buffers(devices, GPUS)?;
-            let weight = Tensor::randn(1f32, 0.1, HC_STREAMS * HIDDEN, &Device::Cpu)?;
-            for tokens in [1, 5, 40, 64] {
-                let res_cpu =
-                    Tensor::randn(0f32, 1.0, (1, tokens, HC_STREAMS * HIDDEN), &Device::Cpu)?
-                        .to_dtype(DType::F16)?;
-                let inject_cpu = Tensor::randn(0f32, 1.0, (1, tokens, HC_STREAMS), &Device::Cpu)?
-                    .to_dtype(DType::F16)?;
-                let partials_cpu = (0..WORLD)
-                    .map(|_| {
-                        Tensor::randn(0f32, 0.5, (1, tokens, HIDDEN), &Device::Cpu)?
-                            .to_dtype(DType::F16)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let mut sum_f32 = Tensor::zeros((1, tokens, HIDDEN), DType::F32, &Device::Cpu)?;
-                for p in &partials_cpu {
-                    sum_f32 = (sum_f32 + p.to_dtype(DType::F32)?)?;
-                }
-                bind(&buffers.devices[0])?;
-                let reduced_f16 = sum_f32
-                    .to_dtype(DType::F16)?
-                    .to_device(&buffers.devices[0])?;
-                let res_d0 = res_cpu.to_device(&buffers.devices[0])?;
-                let inj_d0 = inject_cpu.to_device(&buffers.devices[0])?;
-                let w_d0 = weight.to_device(&buffers.devices[0])?;
-                for with_norm in [true, false] {
-                    let (want_res, want_xn) = super::super::combine(
-                        &res_d0,
-                        &reduced_f16,
-                        &inj_d0,
-                        with_norm.then_some(&w_d0),
-                        HC_STREAMS,
-                        EPS,
-                    )?
-                    .expect("reference combine supported");
-                    let want_res_v = values(&want_res)?;
-                    let want_xn_v = want_xn.as_ref().map(values).transpose()?;
-                    let mut inputs = Vec::new();
-                    for (rank, device) in buffers.devices.iter().enumerate() {
-                        bind(device)?;
-                        inputs.push((
-                            res_cpu.to_device(device)?,
-                            partials_cpu[rank].to_device(device)?,
-                            inject_cpu.to_device(device)?,
-                            weight.to_device(device)?,
-                            peers_of(rank, &buffers.bases),
-                        ));
+            for &hidden in &[2048usize, HIDDEN] {
+                let weight = Tensor::randn(1f32, 0.1, HC_STREAMS * hidden, &Device::Cpu)?;
+                for tokens in [1, 5, 8, 40, 64] {
+                    let res_cpu =
+                        Tensor::randn(0f32, 1.0, (1, tokens, HC_STREAMS * hidden), &Device::Cpu)?
+                            .to_dtype(DType::F16)?;
+                    let inject_cpu =
+                        Tensor::randn(0f32, 1.0, (1, tokens, HC_STREAMS), &Device::Cpu)?
+                            .to_dtype(DType::F16)?;
+                    let partials_cpu = (0..WORLD)
+                        .map(|_| {
+                            Tensor::randn(0f32, 0.5, (1, tokens, hidden), &Device::Cpu)?
+                                .to_dtype(DType::F16)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut sum_f32 = Tensor::zeros((1, tokens, hidden), DType::F32, &Device::Cpu)?;
+                    for p in &partials_cpu {
+                        sum_f32 = (sum_f32 + p.to_dtype(DType::F32)?)?;
                     }
-                    let mut outputs = Vec::new();
-                    let gate = Gate::new()?;
-                    for (rank, (res_r, part_r, inj_r, w_r, peers)) in inputs.iter().enumerate() {
-                        gate.hold(&buffers.devices[rank])?;
-                        outputs.push(
-                            super::super::allreduce_combine(
-                                res_r,
-                                part_r,
-                                inj_r,
-                                with_norm.then_some(w_r),
-                                HC_STREAMS,
-                                EPS,
-                                peers,
-                            )?
-                            .expect("allreduce_combine supported"),
-                        );
-                    }
-                    gate.open();
-                    for device in &buffers.devices {
-                        bind(device)?;
-                        device.synchronize()?;
-                    }
-                    for (rank, (got_res, got_xn)) in outputs.iter().enumerate() {
-                        assert_eq!(
-                            values(got_res)?,
-                            want_res_v,
-                            "ar_combine res tokens={tokens} norm={with_norm} rank={rank}"
-                        );
-                        assert_eq!(
-                            got_xn.as_ref().map(values).transpose()?,
-                            want_xn_v,
-                            "ar_combine xn tokens={tokens} norm={with_norm} rank={rank}"
-                        );
+                    bind(&buffers.devices[0])?;
+                    let reduced_f16 = sum_f32
+                        .to_dtype(DType::F16)?
+                        .to_device(&buffers.devices[0])?;
+                    let res_d0 = res_cpu.to_device(&buffers.devices[0])?;
+                    let inj_d0 = inject_cpu.to_device(&buffers.devices[0])?;
+                    let w_d0 = weight.to_device(&buffers.devices[0])?;
+                    for with_norm in [true, false] {
+                        let (want_res, want_xn) = super::super::combine(
+                            &res_d0,
+                            &reduced_f16,
+                            &inj_d0,
+                            with_norm.then_some(&w_d0),
+                            HC_STREAMS,
+                            EPS,
+                        )?
+                        .expect("reference combine supported");
+                        let want_res_v = values(&want_res)?;
+                        let want_xn_v = want_xn.as_ref().map(values).transpose()?;
+                        let mut inputs = Vec::new();
+                        for (rank, device) in buffers.devices.iter().enumerate() {
+                            bind(device)?;
+                            inputs.push((
+                                res_cpu.to_device(device)?,
+                                partials_cpu[rank].to_device(device)?,
+                                inject_cpu.to_device(device)?,
+                                weight.to_device(device)?,
+                                peers_of(rank, &buffers.bases),
+                            ));
+                        }
+                        let mut outputs = Vec::new();
+                        let gate = Gate::new()?;
+                        for (rank, (res_r, part_r, inj_r, w_r, peers)) in inputs.iter().enumerate()
+                        {
+                            gate.hold(&buffers.devices[rank])?;
+                            outputs.push(
+                                super::super::allreduce_combine(
+                                    res_r,
+                                    part_r,
+                                    inj_r,
+                                    with_norm.then_some(w_r),
+                                    HC_STREAMS,
+                                    EPS,
+                                    peers,
+                                )?
+                                .expect("allreduce_combine supported"),
+                            );
+                        }
+                        gate.open();
+                        for device in &buffers.devices {
+                            bind(device)?;
+                            device.synchronize()?;
+                        }
+                        for (rank, (got_res, got_xn)) in outputs.iter().enumerate() {
+                            assert_eq!(
+                                values(got_res)?,
+                                want_res_v,
+                                "ar_combine res hidden={hidden} tokens={tokens} norm={with_norm} rank={rank}"
+                            );
+                            assert_eq!(
+                                got_xn.as_ref().map(values).transpose()?,
+                                want_xn_v,
+                                "ar_combine xn hidden={hidden} tokens={tokens} norm={with_norm} rank={rank}"
+                            );
+                        }
                     }
                 }
             }
+            Ok(())
+        }
+
+        fn rel_l2_slice(a: &[f32], b: &[f32]) -> f32 {
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b) {
+                let d = (x - y) as f64;
+                num += d * d;
+                den += (y as f64) * (y as f64);
+            }
+            (num.sqrt() / den.sqrt().max(1e-12)) as f32
+        }
+
+        #[test]
+        fn fused_out_proj_ar_combine_w8_matches_reference() -> Result<()> {
+            const EPS: f64 = 1e-6;
+            const WORLD: usize = 4;
+            const GPUS: usize = 4;
+            const HC_STREAMS: usize = 4;
+            const K_LOCAL: usize = 1024;
+            let Ok(count) = CudaContext::device_count() else {
+                return Ok(());
+            };
+            if (count as usize) < GPUS || !crate::v100::enabled() {
+                return Ok(());
+            }
+            assert_eq!(std::env::var(MODULE_LOADING_ENV).as_deref(), Ok("EAGER"));
+            let devices = (0..WORLD)
+                .map(|r| Device::new_cuda_with_stream(r % GPUS))
+                .collect::<Result<Vec<_>>>()?;
+            let buffers = buffers(devices, GPUS)?;
+            for device in &buffers.devices {
+                bind(device)?;
+                super::super::prewarm_sync_buffers(device)?;
+            }
+            let done = Arc::new(AtomicBool::new(false));
+            let active_case = Arc::new(Mutex::new(String::new()));
+            let (flag, case_ref) = (done.clone(), active_case.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(WATCHDOG);
+                if !flag.load(Ordering::SeqCst) {
+                    let cur = case_ref.lock().map(|s| s.clone()).unwrap_or_default();
+                    eprintln!("fused_out_proj_ar_combine_w8 hung: {cur}");
+                    std::process::abort();
+                }
+            });
+            for &hidden in &[2048usize, HIDDEN] {
+                let weight_cpu = Tensor::randn(1f32, 0.1, HC_STREAMS * hidden, &Device::Cpu)?;
+                let mut w8_ranks = Vec::with_capacity(WORLD);
+                let mut dq_ranks = Vec::with_capacity(WORLD);
+                for device in &buffers.devices {
+                    bind(device)?;
+                    let w_f16 = (Tensor::randn(0f32, 1.0, (hidden, K_LOCAL), &Device::Cpu)?
+                        * 0.04)?
+                        .to_dtype(DType::F16)?
+                        .to_device(device)?;
+                    let w8 = mistralrs_quant::V100W8Linear::from_weight(&w_f16, None)?;
+                    let dq_cpu = w8
+                        .dequantize_w()?
+                        .to_dtype(DType::F32)?
+                        .to_device(&Device::Cpu)?;
+                    w8_ranks.push(w8);
+                    dq_ranks.push(dq_cpu);
+                }
+                for tokens in [1, 2, 5, 8] {
+                    let res_cpu =
+                        Tensor::randn(0f32, 1.0, (1, tokens, HC_STREAMS * hidden), &Device::Cpu)?
+                            .to_dtype(DType::F16)?;
+                    let inject_cpu =
+                        Tensor::randn(0f32, 1.0, (1, tokens, HC_STREAMS), &Device::Cpu)?
+                            .to_dtype(DType::F16)?;
+                    let xs_cpu = (0..WORLD)
+                        .map(|_| {
+                            Tensor::randn(0f32, 0.5, (1, tokens, K_LOCAL), &Device::Cpu)?
+                                .to_dtype(DType::F16)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut sum_f32 = Tensor::zeros((tokens, hidden), DType::F32, &Device::Cpu)?;
+                    for r in 0..WORLD {
+                        let part_f32 = xs_cpu[r]
+                            .reshape((tokens, K_LOCAL))?
+                            .to_dtype(DType::F32)?
+                            .matmul(&dq_ranks[r].t()?.contiguous()?)?;
+                        sum_f32 =
+                            (sum_f32 + part_f32.to_dtype(DType::F16)?.to_dtype(DType::F32)?)?;
+                    }
+                    bind(&buffers.devices[0])?;
+                    let reduced_f16 = sum_f32
+                        .to_dtype(DType::F16)?
+                        .reshape((1, tokens, hidden))?
+                        .to_device(&buffers.devices[0])?;
+                    let res_d0 = res_cpu.to_device(&buffers.devices[0])?;
+                    let inj_d0 = inject_cpu.to_device(&buffers.devices[0])?;
+                    let w_d0 = weight_cpu.to_device(&buffers.devices[0])?;
+                    for with_norm in [true, false] {
+                        let (want_res, want_xn) = super::super::combine(
+                            &res_d0,
+                            &reduced_f16,
+                            &inj_d0,
+                            with_norm.then_some(&w_d0),
+                            HC_STREAMS,
+                            EPS,
+                        )?
+                        .expect("reference combine supported");
+                        let want_res_v = values(&want_res)?;
+                        let want_xn_v = want_xn.as_ref().map(values).transpose()?;
+                        let mut inputs = Vec::with_capacity(WORLD);
+                        for (rank, device) in buffers.devices.iter().enumerate() {
+                            bind(device)?;
+                            inputs.push((
+                                res_cpu.to_device(device)?,
+                                xs_cpu[rank].to_device(device)?,
+                                inject_cpu.to_device(device)?,
+                                weight_cpu.to_device(device)?,
+                                peers_of(rank, &buffers.bases),
+                            ));
+                        }
+                        // Two consecutive passes prove both NVLink stripe epochs and dual-epoch L2 sync reset cleanly.
+                        for pass in 0..2 {
+                            if let Ok(mut cur) = active_case.lock() {
+                                *cur = format!(
+                                    "hidden={hidden} tokens={tokens} norm={with_norm} pass={pass}"
+                                );
+                            }
+                            let mut outputs = Vec::with_capacity(WORLD);
+                            let gate = Gate::new()?;
+                            for (rank, (res_r, x_r, inj_r, w_r, peers)) in inputs.iter().enumerate()
+                            {
+                                gate.hold(&buffers.devices[rank])?;
+                                outputs.push(
+                                    super::super::out_proj_ar_combine_w8(
+                                        super::super::OutProjArCombineW8Args {
+                                            res: res_r,
+                                            x: x_r,
+                                            weight_i8: w8_ranks[rank].weight_i8(),
+                                            scales: w8_ranks[rank].scales(),
+                                            inject: inj_r,
+                                            next_norm: with_norm.then_some(w_r),
+                                            hc: HC_STREAMS,
+                                            eps: EPS,
+                                            peers: Some(peers),
+                                        },
+                                    )?
+                                    .expect("out_proj_ar_combine_w8 supported"),
+                                );
+                            }
+                            gate.open();
+                            for device in &buffers.devices {
+                                bind(device)?;
+                                device.synchronize()?;
+                            }
+                            let rank0_res = values(&outputs[0].0)?;
+                            let rank0_xn = outputs[0].1.as_ref().map(values).transpose()?;
+                            for (rank, (got_res, got_xn)) in outputs.iter().enumerate() {
+                                let got_res_v = values(got_res)?;
+                                assert_eq!(
+                                    got_res_v, rank0_res,
+                                    "fused out_proj cross-rank bit-exact hidden={hidden} tokens={tokens} norm={with_norm} pass={pass} rank={rank}"
+                                );
+                                let res_err = rel_l2_slice(&got_res_v, &want_res_v);
+                                assert!(
+                                    res_err < 2e-3,
+                                    "fused out_proj res rel_err={res_err} hidden={hidden} tokens={tokens} norm={with_norm} pass={pass} rank={rank}"
+                                );
+                                match (got_xn.as_ref(), want_xn_v.as_ref(), rank0_xn.as_ref()) {
+                                    (Some(g), Some(w), Some(r0)) => {
+                                        let got_xn_v = values(g)?;
+                                        assert_eq!(
+                                            &got_xn_v, r0,
+                                            "fused out_proj xn cross-rank bit-exact hidden={hidden} tokens={tokens} pass={pass} rank={rank}"
+                                        );
+                                        let xn_err = rel_l2_slice(&got_xn_v, w);
+                                        assert!(
+                                            xn_err < 2e-3,
+                                            "fused out_proj xn rel_err={xn_err} hidden={hidden} tokens={tokens} pass={pass} rank={rank}"
+                                        );
+                                    }
+                                    (None, None, None) => {}
+                                    _ => panic!("norm output presence mismatch"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            done.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        #[test]
+        fn fused_moe_finalize_ar_combine_matches_reference() -> Result<()> {
+            const EPS: f64 = 1e-6;
+            const WORLD: usize = 4;
+            const GPUS: usize = 4;
+            const HC_STREAMS: usize = 4;
+            let Ok(count) = CudaContext::device_count() else {
+                return Ok(());
+            };
+            if (count as usize) < GPUS || !crate::v100::enabled() {
+                return Ok(());
+            }
+            assert_eq!(std::env::var(MODULE_LOADING_ENV).as_deref(), Ok("EAGER"));
+            let devices = (0..WORLD)
+                .map(|r| Device::new_cuda_with_stream(r % GPUS))
+                .collect::<Result<Vec<_>>>()?;
+            let buffers = buffers(devices, GPUS)?;
+            for device in &buffers.devices {
+                bind(device)?;
+                super::super::prewarm_sync_buffers(device)?;
+            }
+            let done = Arc::new(AtomicBool::new(false));
+            let active_case = Arc::new(Mutex::new(String::new()));
+            let (flag, case_ref) = (done.clone(), active_case.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(WATCHDOG);
+                if !flag.load(Ordering::SeqCst) {
+                    let cur = case_ref.lock().map(|s| s.clone()).unwrap_or_default();
+                    eprintln!("fused_moe_finalize_ar_combine hung: {cur}");
+                    std::process::abort();
+                }
+            });
+            for &hidden in &[2048usize, HIDDEN] {
+                let weight_cpu = Tensor::randn(1f32, 0.1, HC_STREAMS * hidden, &Device::Cpu)?;
+                for tokens in [1, 2, 5, 8] {
+                    let res_cpu =
+                        Tensor::randn(0f32, 1.0, (1, tokens, HC_STREAMS * hidden), &Device::Cpu)?
+                            .to_dtype(DType::F16)?;
+                    let inject_cpu =
+                        Tensor::randn(0f32, 1.0, (1, tokens, HC_STREAMS), &Device::Cpu)?
+                            .to_dtype(DType::F16)?;
+                    let accs_cpu = (0..WORLD)
+                        .map(|_| Tensor::randn(0f32, 0.4, (tokens, hidden), &Device::Cpu))
+                        .collect::<Result<Vec<_>>>()?;
+                    let shared_outs_cpu = (0..WORLD)
+                        .map(|_| {
+                            Tensor::randn(0f32, 0.4, (tokens, hidden), &Device::Cpu)?
+                                .to_dtype(DType::F16)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let shared_gates_cpu = (0..WORLD)
+                        .map(|_| {
+                            candle_nn::ops::sigmoid(&Tensor::randn(
+                                0f32,
+                                1.0,
+                                tokens,
+                                &Device::Cpu,
+                            )?)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    for with_shared in [true, false] {
+                        let mut sum_f32 =
+                            Tensor::zeros((tokens, hidden), DType::F32, &Device::Cpu)?;
+                        for r in 0..WORLD {
+                            let part_r = if with_shared {
+                                let gated = shared_outs_cpu[r]
+                                    .to_dtype(DType::F32)?
+                                    .broadcast_mul(&shared_gates_cpu[r].reshape((tokens, 1))?)?;
+                                (&accs_cpu[r] + &gated)?
+                            } else {
+                                accs_cpu[r].clone()
+                            };
+                            sum_f32 =
+                                (sum_f32 + part_r.to_dtype(DType::F16)?.to_dtype(DType::F32)?)?;
+                        }
+                        bind(&buffers.devices[0])?;
+                        let reduced_f16 = sum_f32
+                            .to_dtype(DType::F16)?
+                            .reshape((1, tokens, hidden))?
+                            .to_device(&buffers.devices[0])?;
+                        let res_d0 = res_cpu.to_device(&buffers.devices[0])?;
+                        let inj_d0 = inject_cpu.to_device(&buffers.devices[0])?;
+                        let w_d0 = weight_cpu.to_device(&buffers.devices[0])?;
+                        for with_norm in [true, false] {
+                            let (want_res, want_xn) = super::super::combine(
+                                &res_d0,
+                                &reduced_f16,
+                                &inj_d0,
+                                with_norm.then_some(&w_d0),
+                                HC_STREAMS,
+                                EPS,
+                            )?
+                            .expect("reference combine supported");
+                            let want_res_v = values(&want_res)?;
+                            let want_xn_v = want_xn.as_ref().map(values).transpose()?;
+                            for pass in 0..2 {
+                                if let Ok(mut cur) = active_case.lock() {
+                                    *cur = format!(
+                                        "hidden={hidden} tokens={tokens} shared={with_shared} norm={with_norm} pass={pass}"
+                                    );
+                                }
+                                let mut inputs = Vec::with_capacity(WORLD);
+                                for (rank, device) in buffers.devices.iter().enumerate() {
+                                    bind(device)?;
+                                    inputs.push((
+                                        res_cpu.to_device(device)?,
+                                        accs_cpu[rank].to_device(device)?,
+                                        shared_outs_cpu[rank].to_device(device)?,
+                                        shared_gates_cpu[rank].to_device(device)?,
+                                        inject_cpu.to_device(device)?,
+                                        weight_cpu.to_device(device)?,
+                                        peers_of(rank, &buffers.bases),
+                                    ));
+                                }
+                                let mut outputs = Vec::with_capacity(WORLD);
+                                let gate = Gate::new()?;
+                                for (rank, (res_r, acc_r, so_r, sg_r, inj_r, w_r, peers)) in
+                                    inputs.iter().enumerate()
+                                {
+                                    gate.hold(&buffers.devices[rank])?;
+                                    outputs.push(
+                                        super::super::moe_finalize_ar_combine(
+                                            super::super::MoeFinalizeArCombineArgs {
+                                                res: res_r,
+                                                acc_buf: acc_r,
+                                                shared_out: with_shared.then_some(so_r),
+                                                shared_gate: with_shared.then_some(sg_r),
+                                                inject: inj_r,
+                                                next_norm: with_norm.then_some(w_r),
+                                                hc: HC_STREAMS,
+                                                eps: EPS,
+                                                peers: Some(peers),
+                                            },
+                                        )?
+                                        .expect("moe_finalize_ar_combine supported"),
+                                    );
+                                }
+                                gate.open();
+                                for device in &buffers.devices {
+                                    bind(device)?;
+                                    device.synchronize()?;
+                                }
+                                let rank0_res = values(&outputs[0].0)?;
+                                let rank0_xn = outputs[0].1.as_ref().map(values).transpose()?;
+                                for (rank, ((got_res, got_xn), (_, acc_r, ..))) in
+                                    outputs.iter().zip(&inputs).enumerate()
+                                {
+                                    bind(&buffers.devices[rank])?;
+                                    let residual_acc =
+                                        acc_r.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+                                    assert_eq!(
+                                        residual_acc, 0.0,
+                                        "acc_buf must be self-zeroed hidden={hidden} tokens={tokens} shared={with_shared} norm={with_norm} pass={pass} rank={rank}"
+                                    );
+                                    let got_res_v = values(got_res)?;
+                                    assert_eq!(
+                                        got_res_v, rank0_res,
+                                        "fused moe_finalize cross-rank bit-exact hidden={hidden} tokens={tokens} shared={with_shared} norm={with_norm} pass={pass} rank={rank}"
+                                    );
+                                    let res_err = rel_l2_slice(&got_res_v, &want_res_v);
+                                    assert!(
+                                        res_err < 1e-3,
+                                        "fused moe_finalize res rel_err={res_err} hidden={hidden} tokens={tokens} shared={with_shared} norm={with_norm} pass={pass} rank={rank}"
+                                    );
+                                    match (got_xn.as_ref(), want_xn_v.as_ref(), rank0_xn.as_ref()) {
+                                        (Some(g), Some(w), Some(r0)) => {
+                                            let got_xn_v = values(g)?;
+                                            assert_eq!(
+                                                &got_xn_v, r0,
+                                                "fused moe_finalize xn cross-rank bit-exact hidden={hidden} tokens={tokens} shared={with_shared} pass={pass} rank={rank}"
+                                            );
+                                            let xn_err = rel_l2_slice(&got_xn_v, w);
+                                            assert!(
+                                                xn_err < 2e-3,
+                                                "fused moe_finalize xn rel_err={xn_err} hidden={hidden} tokens={tokens} shared={with_shared} pass={pass} rank={rank}"
+                                            );
+                                        }
+                                        (None, None, None) => {}
+                                        _ => panic!("norm output presence mismatch"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            done.store(true, Ordering::SeqCst);
             Ok(())
         }
 

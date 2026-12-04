@@ -14,10 +14,13 @@ constexpr int K_QUAD_PAIRS = 2;
 constexpr int ROWS_PER_QUAD_PAIR = 8;
 constexpr int TILE_ROWS = ROW_QUAD_PAIRS * ROWS_PER_QUAD_PAIR;
 constexpr int CTA_ROWS_MED = 32;
+constexpr int CTA_ROWS_WIDE40 = 40;
 constexpr int CTA_ROWS_LARGE = 64;
-constexpr int MED_N_THRESHOLD = 2560;
+constexpr int MED_N_THRESHOLD = 2048;
+constexpr int WIDE40_MIN_N = 2560;
 constexpr int LARGE_N_THRESHOLD = 4096;
 constexpr int NARROW_MAX_N = 1024;
+constexpr int NARROW_BATCH64_MAX_N = 256;
 constexpr int NARROW_THRESHOLD_K = 1024;
 constexpr int TOKEN_COLS = ROWS_PER_QUAD_PAIR;
 constexpr int BATCH32_COLS = 32;
@@ -69,6 +72,15 @@ constexpr int WIDE8_K128_SLICE_VECS = WIDE8_K128_SLICE_HALVES / v100_gemv::HALVE
 constexpr int WIDE8_W_K128_LOADS = (WIDE8_ROWS * K128_W8_U4_VECS) / WIDE_THREADS;
 constexpr int WIDE8_X_K128_VECS = TOKEN_COLS * K128_F16_VECS;
 constexpr int WIDE8_K128_STAGE_HALVES = (WIDE8_ROWS + TOKEN_COLS) * K128_PITCH;
+constexpr int WIDE40_WARPS = 10;
+constexpr int WIDE40_THREADS = WIDE40_WARPS * WARP;
+constexpr int WIDE40_MIN_BLOCKS = 3;
+constexpr int WIDE40_ROW_BLOCKS = CTA_ROWS_WIDE40 / ROWS_PER_QUAD_PAIR;
+constexpr int WIDE40_K_BLKS = WIDE40_WARPS / WIDE40_ROW_BLOCKS;
+constexpr int WIDE40_K_SPLITS = WIDE40_K_BLKS * QUAD_PAIRS_PER_WARP;
+constexpr int WIDE40_SLICE_HALVES = K128_SEGMENT / WIDE40_K_SPLITS;
+constexpr int WIDE40_SLICE_VECS = WIDE40_SLICE_HALVES / v100_gemv::HALVES_PER_VEC;
+constexpr int WIDE40_STAGE_HALVES = (CTA_ROWS_WIDE40 + TOKEN_COLS) * K128_PITCH;
 constexpr int NARROW_ROWS = ROWS_PER_QUAD_PAIR;
 constexpr int NARROW_SEGMENT = 256;
 constexpr int NARROW_K_SPLITS = WIDE_WARPS;
@@ -83,6 +95,14 @@ constexpr int NARROW_W8_U4_LOADS = NARROW_ROWS * NARROW_W8_U4_VECS;
 constexpr int NARROW_W_LOADS = (NARROW_ROWS * NARROW_VECS_PER_SEG) / NARROW_THREADS;
 constexpr int NARROW_X_LOADS = (BATCH40_COLS * NARROW_VECS_PER_SEG) / NARROW_THREADS;
 constexpr int NARROW_STAGE_HALVES = (NARROW_ROWS + BATCH40_COLS) * NARROW_PITCH;
+constexpr int NARROW32_X_LOADS = (BATCH32_COLS * NARROW_VECS_PER_SEG) / NARROW_THREADS;
+constexpr int NARROW32_STAGE_HALVES = (NARROW_ROWS + BATCH32_COLS) * NARROW_PITCH;
+constexpr int NARROW8_SLICE_HALVES = SEGMENT / QUAD_PAIRS_PER_WARP;
+constexpr int NARROW8_SLICE_VECS = NARROW8_SLICE_HALVES / v100_gemv::HALVES_PER_VEC;
+constexpr int NARROW8_LOADS_W = (NARROW_ROWS * VECS_PER_SEGMENT) / WARP;
+constexpr int NARROW8_LOADS_X = (TOKEN_COLS * VECS_PER_SEGMENT) / WARP;
+constexpr int NARROW8_WARP_STAGE_HALVES = (NARROW_ROWS + TOKEN_COLS) * STAGE_PITCH;
+constexpr int NARROW8_STAGE_HALVES = WARPS * NARROW8_WARP_STAGE_HALVES;
 constexpr int SHFL_QP_STEP0 = 4;
 constexpr int SHFL_QP_STEP1 = 8;
 constexpr int QUANT_THREADS = 256;
@@ -120,6 +140,13 @@ static_assert(WIDE8_X_K128_VECS <= WIDE_THREADS, "wide M<=8 X K128 tile loads in
 static_assert(WIDE8_K128_SLICE_VECS * WIDE8_K_SPLITS == K128_F16_VECS, "wide M<=8 K128 slice splits evenly");
 static_assert(WIDE8_K_SPLITS * TOKEN_COLS * WIDE8_ROWS * sizeof(float) <= WIDE8_K128_STAGE_HALVES * sizeof(__half),
               "wide M<=8 K128 partial sums fit inside stage shared memory");
+static_assert(WIDE40_ROW_BLOCKS * WIDE40_K_BLKS == WIDE40_WARPS, "wide40 warps cover row and K blocks");
+static_assert(CTA_ROWS_WIDE40 * K128_W8_U4_VECS == WIDE40_THREADS, "wide40 W8 K128 loads 1 uint4 per thread");
+static_assert(WIDE8_X_K128_VECS <= WIDE40_THREADS, "wide40 X K128 tile loads in one pass");
+static_assert(WIDE40_SLICE_VECS * WIDE40_K_SPLITS == K128_F16_VECS, "wide40 K128 slice splits evenly");
+static_assert(TOKEN_COLS * CTA_ROWS_WIDE40 == WIDE40_THREADS, "wide40 epilogue maps 1 output per thread");
+static_assert(WIDE40_K_BLKS * TOKEN_COLS * CTA_ROWS_WIDE40 * sizeof(float) <= WIDE40_STAGE_HALVES * sizeof(__half),
+              "wide40 K-split partial sums fit inside stage shared memory");
 static_assert(NARROW_W_LOADS * NARROW_THREADS == NARROW_ROWS * NARROW_VECS_PER_SEG, "narrow W tile splits evenly");
 static_assert(NARROW_W8_U4_LOADS <= NARROW_THREADS, "narrow W8 K256 tile loads in one pass");
 static_assert(NARROW_X_LOADS * NARROW_THREADS == BATCH40_COLS * NARROW_VECS_PER_SEG, "narrow X40 tile splits evenly");
@@ -127,9 +154,21 @@ static_assert(NARROW_TAIL_VECS * QUAD_PAIRS_PER_WARP == NARROW_SLICE_VECS,
               "narrow tail K slice splits evenly across quad-pairs");
 static_assert(NARROW_K_SPLITS * BATCH40_COLS * NARROW_ROWS * sizeof(float) <= NARROW_STAGE_HALVES * sizeof(__half),
               "narrow M<=40 K-split partial sums fit inside stage shared memory");
+static_assert(NARROW32_X_LOADS * NARROW_THREADS == BATCH32_COLS * NARROW_VECS_PER_SEG, "narrow X32 tile splits evenly");
+static_assert(NARROW_K_SPLITS * BATCH32_COLS * NARROW_ROWS * sizeof(float) <= NARROW32_STAGE_HALVES * sizeof(__half),
+              "narrow M<=32 K-split partial sums fit inside stage shared memory");
+static_assert(NARROW8_LOADS_W * WARP == NARROW_ROWS * VECS_PER_SEGMENT, "narrow M<=8 W tile splits evenly");
+static_assert(NARROW8_LOADS_X * WARP == TOKEN_COLS * VECS_PER_SEGMENT, "narrow M<=8 X tile splits evenly");
+static_assert(NARROW8_SLICE_VECS * QUAD_PAIRS_PER_WARP == VECS_PER_SEGMENT, "narrow M<=8 K slice splits evenly");
+static_assert(WARPS * TOKEN_COLS * NARROW_ROWS * sizeof(float) <= NARROW8_STAGE_HALVES * sizeof(__half),
+              "narrow M<=8 partial sums fit inside stage shared memory");
 
 inline bool applies(int tokens, int k) {
   return tokens >= MIN_TOKENS && tokens <= MAX_TOKENS && k > 0 && k % v100_gemv::HALVES_PER_VEC == 0;
+}
+
+inline bool w8_u4_aligned(const void *w, int k) {
+  return k % K128_W8_ALIGN == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0u;
 }
 
 __device__ __forceinline__ void mma_m8n8k4(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
@@ -361,6 +400,113 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS_8)
 }
 
 template <bool W8, bool GLU>
+__global__ void __launch_bounds__(THREADS, MIN_BLOCKS_8)
+    dense_tc_8_narrow_kernel(v100_gemv::XRows xr, const void *__restrict__ w, const float *__restrict__ scales,
+                             const __half *__restrict__ bias, SplitOut out, int tokens, int n, int k) {
+  __shared__ __align__(16) __half stage[NARROW8_STAGE_HALVES];
+  const int warp = threadIdx.x / WARP;
+  const int lane = threadIdx.x % WARP;
+  const int quad_pair = (lane >> 2) & 3;
+  const int slot = slot_of(lane);
+  __half *w_tile = stage + warp * NARROW8_WARP_STAGE_HALVES;
+  __half *x_tile = w_tile + NARROW_ROWS * STAGE_PITCH;
+  const int load_row = lane / VECS_PER_SEGMENT;
+  const int load_vec = lane % VECS_PER_SEGMENT;
+  const int tile_base = blockIdx.x * NARROW_ROWS;
+
+  const int segments = (k + SEGMENT - 1) / SEGMENT;
+  const int per_warp = segments / WARPS;
+  const int extra = segments % WARPS;
+  const int first = warp * per_warp + (warp < extra ? warp : extra);
+  const int count = per_warp + (warp < extra ? 1 : 0);
+
+  float acc[8] = {};
+  typename RawWVec<W8>::Type w_raw[NARROW8_LOADS_W];
+  uint4 xv[NARROW8_LOADS_X];
+  const auto load_raw = [&](int segment) {
+    const int col = segment * SEGMENT + load_vec * v100_gemv::HALVES_PER_VEC;
+#pragma unroll
+    for (int m = 0; m < NARROW8_LOADS_W; ++m) {
+      const int row = min(tile_base + load_row + ROWS_PER_LOAD * m, n - 1);
+      w_raw[m] = load_w_raw<W8>(w, row, k, col);
+    }
+#pragma unroll
+    for (int m = 0; m < NARROW8_LOADS_X; ++m) {
+      const int token = min(load_row + ROWS_PER_LOAD * m, tokens - 1);
+      xv[m] = col < k ? v100_gemv::load_x<GLU>(xr, token, col / v100_gemv::HALVES_PER_VEC)
+                      : make_uint4(0, 0, 0, 0);
+    }
+  };
+  const auto store = [&]() {
+#pragma unroll
+    for (int m = 0; m < NARROW8_LOADS_W; ++m) {
+      *reinterpret_cast<uint4 *>(w_tile + (load_row + ROWS_PER_LOAD * m) * STAGE_PITCH +
+                                 load_vec * v100_gemv::HALVES_PER_VEC) = unpack_w_raw<W8>(w_raw[m]);
+    }
+#pragma unroll
+    for (int m = 0; m < NARROW8_LOADS_X; ++m) {
+      *reinterpret_cast<uint4 *>(x_tile + (load_row + ROWS_PER_LOAD * m) * STAGE_PITCH +
+                                 load_vec * v100_gemv::HALVES_PER_VEC) = xv[m];
+    }
+  };
+  if (count > 0) {
+    load_raw(first);
+  }
+  const int k_offset = quad_pair * NARROW8_SLICE_HALVES;
+  const __half *a_row = w_tile + slot * STAGE_PITCH + k_offset;
+  const __half *b_row = x_tile + slot * STAGE_PITCH + k_offset;
+  for (int i = 0; i < count; ++i) {
+    __syncwarp();
+    store();
+    __syncwarp();
+    if (i + 1 < count) {
+      load_raw(first + i + 1);
+    }
+#pragma unroll
+    for (int c = 0; c < NARROW8_SLICE_VECS; ++c) {
+      const uint4 a = *reinterpret_cast<const uint4 *>(a_row + c * v100_gemv::HALVES_PER_VEC);
+      const uint4 b = *reinterpret_cast<const uint4 *>(b_row + c * v100_gemv::HALVES_PER_VEC);
+      mma_m8n8k4(acc, a.x, a.y, b.x, b.y);
+      mma_m8n8k4(acc, a.z, a.w, b.z, b.w);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < ROWS_PER_QUAD_PAIR; ++i) {
+    acc[i] += __shfl_xor_sync(v100_gemv::FULL_MASK, acc[i], SHFL_QP_STEP0);
+    acc[i] += __shfl_xor_sync(v100_gemv::FULL_MASK, acc[i], SHFL_QP_STEP1);
+  }
+  __syncthreads();
+  float *partial = reinterpret_cast<float *>(stage);
+  if (quad_pair == 0) {
+#pragma unroll
+    for (int i = 0; i < ROWS_PER_QUAD_PAIR; ++i) {
+      partial[(warp * TOKEN_COLS + acc_col(lane, i)) * NARROW_ROWS + acc_row(lane, i)] = acc[i];
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < TOKEN_COLS * NARROW_ROWS) {
+    const int r = threadIdx.x % NARROW_ROWS;
+    const int t = threadIdx.x / NARROW_ROWS;
+    const int row = tile_base + r;
+    if (t >= tokens || row >= n) {
+      return;
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int ks = 0; ks < WARPS; ++ks) {
+      sum += partial[(ks * TOKEN_COLS + t) * NARROW_ROWS + r];
+    }
+    if constexpr (W8) {
+      sum *= scales[row];
+    }
+    if (bias != nullptr) {
+      sum += __half2float(bias[row]);
+    }
+    v100_gemv::write_split_elem(out, row, t, __float2half_rn(sum));
+  }
+}
+
+template <bool W8, bool GLU>
 __global__ void __launch_bounds__(WIDE_THREADS, batch_min_blocks(WIDE8_ROWS, GLU))
     dense_tc_8_wide_kernel(v100_gemv::XRows xr, const void *__restrict__ w, const float *__restrict__ scales,
                            const __half *__restrict__ bias, SplitOut out, int tokens, int n, int k) {
@@ -482,32 +628,47 @@ __global__ void __launch_bounds__(WIDE_THREADS, batch_min_blocks(WIDE8_ROWS, GLU
   }
 }
 
-template <bool GLU>
-__global__ void __launch_bounds__(WIDE_THREADS, batch_min_blocks(WIDE8_ROWS, GLU))
+template <bool GLU, int CTA_ROWS = WIDE8_ROWS>
+__global__ void __launch_bounds__(WIDE_THREADS, batch_min_blocks(CTA_ROWS, GLU))
     dense_tc_8_wide_w8_k128_kernel(v100_gemv::XRows xr, const void *__restrict__ w, const float *__restrict__ scales,
                                    const __half *__restrict__ bias, SplitOut out, int tokens, int n, int k) {
-  __shared__ __align__(16) __half stage[WIDE8_K128_STAGE_HALVES];
+  constexpr int ROW_BLOCKS = CTA_ROWS / TILE_ROWS;
+  constexpr int K_BLKS = WIDE_WARPS / ROW_BLOCKS;
+  constexpr int K_SPLITS = K_BLKS * K_QUAD_PAIRS;
+  constexpr int SLICE_HALVES = K128_SEGMENT / K_SPLITS;
+  constexpr int SLICE_VECS = SLICE_HALVES / v100_gemv::HALVES_PER_VEC;
+  constexpr int W_LOADS = (CTA_ROWS * K128_W8_U4_VECS) / WIDE_THREADS;
+  constexpr int STAGE_HALVES = (CTA_ROWS + TOKEN_COLS) * K128_PITCH;
+  constexpr int T_STRIDE = WIDE_THREADS / CTA_ROWS;
+  static_assert(ROW_BLOCKS * K_BLKS == WIDE_WARPS, "wide M<=8 K128 warps cover row and K blocks");
+  static_assert(W_LOADS * WIDE_THREADS == CTA_ROWS * K128_W8_U4_VECS, "wide M<=8 W8 K128 tile splits evenly");
+  static_assert(SLICE_VECS * K_SPLITS == K128_F16_VECS, "wide M<=8 K128 slice splits evenly");
+  static_assert(TOKEN_COLS % T_STRIDE == 0, "wide M<=8 K128 token cols split evenly across threads");
+  static_assert(K_SPLITS * TOKEN_COLS * CTA_ROWS * sizeof(float) <= STAGE_HALVES * sizeof(__half),
+                "wide M<=8 K128 partial sums fit inside stage shared memory");
+
+  __shared__ __align__(16) __half stage[STAGE_HALVES];
   __half *w_sh = stage;
-  __half *x_sh = stage + WIDE8_ROWS * K128_PITCH;
+  __half *x_sh = stage + CTA_ROWS * K128_PITCH;
   const int tid = threadIdx.x;
   const int warp = tid / WARP;
   const int lane = tid % WARP;
-  const int r_blk = warp % WIDE8_ROW_BLOCKS;
-  const int k_blk = warp / WIDE8_ROW_BLOCKS;
+  const int r_blk = warp % ROW_BLOCKS;
+  const int k_blk = warp / ROW_BLOCKS;
   const int quad_pair = (lane >> 2) & 3;
   const int qp_row = quad_pair & 1;
   const int qp_k = quad_pair >> 1;
   const int k_split = k_blk * K_QUAD_PAIRS + qp_k;
   const int slot = slot_of(lane);
-  const int tile_base = blockIdx.x * WIDE8_ROWS;
+  const int tile_base = blockIdx.x * CTA_ROWS;
   const int segments = (k + K128_SEGMENT - 1) / K128_SEGMENT;
 
   float acc[8] = {};
-  uint4 w_raw[WIDE8_W_K128_LOADS];
+  uint4 w_raw[W_LOADS];
   uint4 xv = make_uint4(0, 0, 0, 0);
   const auto load_raw = [&](int seg) {
 #pragma unroll
-    for (int m = 0; m < WIDE8_W_K128_LOADS; ++m) {
+    for (int m = 0; m < W_LOADS; ++m) {
       const int wi = tid + m * WIDE_THREADS;
       const int w_r = wi / K128_W8_U4_VECS;
       const int w_vec = wi % K128_W8_U4_VECS;
@@ -524,7 +685,7 @@ __global__ void __launch_bounds__(WIDE_THREADS, batch_min_blocks(WIDE8_ROWS, GLU
   };
   const auto store = [&]() {
 #pragma unroll
-    for (int m = 0; m < WIDE8_W_K128_LOADS; ++m) {
+    for (int m = 0; m < W_LOADS; ++m) {
       const int wi = tid + m * WIDE_THREADS;
       const int w_r = wi / K128_W8_U4_VECS;
       const int w_vec = wi % K128_W8_U4_VECS;
@@ -540,7 +701,7 @@ __global__ void __launch_bounds__(WIDE_THREADS, batch_min_blocks(WIDE8_ROWS, GLU
   load_raw(0);
   store();
   __syncthreads();
-  const int k_offset = k_split * WIDE8_K128_SLICE_HALVES;
+  const int k_offset = k_split * SLICE_HALVES;
   const __half *a_row = w_sh + (r_blk * TILE_ROWS + tile_row_of(qp_row, slot)) * K128_PITCH + k_offset;
   const __half *b_row = x_sh + slot * K128_PITCH + k_offset;
   for (int seg = 0; seg < segments; ++seg) {
@@ -548,7 +709,7 @@ __global__ void __launch_bounds__(WIDE_THREADS, batch_min_blocks(WIDE8_ROWS, GLU
       load_raw(seg + 1);
     }
 #pragma unroll
-    for (int c = 0; c < WIDE8_K128_SLICE_VECS; ++c) {
+    for (int c = 0; c < SLICE_VECS; ++c) {
       const uint4 a = *reinterpret_cast<const uint4 *>(a_row + c * v100_gemv::HALVES_PER_VEC);
       const uint4 b = *reinterpret_cast<const uint4 *>(b_row + c * v100_gemv::HALVES_PER_VEC);
       mma_m8n8k4(acc, a.x, a.y, b.x, b.y);
@@ -566,11 +727,11 @@ __global__ void __launch_bounds__(WIDE_THREADS, batch_min_blocks(WIDE8_ROWS, GLU
   for (int i = 0; i < ROWS_PER_QUAD_PAIR; ++i) {
     const int r = r_blk * TILE_ROWS + tile_row_of(qp_row, acc_row(lane, i));
     const int t = acc_col(lane, i);
-    partial[(k_split * TOKEN_COLS + t) * WIDE8_ROWS + r] = acc[i];
+    partial[(k_split * TOKEN_COLS + t) * CTA_ROWS + r] = acc[i];
   }
   __syncthreads();
 
-  const int r = tid % WIDE8_ROWS;
+  const int r = tid % CTA_ROWS;
   const int row = tile_base + r;
   if (row >= n) {
     return;
@@ -578,16 +739,15 @@ __global__ void __launch_bounds__(WIDE_THREADS, batch_min_blocks(WIDE8_ROWS, GLU
   const float sc = scales[row];
   const float b_val = bias != nullptr ? __half2float(bias[row]) : 0.0f;
   const SplitRow sr = resolve_split_row(out, row);
-  constexpr int T_STRIDE = WIDE_THREADS / WIDE8_ROWS;
-  const int t_init = tid / WIDE8_ROWS;
+  const int t_init = tid / CTA_ROWS;
 #pragma unroll
   for (int s = 0; s < TOKEN_COLS / T_STRIDE; ++s) {
     const int t = t_init + s * T_STRIDE;
     if (t < tokens) {
-      float sum = partial[t * WIDE8_ROWS + r];
+      float sum = partial[t * CTA_ROWS + r];
 #pragma unroll
-      for (int ks = 1; ks < WIDE8_K_SPLITS; ++ks) {
-        sum += partial[(ks * TOKEN_COLS + t) * WIDE8_ROWS + r];
+      for (int ks = 1; ks < K_SPLITS; ++ks) {
+        sum += partial[(ks * TOKEN_COLS + t) * CTA_ROWS + r];
       }
       sum *= sc;
       if (bias != nullptr) {
@@ -596,6 +756,106 @@ __global__ void __launch_bounds__(WIDE_THREADS, batch_min_blocks(WIDE8_ROWS, GLU
       sr.dst[(size_t)t * sr.width] = __float2half_rn(sum);
     }
   }
+}
+
+// Single-wave 40-row W8 K=128 kernel for 2560 < N < 4096 (e.g. N=2624 -> 66 CTAs, N=3088 -> 78 CTAs <= 80 SMs).
+template <bool GLU>
+__global__ void __launch_bounds__(WIDE40_THREADS, WIDE40_MIN_BLOCKS)
+    dense_tc_8_wide40_w8_k128_kernel(v100_gemv::XRows xr, const void *__restrict__ w, const float *__restrict__ scales,
+                                     const __half *__restrict__ bias, SplitOut out, int tokens, int n, int k) {
+  __shared__ __align__(16) __half stage[WIDE40_STAGE_HALVES];
+  __half *w_sh = stage;
+  __half *x_sh = stage + CTA_ROWS_WIDE40 * K128_PITCH;
+  const int tid = threadIdx.x;
+  const int warp = tid / WARP;
+  const int lane = tid % WARP;
+  const int r_blk = warp % WIDE40_ROW_BLOCKS;
+  const int k_blk = warp / WIDE40_ROW_BLOCKS;
+  const int quad_pair = (lane >> 2) & 3;
+  const int k_split = k_blk * QUAD_PAIRS_PER_WARP + quad_pair;
+  const int slot = slot_of(lane);
+  const int tile_base = blockIdx.x * CTA_ROWS_WIDE40;
+  const int segments = (k + K128_SEGMENT - 1) / K128_SEGMENT;
+  const int w_r = tid / K128_W8_U4_VECS;
+  const int w_vec = tid % K128_W8_U4_VECS;
+  const int w_row = min(tile_base + w_r, n - 1);
+
+  float acc[8] = {};
+  uint4 w_raw = make_uint4(0, 0, 0, 0);
+  uint4 xv = make_uint4(0, 0, 0, 0);
+  const auto load_raw = [&](int seg) {
+    const int w_col = seg * K128_SEGMENT + w_vec * K128_W8_ALIGN;
+    w_raw = load_w8_u4<true>(w, w_row, k, w_col);
+    if (tid < WIDE8_X_K128_VECS) {
+      const int tok = min(tid / K128_F16_VECS, tokens - 1);
+      const int x_vec = tid % K128_F16_VECS;
+      const int x_col = seg * K128_SEGMENT + x_vec * v100_gemv::HALVES_PER_VEC;
+      xv = x_col < k ? v100_gemv::load_x<GLU>(xr, tok, x_col / v100_gemv::HALVES_PER_VEC)
+                     : make_uint4(0, 0, 0, 0);
+    }
+  };
+  const auto store = [&]() {
+    store_w8_u4_unpacked(w_sh + w_r * K128_PITCH + (W8_U4_F16_VECS * w_vec) * v100_gemv::HALVES_PER_VEC, w_raw);
+    if (tid < WIDE8_X_K128_VECS) {
+      const int tok = tid / K128_F16_VECS;
+      const int x_vec = tid % K128_F16_VECS;
+      *reinterpret_cast<uint4 *>(x_sh + tok * K128_PITCH + x_vec * v100_gemv::HALVES_PER_VEC) = xv;
+    }
+  };
+
+  load_raw(0);
+  store();
+  __syncthreads();
+  const int k_offset = k_split * WIDE40_SLICE_HALVES;
+  const __half *a_row = w_sh + (r_blk * ROWS_PER_QUAD_PAIR + slot) * K128_PITCH + k_offset;
+  const __half *b_row = x_sh + slot * K128_PITCH + k_offset;
+  for (int seg = 0; seg < segments; ++seg) {
+    if (seg + 1 < segments) {
+      load_raw(seg + 1);
+    }
+#pragma unroll
+    for (int c = 0; c < WIDE40_SLICE_VECS; ++c) {
+      const uint4 a = *reinterpret_cast<const uint4 *>(a_row + c * v100_gemv::HALVES_PER_VEC);
+      const uint4 b = *reinterpret_cast<const uint4 *>(b_row + c * v100_gemv::HALVES_PER_VEC);
+      mma_m8n8k4(acc, a.x, a.y, b.x, b.y);
+      mma_m8n8k4(acc, a.z, a.w, b.z, b.w);
+    }
+    if (seg + 1 < segments) {
+      __syncthreads();
+      store();
+      __syncthreads();
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < ROWS_PER_QUAD_PAIR; ++i) {
+    acc[i] += __shfl_xor_sync(v100_gemv::FULL_MASK, acc[i], SHFL_QP_STEP0);
+    acc[i] += __shfl_xor_sync(v100_gemv::FULL_MASK, acc[i], SHFL_QP_STEP1);
+  }
+  __syncthreads();
+  float *partial = reinterpret_cast<float *>(stage);
+  if (quad_pair == 0) {
+#pragma unroll
+    for (int i = 0; i < ROWS_PER_QUAD_PAIR; ++i) {
+      const int r = r_blk * ROWS_PER_QUAD_PAIR + acc_row(lane, i);
+      const int t = acc_col(lane, i);
+      partial[(k_blk * TOKEN_COLS + t) * CTA_ROWS_WIDE40 + r] = acc[i];
+    }
+  }
+  __syncthreads();
+
+  const int r = tid % CTA_ROWS_WIDE40;
+  const int t = tid / CTA_ROWS_WIDE40;
+  const int row = tile_base + r;
+  if (row >= n || t >= tokens) {
+    return;
+  }
+  float sum = partial[t * CTA_ROWS_WIDE40 + r] + partial[(TOKEN_COLS + t) * CTA_ROWS_WIDE40 + r];
+  sum *= scales[row];
+  if (bias != nullptr) {
+    sum += __half2float(bias[row]);
+  }
+  const SplitRow sr = resolve_split_row(out, row);
+  sr.dst[(size_t)t * sr.width] = __float2half_rn(sum);
 }
 
 template <bool W8, bool GLU, int CTA_ROWS>
@@ -1264,6 +1524,135 @@ __global__ void __launch_bounds__(NARROW_THREADS, NARROW_MIN_BLOCKS)
 }
 
 template <bool W8, bool GLU>
+__global__ void __launch_bounds__(NARROW_THREADS, NARROW_MIN_BLOCKS)
+    dense_tc_32_narrow_kernel(v100_gemv::XRows xr, const void *__restrict__ w, const float *__restrict__ scales,
+                              const __half *__restrict__ bias, SplitOut out, int tokens, int n, int k) {
+  __shared__ __align__(16) __half stage[NARROW32_STAGE_HALVES];
+  __half *w_sh = stage;
+  __half *x_sh = stage + NARROW_ROWS * NARROW_PITCH;
+  const int tid = threadIdx.x;
+  const int warp = tid / WARP;
+  const int lane = tid % WARP;
+  const int k_split = warp;
+  const int quad_pair = (lane >> 2) & 3;
+  const int slot = slot_of(lane);
+  const int tile_base = blockIdx.x * NARROW_ROWS;
+  const int tok_base = blockIdx.y * BATCH32_COLS;
+  const int segments = (k + NARROW_SEGMENT - 1) / NARROW_SEGMENT;
+
+  float acc[8] = {};
+  uint4 w_raw[NARROW_W_LOADS] = {};
+  uint4 xv[NARROW32_X_LOADS];
+  const auto load_raw = [&](int seg) {
+    if constexpr (W8) {
+      if (tid < NARROW_W8_U4_LOADS) {
+        const int w_r = tid / NARROW_W8_U4_VECS;
+        const int w_vec = tid % NARROW_W8_U4_VECS;
+        const int w_col = seg * NARROW_SEGMENT + w_vec * K128_W8_ALIGN;
+        w_raw[0] = load_w8_u4<false>(w, min(tile_base + w_r, n - 1), k, w_col);
+      }
+    } else {
+#pragma unroll
+      for (int m = 0; m < NARROW_W_LOADS; ++m) {
+        const int wi = tid + m * NARROW_THREADS;
+        const int w_r = wi / NARROW_VECS_PER_SEG;
+        const int w_vec = wi % NARROW_VECS_PER_SEG;
+        const int w_col = seg * NARROW_SEGMENT + w_vec * v100_gemv::HALVES_PER_VEC;
+        w_raw[m] = load_w_raw<false>(w, min(tile_base + w_r, n - 1), k, w_col);
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < NARROW32_X_LOADS; ++m) {
+      const int xi = tid + m * NARROW_THREADS;
+      const int tok = min(tok_base + xi / NARROW_VECS_PER_SEG, tokens - 1);
+      const int x_vec = xi % NARROW_VECS_PER_SEG;
+      const int x_col = seg * NARROW_SEGMENT + x_vec * v100_gemv::HALVES_PER_VEC;
+      xv[m] = x_col < k ? v100_gemv::load_x<GLU>(xr, tok, x_col / v100_gemv::HALVES_PER_VEC)
+                        : make_uint4(0, 0, 0, 0);
+    }
+  };
+  const auto store = [&]() {
+    if constexpr (W8) {
+      if (tid < NARROW_W8_U4_LOADS) {
+        const int w_r = tid / NARROW_W8_U4_VECS;
+        const int w_vec = tid % NARROW_W8_U4_VECS;
+        store_w8_u4_unpacked(w_sh + w_r * NARROW_PITCH + (W8_U4_F16_VECS * w_vec) * v100_gemv::HALVES_PER_VEC,
+                             w_raw[0]);
+      }
+    } else {
+#pragma unroll
+      for (int m = 0; m < NARROW_W_LOADS; ++m) {
+        const int wi = tid + m * NARROW_THREADS;
+        const int w_r = wi / NARROW_VECS_PER_SEG;
+        const int w_vec = wi % NARROW_VECS_PER_SEG;
+        *reinterpret_cast<uint4 *>(w_sh + w_r * NARROW_PITCH + w_vec * v100_gemv::HALVES_PER_VEC) = w_raw[m];
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < NARROW32_X_LOADS; ++m) {
+      const int xi = tid + m * NARROW_THREADS;
+      const int tok = xi / NARROW_VECS_PER_SEG;
+      const int x_vec = xi % NARROW_VECS_PER_SEG;
+      *reinterpret_cast<uint4 *>(x_sh + tok * NARROW_PITCH + x_vec * v100_gemv::HALVES_PER_VEC) = xv[m];
+    }
+  };
+
+  load_raw(0);
+  store();
+  __syncthreads();
+  const int k_off = k_split * NARROW_SLICE_HALVES;
+  const __half *a_row = w_sh + slot * NARROW_PITCH + k_off;
+  const __half *b_row = x_sh + (quad_pair * ROWS_PER_QUAD_PAIR + slot) * NARROW_PITCH + k_off;
+  for (int seg = 0; seg < segments; ++seg) {
+    if (seg + 1 < segments) {
+      load_raw(seg + 1);
+    }
+#pragma unroll
+    for (int c = 0; c < NARROW_SLICE_VECS; ++c) {
+      const uint4 a = *reinterpret_cast<const uint4 *>(a_row + c * v100_gemv::HALVES_PER_VEC);
+      const uint4 b = *reinterpret_cast<const uint4 *>(b_row + c * v100_gemv::HALVES_PER_VEC);
+      mma_m8n8k4(acc, a.x, a.y, b.x, b.y);
+      mma_m8n8k4(acc, a.z, a.w, b.z, b.w);
+    }
+    if (seg + 1 < segments) {
+      __syncthreads();
+      store();
+      __syncthreads();
+    }
+  }
+  __syncthreads();
+  float *partial = reinterpret_cast<float *>(stage);
+#pragma unroll
+  for (int i = 0; i < ROWS_PER_QUAD_PAIR; ++i) {
+    const int r = acc_row(lane, i);
+    const int t_local = quad_pair * ROWS_PER_QUAD_PAIR + acc_col(lane, i);
+    partial[(k_split * BATCH32_COLS + t_local) * NARROW_ROWS + r] = acc[i];
+  }
+  __syncthreads();
+
+  const int r = tid % NARROW_ROWS;
+  const int t_local = tid / NARROW_ROWS;
+  const int row = tile_base + r;
+  const int t = tok_base + t_local;
+  if (row >= n || t >= tokens) {
+    return;
+  }
+  float sum = partial[t_local * NARROW_ROWS + r];
+#pragma unroll
+  for (int ks = 1; ks < NARROW_K_SPLITS; ++ks) {
+    sum += partial[(ks * BATCH32_COLS + t_local) * NARROW_ROWS + r];
+  }
+  if constexpr (W8) {
+    sum *= scales[row];
+  }
+  if (bias != nullptr) {
+    sum += __half2float(bias[row]);
+  }
+  const SplitRow sr = resolve_split_row(out, row);
+  sr.dst[(size_t)t * sr.width] = __float2half_rn(sum);
+}
+
+template <bool W8, bool GLU>
 __global__ void __launch_bounds__(THREADS, MIN_BLOCKS_BATCH)
     dense_tc_64_kernel(v100_gemv::XRows xr, const void *__restrict__ w, const float *__restrict__ scales,
                        const __half *__restrict__ bias, SplitOut out, int tokens, int n, int k) {
@@ -1488,30 +1877,55 @@ template <bool W8, bool GLU>
 inline cudaError_t launch_tc_any(const v100_gemv::XRows &xr, const void *w, const float *scales, const void *bias,
                                  const SplitOut &out, int tokens, int n, int k, cudaStream_t stream) {
   const __half *b = static_cast<const __half *>(bias);
+  const bool u4_w8 = w8_u4_aligned(w, k);
   if (tokens <= TOKEN_COLS) {
     if (n >= LARGE_N_THRESHOLD) {
       const int grid_x = (n + WIDE8_ROWS - 1) / WIDE8_ROWS;
       if constexpr (W8) {
-        if (k % K128_W8_ALIGN == 0) {
-          dense_tc_8_wide_w8_k128_kernel<GLU>
+        if (u4_w8) {
+          dense_tc_8_wide_w8_k128_kernel<GLU, CTA_ROWS_LARGE>
               <<<grid_x, WIDE_THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
           return cudaGetLastError();
         }
       }
       dense_tc_8_wide_kernel<W8, GLU><<<grid_x, WIDE_THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
     } else {
-      const int grid_x = (n + TILE_ROWS - 1) / TILE_ROWS;
-      dense_tc_8_kernel<W8, GLU><<<grid_x, THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
+      if constexpr (W8) {
+        if (n >= MED_N_THRESHOLD && u4_w8) {
+          if (n > WIDE40_MIN_N) {
+            const int grid_x = (n + CTA_ROWS_WIDE40 - 1) / CTA_ROWS_WIDE40;
+            dense_tc_8_wide40_w8_k128_kernel<GLU>
+                <<<grid_x, WIDE40_THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
+            return cudaGetLastError();
+          }
+          const int grid_x = (n + CTA_ROWS_MED - 1) / CTA_ROWS_MED;
+          dense_tc_8_wide_w8_k128_kernel<GLU, CTA_ROWS_MED>
+              <<<grid_x, WIDE_THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
+          return cudaGetLastError();
+        }
+      }
+      if (n <= NARROW_MAX_N && k >= NARROW_THRESHOLD_K) {
+        const int grid_x = (n + NARROW_ROWS - 1) / NARROW_ROWS;
+        dense_tc_8_narrow_kernel<W8, GLU><<<grid_x, THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
+      } else {
+        const int grid_x = (n + TILE_ROWS - 1) / TILE_ROWS;
+        dense_tc_8_kernel<W8, GLU><<<grid_x, THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
+      }
     }
   } else if (tokens <= BATCH40_COLS) {
-    if (n <= NARROW_MAX_N && k >= NARROW_THRESHOLD_K && (!W8 || k % K128_W8_ALIGN == 0)) {
+    if (n <= NARROW_MAX_N && k >= NARROW_THRESHOLD_K && (!W8 || u4_w8)) {
       const int grid_x = (n + NARROW_ROWS - 1) / NARROW_ROWS;
-      dense_tc_40_narrow_kernel<W8, GLU>
-          <<<grid_x, NARROW_THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
+      if (tokens <= BATCH32_COLS) {
+        dense_tc_32_narrow_kernel<W8, GLU>
+            <<<dim3(grid_x, 1), NARROW_THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
+      } else {
+        dense_tc_40_narrow_kernel<W8, GLU>
+            <<<grid_x, NARROW_THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
+      }
       return cudaGetLastError();
     }
     if constexpr (W8 && !GLU) {
-      if (n >= MED_N_THRESHOLD && k >= NARROW_THRESHOLD_K && k % K128_W8_ALIGN == 0) {
+      if (n >= MED_N_THRESHOLD && k >= NARROW_THRESHOLD_K && u4_w8) {
         if (n >= LARGE_N_THRESHOLD) {
           const int grid_x = (n + CTA_ROWS_LARGE - 1) / CTA_ROWS_LARGE;
           dense_tc_40_w8_k128_kernel<CTA_ROWS_LARGE>
@@ -1549,6 +1963,11 @@ inline cudaError_t launch_tc_any(const v100_gemv::XRows &xr, const void *w, cons
       const int grid_x = (n + TILE_ROWS - 1) / TILE_ROWS;
       dense_tc_40_kernel<W8, GLU, TILE_ROWS><<<grid_x, THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
     }
+  } else if (tokens <= BATCH64_COLS && n <= NARROW_BATCH64_MAX_N && k >= NARROW_THRESHOLD_K && (!W8 || u4_w8)) {
+    // Only split 41..=64 across grid.y=2 when N<=256 would starve dense_tc_64 at <=16 CTAs.
+    const int grid_x = (n + NARROW_ROWS - 1) / NARROW_ROWS;
+    const dim3 grid(grid_x, (tokens + BATCH32_COLS - 1) / BATCH32_COLS);
+    dense_tc_32_narrow_kernel<W8, GLU><<<grid, NARROW_THREADS, 0, stream>>>(xr, w, scales, b, out, tokens, n, k);
   } else {
     const int grid_x = (n + TILE_ROWS - 1) / TILE_ROWS;
     const dim3 grid(grid_x, (tokens + BATCH64_COLS - 1) / BATCH64_COLS);

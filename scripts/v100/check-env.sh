@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the machine before the first start. Exit code 1 when something blocks the server, warnings do not.
-# Uses the same GPUS, MODEL_DIR and LISTEN_PORT knobs as start.sh. Swift needs exactly 4 GPUs; other models take any count.
+# Uses the same GPUS, MODEL_DIR and LISTEN_PORT knobs as start.sh. Swift takes 4 or 8 GPUs; Qwen4-35B-A3B takes 2, 4, or 8 GPUs.
 # GGUF model directories (Qwen3.8-27B or Qwen3.8-Flash-Next GSQ-RCO IQ3_S, README 11) are recognized by their *.gguf files.
 . "$(dirname "$(readlink -f "$0")")/env.sh"
 
@@ -81,7 +81,9 @@ else
     count=$((count + 1))
   done
   if [ "$FAMILY" = swift ]; then
-    if [ "$count" -eq 4 ]; then ok "4 GPUs selected ($GPUS)"; else fail "GPUS=$GPUS selects $count GPUs, Swift needs exactly 4"; fi
+    if [ "$count" -eq 4 ] || [ "$count" -eq 8 ]; then ok "$count GPUs selected ($GPUS)"; else fail "GPUS=$GPUS selects $count GPUs, Swift needs 4 or 8"; fi
+  elif [ "$FAMILY" = qwen4-moe ]; then
+    if [ "$count" -eq 2 ] || [ "$count" -eq 4 ] || [ "$count" -eq 8 ]; then ok "$count GPUs selected ($GPUS)"; else fail "GPUS=$GPUS selects $count GPUs, Qwen4-35B-A3B needs 2, 4, or 8"; fi
   elif [ "$count" -ge 1 ]; then
     if [ "$count" -eq 4 ]; then ok "4 GPUs selected ($GPUS)"; else warn "$count GPU(s) selected ($GPUS), only 4 GPUs have been tried with other models"; fi
   else
@@ -105,6 +107,14 @@ elif [ "$FAMILY" = gguf-moe ]; then
     warn "host memory ${mem_gb} GB: the 84 GB of weights are read through the page cache and each rank pins its embedding pages, tested only on 250 GB"
   else
     fail "host memory ${mem_gb} GB, 96 GB at least for the 84 GB Flash-Next GGUF"
+  fi
+elif [ "$FAMILY" = qwen4-moe ]; then
+  if [ "$mem_gb" -ge 64 ]; then
+    ok "host memory ${mem_gb} GB"
+  elif [ "$mem_gb" -ge 32 ]; then
+    warn "host memory ${mem_gb} GB: 64 GB or more recommended when PLE stays in host RAM"
+  else
+    fail "host memory ${mem_gb} GB, 32 GB at least"
   fi
 else
   ok "host memory ${mem_gb} GB"
@@ -188,6 +198,26 @@ elif [ -f "$MODEL_DIR/config.json" ]; then
       fi
     else
       ok "model dir $MODEL_DIR (Swift, text only, $files weight files)"
+    fi
+  elif [ "$FAMILY" = qwen4-moe ]; then
+    files=0
+    missing=0
+    if [ -f "$MODEL_DIR/model.safetensors.index.json" ]; then
+      while IFS= read -r f; do
+        files=$((files + 1))
+        [ -e "$MODEL_DIR/$f" ] || missing=$((missing + 1))
+      done < <(index_files "$MODEL_DIR")
+    fi
+    if [ -f "$MODEL_DIR/model.safetensors.index.json" ]; then
+      if [ "$files" -eq 0 ] || [ "$missing" -ne 0 ]; then
+        fail "model dir $MODEL_DIR: the index names $files weight files, $missing of them missing"
+      else
+        ok "model dir $MODEL_DIR (Qwen4-35B-A3B, $files weight files)"
+      fi
+    elif [ "$weights" -eq 0 ]; then
+      fail "model dir $MODEL_DIR has no *.safetensors"
+    else
+      ok "model dir $MODEL_DIR (Qwen4-35B-A3B, $weights weight file(s))"
     fi
   elif [ "$weights" -eq 0 ]; then
     fail "model dir $MODEL_DIR has no *.safetensors (only safetensors directories are supported)"

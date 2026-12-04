@@ -9,6 +9,7 @@ use candle_core::cuda_backend::CudaDType;
 use candle_core::{Device, Result, Storage, Tensor};
 
 pub(crate) mod argmax;
+pub(crate) mod fp8_moe;
 pub(crate) mod gemv;
 pub(crate) mod gguf;
 #[cfg(feature = "nccl")]
@@ -120,10 +121,7 @@ pub fn device_ptr<T: CudaDType>(t: &Tensor) -> Result<u64> {
     Ok(ptr + (layout.start_offset() * std::mem::size_of::<T>()) as u64)
 }
 
-pub fn sm70(device: &Device) -> bool {
-    let Device::Cuda(cuda) = device else {
-        return false;
-    };
+pub(crate) fn sm70_cuda(cuda: &candle_core::CudaDevice) -> bool {
     if !enabled() {
         return false;
     }
@@ -141,6 +139,13 @@ pub fn sm70(device: &Device) -> bool {
             context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
         matches!((major, minor), (Ok(maj), Ok(min)) if (maj, min) == SM70)
     })
+}
+
+pub fn sm70(device: &Device) -> bool {
+    let Device::Cuda(cuda) = device else {
+        return false;
+    };
+    sm70_cuda(cuda)
 }
 
 extern "C" {

@@ -263,6 +263,7 @@ enum CheckpointTarget {
     Linear,
     Exact(String),
     Module(String),
+    Segment(String),
     Contains(String),
     Regex(TargetRegex),
     Glob(TargetRegex),
@@ -281,11 +282,26 @@ impl CheckpointTarget {
         Ok(Self::Exact(raw.to_string()))
     }
 
-    fn model_opt(raw: &str) -> Result<Self, String> {
+    fn model_opt_ignore(raw: &str) -> Result<Self, String> {
         if raw.contains(['*', '?', '[']) {
             return Ok(Self::Glob(glob_regex(raw)?));
         }
-        Ok(Self::Contains(raw.to_string()))
+        Ok(Self::Segment(raw.to_string()))
+    }
+
+    fn model_opt_target(raw: &str) -> Result<Self, String> {
+        if raw == "Linear" {
+            return Ok(Self::Linear);
+        }
+        if let Some(pattern) = raw.strip_prefix("re:") {
+            return Regex::new(pattern)
+                .map(|regex| Self::Regex(TargetRegex(regex)))
+                .map_err(|err| format!("invalid ModelOpt target regex `{raw}`: {err}"));
+        }
+        if raw.contains(['*', '?', '[']) {
+            return Ok(Self::Glob(glob_regex(raw)?));
+        }
+        Ok(Self::Module(raw.to_string()))
     }
 
     fn matches(&self, prefix: &str) -> bool {
@@ -298,16 +314,23 @@ impl CheckpointTarget {
                         .strip_prefix(target)
                         .is_some_and(|suffix| suffix.starts_with('.'))
             }
+            Self::Segment(target) => matches_dot_segment(prefix, target),
             Self::Contains(target) => prefix.contains(target),
             Self::Regex(regex) | Self::Glob(regex) => regex.0.is_match(prefix),
         }
     }
 
-    fn priority(&self) -> usize {
-        match self {
-            Self::Exact(_) => 0,
-            Self::Module(_) | Self::Contains(_) | Self::Regex(_) | Self::Glob(_) => 1,
-            Self::Linear => 2,
+    fn matches_at_priority(&self, prefix: &str, priority: usize) -> bool {
+        match (priority, self) {
+            (0, Self::Exact(target) | Self::Module(target)) => target == prefix,
+            (1, Self::Module(target)) => prefix
+                .strip_prefix(target)
+                .is_some_and(|suffix| suffix.starts_with('.')),
+            (1, Self::Segment(target)) => matches_dot_segment(prefix, target),
+            (1, Self::Contains(target)) => prefix.contains(target),
+            (1, Self::Regex(regex) | Self::Glob(regex)) => regex.0.is_match(prefix),
+            (2, Self::Linear) => true,
+            _ => false,
         }
     }
 }
@@ -400,8 +423,9 @@ impl CheckpointQuantConfig {
     ) -> Result<CheckpointDirectResolution, String> {
         for rule in &self.rules {
             if rule.targets.iter().any(|target| {
-                target.priority() == priority
-                    && prefixes.iter().any(|prefix| target.matches(prefix))
+                prefixes
+                    .iter()
+                    .any(|prefix| target.matches_at_priority(prefix, priority))
             }) {
                 return match &rule.resolution {
                     CheckpointRuleResolution::Quantized(spec) => {
@@ -552,12 +576,19 @@ impl CheckpointQuantConfig {
             .get("quant_algo")
             .or_else(|| root.get("quant_algo"))
             .and_then(Value::as_str)
-            .ok_or_else(|| "ModelOpt quantization config requires `quant_algo`".to_string())?
-            .to_ascii_uppercase();
+            .map(str::to_ascii_uppercase);
+        let config_groups = config
+            .get("config_groups")
+            .or_else(|| root.get("config_groups"))
+            .and_then(Value::as_object);
+        let quantized_layers = config
+            .get("quantized_layers")
+            .or_else(|| root.get("quantized_layers"))
+            .and_then(Value::as_object);
         let ignore_value = config.get("exclude_modules").or_else(|| root.get("ignore"));
         let mut ignore = optional_string_array(ignore_value, "exclude_modules or ignore")?
             .into_iter()
-            .map(|target| CheckpointTarget::model_opt(&target))
+            .map(|target| CheckpointTarget::model_opt_ignore(&target))
             .collect::<Result<Vec<_>, _>>()?;
         ignore.extend(
             MODEL_OPT_LEGACY_VISION_EXCLUSIONS
@@ -565,62 +596,36 @@ impl CheckpointQuantConfig {
                 .map(|target| CheckpointTarget::Contains((*target).to_string())),
         );
 
-        let rules = if algorithm == "MIXED_PRECISION" {
-            let layers = config
-                .get("quantized_layers")
-                .or_else(|| root.get("quantized_layers"))
-                .and_then(Value::as_object)
-                .ok_or_else(|| {
-                    "ModelOpt MIXED_PRECISION config requires `quantized_layers`".to_string()
-                })?;
-            let mut rules = Vec::new();
-            let mut has_quantized = false;
-            for (prefix, layer) in layers {
-                let layer = layer.as_object().ok_or_else(|| {
-                    format!("ModelOpt quantized layer `{prefix}` must be an object")
-                })?;
-                let algorithm = layer
-                    .get("quant_algo")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        format!("ModelOpt quantized layer `{prefix}` requires `quant_algo`")
-                    })?
-                    .to_ascii_uppercase();
-                let target = if prefix.ends_with(".experts") {
-                    CheckpointTarget::Module(prefix.clone())
-                } else {
-                    CheckpointTarget::Exact(prefix.clone())
-                };
-                match algorithm.as_str() {
-                    "NONE" | "UNQUANTIZED" => rules.push(CheckpointConfigRule {
-                        targets: vec![target],
-                        resolution: CheckpointRuleResolution::Unquantized,
-                    }),
-                    _ => {
-                        has_quantized = true;
-                        rules.push(CheckpointConfigRule {
-                            targets: vec![target],
-                            resolution: CheckpointRuleResolution::Quantized(model_opt_spec(
-                                &algorithm,
-                                layer.get("group_size").or_else(|| config.get("group_size")),
-                            )?),
-                        });
-                    }
+        let rules = match algorithm.as_deref() {
+            Some("MIXED_PRECISION") => match (quantized_layers, config_groups) {
+                (Some(layers), _) if !layers.is_empty() => {
+                    model_opt_quantized_layers(layers, config)?
                 }
+                (_, Some(groups)) => model_opt_config_groups(groups)?,
+                (Some(layers), None) => model_opt_quantized_layers(layers, config)?,
+                (None, None) => {
+                    return Err(
+                        "ModelOpt MIXED_PRECISION config requires `quantized_layers` or `config_groups`"
+                            .to_string(),
+                    );
+                }
+            },
+            None => match config_groups {
+                Some(groups) => model_opt_config_groups(groups)?,
+                None => {
+                    return Err(
+                        "ModelOpt quantization config requires `quant_algo` or `config_groups`"
+                            .to_string(),
+                    );
+                }
+            },
+            Some(algorithm) => {
+                let spec = model_opt_spec(algorithm, config.get("group_size"))?;
+                vec![CheckpointConfigRule {
+                    targets: vec![CheckpointTarget::Linear],
+                    resolution: CheckpointRuleResolution::Quantized(spec),
+                }]
             }
-            if !has_quantized {
-                return Err(
-                    "ModelOpt MIXED_PRECISION config contains no supported FP8 or NVFP4 layers"
-                        .to_string(),
-                );
-            }
-            rules
-        } else {
-            let spec = model_opt_spec(&algorithm, config.get("group_size"))?;
-            vec![CheckpointConfigRule {
-                targets: vec![CheckpointTarget::Linear],
-                resolution: CheckpointRuleResolution::Quantized(spec),
-            }]
         };
         Ok(Self {
             dialect: CheckpointDialect::ModelOpt,
@@ -1167,6 +1172,260 @@ fn validate_nvfp4_args(
     Ok(())
 }
 
+fn model_opt_quantized_layers(
+    layers: &serde_json::Map<String, Value>,
+    config: &serde_json::Map<String, Value>,
+) -> Result<Vec<CheckpointConfigRule>, String> {
+    let mut rules = Vec::new();
+    let mut has_quantized = false;
+    for (prefix, layer) in layers {
+        let layer = layer
+            .as_object()
+            .ok_or_else(|| format!("ModelOpt quantized layer `{prefix}` must be an object"))?;
+        let algorithm = layer
+            .get("quant_algo")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("ModelOpt quantized layer `{prefix}` requires `quant_algo`"))?
+            .to_ascii_uppercase();
+        let target = CheckpointTarget::model_opt_target(prefix)?;
+        match algorithm.as_str() {
+            "NONE" | "UNQUANTIZED" => rules.push(CheckpointConfigRule {
+                targets: vec![target],
+                resolution: CheckpointRuleResolution::Unquantized,
+            }),
+            _ => {
+                has_quantized = true;
+                rules.push(CheckpointConfigRule {
+                    targets: vec![target],
+                    resolution: CheckpointRuleResolution::Quantized(model_opt_spec(
+                        &algorithm,
+                        layer.get("group_size").or_else(|| config.get("group_size")),
+                    )?),
+                });
+            }
+        }
+    }
+    if !has_quantized {
+        return Err(
+            "ModelOpt MIXED_PRECISION config contains no supported FP8 or NVFP4 layers".to_string(),
+        );
+    }
+    Ok(rules)
+}
+
+fn model_opt_config_groups(
+    groups: &serde_json::Map<String, Value>,
+) -> Result<Vec<CheckpointConfigRule>, String> {
+    let mut rules = Vec::new();
+    let mut has_quantized = false;
+    let mut ordered = groups.iter().collect::<Vec<_>>();
+    ordered.sort_by(|(left, _), (right, _)| natural_group_cmp(left, right));
+    for (name, group) in ordered {
+        let group = group
+            .as_object()
+            .ok_or_else(|| format!("ModelOpt config group `{name}` must be an object"))?;
+        let resolution = model_opt_config_group_spec(group, name)?;
+        has_quantized |= matches!(&resolution, CheckpointRuleResolution::Quantized(_));
+        let targets = string_array(
+            group.get("targets"),
+            &format!("config_groups.{name}.targets"),
+        )?
+        .into_iter()
+        .map(|target| CheckpointTarget::model_opt_target(&target))
+        .collect::<Result<Vec<_>, _>>()?;
+        if targets.is_empty() {
+            return Err(format!(
+                "ModelOpt config group `{name}` requires at least one target"
+            ));
+        }
+        rules.push(CheckpointConfigRule {
+            targets,
+            resolution,
+        });
+    }
+    if !has_quantized {
+        return Err("ModelOpt config_groups contains no supported FP8 or NVFP4 groups".to_string());
+    }
+    Ok(rules)
+}
+
+fn model_opt_config_group_spec(
+    group: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<CheckpointRuleResolution, String> {
+    let weights = group
+        .get("weights")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("ModelOpt config group `{name}` requires `weights`"))?;
+    let weight_type = weights.get("type").and_then(Value::as_str);
+    let weight_bits = weights.get("num_bits").and_then(Value::as_u64);
+    if weight_type == Some("float") && weight_bits == Some(NVFP4_BITS) {
+        if weights.get("group_size").and_then(Value::as_u64) != Some(NVFP4_BLOCK_SIZE as u64) {
+            return Err(format!(
+                "ModelOpt NVFP4 group `{name}` requires group_size={NVFP4_BLOCK_SIZE}"
+            ));
+        }
+        if weights.get("dynamic").and_then(Value::as_bool) == Some(true) {
+            return Err(format!(
+                "ModelOpt NVFP4 group `{name}` requires static weights"
+            ));
+        }
+        if weights.get("symmetric").and_then(Value::as_bool) == Some(false) {
+            return Err(format!(
+                "ModelOpt NVFP4 group `{name}` requires symmetric weights"
+            ));
+        }
+        if group
+            .get("output_activations")
+            .is_some_and(|value| !value.is_null())
+        {
+            return Err(format!(
+                "ModelOpt NVFP4 group `{name}` uses unsupported output activation quantization"
+            ));
+        }
+        let activation = match group.get("input_activations") {
+            None | Some(Value::Null) => Nvfp4ActivationMode::None,
+            Some(value) => {
+                let input = value.as_object().ok_or_else(|| {
+                    format!("ModelOpt input activations in group `{name}` must be an object")
+                })?;
+                if input.get("type").and_then(Value::as_str) != Some("float")
+                    || input.get("num_bits").and_then(Value::as_u64) != Some(NVFP4_BITS)
+                    || input
+                        .get("group_size")
+                        .is_some_and(|v| v.as_u64() != Some(NVFP4_BLOCK_SIZE as u64))
+                {
+                    return Err(format!(
+                        "ModelOpt NVFP4 group `{name}` requires 4-bit float activations with group_size={NVFP4_BLOCK_SIZE}"
+                    ));
+                }
+                if input.get("symmetric").and_then(Value::as_bool) == Some(false) {
+                    return Err(format!(
+                        "ModelOpt NVFP4 group `{name}` requires symmetric activations"
+                    ));
+                }
+                Nvfp4ActivationMode::DynamicBlock
+            }
+        };
+        return Ok(CheckpointRuleResolution::Quantized(
+            CheckpointLinearSpec::Nvfp4(Nvfp4LinearSpec::model_opt(activation)),
+        ));
+    }
+    if weight_type != Some("float") || weight_bits != Some(FP8_BITS) {
+        let weight_type = weight_type.unwrap_or("unspecified");
+        let bits = weight_bits.map_or_else(|| "unspecified".to_string(), |b| b.to_string());
+        return Ok(CheckpointRuleResolution::Unsupported(format!(
+            "ModelOpt group `{name}` uses {bits}-bit `{weight_type}` weights"
+        )));
+    }
+    if group
+        .get("output_activations")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(format!(
+            "ModelOpt FP8 group `{name}` uses unsupported output activation quantization"
+        ));
+    }
+    if weights.get("dynamic").and_then(Value::as_bool) == Some(true) {
+        return Err(format!(
+            "ModelOpt FP8 group `{name}` requires static weights"
+        ));
+    }
+    if weights.get("symmetric").and_then(Value::as_bool) == Some(false) {
+        return Err(format!(
+            "ModelOpt FP8 group `{name}` requires symmetric weights"
+        ));
+    }
+    let weight_scale = match weights.get("strategy").and_then(Value::as_str) {
+        Some("channel") => Fp8WeightScaleLayout::Channel,
+        Some("block") => {
+            if let Some(size) = weights.get("block_structure").and_then(Value::as_array) {
+                Fp8WeightScaleLayout::Block(block_size_values(size, "block_structure")?)
+            } else if let Some(size) = weights
+                .get("group_size")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|v| *v > 0)
+            {
+                Fp8WeightScaleLayout::Block([size, size])
+            } else {
+                Fp8WeightScaleLayout::Block([MODEL_OPT_BLOCK_SIZE; 2])
+            }
+        }
+        Some("tensor") | None => {
+            if let Some(size) = weights.get("block_structure").and_then(Value::as_array) {
+                Fp8WeightScaleLayout::Block(block_size_values(size, "block_structure")?)
+            } else if let Some(size) = weights
+                .get("group_size")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|v| *v > 0)
+            {
+                Fp8WeightScaleLayout::Block([size, size])
+            } else {
+                Fp8WeightScaleLayout::Tensor
+            }
+        }
+        Some(strategy) => {
+            return Err(format!(
+                "unsupported ModelOpt FP8 weight strategy `{strategy}` in group `{name}`"
+            ));
+        }
+    };
+    let activation = match group.get("input_activations") {
+        None | Some(Value::Null) => Fp8ActivationMode::None,
+        Some(value) => {
+            let input = value.as_object().ok_or_else(|| {
+                format!("ModelOpt input activations in group `{name}` must be an object")
+            })?;
+            if input.get("type").and_then(Value::as_str) != Some("float")
+                || input.get("num_bits").and_then(Value::as_u64) != Some(FP8_BITS)
+            {
+                return Err(format!(
+                    "ModelOpt FP8 group `{name}` requires 8-bit float activations"
+                ));
+            }
+            if input.get("symmetric").and_then(Value::as_bool) == Some(false) {
+                return Err(format!(
+                    "ModelOpt FP8 group `{name}` requires symmetric activations"
+                ));
+            }
+            match (
+                input.get("dynamic").and_then(Value::as_bool),
+                input.get("strategy").and_then(Value::as_str),
+            ) {
+                (Some(false) | None, Some("tensor") | None) => Fp8ActivationMode::StaticTensor,
+                (Some(true), Some("token") | None) => Fp8ActivationMode::DynamicToken,
+                (Some(true), Some("group")) => {
+                    let size = input
+                        .get("group_size")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .filter(|v| *v > 0)
+                        .ok_or_else(|| {
+                            format!(
+                                "ModelOpt FP8 group `{name}` requires a positive activation group size"
+                            )
+                        })?;
+                    Fp8ActivationMode::DynamicBlock(size)
+                }
+                (dynamic, strategy) => {
+                    return Err(format!(
+                        "unsupported ModelOpt FP8 activation scheme in group `{name}`: dynamic={dynamic:?}, strategy={strategy:?}"
+                    ));
+                }
+            }
+        }
+    };
+    Ok(CheckpointRuleResolution::Quantized(
+        CheckpointLinearSpec::Fp8(Fp8LinearSpec::new(
+            CheckpointDialect::ModelOpt,
+            weight_scale,
+            activation,
+        )),
+    ))
+}
+
 fn model_opt_spec(
     algorithm: &str,
     group_size: Option<&Value>,
@@ -1223,6 +1482,7 @@ fn model_opt_fields(value: &Value) -> Result<serde_json::Map<String, Value>, Str
         "kv_cache_scheme",
         "group_size",
         "quantized_layers",
+        "config_groups",
     ] {
         if let Some(value) = root.get(name) {
             fields.insert(name.to_string(), value.clone());
@@ -1254,6 +1514,7 @@ fn model_opt_extra_fields(value: &Value) -> Result<serde_json::Map<String, Value
         "kv_cache_scheme",
         "group_size",
         "quantized_layers",
+        "config_groups",
         "ignore",
         "exclude_modules",
     ] {
@@ -1288,17 +1549,43 @@ fn prefix_candidates(prefix: &str) -> Vec<String> {
     if let Some(suffix) = prefix.strip_prefix("model.language_model.") {
         candidates.push(format!("model.{suffix}"));
         candidates.push(format!("language_model.model.{suffix}"));
+        candidates.push(suffix.to_string());
     } else if let Some(suffix) = prefix.strip_prefix("language_model.model.") {
         candidates.push(format!("model.{suffix}"));
         candidates.push(format!("model.language_model.{suffix}"));
+        candidates.push(suffix.to_string());
     } else if let Some(suffix) = prefix.strip_prefix("model.") {
         candidates.push(format!("model.language_model.{suffix}"));
         candidates.push(format!("language_model.model.{suffix}"));
+        candidates.push(suffix.to_string());
+    } else if prefix.starts_with("layers.") || prefix == "embed_tokens" {
+        candidates.push(format!("model.{prefix}"));
+        candidates.push(format!("model.language_model.{prefix}"));
+        candidates.push(format!("language_model.model.{prefix}"));
     }
     if prefix.ends_with(".lm_head") {
         candidates.push("lm_head".to_string());
     }
     candidates
+}
+
+fn matches_dot_segment(prefix: &str, target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    let mut tail = prefix;
+    loop {
+        if tail
+            .strip_prefix(target)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        {
+            return true;
+        }
+        let Some((_, next)) = tail.split_once('.') else {
+            return false;
+        };
+        tail = next;
+    }
 }
 
 fn fused_constituents(prefix: &str) -> Option<Vec<String>> {
@@ -1426,7 +1713,8 @@ fn glob_regex(glob: &str) -> Result<TargetRegex, String> {
             other => regex.push_str(&regex::escape(&other.to_string())),
         }
     }
-    regex.push('$');
+    // Match both exact module names and dot-separated descendants under container globs.
+    regex.push_str(r"(?:\..*)?$");
     Regex::new(&regex)
         .map(TargetRegex)
         .map_err(|err| format!("invalid ModelOpt glob `{glob}`: {err}"))
@@ -2461,5 +2749,230 @@ mod tests {
         )
         .is_err());
         Ok(())
+    }
+
+    fn qwen4_nvfp4_config_groups() -> Value {
+        let expert_targets = (0..40)
+            .map(|i| json!(format!("model.language_model.layers.{i}.mlp.experts")))
+            .collect::<Vec<_>>();
+        json!({
+            "group_0": {
+                "input_activations": {
+                    "dynamic": false,
+                    "num_bits": 4,
+                    "type": "float",
+                    "group_size": 16
+                },
+                "weights": {
+                    "dynamic": false,
+                    "num_bits": 4,
+                    "type": "float",
+                    "group_size": 16
+                },
+                "targets": expert_targets
+            },
+            "group_1": {
+                "input_activations": {
+                    "dynamic": false,
+                    "num_bits": 8,
+                    "type": "float"
+                },
+                "weights": {
+                    "dynamic": false,
+                    "num_bits": 8,
+                    "type": "float"
+                },
+                "targets": [
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+                ]
+            }
+        })
+    }
+
+    fn qwen4_nvfp4_ignore() -> Value {
+        json!([
+            "lm_head",
+            "model.language_model.embed_tokens",
+            "model.language_model.hyper_connection_mixer*",
+            "model.language_model.layers.0.attn_hyper_connection*",
+            "model.language_model.layers.0.linear_attn*",
+            "model.language_model.layers.0.mlp.gate",
+            "model.language_model.layers.0.mlp.shared_expert*",
+            "model.language_model.layers.0.mlp.shared_expert_gate",
+            "model.language_model.layers.0.mlp_hyper_connection*",
+            "model.language_model.layers.1.ple.conv1d",
+            "model.language_model.layers.1.ple.key_proj",
+            "model.language_model.layers.1.ple.value_proj",
+            "model.language_model.layers.3.self_attn*",
+            "model.visual*",
+            "mtp*"
+        ])
+    }
+
+    fn assert_qwen4_nvfp4_resolution(config: &CheckpointQuantConfig) {
+        for prefix in [
+            "model.language_model.layers.0.mlp.experts",
+            "model.language_model.layers.0.mlp.experts.0.gate_proj",
+            "model.language_model.layers.0.mlp.experts.255.down_proj",
+            "model.layers.0.mlp.experts.0.gate_up_proj",
+            "language_model.model.layers.39.mlp.experts.7.up_proj",
+            "layers.15.mlp.experts.3.gate_proj",
+        ] {
+            let Some(CheckpointLinearSpec::Nvfp4(spec)) = config.resolve_checked(prefix).unwrap()
+            else {
+                panic!("expected NVFP4 for `{prefix}`");
+            };
+            assert_eq!(spec.dialect, CheckpointDialect::ModelOpt);
+            assert_eq!(spec.activation, Nvfp4ActivationMode::DynamicBlock);
+            assert_eq!(spec.global_scale, ScaleConvention::Dequantize);
+            assert_eq!(spec.scale_names.weight, "weight");
+            assert_eq!(spec.scale_names.block_scale, "weight_scale");
+            assert_eq!(spec.scale_names.global_scale, "weight_scale_2");
+            assert_eq!(spec.scale_names.activation_scale, Some("input_scale"));
+        }
+
+        for prefix in [
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding",
+            "model.layers.1.ple.ple_embedding.ngram_embedding",
+            "layers.1.ple.ple_embedding.ngram_embedding",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0",
+        ] {
+            let spec = config
+                .resolve_fp8(prefix)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected FP8 for `{prefix}`"));
+            assert_eq!(spec.dialect, CheckpointDialect::ModelOpt);
+            assert_eq!(spec.weight_scale, Fp8WeightScaleLayout::Tensor);
+            assert_eq!(spec.activation, Fp8ActivationMode::StaticTensor);
+        }
+
+        for ignored in [
+            "lm_head",
+            "model.language_model.embed_tokens",
+            "model.embed_tokens",
+            "model.language_model.hyper_connection_mixer.input_mix_weight_down",
+            "model.language_model.layers.0.linear_attn.in_proj_qkv",
+            "model.layers.0.linear_attn.out_proj",
+            "model.language_model.layers.0.mlp.gate",
+            "model.language_model.layers.0.mlp.shared_expert.gate_proj",
+            "model.language_model.layers.0.mlp.shared_expert_gate",
+            "model.language_model.layers.1.ple.key_proj",
+            "model.language_model.layers.1.ple.value_proj",
+            "model.language_model.layers.3.self_attn.q_proj",
+            "model.visual.blocks.0.attn.qkv",
+            "mtp.layers.0.mlp.experts.0.gate_proj",
+            "model.language_model.layers.0.mlp.experts_extra.0.gate_proj",
+        ] {
+            assert_eq!(
+                config.resolve_checked(ignored).unwrap(),
+                None,
+                "expected `{ignored}` to stay unquantized"
+            );
+        }
+    }
+
+    #[test]
+    fn model_opt_qwen4_nvfp4_config_groups_variants_resolve_identically() {
+        let with_algo = CheckpointQuantConfig::model_opt(&json!({
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "config_groups": qwen4_nvfp4_config_groups(),
+            "ignore": qwen4_nvfp4_ignore()
+        }))
+        .unwrap();
+        assert_qwen4_nvfp4_resolution(&with_algo);
+
+        let without_algo = CheckpointQuantConfig::model_opt(&json!({
+            "quant_method": "modelopt",
+            "config_groups": qwen4_nvfp4_config_groups(),
+            "ignore": qwen4_nvfp4_ignore()
+        }))
+        .unwrap();
+        assert_qwen4_nvfp4_resolution(&without_algo);
+
+        let embedded = json!({
+            "quant_method": "modelopt",
+            "config_groups": qwen4_nvfp4_config_groups(),
+            "ignore": qwen4_nvfp4_ignore()
+        });
+        let external = json!({
+            "producer": {"name": "modelopt", "version": "0.48.0"},
+            "quantization": {
+                "quant_algo": "MIXED_PRECISION",
+                "kv_cache_quant_algo": null,
+                "exclude_modules": qwen4_nvfp4_ignore()
+            }
+        });
+        let merged = CheckpointQuantConfig::model_opt_merged(Some(&embedded), &external).unwrap();
+        assert_qwen4_nvfp4_resolution(&merged);
+
+        let mut quantized_layers = serde_json::Map::new();
+        for i in 0..40 {
+            quantized_layers.insert(
+                format!("model.language_model.layers.{i}.mlp.experts"),
+                json!({"quant_algo": "NVFP4", "group_size": 16}),
+            );
+        }
+        quantized_layers.insert(
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding".to_string(),
+            json!({"quant_algo": "FP8"}),
+        );
+        let full_radixark: crate::QuantizedConfig = serde_json::from_value(json!({
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "config_groups": qwen4_nvfp4_config_groups(),
+            "quantized_layers": quantized_layers,
+            "ignore": qwen4_nvfp4_ignore()
+        }))
+        .unwrap();
+        assert!(matches!(
+            full_radixark
+                .resolve_checkpoint("model.language_model.layers.0.mlp.experts.0.gate_proj")
+                .unwrap(),
+            Some(CheckpointLinearSpec::Nvfp4(_))
+        ));
+        assert!(full_radixark
+            .resolve_fp8("model.language_model.layers.1.ple.ple_embedding.ngram_embedding")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            full_radixark
+                .resolve_checkpoint("model.language_model.layers.0.linear_attn.in_proj_qkv")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn model_opt_glob_container_target_matches_children_and_respects_ignore() {
+        let config = CheckpointQuantConfig::model_opt(&json!({
+            "quant_method": "modelopt",
+            "config_groups": {
+                "group_0": {
+                    "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
+                    "targets": ["model.language_model.layers.*.mlp.experts"]
+                }
+            },
+            "ignore": ["model.language_model.layers.1.mlp.experts.0.*"]
+        }))
+        .unwrap();
+        assert!(matches!(
+            config
+                .resolve_checked("model.layers.0.mlp.experts.0.gate_proj")
+                .unwrap(),
+            Some(CheckpointLinearSpec::Nvfp4(_))
+        ));
+        assert_eq!(
+            config
+                .resolve_checked("model.layers.1.mlp.experts.0.gate_proj")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            config
+                .resolve_checked("model.layers.0.mlp.experts_extra.0.gate_proj")
+                .unwrap(),
+            None
+        );
     }
 }

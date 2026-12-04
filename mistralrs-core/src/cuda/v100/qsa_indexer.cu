@@ -54,8 +54,11 @@ constexpr int RADIX_BITS = 8;
 constexpr int REFINE_PASSES = 3;
 constexpr unsigned int BYTE_MASK = 0xffu;
 constexpr unsigned int TOP_BYTE_MASK = 0xff000000u;
-constexpr int MAX_BLOCKS = 1 << 17;
+constexpr int MAX_BLOCKS_512K = 1 << 17;
+constexpr int MAX_WORDS_512K = MAX_BLOCKS_512K / WORD_BITS;
+constexpr int MAX_BLOCKS = 1 << 18;
 constexpr int MAX_WORDS = MAX_BLOCKS / WORD_BITS;
+constexpr size_t MAX_VOLTA_SMEM = 96 * 1024;
 constexpr int CANDIDATES = 1280;
 constexpr int KEY_I8_ROW_BYTES = 136;
 constexpr int KEY_I8_SCALE_OFFSET = HEAD_DIM;
@@ -74,10 +77,14 @@ constexpr int PACK_WARPS = 8;
 constexpr int PACK_THREADS = PACK_WARPS * WARP;
 static_assert(KEY_I8_ROW_BYTES == 136 && KEY_I8_ROW_BYTES % alignof(uint2) == 0,
               "INT8 block_keys row must stay 8-byte aligned");
-static_assert((size_t)2 * MAX_WORDS * sizeof(unsigned int) +
+static_assert((size_t)2 * MAX_WORDS_512K * sizeof(unsigned int) +
                   (size_t)(TOPK_BINS + 2 * CANDIDATES + TOPK_WARPS + 4) * sizeof(unsigned int) <=
                   48 * 1024,
               "512K top-k smem fits 48 KiB for 2 CTAs/SM on SM70");
+static_assert((size_t)2 * MAX_WORDS * sizeof(unsigned int) +
+                  (size_t)(TOPK_BINS + 2 * CANDIDATES + TOPK_WARPS + 4) * sizeof(unsigned int) <=
+                  MAX_VOLTA_SMEM,
+              "1M top-k smem fits 96 KiB Volta opt-in dynamic shared memory");
 
 struct TokenRows {
   const int *tok_seq;
@@ -626,7 +633,8 @@ __device__ __forceinline__ void mark(unsigned int *picked, unsigned int *ties, u
   }
 }
 
-__global__ void __launch_bounds__(TOPK_THREADS, TOPK_MIN_BLOCKS) qsa_tc_topk_kernel(SelectArgs a, int row0) {
+template <int MIN_BLOCKS>
+__global__ void __launch_bounds__(TOPK_THREADS, MIN_BLOCKS) qsa_tc_topk_kernel(SelectArgs a, int row0) {
   extern __shared__ unsigned int dyn_bits[];
   const int max_words = (a.stride + WORD_BITS - 1) / WORD_BITS;
   unsigned int *picked = dyn_bits;
@@ -839,15 +847,22 @@ cudaError_t configure_tc_indexer_device() {
   static uint32_t configured_mask = 0u;
   const uint32_t dev_bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
   if ((configured_mask & dev_bit) == 0u) {
+    constexpr int TOPK_1M_DYN_SMEM = static_cast<int>(2 * static_cast<size_t>(MAX_WORDS) * sizeof(unsigned int));
     if ((err = cudaFuncSetAttribute(qsa_tc_score_kernel<false>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     SCORE_CARVEOUT_PCT)) != cudaSuccess ||
         (err = cudaFuncSetAttribute(qsa_tc_score_kernel<true>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     SCORE_CARVEOUT_PCT)) != cudaSuccess ||
-        (err = cudaFuncSetAttribute(qsa_tc_topk_kernel,
+        (err = cudaFuncSetAttribute(qsa_tc_topk_kernel<TOPK_MIN_BLOCKS>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared)) != cudaSuccess) {
+                                    cudaSharedmemCarveoutMaxShared)) != cudaSuccess ||
+        (err = cudaFuncSetAttribute(qsa_tc_topk_kernel<1>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared)) != cudaSuccess ||
+        (err = cudaFuncSetAttribute(qsa_tc_topk_kernel<1>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    TOPK_1M_DYN_SMEM)) != cudaSuccess) {
       return err;
     }
     configured_mask |= dev_bit;
@@ -888,11 +903,16 @@ extern "C" int32_t mistralrs_v100_qsa_tc_select(SelectArgs a, int32_t row_begin,
   }
   const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
   const int key_tiles = (a.stride + TILE_KEYS - 1) / TILE_KEYS;
+  constexpr size_t TOPK_SMEM_512K = 2 * static_cast<size_t>(MAX_WORDS_512K) * sizeof(unsigned int);
   const size_t topk_smem = 2 * static_cast<size_t>((a.stride + WORD_BITS - 1) / WORD_BITS) * sizeof(unsigned int);
   for (int row0 = row_begin; row0 < row_end; row0 += a.chunk_rows) {
     const int rows = std::min(a.chunk_rows, row_end - row0);
     launch_score_chunk(a, row0, rows, key_tiles, s);
-    qsa_tc_topk_kernel<<<rows, TOPK_THREADS, topk_smem, s>>>(a, row0);
+    if (topk_smem <= TOPK_SMEM_512K) {
+      qsa_tc_topk_kernel<TOPK_MIN_BLOCKS><<<rows, TOPK_THREADS, topk_smem, s>>>(a, row0);
+    } else {
+      qsa_tc_topk_kernel<1><<<rows, TOPK_THREADS, topk_smem, s>>>(a, row0);
+    }
   }
   return cudaGetLastError();
 }

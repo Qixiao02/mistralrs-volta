@@ -29,6 +29,146 @@ const QUANT_SAFETENSOR_MATCH: &str = r"model\.safetensors\b";
 const CONSOLIDATED_SAFETENSOR_MATCH: &str = r"consolidated\.safetensors\b";
 const SAFETENSOR_INDEX: &str = "model.safetensors.index.json";
 const PICKLE_MATCH: &str = r"pytorch_model-\d{5}-of-\d{5}.((pth)|(pt)|(bin))\b";
+const TOKENIZER_COMPAT_JSON: &str = "tokenizer-compat/tokenizer.json";
+const TOKENIZER_COMPAT_JINJA: &str = "tokenizer-compat/chat_template.jinja";
+const TOKENIZER_COMPAT_CONFIG: &str = "tokenizer-compat/tokenizer_config.json";
+const TOKENIZER_COMPAT_TEMPLATE_JSON: &str = "tokenizer-compat/chat_template.json";
+
+pub(super) fn repo_has_file(dir_list: &[String], model_id: &Path, rel_path: &str) -> bool {
+    dir_list.iter().any(|entry| entry == rel_path)
+        || (model_id.exists() && model_id.join(rel_path).is_file())
+}
+
+pub(super) fn resolve_tokenizer_rel_path(dir_list: &[String], model_id: &Path) -> &'static str {
+    if repo_has_file(dir_list, model_id, "tokenizer.json") {
+        "tokenizer.json"
+    } else if repo_has_file(dir_list, model_id, "tekken.json") {
+        "tekken.json"
+    } else if repo_has_file(dir_list, model_id, TOKENIZER_COMPAT_JSON) {
+        TOKENIZER_COMPAT_JSON
+    } else {
+        "tokenizer.json"
+    }
+}
+
+pub(super) fn resolve_optional_tokenizer_rel_path(
+    dir_list: &[String],
+    model_id: &Path,
+) -> Option<&'static str> {
+    if repo_has_file(dir_list, model_id, "tokenizer.json") {
+        Some("tokenizer.json")
+    } else if repo_has_file(dir_list, model_id, TOKENIZER_COMPAT_JSON) {
+        Some(TOKENIZER_COMPAT_JSON)
+    } else {
+        None
+    }
+}
+
+pub(super) fn resolve_chat_template_json_rel_path(
+    dir_list: &[String],
+    model_id: &Path,
+) -> Option<&'static str> {
+    if repo_has_file(dir_list, model_id, "chat_template.json") {
+        Some("chat_template.json")
+    } else if repo_has_file(dir_list, model_id, TOKENIZER_COMPAT_TEMPLATE_JSON) {
+        Some(TOKENIZER_COMPAT_TEMPLATE_JSON)
+    } else {
+        None
+    }
+}
+
+fn json_has_chat_template(path: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&contents) else {
+        return false;
+    };
+    match value.get("chat_template") {
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        _ => false,
+    }
+}
+
+fn resolve_chat_template_with<F>(
+    dir_list: &[String],
+    model_id: &Path,
+    mut fetch: F,
+) -> Result<Option<PathBuf>>
+where
+    F: FnMut(&str) -> Result<PathBuf>,
+{
+    if repo_has_file(dir_list, model_id, "chat_template.jinja") {
+        trace!("Loading `chat_template.jinja` at `{}`", model_id.display());
+        // Fetch tokenizer_config.json alongside the .jinja file so get_chat_template finds bos/eos tokens.
+        if repo_has_file(dir_list, model_id, "tokenizer_config.json") {
+            let _ = fetch("tokenizer_config.json");
+        }
+        return Ok(Some(fetch("chat_template.jinja")?));
+    }
+    if repo_has_file(dir_list, model_id, "tokenizer_config.json") {
+        trace!(
+            "Loading `tokenizer_config.json` at `{}`",
+            model_id.display()
+        );
+        let root_tc = fetch("tokenizer_config.json")?;
+        if json_has_chat_template(&root_tc) {
+            return Ok(Some(root_tc));
+        }
+        // Check tokenizer-compat/ when root tokenizer_config.json omits chat_template (e.g. Qwen4).
+        if repo_has_file(dir_list, model_id, TOKENIZER_COMPAT_JINJA) {
+            trace!(
+                "Loading `{TOKENIZER_COMPAT_JINJA}` at `{}`",
+                model_id.display()
+            );
+            if repo_has_file(dir_list, model_id, TOKENIZER_COMPAT_CONFIG) {
+                let _ = fetch(TOKENIZER_COMPAT_CONFIG);
+            }
+            return Ok(Some(fetch(TOKENIZER_COMPAT_JINJA)?));
+        }
+        if repo_has_file(dir_list, model_id, TOKENIZER_COMPAT_CONFIG) {
+            let compat_tc = fetch(TOKENIZER_COMPAT_CONFIG)?;
+            if json_has_chat_template(&compat_tc) {
+                return Ok(Some(compat_tc));
+            }
+        }
+        return Ok(Some(root_tc));
+    }
+    if repo_has_file(dir_list, model_id, TOKENIZER_COMPAT_JINJA) {
+        trace!(
+            "Loading `{TOKENIZER_COMPAT_JINJA}` at `{}`",
+            model_id.display()
+        );
+        if repo_has_file(dir_list, model_id, TOKENIZER_COMPAT_CONFIG) {
+            let _ = fetch(TOKENIZER_COMPAT_CONFIG);
+        }
+        return Ok(Some(fetch(TOKENIZER_COMPAT_JINJA)?));
+    }
+    if repo_has_file(dir_list, model_id, TOKENIZER_COMPAT_CONFIG) {
+        trace!(
+            "Loading `{TOKENIZER_COMPAT_CONFIG}` at `{}`",
+            model_id.display()
+        );
+        return Ok(Some(fetch(TOKENIZER_COMPAT_CONFIG)?));
+    }
+    debug!(
+        "No chat template or `tokenizer_config.json` found at `{}`",
+        model_id.display()
+    );
+    Ok(None)
+}
+
+pub(super) fn resolve_chat_template_path(
+    api: &ApiRepo,
+    dir_list: &[String],
+    model_id: &Path,
+    revision: &str,
+) -> Result<Option<PathBuf>> {
+    resolve_chat_template_with(dir_list, model_id, |rel| {
+        crate::pipeline::hf::get_file(api, model_id, rel, revision)
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct ResolvedLoraAdapter {
@@ -548,6 +688,13 @@ pub(crate) fn get_chat_template(
                             .parent()
                             .map(|dir| dir.join("tokenizer_config.json"))
                             .filter(|p| p.exists())
+                            .or_else(|| {
+                                template_filename
+                                    .parent()
+                                    .and_then(Path::parent)
+                                    .map(|dir| dir.join("tokenizer_config.json"))
+                                    .filter(|p| p.exists())
+                            })
                             .and_then(|p| fs::read_to_string(p).ok())
                             .and_then(|s| serde_json::from_str::<ChatTemplate>(&s).ok())
                             .unwrap_or_else(|| {
@@ -832,6 +979,109 @@ mod tests {
         for id in negative_ids {
             assert!(!pickle_match.is_match(id));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tokenizer_compat_fallback_works_for_local_dir_and_hf_listing() -> anyhow::Result<()> {
+        use super::{
+            resolve_chat_template_json_rel_path, resolve_chat_template_with,
+            resolve_optional_tokenizer_rel_path, resolve_tokenizer_rel_path,
+            TOKENIZER_COMPAT_CONFIG, TOKENIZER_COMPAT_JINJA, TOKENIZER_COMPAT_JSON,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let compat = dir.path().join("tokenizer-compat");
+        std::fs::create_dir(&compat)?;
+        // Root tokenizer_config.json has eos_token but omits chat_template, matching Qwen4 repos.
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"eos_token":"<|im_end|>","pad_token":"<|endoftext|>"}"#,
+        )?;
+        std::fs::write(compat.join("tokenizer.json"), "{}")?;
+        std::fs::write(compat.join("chat_template.jinja"), "{{ eos_token }}")?;
+        std::fs::write(
+            compat.join("tokenizer_config.json"),
+            r#"{"eos_token":"<|im_end|>","bos_token":null}"#,
+        )?;
+
+        // Local list_repo_files only lists top-level entries, not nested files.
+        let local_listing = vec![
+            "config.json".to_string(),
+            "tokenizer_config.json".to_string(),
+            "tokenizer-compat".to_string(),
+        ];
+        assert_eq!(
+            resolve_tokenizer_rel_path(&local_listing, dir.path()),
+            TOKENIZER_COMPAT_JSON
+        );
+        assert_eq!(
+            resolve_optional_tokenizer_rel_path(&local_listing, dir.path()),
+            Some(TOKENIZER_COMPAT_JSON)
+        );
+        assert_eq!(
+            resolve_chat_template_json_rel_path(&local_listing, dir.path()),
+            None
+        );
+        let template_path =
+            resolve_chat_template_with(&local_listing, dir.path(), |rel| Ok(dir.path().join(rel)))?
+                .expect("resolved compat template");
+        assert_eq!(template_path, compat.join("chat_template.jinja"));
+
+        let paths = LocalModelPaths {
+            tokenizer_filename: compat.join("tokenizer.json"),
+            config_filename: dir.path().join("config.json"),
+            template_filename: Some(template_path),
+            filenames: Vec::new(),
+            adapter_paths: AdapterPaths::None,
+            gen_conf: None,
+            preprocessor_config: None,
+            video_preprocessor_config: None,
+            processor_config: None,
+            chat_template_json_filename: None,
+        };
+        let loaded = get_chat_template(&paths, None, None, None, None);
+        assert_eq!(loaded.get_template_contents(), ["{{ eos_token }}"]);
+        assert_eq!(loaded.eos_tok(), Some("<|im_end|>".to_string()));
+
+        // HF repo listing includes nested relative paths with a non-existent local path.
+        let missing_local = dir.path().join("nonexistent-hf-id");
+        let hf_listing = vec![
+            "config.json".to_string(),
+            "tokenizer_config.json".to_string(),
+            TOKENIZER_COMPAT_JSON.to_string(),
+            TOKENIZER_COMPAT_JINJA.to_string(),
+            TOKENIZER_COMPAT_CONFIG.to_string(),
+        ];
+        assert_eq!(
+            resolve_tokenizer_rel_path(&hf_listing, &missing_local),
+            TOKENIZER_COMPAT_JSON
+        );
+        let hf_template = resolve_chat_template_with(&hf_listing, &missing_local, |rel| {
+            Ok(dir.path().join(rel))
+        })?
+        .expect("resolved HF compat template");
+        assert_eq!(hf_template, compat.join("chat_template.jinja"));
+
+        // When root tokenizer.json and root tokenizer_config.json chat_template exist, root wins.
+        std::fs::write(dir.path().join("tokenizer.json"), "{}")?;
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"chat_template":"root-tpl","eos_token":"<|im_end|>"}"#,
+        )?;
+        let root_listing = vec![
+            "tokenizer.json".to_string(),
+            "tokenizer_config.json".to_string(),
+            "tokenizer-compat".to_string(),
+        ];
+        assert_eq!(
+            resolve_tokenizer_rel_path(&root_listing, dir.path()),
+            "tokenizer.json"
+        );
+        let root_template =
+            resolve_chat_template_with(&root_listing, dir.path(), |rel| Ok(dir.path().join(rel)))?
+                .expect("resolved root template");
+        assert_eq!(root_template, dir.path().join("tokenizer_config.json"));
         Ok(())
     }
 }

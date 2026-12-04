@@ -292,7 +292,7 @@ impl QsaStaging {
     }
 
     /// Closes one forward call. `ok` is whether the call itself succeeded; rows survive only when it also
-    /// staged them. Every other outcome — decode, first chunk, another sequence, an error — drops the rows,
+    /// staged them. Every other outcome (decode, first chunk, another sequence, an error) drops the rows,
     /// which is what keeps a later chunk that fills the same positions from reading another sequence's rows.
     pub(crate) fn finish_call(&self, ok: bool) {
         let mut state = self.lock();
@@ -313,7 +313,7 @@ impl QsaStaging {
     }
 
     /// `[kv_len, kv_heads, head_dim]` f16 rows `[0, kv_len)` of the current sequence, or `None` when the
-    /// buffers do not hold exactly those positions — including when this very call did not stage them.
+    /// buffers do not hold exactly those positions, including when this very call did not stage them.
     pub(crate) fn staged(&self, kv_len: usize) -> Option<(Tensor, Tensor)> {
         let state = self.lock();
         if !state.fresh || !state.staged_this_call || state.rows != kv_len {
@@ -363,7 +363,7 @@ impl QsaStaging {
         }
         let mut state = self.lock();
         // Pages of `[0, first_pos)`: the rows already staged, and the whole extent the fingerprint has to
-        // cover — the pages this chunk adds are addressed by the chunk's own slots.
+        // cover; the pages this chunk adds are addressed by the chunk's own slots.
         let staged_pages = proof.first_pos.div_ceil(proof.block_size);
         // Reuse needs all four: the same buffers, the same cache, rows that stop exactly where this chunk
         // starts, and a page table whose blocks for `[0, first_pos)` are the ones already staged.
@@ -534,6 +534,9 @@ mod ffi {
         pub part_acc: *mut f32,
         pub part_ml: *mut f32,
         pub out: *mut c_void,
+        pub gate: *const c_void,
+        pub gate_row_stride: i64,
+        pub gate_head_stride: i64,
         pub n_seqs: i32,
         pub q_len: i32,
         pub topk: i32,
@@ -547,6 +550,7 @@ mod ffi {
         pub flashinfer_layout: i32,
         pub q_is_bhtd: i32,
         pub scale: f32,
+        pub pad: i32,
     }
 
     extern "C" {
@@ -559,7 +563,19 @@ mod ffi {
             kv_heads: i32,
             max_blocks: i32,
         ) -> i32;
+        pub(super) fn mistralrs_v100_qsa_verify_fused_splits(
+            n_seqs: i32,
+            q_len: i32,
+            q_heads: i32,
+            kv_heads: i32,
+            max_blocks: i32,
+        ) -> i32;
         pub(super) fn mistralrs_v100_qsa_verify_plan_and_attn(
+            params: *const VerifyTcParams,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_qsa_verify_fused_prewarm(stream: i64);
+        pub(super) fn mistralrs_v100_qsa_verify_fused_gate(
             params: *const VerifyTcParams,
             stream: i64,
         ) -> i32;
@@ -1053,15 +1069,18 @@ fn attention_with_query_limit(
 }
 
 const VERIFY_TC_ENV: &str = "MISTRALRS_V100_QSA_VERIFY_TC";
+const VERIFY_FUSED_ENV: &str = "MISTRALRS_V100_QSA_VERIFY_FUSED";
+const VERIFY_FUSED_MAX_BLOCKS: usize = 512;
+const VERIFY_FUSED_MIN_SCRATCH_ROWS: usize = 2048;
 const VERIFY_TC_MIN_QUERIES: usize = 2;
 const VERIFY_TC_MAX_QUERIES: usize = 8;
 const VERIFY_HEAD_DIM: usize = 256;
 const VERIFY_RATIO: usize = 4;
 const VERIFY_ALIGN_BYTES: u64 = 16;
 #[allow(dead_code)]
-const PLAN_MAX_WORDS_EXPECTED: usize = 4096;
+const PLAN_MAX_WORDS_EXPECTED: usize = 8192;
 #[allow(dead_code)]
-const VERIFY_MAX_WORDS_EXPECTED: usize = 4096;
+const VERIFY_MAX_WORDS_EXPECTED: usize = 8192;
 #[allow(dead_code)]
 const WORD_BITS: usize = 32;
 #[allow(dead_code)]
@@ -1077,14 +1096,100 @@ fn verify_tc_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var(VERIFY_TC_ENV).as_deref() != Ok("0"))
 }
 
+fn verify_fused_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var(VERIFY_FUSED_ENV).as_deref() == Ok("1"))
+}
+
+struct FusedVerifyScratch {
+    part_acc: Tensor,
+    part_ml: Tensor,
+    rows: usize,
+}
+
+fn is_capturing(device: &Device) -> bool {
+    let Device::Cuda(cuda) = device else {
+        return false;
+    };
+    let status = unsafe {
+        candle_core::cuda::cudarc::driver::result::stream::is_capturing(
+            cuda.cuda_stream().cu_stream(),
+        )
+    };
+    !matches!(
+        status,
+        Ok(candle_core::cuda::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+    )
+}
+
+// Reusing one L2-resident scratch buffer across all QSA layers avoids DRAM spills.
+fn fused_verify_scratch(
+    device: &Device,
+    stream_key: usize,
+    needed_rows: usize,
+) -> Result<(Tensor, Tensor)> {
+    static POOL: OnceLock<
+        Mutex<std::collections::HashMap<(candle_core::DeviceLocation, usize), FusedVerifyScratch>>,
+    > = OnceLock::new();
+    let mut map = POOL
+        .get_or_init(Default::default)
+        .lock()
+        .expect("verify fused scratch poisoned");
+    let key = (device.location(), stream_key);
+    if let Some(pair) = map
+        .get(&key)
+        .filter(|s| s.rows >= needed_rows)
+        .map(|s| (s.part_acc.clone(), s.part_ml.clone()))
+    {
+        return Ok(pair);
+    }
+    if is_capturing(device) {
+        let (part_acc, part_ml) = unsafe {
+            (
+                Tensor::empty((needed_rows, VERIFY_HEAD_DIM), DType::F32, device)?,
+                Tensor::empty((needed_rows, 2), DType::F32, device)?,
+            )
+        };
+        return Ok((part_acc, part_ml));
+    }
+    let alloc_rows = needed_rows.max(VERIFY_FUSED_MIN_SCRATCH_ROWS);
+    let (part_acc, part_ml) = unsafe {
+        (
+            Tensor::empty((alloc_rows, VERIFY_HEAD_DIM), DType::F32, device)?,
+            Tensor::empty((alloc_rows, 2), DType::F32, device)?,
+        )
+    };
+    let pair = (part_acc.clone(), part_ml.clone());
+    map.insert(
+        key,
+        FusedVerifyScratch {
+            part_acc,
+            part_ml,
+            rows: alloc_rows,
+        },
+    );
+    Ok(pair)
+}
+
+pub(crate) fn prewarm_verify_fused(device: &Device) -> Result<()> {
+    if !verify_fused_enabled() || !device.is_cuda() || is_capturing(device) {
+        return Ok(());
+    }
+    let stream_raw = stream(device)?;
+    unsafe { ffi::mistralrs_v100_qsa_verify_fused_prewarm(stream_raw) };
+    let _ = fused_verify_scratch(device, stream_raw as usize, VERIFY_FUSED_MIN_SCRATCH_ROWS)?;
+    Ok(())
+}
+
 pub(crate) struct VerifyQsaTcArgs<'a> {
     pub q: &'a Tensor,
     pub key_cache: &'a Tensor,
     pub value_cache: &'a Tensor,
     pub block_tables: &'a Tensor,
     pub kv_lens: &'a Tensor,
-    pub selected: &'a Tensor,
-    pub n_selected: &'a Tensor,
+    pub selected: Option<&'a Tensor>,
+    pub n_selected: Option<&'a Tensor>,
+    pub gate: Option<&'a Tensor>,
     pub n_seqs: usize,
     pub q_len: usize,
     pub n_kv_heads: usize,
@@ -1095,7 +1200,47 @@ pub(crate) struct VerifyQsaTcArgs<'a> {
     pub scale: f32,
 }
 
+fn gate_view_strides(
+    gate: &Tensor,
+    n_seqs: usize,
+    q_len: usize,
+    q_heads: usize,
+    head_dim: usize,
+    device: &Device,
+) -> Result<Option<(i64, i64)>> {
+    if gate.dtype() != DType::F16 || !gate.device().same_device(device) {
+        return Ok(None);
+    }
+    let Ok((b, s, h, d)) = gate.dims4() else {
+        return Ok(None);
+    };
+    if (b, s, h, d) != (n_seqs, q_len, q_heads, head_dim) {
+        return Ok(None);
+    }
+    let st = gate.stride();
+    if st[3] != 1 {
+        return Ok(None);
+    }
+    let row_stride = if b == 1 {
+        st[1]
+    } else if s == 1 {
+        st[0]
+    } else if st[0] == s * st[1] {
+        st[1]
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((row_stride as i64, st[2] as i64)))
+}
+
 pub(crate) fn verify_attention_tc(args: &VerifyQsaTcArgs<'_>) -> Result<Option<Tensor>> {
+    verify_attention_tc_inner(args, verify_fused_enabled())
+}
+
+fn verify_attention_tc_inner(
+    args: &VerifyQsaTcArgs<'_>,
+    allow_fused: bool,
+) -> Result<Option<Tensor>> {
     if !super::enabled() || !verify_tc_enabled() {
         return Ok(None);
     }
@@ -1111,6 +1256,11 @@ pub(crate) fn verify_attention_tc(args: &VerifyQsaTcArgs<'_>) -> Result<Option<T
     };
     let device = args.q.device();
     let max_verify_blocks = unsafe { ffi::mistralrs_v100_qsa_verify_max_blocks() } as usize;
+    let selection = match (args.selected, args.n_selected) {
+        (Some(sel), Some(nsel)) => Some((sel, nsel)),
+        (None, None) => None,
+        _ => return Ok(None),
+    };
     if !(VERIFY_TC_MIN_QUERIES..=VERIFY_TC_MAX_QUERIES).contains(&args.q_len)
         || args.n_seqs == 0
         || tokens != args.n_seqs * args.q_len
@@ -1122,14 +1272,21 @@ pub(crate) fn verify_attention_tc(args: &VerifyQsaTcArgs<'_>) -> Result<Option<T
         || args.n_kv_heads == 0
         || !q_heads.is_multiple_of(args.n_kv_heads)
         || args.q.dtype() != DType::F16
-        || args.selected.dtype() != DType::I32
-        || args.n_selected.dtype() != DType::I32
         || !matches!(args.block_tables.dtype(), DType::U32 | DType::I32)
         || !matches!(args.kv_lens.dtype(), DType::U32 | DType::I32)
         || !mistralrs_paged_attn::v100_flash_prefill_available(device)
     {
         return Ok(None);
     }
+    let gate_strides = match args.gate {
+        Some(gate) => {
+            match gate_view_strides(gate, args.n_seqs, args.q_len, q_heads, head_dim, device)? {
+                Some(strides) => Some(strides),
+                None => return Ok(None),
+            }
+        }
+        None => None,
+    };
     if args.packed_int8 {
         #[cfg(target_family = "unix")]
         {
@@ -1157,79 +1314,139 @@ pub(crate) fn verify_attention_tc(args: &VerifyQsaTcArgs<'_>) -> Result<Option<T
             }
         }
     }
-    let (sel_tokens, topk) = args.selected.dims2()?;
     let (table_seqs, max_pages) = args.block_tables.dims2()?;
-    if sel_tokens != tokens
-        || args.n_selected.dims() != [tokens]
-        || table_seqs != args.n_seqs
-        || args.kv_lens.dims() != [args.n_seqs]
-    {
+    if table_seqs != args.n_seqs || args.kv_lens.dims() != [args.n_seqs] {
         return Ok(None);
     }
+    let (selected, n_selected, topk, union_stride) = match selection {
+        Some((sel, nsel)) => {
+            if sel.dtype() != DType::I32 || nsel.dtype() != DType::I32 {
+                return Ok(None);
+            }
+            let (sel_tokens, topk) = sel.dims2()?;
+            if sel_tokens != tokens || nsel.dims() != [tokens] {
+                return Ok(None);
+            }
+            (
+                Some(sel.contiguous()?),
+                Some(nsel.contiguous()?),
+                topk,
+                args.q_len * (topk + 1),
+            )
+        }
+        None => (None, None, 0, 0),
+    };
     let q = vector_aligned(args.q)?;
-    let selected = args.selected.contiguous()?;
-    let n_selected = args.n_selected.contiguous()?;
     let tables = args.block_tables.contiguous()?;
     let kv_lens = args.kv_lens.contiguous()?;
-    let union_stride = args.q_len * (topk + 1);
-    let splits = unsafe {
-        ffi::mistralrs_v100_qsa_verify_splits(
-            c_int(args.n_seqs, "n_seqs")?,
-            c_int(args.q_len, "q_len")?,
-            c_int(q_heads, "q_heads")?,
-            c_int(args.n_kv_heads, "kv_heads")?,
-            c_int(args.max_blocks.min(union_stride), "max_blocks")?,
-        )
+    let split_blocks = if union_stride > 0 {
+        args.max_blocks.min(union_stride)
+    } else {
+        args.max_blocks
     };
-    let splits = usize::try_from(splits).map_err(candle_core::Error::wrap)?;
+    let short_dense = selected.is_none();
+    let stream_raw = stream(device)?;
+    let fused_splits = if short_dense && args.max_blocks <= VERIFY_FUSED_MAX_BLOCKS && allow_fused {
+        let s = unsafe {
+            ffi::mistralrs_v100_qsa_verify_fused_splits(
+                c_int(args.n_seqs, "n_seqs")?,
+                c_int(args.q_len, "q_len")?,
+                c_int(q_heads, "q_heads")?,
+                c_int(args.n_kv_heads, "kv_heads")?,
+                c_int(split_blocks, "max_blocks")?,
+            )
+        };
+        usize::try_from(s).unwrap_or(0)
+    } else {
+        0
+    };
+    let use_fused = fused_splits > 0;
+    let splits = if use_fused {
+        fused_splits
+    } else {
+        let s = unsafe {
+            ffi::mistralrs_v100_qsa_verify_splits(
+                c_int(args.n_seqs, "n_seqs")?,
+                c_int(args.q_len, "q_len")?,
+                c_int(q_heads, "q_heads")?,
+                c_int(args.n_kv_heads, "kv_heads")?,
+                c_int(split_blocks, "max_blocks")?,
+            )
+        };
+        usize::try_from(s).map_err(candle_core::Error::wrap)?
+    };
     let partial_rows = tokens * q_heads * splits;
-    let (out, union_desc, union_mask, union_count, part_acc, part_ml) = unsafe {
+    let (out, union_desc, union_mask, union_count) = unsafe {
         (
             Tensor::empty((tokens, q_heads, head_dim), DType::F16, device)?,
-            Tensor::empty((args.n_seqs, union_stride, 2), DType::U32, device)?,
-            Tensor::empty((args.n_seqs, union_stride), DType::U32, device)?,
-            Tensor::empty(args.n_seqs, DType::I32, device)?,
-            (splits > 1)
-                .then(|| Tensor::empty((partial_rows, VERIFY_HEAD_DIM), DType::F32, device))
+            (!short_dense)
+                .then(|| Tensor::empty((args.n_seqs, union_stride, 2), DType::U32, device))
                 .transpose()?,
-            (splits > 1)
-                .then(|| Tensor::empty((partial_rows, 2), DType::F32, device))
+            (!short_dense)
+                .then(|| Tensor::empty((args.n_seqs, union_stride), DType::U32, device))
+                .transpose()?,
+            (!short_dense)
+                .then(|| Tensor::empty(args.n_seqs, DType::I32, device))
                 .transpose()?,
         )
+    };
+    let (part_acc, part_ml) = if splits > 1 {
+        if use_fused {
+            let (acc, ml) = fused_verify_scratch(device, stream_raw as usize, partial_rows)?;
+            (Some(acc), Some(ml))
+        } else {
+            unsafe {
+                (
+                    Some(Tensor::empty(
+                        (partial_rows, VERIFY_HEAD_DIM),
+                        DType::F32,
+                        device,
+                    )?),
+                    Some(Tensor::empty((partial_rows, 2), DType::F32, device)?),
+                )
+            }
+        }
+    } else {
+        (None, None)
     };
     mistralrs_quant::v100_retain_capture_tensors(
         [
             &q,
             args.key_cache,
             args.value_cache,
-            &selected,
-            &n_selected,
             &tables,
             &kv_lens,
-            &union_desc,
-            &union_mask,
-            &union_count,
             &out,
         ]
         .into_iter()
+        .chain(selected.as_ref())
+        .chain(n_selected.as_ref())
+        .chain(union_desc.as_ref())
+        .chain(union_mask.as_ref())
+        .chain(union_count.as_ref())
         .chain(part_acc.as_ref())
-        .chain(part_ml.as_ref()),
+        .chain(part_ml.as_ref())
+        .chain(args.gate),
     )?;
     let opt_ptr = |t: Option<&Tensor>| t.map_or(Ok(0), dev_ptr);
+    let (gate_row_stride, gate_head_stride) = gate_strides.unwrap_or((0, 0));
     let params = ffi::VerifyTcParams {
         q: dev_ptr(&q)? as *const _,
         k_cache: dev_ptr(args.key_cache)? as *const _,
         v_cache: dev_ptr(args.value_cache)? as *const _,
-        selected: dev_ptr(&selected)? as *const i32,
-        n_selected: dev_ptr(&n_selected)? as *const i32,
+        selected: opt_ptr(selected.as_ref())? as *const i32,
+        n_selected: opt_ptr(n_selected.as_ref())? as *const i32,
         block_tables: dev_ptr(&tables)? as *const i32,
         kv_lens: dev_ptr(&kv_lens)? as *const u32,
-        union_desc: dev_ptr(&union_desc)? as *mut _,
-        union_mask: dev_ptr(&union_mask)? as *mut u32,
-        union_count: dev_ptr(&union_count)? as *mut i32,
+        union_desc: opt_ptr(union_desc.as_ref())? as *mut _,
+        union_mask: opt_ptr(union_mask.as_ref())? as *mut u32,
+        union_count: opt_ptr(union_count.as_ref())? as *mut i32,
         part_acc: opt_ptr(part_acc.as_ref())? as *mut f32,
         part_ml: opt_ptr(part_ml.as_ref())? as *mut f32,
         out: dev_ptr(&out)? as *mut _,
+        gate: opt_ptr(args.gate)? as *const _,
+        gate_row_stride,
+        gate_head_stride,
         n_seqs: c_int(args.n_seqs, "n_seqs")?,
         q_len: c_int(args.q_len, "q_len")?,
         topk: c_int(topk, "topk")?,
@@ -1243,8 +1460,15 @@ pub(crate) fn verify_attention_tc(args: &VerifyQsaTcArgs<'_>) -> Result<Option<T
         flashinfer_layout: i32::from(args.key_cache.rank() == 4),
         q_is_bhtd: i32::from(q_is_bhtd),
         scale: args.scale,
+        pad: 0,
     };
-    let status = unsafe { ffi::mistralrs_v100_qsa_verify_plan_and_attn(&params, stream(device)?) };
+    let status = unsafe {
+        if use_fused {
+            ffi::mistralrs_v100_qsa_verify_fused_gate(&params, stream_raw)
+        } else {
+            ffi::mistralrs_v100_qsa_verify_plan_and_attn(&params, stream_raw)
+        }
+    };
     if status != 0 {
         candle_core::bail!("v100 QSA verify TC attention failed with CUDA status {status}");
     }
@@ -1279,6 +1503,7 @@ mod tests {
     // Wide enough queries that a few keys dominate a row, so one wrong key shows.
     const Q_RANGE: f32 = 4.0;
     const INT8_PARAMS_BYTES: usize = 88;
+    const VERIFY_TC_PARAMS_BYTES: usize = 184;
 
     #[test]
     fn int8_grouped_launch_context_matches_cuda_abi() {
@@ -1290,7 +1515,21 @@ mod tests {
     }
 
     #[test]
-    fn grouped_and_verify_512k_word_limits_match_cuda() {
+    fn verify_tc_launch_context_matches_cuda_abi_and_tp2_splits() {
+        let source = include_str!("../cuda/v100/qsa_grouped.cu");
+        assert_eq!(size_of::<ffi::VerifyTcParams>(), VERIFY_TC_PARAMS_BYTES);
+        assert!(source.contains(&format!(
+            "constexpr size_t VERIFY_TC_PARAMS_BYTES = {VERIFY_TC_PARAMS_BYTES};"
+        )));
+        // TP2 (group=8, q_len=8) fits in 1 slice of 64 rows (VERIFY_WARPS_8 = 8), so base_ctas = 1.
+        let tp2_splits = unsafe { ffi::mistralrs_v100_qsa_verify_splits(1, 8, 8, 1, 512) };
+        let tp4_splits = unsafe { ffi::mistralrs_v100_qsa_verify_splits(1, 8, 4, 1, 512) };
+        assert_eq!(tp2_splits, tp4_splits);
+        assert_eq!(tp2_splits, 64);
+    }
+
+    #[test]
+    fn grouped_and_verify_1m_word_limits_match_cuda() {
         let source = include_str!("../cuda/v100/qsa_grouped.cu");
         assert!(source.contains(&format!(
             "constexpr int PLAN_MAX_WORDS = {PLAN_MAX_WORDS_EXPECTED};"
@@ -1298,13 +1537,13 @@ mod tests {
         assert!(source.contains(&format!(
             "constexpr int VERIFY_MAX_WORDS = {VERIFY_MAX_WORDS_EXPECTED};"
         )));
-        assert_eq!(QSA_GROUPED_MAX_BLOCKS, 131_072);
+        assert_eq!(QSA_GROUPED_MAX_BLOCKS, 262_144);
         assert_eq!(grouped_max_blocks(), QSA_GROUPED_MAX_BLOCKS);
         assert_eq!(
             unsafe { ffi::mistralrs_v100_qsa_verify_max_blocks() as usize },
             VERIFY_MAX_WORDS_EXPECTED * WORD_BITS
         );
-        // 512K keys map to 4096 words; 512K + 1 crosses into word 4097.
+        // 1M keys map to 8192 words; 1M + 1 crosses into word 8193.
         assert!(unsafe {
             ffi::mistralrs_v100_qsa_grouped_supported_with_queries(
                 RATIO as i32,
@@ -1314,11 +1553,29 @@ mod tests {
                 8,
             )
         });
+        assert!(unsafe {
+            ffi::mistralrs_v100_qsa_grouped_supported_with_queries(
+                RATIO as i32,
+                HEAD_DIM as i32,
+                1_048_576,
+                6,
+                8,
+            )
+        });
+        assert!(unsafe {
+            ffi::mistralrs_v100_qsa_grouped_supported_with_queries(
+                RATIO as i32,
+                HEAD_DIM as i32,
+                1_048_576,
+                4,
+                8,
+            )
+        });
         assert!(!unsafe {
             ffi::mistralrs_v100_qsa_grouped_supported_with_queries(
                 RATIO as i32,
                 HEAD_DIM as i32,
-                524_289,
+                1_048_577,
                 6,
                 8,
             )
@@ -1326,7 +1583,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_supports_512k_two_tile_without_truncation() -> Result<()> {
+    fn plan_supports_1m_four_tile_without_truncation() -> Result<()> {
         let Some(dev) = sm70_device()? else {
             return Ok(());
         };
@@ -1345,16 +1602,33 @@ mod tests {
                 q_heads: 6,
                 kv_heads: 1,
             },
+            Case {
+                kv_len: 1_048_576,
+                tokens: 21,
+                topk: 512,
+                q_heads: 6,
+                kv_heads: 1,
+            },
+            Case {
+                kv_len: 1_048_575,
+                tokens: 21,
+                topk: 512,
+                q_heads: 4,
+                kv_heads: 1,
+            },
         ];
         for case in cases {
-            let mut rng = Rng::new(case.kv_len as u64 ^ 0x512);
+            let mut rng = Rng::new(case.kv_len as u64 ^ 0x1000);
             let (mut sel, nsel) = selections(&case, &mut rng);
-            // Force boundary blocks across the 2048-word (65536-block) tile seam and near 512K.
+            // Force boundary blocks across every 2048-word (65536-block) tile seam up to 1M.
             let max_blk = ((case.kv_len - case.tokens + 1) / RATIO).saturating_sub(1) as i32;
             sel[0] = 0;
             sel[1] = 65_535;
             sel[2] = 65_536.min(max_blk);
-            sel[3] = max_blk;
+            sel[3] = 131_071.min(max_blk);
+            sel[4] = 131_072.min(max_blk);
+            sel[5] = 196_608.min(max_blk);
+            sel[6] = max_blk;
             let selected = Tensor::from_vec(sel.clone(), (case.tokens, case.topk), &dev)?;
             let n_selected = Tensor::from_vec(nsel.clone(), case.tokens, &dev)?;
             let group = case.q_heads / case.kv_heads;
@@ -2285,7 +2559,7 @@ mod tests {
     }
 
     /// Rows staged from one set of pages are never served to a chunk whose page table puts those positions
-    /// elsewhere — even in the same cache tensor, where only the block ids give the difference away.
+    /// elsewhere, even in the same cache tensor, where only the block ids give the difference away.
     #[test]
     fn staging_trusts_staged_rows_only_through_the_same_pages() -> Result<()> {
         let Some(dev) = sm70_device()? else {
@@ -2442,8 +2716,9 @@ mod tests {
             value_cache: &paged.value_cache,
             block_tables: &block_tables,
             kv_lens: &kv_lens,
-            selected: &selected,
-            n_selected: &n_selected,
+            selected: Some(&selected),
+            n_selected: Some(&n_selected),
+            gate: None,
             n_seqs,
             q_len,
             n_kv_heads: kv_heads,
@@ -2459,6 +2734,817 @@ mod tests {
             .expect("verify_attention_tc should support 4D [B, H, T, D] layout");
         assert_eq!(got.dims(), want.dims());
         assert_eq!(bits(&got)?, bits(&want)?);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_attention_tc_supports_1m_two_tile_plan() -> Result<()> {
+        let Some(dev) = sm70_device()? else {
+            return Ok(());
+        };
+        let kv_len = 1_048_575usize;
+        let q_len = 4usize;
+        let topk = 16usize;
+        let q_heads = 4usize;
+        let kv_heads = 1usize;
+        let used_pages = kv_len.div_ceil(BLOCK_SIZE);
+        let phys_pages = 16usize;
+        let mut rng = Rng::new(0x1048_575);
+        let head_elems = HEAD_DIM * BLOCK_SIZE;
+        let k_vals: Vec<f16> = (0..phys_pages * kv_heads * head_elems)
+            .map(|_| f16::from_f32(rng.uniform(1.0)))
+            .collect();
+        let v_vals: Vec<f16> = (0..phys_pages * kv_heads * head_elems)
+            .map(|_| f16::from_f32(rng.uniform(1.0)))
+            .collect();
+        let key_cache = Tensor::from_vec(
+            k_vals,
+            (phys_pages, kv_heads, HEAD_DIM / X, BLOCK_SIZE, X),
+            &dev,
+        )?;
+        let value_cache =
+            Tensor::from_vec(v_vals, (phys_pages, kv_heads, HEAD_DIM, BLOCK_SIZE), &dev)?;
+        let table: Vec<u32> = (0..used_pages).map(|p| (p % phys_pages) as u32).collect();
+        let block_tables = Tensor::from_vec(table, (1, used_pages), &dev)?;
+        let kv_lens = Tensor::from_vec(vec![kv_len as u32], 1, &dev)?;
+        let mut sel = vec![-1i32; q_len * topk];
+        let mut nsel = vec![0i32; q_len];
+        for qi in 0..q_len {
+            let picks: [i32; 8] = [
+                qi as i32,
+                100 + qi as i32,
+                131_070,
+                131_071,
+                131_072,
+                131_073 + qi as i32,
+                262_136 + qi as i32,
+                262_141,
+            ];
+            sel[qi * topk..qi * topk + picks.len()].copy_from_slice(&picks);
+            nsel[qi] = picks.len() as i32;
+        }
+        let selected = Tensor::from_vec(sel, (q_len, topk), &dev)?;
+        let n_selected = Tensor::from_vec(nsel, q_len, &dev)?;
+        let q_data: Vec<f16> = (0..q_len * q_heads * HEAD_DIM)
+            .map(|_| f16::from_f32(rng.uniform(Q_RANGE)))
+            .collect();
+        let q = Tensor::from_vec(q_data, (q_len, q_heads, HEAD_DIM), &dev)?;
+        let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        let got = verify_attention_tc(&VerifyQsaTcArgs {
+            q: &q,
+            key_cache: &key_cache,
+            value_cache: &value_cache,
+            block_tables: &block_tables,
+            kv_lens: &kv_lens,
+            selected: Some(&selected),
+            n_selected: Some(&n_selected),
+            gate: None,
+            n_seqs: 1,
+            q_len,
+            n_kv_heads: kv_heads,
+            block_size: BLOCK_SIZE,
+            ratio: RATIO,
+            max_blocks: kv_len.div_ceil(RATIO),
+            packed_int8: false,
+            scale,
+        })?
+        .expect("1M verify_attention_tc must not bail past 512K");
+        let layout = TokenLayout::from_host(&[(0, q_len)], &[kv_len], q_len, &dev)?;
+        let paged = PagedView {
+            block_tables: &block_tables,
+            kv_lens: &kv_lens,
+            block_size: BLOCK_SIZE,
+        };
+        let shape = QsaShape {
+            ratio: RATIO,
+            topk,
+            half_rot: HALF_ROT,
+            n_index_heads: INDEX_HEADS,
+        };
+        let want = qsa_attention(QsaAttentionArgs {
+            q: &q,
+            key_cache: &key_cache,
+            value_cache: &value_cache,
+            layout: &layout,
+            paged: &paged,
+            selected: &selected,
+            n_selected: &n_selected,
+            shape: &shape,
+            n_kv_heads: kv_heads,
+            scale,
+        })?;
+        let (g, w) = (host_f32(&got)?, host_f32(&want)?);
+        assert!(g.iter().all(|v| v.is_finite()));
+        let max_abs = g
+            .iter()
+            .zip(&w)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        let dot = g
+            .iter()
+            .zip(&w)
+            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+            .sum::<f64>();
+        let norm = |xs: &[f32]| xs.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt();
+        let cosine = dot / (norm(&g) * norm(&w));
+        assert!(
+            max_abs <= MAX_ABS_TOLERANCE && cosine >= MIN_COSINE,
+            "1M verify_tc mismatch: max_abs={max_abs} cosine={cosine}"
+        );
+        Ok(())
+    }
+
+    fn assert_close(got: &Tensor, want: &Tensor, label: &str) -> Result<()> {
+        let (g, w) = (host_f32(got)?, host_f32(want)?);
+        assert!(
+            g.iter().all(|v| v.is_finite()),
+            "{label}: non-finite output"
+        );
+        let max_abs = g
+            .iter()
+            .zip(&w)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        let dot = g
+            .iter()
+            .zip(&w)
+            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+            .sum::<f64>();
+        let norm = |xs: &[f32]| xs.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt();
+        let cosine = dot / (norm(&g) * norm(&w));
+        assert!(
+            max_abs <= MAX_ABS_TOLERANCE && cosine >= MIN_COSINE,
+            "{label}: max_abs={max_abs} cosine={cosine}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_attention_tc_short_dense_and_dynamic_splits_parity() -> Result<()> {
+        let Some(dev) = sm70_device()? else {
+            return Ok(());
+        };
+        let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        let topk = 512usize;
+        let q_len = 8usize;
+        let q_heads = 4usize;
+        let kv_heads = 1usize;
+        // Covers short_dense (128, 2048 boundary) and sparse (4097) with dynamic active_splits.
+        for kv_len in [128usize, 2048, 4097] {
+            let case = Case {
+                kv_len,
+                tokens: q_len,
+                topk,
+                q_heads,
+                kv_heads,
+            };
+            let mut rng = Rng::new(kv_len as u64 ^ 0x51a7);
+            let paged = paged_kv(&case, &mut rng, &dev)?;
+            let (sel, nsel) = selections(&case, &mut rng);
+            let selected = Tensor::from_vec(sel, (q_len, topk), &dev)?;
+            let n_selected = Tensor::from_vec(nsel, q_len, &dev)?;
+            let kv_lens = Tensor::from_vec(vec![kv_len as u32], 1, &dev)?;
+            let q_data: Vec<f16> = (0..q_len * q_heads * HEAD_DIM)
+                .map(|_| f16::from_f32(rng.uniform(Q_RANGE)))
+                .collect();
+            let q = Tensor::from_vec(q_data, (q_len, q_heads, HEAD_DIM), &dev)?;
+            let layout = TokenLayout::from_host(&[(0, q_len)], &[kv_len], q_len, &dev)?;
+            let paged_view = PagedView {
+                block_tables: &paged.block_table,
+                kv_lens: &kv_lens,
+                block_size: BLOCK_SIZE,
+            };
+            let shape = QsaShape {
+                ratio: RATIO,
+                topk,
+                half_rot: HALF_ROT,
+                n_index_heads: INDEX_HEADS,
+            };
+            let want = qsa_attention(QsaAttentionArgs {
+                q: &q,
+                key_cache: &paged.key_cache,
+                value_cache: &paged.value_cache,
+                layout: &layout,
+                paged: &paged_view,
+                selected: &selected,
+                n_selected: &n_selected,
+                shape: &shape,
+                n_kv_heads: kv_heads,
+                scale,
+            })?;
+            let sparse_out = verify_attention_tc(&VerifyQsaTcArgs {
+                q: &q,
+                key_cache: &paged.key_cache,
+                value_cache: &paged.value_cache,
+                block_tables: &paged.block_table,
+                kv_lens: &kv_lens,
+                selected: Some(&selected),
+                n_selected: Some(&n_selected),
+                gate: None,
+                n_seqs: 1,
+                q_len,
+                n_kv_heads: kv_heads,
+                block_size: BLOCK_SIZE,
+                ratio: RATIO,
+                max_blocks: kv_len.div_ceil(RATIO).max(topk),
+                packed_int8: false,
+                scale,
+            })?
+            .expect("verify_attention_tc sparse");
+            assert_close(&sparse_out, &want, &format!("g4 sparse kv_len={kv_len}"))?;
+
+            if kv_len <= topk * RATIO {
+                let dense_out = verify_attention_tc(&VerifyQsaTcArgs {
+                    q: &q,
+                    key_cache: &paged.key_cache,
+                    value_cache: &paged.value_cache,
+                    block_tables: &paged.block_table,
+                    kv_lens: &kv_lens,
+                    selected: None,
+                    n_selected: None,
+                    gate: None,
+                    n_seqs: 1,
+                    q_len,
+                    n_kv_heads: kv_heads,
+                    block_size: BLOCK_SIZE,
+                    ratio: RATIO,
+                    max_blocks: topk,
+                    packed_int8: false,
+                    scale,
+                })?
+                .expect("verify_attention_tc short_dense");
+                assert_close(
+                    &dense_out,
+                    &sparse_out,
+                    &format!("short_dense vs sparse kv_len={kv_len}"),
+                )?;
+            }
+
+            #[cfg(target_family = "unix")]
+            {
+                let pages = paged.key_cache.dim(0)?;
+                let keys = paged
+                    .key_cache
+                    .transpose(2, 3)?
+                    .contiguous()?
+                    .reshape((pages, kv_heads, BLOCK_SIZE, HEAD_DIM))?;
+                let values = paged.value_cache.transpose(2, 3)?.contiguous()?;
+                let packed = crate::v100::qsa_int8_test::quantize_pages(&keys, &values)?;
+                let ref_k = packed
+                    .reference_key
+                    .reshape((pages, kv_heads, BLOCK_SIZE, HEAD_DIM / X, X))?
+                    .transpose(2, 3)?
+                    .contiguous()?;
+                let ref_v = packed.reference_value.transpose(2, 3)?.contiguous()?;
+                let want_i8 = qsa_attention(QsaAttentionArgs {
+                    q: &q,
+                    key_cache: &ref_k,
+                    value_cache: &ref_v,
+                    layout: &layout,
+                    paged: &paged_view,
+                    selected: &selected,
+                    n_selected: &n_selected,
+                    shape: &shape,
+                    n_kv_heads: kv_heads,
+                    scale,
+                })?;
+                let sparse_i8 = verify_attention_tc(&VerifyQsaTcArgs {
+                    q: &q,
+                    key_cache: &packed.key,
+                    value_cache: &packed.value,
+                    block_tables: &paged.block_table,
+                    kv_lens: &kv_lens,
+                    selected: Some(&selected),
+                    n_selected: Some(&n_selected),
+                    gate: None,
+                    n_seqs: 1,
+                    q_len,
+                    n_kv_heads: kv_heads,
+                    block_size: BLOCK_SIZE,
+                    ratio: RATIO,
+                    max_blocks: kv_len.div_ceil(RATIO).max(topk),
+                    packed_int8: true,
+                    scale,
+                })?
+                .expect("verify_attention_tc i8g64 sparse");
+                assert_close(
+                    &sparse_i8,
+                    &want_i8,
+                    &format!("g4 i8 sparse kv_len={kv_len}"),
+                )?;
+                if kv_len <= topk * RATIO {
+                    let dense_i8 = verify_attention_tc(&VerifyQsaTcArgs {
+                        q: &q,
+                        key_cache: &packed.key,
+                        value_cache: &packed.value,
+                        block_tables: &paged.block_table,
+                        kv_lens: &kv_lens,
+                        selected: None,
+                        n_selected: None,
+                        gate: None,
+                        n_seqs: 1,
+                        q_len,
+                        n_kv_heads: kv_heads,
+                        block_size: BLOCK_SIZE,
+                        ratio: RATIO,
+                        max_blocks: topk,
+                        packed_int8: true,
+                        scale,
+                    })?
+                    .expect("verify_attention_tc i8g64 short_dense");
+                    assert_close(
+                        &dense_i8,
+                        &sparse_i8,
+                        &format!("i8g64 short_dense vs sparse kv_len={kv_len}"),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_attention_tc_tp2_group8_single_slice_parity() -> Result<()> {
+        let Some(dev) = sm70_device()? else {
+            return Ok(());
+        };
+        let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        let topk = 512usize;
+        let q_len = 8usize;
+        let q_heads = 8usize;
+        let kv_heads = 1usize;
+        for kv_len in [512usize, 2048, 4097] {
+            let case = Case {
+                kv_len,
+                tokens: q_len,
+                topk,
+                q_heads,
+                kv_heads,
+            };
+            let mut rng = Rng::new(kv_len as u64 ^ 0x8888);
+            let paged = paged_kv(&case, &mut rng, &dev)?;
+            let (sel, nsel) = selections(&case, &mut rng);
+            let selected = Tensor::from_vec(sel, (q_len, topk), &dev)?;
+            let n_selected = Tensor::from_vec(nsel, q_len, &dev)?;
+            let kv_lens = Tensor::from_vec(vec![kv_len as u32], 1, &dev)?;
+            let q_data: Vec<f16> = (0..q_len * q_heads * HEAD_DIM)
+                .map(|_| f16::from_f32(rng.uniform(Q_RANGE)))
+                .collect();
+            let q = Tensor::from_vec(q_data, (q_len, q_heads, HEAD_DIM), &dev)?;
+            let layout = TokenLayout::from_host(&[(0, q_len)], &[kv_len], q_len, &dev)?;
+            let paged_view = PagedView {
+                block_tables: &paged.block_table,
+                kv_lens: &kv_lens,
+                block_size: BLOCK_SIZE,
+            };
+            let shape = QsaShape {
+                ratio: RATIO,
+                topk,
+                half_rot: HALF_ROT,
+                n_index_heads: INDEX_HEADS,
+            };
+            let want = qsa_attention(QsaAttentionArgs {
+                q: &q,
+                key_cache: &paged.key_cache,
+                value_cache: &paged.value_cache,
+                layout: &layout,
+                paged: &paged_view,
+                selected: &selected,
+                n_selected: &n_selected,
+                shape: &shape,
+                n_kv_heads: kv_heads,
+                scale,
+            })?;
+            let got = verify_attention_tc(&VerifyQsaTcArgs {
+                q: &q,
+                key_cache: &paged.key_cache,
+                value_cache: &paged.value_cache,
+                block_tables: &paged.block_table,
+                kv_lens: &kv_lens,
+                selected: Some(&selected),
+                n_selected: Some(&n_selected),
+                gate: None,
+                n_seqs: 1,
+                q_len,
+                n_kv_heads: kv_heads,
+                block_size: BLOCK_SIZE,
+                ratio: RATIO,
+                max_blocks: kv_len.div_ceil(RATIO).max(topk),
+                packed_int8: false,
+                scale,
+            })?
+            .expect("verify_attention_tc group=8");
+            assert_close(&got, &want, &format!("g8 kv_len={kv_len}"))?;
+            if kv_len <= topk * RATIO {
+                let dense = verify_attention_tc(&VerifyQsaTcArgs {
+                    q: &q,
+                    key_cache: &paged.key_cache,
+                    value_cache: &paged.value_cache,
+                    block_tables: &paged.block_table,
+                    kv_lens: &kv_lens,
+                    selected: None,
+                    n_selected: None,
+                    gate: None,
+                    n_seqs: 1,
+                    q_len,
+                    n_kv_heads: kv_heads,
+                    block_size: BLOCK_SIZE,
+                    ratio: RATIO,
+                    max_blocks: topk,
+                    packed_int8: false,
+                    scale,
+                })?
+                .expect("verify_attention_tc g8 short_dense");
+                assert_close(&dense, &got, &format!("g8 short_dense kv_len={kv_len}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_attention_tc_fused_gate_mul_matches_unfused() -> Result<()> {
+        let Some(dev) = sm70_device()? else {
+            return Ok(());
+        };
+        let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        let q_len = 8usize;
+        let q_heads = 4usize;
+        let kv_heads = 1usize;
+        // kv_len=8 exercises splits=1 epilogue; kv_len=512 exercises splits>1 reduce epilogue.
+        for (kv_len, max_blocks) in [(8usize, 2usize), (512, 512)] {
+            let case = Case {
+                kv_len,
+                tokens: q_len,
+                topk: 512,
+                q_heads,
+                kv_heads,
+            };
+            let mut rng = Rng::new(kv_len as u64 ^ 0x6a7e);
+            let paged = paged_kv(&case, &mut rng, &dev)?;
+            let kv_lens = Tensor::from_vec(vec![kv_len as u32], 1, &dev)?;
+            let q_data: Vec<f16> = (0..q_len * q_heads * HEAD_DIM)
+                .map(|_| f16::from_f32(rng.uniform(Q_RANGE)))
+                .collect();
+            let q = Tensor::from_vec(q_data, (q_len, q_heads, HEAD_DIM), &dev)?;
+            let merged_data: Vec<f16> = (0..q_len * q_heads * 2 * HEAD_DIM)
+                .map(|_| f16::from_f32(rng.uniform(2.0)))
+                .collect();
+            let merged = Tensor::from_vec(merged_data, (1, q_len, q_heads, 2 * HEAD_DIM), &dev)?;
+            let gate = merged.narrow(3, HEAD_DIM, HEAD_DIM)?;
+            let ungated = verify_attention_tc(&VerifyQsaTcArgs {
+                q: &q,
+                key_cache: &paged.key_cache,
+                value_cache: &paged.value_cache,
+                block_tables: &paged.block_table,
+                kv_lens: &kv_lens,
+                selected: None,
+                n_selected: None,
+                gate: None,
+                n_seqs: 1,
+                q_len,
+                n_kv_heads: kv_heads,
+                block_size: BLOCK_SIZE,
+                ratio: RATIO,
+                max_blocks,
+                packed_int8: false,
+                scale,
+            })?
+            .expect("ungated verify_attention_tc");
+            let want = crate::v100::qsa_gate::gate_mul(
+                &ungated.reshape((1, q_len, q_heads * HEAD_DIM))?,
+                &gate,
+            )?
+            .expect("qsa_gate::gate_mul");
+            let got = verify_attention_tc(&VerifyQsaTcArgs {
+                q: &q,
+                key_cache: &paged.key_cache,
+                value_cache: &paged.value_cache,
+                block_tables: &paged.block_table,
+                kv_lens: &kv_lens,
+                selected: None,
+                n_selected: None,
+                gate: Some(&gate),
+                n_seqs: 1,
+                q_len,
+                n_kv_heads: kv_heads,
+                block_size: BLOCK_SIZE,
+                ratio: RATIO,
+                max_blocks,
+                packed_int8: false,
+                scale,
+            })?
+            .expect("fused gate verify_attention_tc");
+            assert_eq!(
+                bits(&got)?,
+                bits(&want)?,
+                "fused gate mismatch at kv_len={kv_len} max_blocks={max_blocks}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_fused_splits_bounds_and_coresidency() {
+        // TP4 (q=8, kv=2, r=8 -> base_ctas=2) gets splits=16 (32 CTAs <= 80).
+        let tp4_s = unsafe { ffi::mistralrs_v100_qsa_verify_fused_splits(1, 8, 8, 2, 512) };
+        assert_eq!(tp4_s, 16);
+        // b=4 TP4 (base_ctas=8) caps splits at 10 (80 CTAs <= 80).
+        let b4_s = unsafe { ffi::mistralrs_v100_qsa_verify_fused_splits(4, 8, 8, 2, 512) };
+        assert_eq!(b4_s, 10);
+        // kv_len <= 128 (max_blocks <= 32, max_pairs <= 16) uses single split.
+        let short_s = unsafe { ffi::mistralrs_v100_qsa_verify_fused_splits(1, 8, 8, 2, 32) };
+        assert_eq!(short_s, 1);
+        // TP2 (q=16, kv=2, r=8 -> base_ctas=2) gets splits=16 (32 CTAs <= 80).
+        let tp2_s = unsafe { ffi::mistralrs_v100_qsa_verify_fused_splits(1, 8, 16, 2, 512) };
+        assert_eq!(tp2_s, 16);
+    }
+
+    #[test]
+    fn verify_attention_tc_fused_coresident_parity_and_dual_epoch_replay() -> Result<()> {
+        let Some(dev) = sm70_device()? else {
+            return Ok(());
+        };
+        let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        let q_heads = 8usize;
+        let kv_heads = 2usize;
+        let topk = 512usize;
+
+        for q_len in [2usize, 8] {
+            for kv_len in [16usize, 128, 512, 2048] {
+                let case = Case {
+                    kv_len,
+                    tokens: q_len,
+                    topk,
+                    q_heads,
+                    kv_heads,
+                };
+                let mut rng = Rng::new((kv_len as u64) ^ ((q_len as u64) << 20) ^ 0x51a7);
+                let paged = paged_kv(&case, &mut rng, &dev)?;
+                let (sel, nsel) = selections(&case, &mut rng);
+                let selected = Tensor::from_vec(sel, (q_len, topk), &dev)?;
+                let n_selected = Tensor::from_vec(nsel, q_len, &dev)?;
+                let kv_lens = Tensor::from_vec(vec![kv_len as u32], 1, &dev)?;
+                let q_data: Vec<f16> = (0..q_len * q_heads * HEAD_DIM)
+                    .map(|_| f16::from_f32(rng.uniform(Q_RANGE)))
+                    .collect();
+                let q = Tensor::from_vec(q_data, (q_len, q_heads, HEAD_DIM), &dev)?;
+                let gate_wide: Vec<f16> = (0..q_len * q_heads * 2 * HEAD_DIM)
+                    .map(|_| f16::from_f32(rng.uniform(2.0)))
+                    .collect();
+                let gate_buf =
+                    Tensor::from_vec(gate_wide, (1, q_len, q_heads, 2 * HEAD_DIM), &dev)?;
+                let gate = gate_buf.narrow(3, HEAD_DIM, HEAD_DIM)?;
+                let layout = TokenLayout::from_host(&[(0, q_len)], &[kv_len], q_len, &dev)?;
+                let paged_view = PagedView {
+                    block_tables: &paged.block_table,
+                    kv_lens: &kv_lens,
+                    block_size: BLOCK_SIZE,
+                };
+                let shape = QsaShape {
+                    ratio: RATIO,
+                    topk,
+                    half_rot: HALF_ROT,
+                    n_index_heads: INDEX_HEADS,
+                };
+                let want_f16 = qsa_attention(QsaAttentionArgs {
+                    q: &q,
+                    key_cache: &paged.key_cache,
+                    value_cache: &paged.value_cache,
+                    layout: &layout,
+                    paged: &paged_view,
+                    selected: &selected,
+                    n_selected: &n_selected,
+                    shape: &shape,
+                    n_kv_heads: kv_heads,
+                    scale,
+                })?;
+                let want_f16_gated = crate::v100::qsa_gate::gate_mul(
+                    &want_f16.reshape((1, q_len, q_heads * HEAD_DIM))?,
+                    &gate,
+                )?
+                .expect("qsa_gate::gate_mul")
+                .reshape((q_len, q_heads, HEAD_DIM))?;
+
+                let got_f16 = verify_attention_tc_inner(
+                    &VerifyQsaTcArgs {
+                        q: &q,
+                        key_cache: &paged.key_cache,
+                        value_cache: &paged.value_cache,
+                        block_tables: &paged.block_table,
+                        kv_lens: &kv_lens,
+                        selected: None,
+                        n_selected: None,
+                        gate: Some(&gate),
+                        n_seqs: 1,
+                        q_len,
+                        n_kv_heads: kv_heads,
+                        block_size: BLOCK_SIZE,
+                        ratio: RATIO,
+                        max_blocks: topk,
+                        packed_int8: false,
+                        scale,
+                    },
+                    true,
+                )?
+                .expect("fused verify f16 gated");
+                assert_close(
+                    &got_f16,
+                    &want_f16_gated,
+                    &format!("fused f16 gated q_len={q_len} kv_len={kv_len}"),
+                )?;
+
+                #[cfg(target_family = "unix")]
+                {
+                    let pages = paged.key_cache.dim(0)?;
+                    let keys = paged
+                        .key_cache
+                        .transpose(2, 3)?
+                        .contiguous()?
+                        .reshape((pages, kv_heads, BLOCK_SIZE, HEAD_DIM))?;
+                    let values = paged.value_cache.transpose(2, 3)?.contiguous()?;
+                    let packed = crate::v100::qsa_int8_test::quantize_pages(&keys, &values)?;
+                    let ref_k = packed
+                        .reference_key
+                        .reshape((pages, kv_heads, BLOCK_SIZE, HEAD_DIM / X, X))?
+                        .transpose(2, 3)?
+                        .contiguous()?;
+                    let ref_v = packed.reference_value.transpose(2, 3)?.contiguous()?;
+                    let want_i8 = qsa_attention(QsaAttentionArgs {
+                        q: &q,
+                        key_cache: &ref_k,
+                        value_cache: &ref_v,
+                        layout: &layout,
+                        paged: &paged_view,
+                        selected: &selected,
+                        n_selected: &n_selected,
+                        shape: &shape,
+                        n_kv_heads: kv_heads,
+                        scale,
+                    })?;
+                    let want_i8_gated = crate::v100::qsa_gate::gate_mul(
+                        &want_i8.reshape((1, q_len, q_heads * HEAD_DIM))?,
+                        &gate,
+                    )?
+                    .expect("qsa_gate::gate_mul")
+                    .reshape((q_len, q_heads, HEAD_DIM))?;
+                    let got_i8 = verify_attention_tc_inner(
+                        &VerifyQsaTcArgs {
+                            q: &q,
+                            key_cache: &packed.key,
+                            value_cache: &packed.value,
+                            block_tables: &paged.block_table,
+                            kv_lens: &kv_lens,
+                            selected: None,
+                            n_selected: None,
+                            gate: Some(&gate),
+                            n_seqs: 1,
+                            q_len,
+                            n_kv_heads: kv_heads,
+                            block_size: BLOCK_SIZE,
+                            ratio: RATIO,
+                            max_blocks: topk,
+                            packed_int8: true,
+                            scale,
+                        },
+                        true,
+                    )?
+                    .expect("fused verify i8g64 gated");
+                    assert_close(
+                        &got_i8,
+                        &want_i8_gated,
+                        &format!("fused i8g64 gated q_len={q_len} kv_len={kv_len}"),
+                    )?;
+                }
+            }
+        }
+
+        // Heterogeneous b=4 multi-seq replay stresses dual-epoch L2 barrier across 6 alternating launches.
+        let n_seqs = 4usize;
+        let q_len = 8usize;
+        let max_kv = 2048usize;
+        let pps = max_kv.div_ceil(BLOCK_SIZE);
+        let total_pages = n_seqs * pps;
+        let mut rng = Rng::new(0x0b4c_2048);
+        let k_vals: Vec<f16> = (0..total_pages * kv_heads * HEAD_DIM * BLOCK_SIZE)
+            .map(|_| f16::from_f32(rng.uniform(1.0)))
+            .collect();
+        let v_vals: Vec<f16> = (0..total_pages * kv_heads * HEAD_DIM * BLOCK_SIZE)
+            .map(|_| f16::from_f32(rng.uniform(1.0)))
+            .collect();
+        let k_cache = Tensor::from_vec(
+            k_vals,
+            (total_pages, kv_heads, HEAD_DIM / X, BLOCK_SIZE, X),
+            &dev,
+        )?;
+        let v_cache =
+            Tensor::from_vec(v_vals, (total_pages, kv_heads, HEAD_DIM, BLOCK_SIZE), &dev)?;
+        let table: Vec<u32> = (0..total_pages as u32).collect();
+        let block_tables = Tensor::from_vec(table, (n_seqs, pps), &dev)?;
+        let q_vals: Vec<f16> = (0..n_seqs * q_len * q_heads * HEAD_DIM)
+            .map(|_| f16::from_f32(rng.uniform(Q_RANGE)))
+            .collect();
+        let q = Tensor::from_vec(q_vals, (n_seqs * q_len, q_heads, HEAD_DIM), &dev)?;
+        let gate_vals: Vec<f16> = (0..n_seqs * q_len * q_heads * HEAD_DIM)
+            .map(|_| f16::from_f32(rng.uniform(2.0)))
+            .collect();
+        let gate = Tensor::from_vec(gate_vals, (n_seqs, q_len, q_heads, HEAD_DIM), &dev)?;
+
+        let replay_lens: [[u32; 4]; 6] = [
+            [16, 128, 512, 2048],
+            [2048, 512, 128, 16],
+            [512, 512, 512, 512],
+            [16, 128, 512, 2048],
+            [128, 1024, 256, 2048],
+            [16, 128, 512, 2048],
+        ];
+        let mut first_bits: Option<Vec<u16>> = None;
+        for (step, lens) in replay_lens.iter().enumerate() {
+            let kv_lens = Tensor::from_vec(lens.to_vec(), n_seqs, &dev)?;
+            let got = verify_attention_tc_inner(
+                &VerifyQsaTcArgs {
+                    q: &q,
+                    key_cache: &k_cache,
+                    value_cache: &v_cache,
+                    block_tables: &block_tables,
+                    kv_lens: &kv_lens,
+                    selected: None,
+                    n_selected: None,
+                    gate: Some(&gate),
+                    n_seqs,
+                    q_len,
+                    n_kv_heads: kv_heads,
+                    block_size: BLOCK_SIZE,
+                    ratio: RATIO,
+                    max_blocks: topk,
+                    packed_int8: false,
+                    scale,
+                },
+                true,
+            )?
+            .expect("fused b=4 replay");
+            if step == 0 || step == 3 || step == 5 {
+                let cur_bits = bits(&got)?;
+                if let Some(ref want_bits) = first_bits {
+                    assert_eq!(
+                        cur_bits, *want_bits,
+                        "dual-epoch b=4 replay {step} must be bitwise reproducible"
+                    );
+                } else {
+                    // Check step 0 numerically against unfused sparse reference.
+                    let spans: Vec<(usize, usize)> =
+                        (0..n_seqs).map(|s| (s * q_len, q_len)).collect();
+                    let lens_usize: Vec<usize> = lens.iter().map(|&v| v as usize).collect();
+                    let layout = TokenLayout::from_host(&spans, &lens_usize, n_seqs * q_len, &dev)?;
+                    let mut sel = vec![-1i32; n_seqs * q_len * topk];
+                    let mut nsel = vec![0i32; n_seqs * q_len];
+                    for s in 0..n_seqs {
+                        let base = lens_usize[s] - q_len;
+                        for local in 0..q_len {
+                            let pos = base + local;
+                            let n_full = (pos + 1) / RATIO;
+                            let tok = s * q_len + local;
+                            nsel[tok] = n_full as i32;
+                            for b in 0..n_full {
+                                sel[tok * topk + b] = b as i32;
+                            }
+                        }
+                    }
+                    let selected = Tensor::from_vec(sel, (n_seqs * q_len, topk), &dev)?;
+                    let n_selected = Tensor::from_vec(nsel, n_seqs * q_len, &dev)?;
+                    let paged_view = PagedView {
+                        block_tables: &block_tables,
+                        kv_lens: &kv_lens,
+                        block_size: BLOCK_SIZE,
+                    };
+                    let shape = QsaShape {
+                        ratio: RATIO,
+                        topk,
+                        half_rot: HALF_ROT,
+                        n_index_heads: INDEX_HEADS,
+                    };
+                    let want = qsa_attention(QsaAttentionArgs {
+                        q: &q,
+                        key_cache: &k_cache,
+                        value_cache: &v_cache,
+                        layout: &layout,
+                        paged: &paged_view,
+                        selected: &selected,
+                        n_selected: &n_selected,
+                        shape: &shape,
+                        n_kv_heads: kv_heads,
+                        scale,
+                    })?;
+                    let want_gated = crate::v100::qsa_gate::gate_mul(
+                        &want.reshape((n_seqs, q_len, q_heads * HEAD_DIM))?,
+                        &gate,
+                    )?
+                    .expect("qsa_gate::gate_mul")
+                    .reshape((n_seqs * q_len, q_heads, HEAD_DIM))?;
+                    assert_close(&got, &want_gated, "fused b=4 heterogeneous replay step 0")?;
+                    first_bits = Some(cur_bits);
+                }
+            }
+        }
         Ok(())
     }
 }

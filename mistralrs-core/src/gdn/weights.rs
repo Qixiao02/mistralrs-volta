@@ -2,6 +2,7 @@ use candle_core::{DType, Device, Result, Tensor};
 #[cfg(any(feature = "v100", test))]
 use mistralrs_quant::{
     CheckpointLinearSpec, ColumnParallelLayer, Fp8WeightScaleLayout, QuantizedConfig,
+    NVFP4_BLOCK_SIZE,
 };
 use mistralrs_quant::{
     Comm, LoraLinearSpec, QuantMethod, ReplicatedLayer, RowParallelLayer, Shard, ShardedVarBuilder,
@@ -67,22 +68,45 @@ pub(super) fn quantized_split_inputs_support_row_shards(
         let Some(spec) = config.resolve_checkpoint(&projection.prefix())? else {
             continue;
         };
-        let CheckpointLinearSpec::Fp8(spec) = spec else {
-            return Ok(false);
-        };
-        let Ok(scale_name) = spec.scale_names.weight_name(&projection) else {
-            return Ok(false);
-        };
-        let Some(shape) = projection.tensor_shape(scale_name) else {
-            return Ok(false);
-        };
-        let supported = match spec.weight_scale {
-            Fp8WeightScaleLayout::Tensor => shape.is_empty() || shape == [1],
-            Fp8WeightScaleLayout::Channel => shape == [out_dim] || shape == [out_dim, 1],
-            Fp8WeightScaleLayout::Block(_) => false,
-        };
-        if !supported {
-            return Ok(false);
+        match spec {
+            CheckpointLinearSpec::Fp8(spec) => {
+                let Ok(scale_name) = spec.scale_names.weight_name(&projection) else {
+                    return Ok(false);
+                };
+                let Some(shape) = projection.tensor_shape(scale_name) else {
+                    return Ok(false);
+                };
+                let supported = match spec.weight_scale {
+                    Fp8WeightScaleLayout::Tensor => shape.is_empty() || shape == [1],
+                    Fp8WeightScaleLayout::Channel => shape == [out_dim] || shape == [out_dim, 1],
+                    Fp8WeightScaleLayout::Block(_) => false,
+                };
+                if !supported {
+                    return Ok(false);
+                }
+            }
+            CheckpointLinearSpec::Nvfp4(spec) => {
+                if !dims.hidden_size.is_multiple_of(NVFP4_BLOCK_SIZE) {
+                    return Ok(false);
+                }
+                let packed_k = dims.hidden_size / 2;
+                let scale_k = dims.hidden_size / NVFP4_BLOCK_SIZE;
+                let weight_ok = projection
+                    .tensor_shape(spec.scale_names.weight)
+                    .is_some_and(|shape| shape == [out_dim, packed_k]);
+                let block_ok = projection
+                    .tensor_shape(spec.scale_names.block_scale)
+                    .is_some_and(|shape| shape == [out_dim, scale_k]);
+                let global_ok = projection
+                    .tensor_shape(spec.scale_names.global_scale)
+                    .is_some_and(|shape| {
+                        let count: usize = shape.iter().product();
+                        count > 0 && out_dim.is_multiple_of(count)
+                    });
+                if !weight_ok || !block_ok || !global_ok {
+                    return Ok(false);
+                }
+            }
         }
         quantized = true;
     }
@@ -461,6 +485,13 @@ impl GdnWeights {
             comm,
             vb_la.pp("out_proj"),
         )?;
+        #[cfg(feature = "v100")]
+        let out_proj = if !loading_isq && vb_la.lora_registry().is_none() && comm.world_size() == 1
+        {
+            super::v100::maybe_wrap_out_proj_w8(out_proj, comm)?
+        } else {
+            out_proj
+        };
 
         Ok(Self {
             input_proj,
@@ -643,6 +674,140 @@ mod tests {
                     "{algorithm} rank={rank} error={error}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quantized_gdn_row_shards_preserve_nvfp4_scales_and_projection_outputs() -> Result<()> {
+        let mut d = dims(GdnVHeadLayout::Grouped);
+        d.hidden_size = NVFP4_BLOCK_SIZE;
+        let comm = Arc::new(Comm::from_device(
+            Id::new(),
+            &Device::Cpu,
+            0,
+            TEST_TP_WORLD_SIZE,
+        )?);
+        let config = Some(
+            serde_json::from_value(serde_json::json!({
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "linear_attn.in_proj_qkv": {"quant_algo": "W4A16_NVFP4"},
+                    "linear_attn.in_proj_z": {"quant_algo": "W4A16_NVFP4"},
+                },
+            }))
+            .unwrap(),
+        );
+        let mut tensors = HashMap::new();
+        let output_rows = [d.conv_dim, d.value_dim, d.num_v_heads, d.num_v_heads];
+        for (idx, (name, rows)) in SPLIT_INPUT_PROJECTIONS
+            .into_iter()
+            .zip(output_rows)
+            .enumerate()
+        {
+            let prefix = format!("linear_attn.{name}");
+            if idx < 2 {
+                let packed: Vec<u8> = (0..rows * (d.hidden_size / 2))
+                    .map(|i| (((i * 5 + idx) & 0x0f) | (((i * 3 + 1) & 0x0f) << 4)) as u8)
+                    .collect();
+                let scales: Vec<f32> = (0..rows * (d.hidden_size / NVFP4_BLOCK_SIZE))
+                    .map(|i| (i % 7 + 1) as f32 * 0.25)
+                    .collect();
+                tensors.insert(
+                    format!("{prefix}.weight"),
+                    Tensor::from_vec(packed, (rows, d.hidden_size / 2), &Device::Cpu)?,
+                );
+                tensors.insert(
+                    format!("{prefix}.weight_scale"),
+                    Tensor::from_vec(
+                        scales,
+                        (rows, d.hidden_size / NVFP4_BLOCK_SIZE),
+                        &Device::Cpu,
+                    )?
+                    .to_dtype(DType::F8E4M3)?,
+                );
+                tensors.insert(
+                    format!("{prefix}.weight_scale_2"),
+                    Tensor::new(0.125f32, &Device::Cpu)?,
+                );
+            } else {
+                let values = (0..rows * d.hidden_size)
+                    .map(|i| (((i * 7 + idx) % 13) as f32 - 6.) * 0.125)
+                    .collect::<Vec<_>>();
+                tensors.insert(
+                    format!("{prefix}.weight"),
+                    Tensor::from_vec(values, (rows, d.hidden_size), &Device::Cpu)?
+                        .to_dtype(DType::F16)?,
+                );
+            }
+        }
+        let vb = ShardedSafeTensors::wrap(tensors, DType::F16, Device::Cpu).pp("linear_attn");
+        assert!(quantized_split_inputs_support_row_shards(&vb, &d, &config)?);
+        let input = Tensor::from_vec(
+            (0..3 * d.hidden_size)
+                .map(|i| ((i % 11) as f32 - 5.) * 0.125)
+                .collect::<Vec<_>>(),
+            (3, d.hidden_size),
+            &Device::Cpu,
+        )?;
+        for rank in 0..TEST_TP_WORLD_SIZE {
+            let mut local_weights = Vec::new();
+            let mut expected_outputs = Vec::new();
+            for (name, rows) in SPLIT_INPUT_PROJECTIONS.into_iter().zip(output_rows) {
+                let projection = vb.pp(name);
+                let full = linear_no_bias(d.hidden_size, rows, &config, projection.clone())?
+                    .dequantize_w()?
+                    .to_dtype(DType::F32)?;
+                let ranges = if name == "in_proj_qkv" {
+                    let key_rows = d.key_dim / TEST_TP_WORLD_SIZE;
+                    let value_rows = d.value_dim / TEST_TP_WORLD_SIZE;
+                    vec![
+                        (rank * key_rows, key_rows),
+                        (d.key_dim + rank * key_rows, key_rows),
+                        (2 * d.key_dim + rank * value_rows, value_rows),
+                    ]
+                } else {
+                    vec![(
+                        rank * (rows / TEST_TP_WORLD_SIZE),
+                        rows / TEST_TP_WORLD_SIZE,
+                    )]
+                };
+                let full_output = input.matmul(&full.t()?)?;
+                let mut pieces = Vec::new();
+                let mut output_pieces = Vec::new();
+                for (offset, len) in ranges {
+                    let weight = load_split_input_shard(
+                        projection.clone(),
+                        [rows, d.hidden_size],
+                        &config,
+                        &comm,
+                        Shard::Offset {
+                            dim: 0,
+                            offset,
+                            len,
+                        },
+                    )?;
+                    assert_eq!(weight.dtype(), DType::F16);
+                    pieces.push(weight.to_dtype(DType::F32)?);
+                    output_pieces.push(full_output.narrow(1, offset, len)?);
+                }
+                local_weights.push(Tensor::cat(&pieces, 0)?);
+                expected_outputs.push(Tensor::cat(&output_pieces, 1)?);
+            }
+            let actual = input.matmul(&Tensor::cat(&local_weights, 0)?.t()?)?;
+            let expected = Tensor::cat(&expected_outputs, 1)?;
+            let error = actual
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .iter()
+                .zip(expected.flatten_all()?.to_vec1::<f32>()?)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                error <= INPUT_SHARD_ASSERT_EPS,
+                "nvfp4 rank={rank} error={error}"
+            );
         }
         Ok(())
     }

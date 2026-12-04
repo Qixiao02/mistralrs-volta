@@ -27,9 +27,14 @@ constexpr int HALVES_PER_U4 = 8;
 constexpr int FLOATS_PER_VEC = 4;
 constexpr int QWEN_HEADS = 12;
 constexpr int QWEN_TP8_HEADS = 6;
+constexpr int QWEN4_TP2_HEADS = 16;
+constexpr int QWEN4_HEADS = 8;
+constexpr int QWEN4_TP8_HEADS = 4;
 constexpr int QWEN_DK = 128;
 constexpr int QWEN_DV = 128;
 constexpr int V100_SMS = 80;
+constexpr int SPLIT5_CTAS = 5;
+constexpr int SPLIT5_FULL_SLICES = 1;
 constexpr int SPLIT7_HEADS = 8;
 constexpr int SPLIT7_CTAS = 7;
 constexpr int SPLIT7_TOTAL_CTAS = SPLIT7_HEADS * SPLIT7_CTAS;
@@ -38,14 +43,31 @@ constexpr int SPLIT14_HEADS = 2;
 constexpr int SPLIT14_CTAS = 14;
 constexpr int SPLIT14_TOTAL_CTAS = SPLIT14_HEADS * SPLIT14_CTAS;
 constexpr int SPLIT13_CTAS = 13;
+constexpr int SPLIT10_CTAS = 10;
+constexpr int SPLIT10_NARROW_SLICES = 6;
+constexpr int SPLIT20_CTAS = 20;
+constexpr int SPLIT20_THIN_SLICES = 12;
 constexpr int WIDE_SLICE = 24;
 constexpr int NARROW_SLICE = 16;
 constexpr int THIN_SLICE = 8;
+constexpr int MICRO_SLICE = 4;
 constexpr int FULL_SLICE = 32;
 constexpr int REC_MODE_GENERIC = 0;
 constexpr int REC_MODE_80CTA_H12 = 1;
 constexpr int REC_MODE_80CTA_H6 = 2;
+constexpr int REC_MODE_80CTA_H8 = 3;
+constexpr int REC_MODE_80CTA_H4 = 4;
+constexpr int REC_MODE_80CTA_H16 = 5;
 constexpr float LOG2E = 1.4426950408889634f;
+static_assert(QWEN4_TP2_HEADS * SPLIT5_CTAS == V100_SMS, "H16 split saturates all 80 V100 SMs");
+static_assert(SPLIT5_FULL_SLICES * FULL_SLICE + (SPLIT5_CTAS - SPLIT5_FULL_SLICES) * WIDE_SLICE == QWEN_DV,
+              "H16 slices cover DV=128");
+static_assert(QWEN4_HEADS * SPLIT10_CTAS == V100_SMS, "H8 split saturates all 80 V100 SMs");
+static_assert(SPLIT10_NARROW_SLICES * NARROW_SLICE + (SPLIT10_CTAS - SPLIT10_NARROW_SLICES) * THIN_SLICE == QWEN_DV,
+              "H8 slices cover DV=128");
+static_assert(QWEN4_TP8_HEADS * SPLIT20_CTAS == V100_SMS, "H4 split saturates all 80 V100 SMs");
+static_assert(SPLIT20_THIN_SLICES * THIN_SLICE + (SPLIT20_CTAS - SPLIT20_THIN_SLICES) * MICRO_SLICE == QWEN_DV,
+              "H4 slices cover DV=128");
 
 struct Scratch {
   __half *qh;
@@ -644,6 +666,45 @@ __global__ void __launch_bounds__(BLOCK_THREADS, REC_MIN_BLOCKS)
       }
     }
     bh_idx = bidx * QWEN_TP8_HEADS + head;
+  } else if constexpr (REC_MODE == REC_MODE_80CTA_H8) {
+    const int cta_id = blockIdx.x;
+    bidx = blockIdx.y;
+    head = cta_id / SPLIT10_CTAS;
+    const int sl = cta_id % SPLIT10_CTAS;
+    if (sl < SPLIT10_NARROW_SLICES) {
+      col_start = sl * NARROW_SLICE;
+      bv = NARROW_SLICE;
+    } else {
+      col_start = SPLIT10_NARROW_SLICES * NARROW_SLICE + (sl - SPLIT10_NARROW_SLICES) * THIN_SLICE;
+      bv = THIN_SLICE;
+    }
+    bh_idx = bidx * QWEN4_HEADS + head;
+  } else if constexpr (REC_MODE == REC_MODE_80CTA_H4) {
+    const int cta_id = blockIdx.x;
+    bidx = blockIdx.y;
+    head = cta_id / SPLIT20_CTAS;
+    const int sl = cta_id % SPLIT20_CTAS;
+    if (sl < SPLIT20_THIN_SLICES) {
+      col_start = sl * THIN_SLICE;
+      bv = THIN_SLICE;
+    } else {
+      col_start = SPLIT20_THIN_SLICES * THIN_SLICE + (sl - SPLIT20_THIN_SLICES) * MICRO_SLICE;
+      bv = MICRO_SLICE;
+    }
+    bh_idx = bidx * QWEN4_TP8_HEADS + head;
+  } else if constexpr (REC_MODE == REC_MODE_80CTA_H16) {
+    const int cta_id = blockIdx.x;
+    bidx = blockIdx.y;
+    head = cta_id / SPLIT5_CTAS;
+    const int sl = cta_id % SPLIT5_CTAS;
+    if (sl < SPLIT5_FULL_SLICES) {
+      col_start = sl * FULL_SLICE;
+      bv = FULL_SLICE;
+    } else {
+      col_start = SPLIT5_FULL_SLICES * FULL_SLICE + (sl - SPLIT5_FULL_SLICES) * WIDE_SLICE;
+      bv = WIDE_SLICE;
+    }
+    bh_idx = bidx * QWEN4_TP2_HEADS + head;
   } else {
     bh_idx = blockIdx.y;
     bidx = bh_idx / num_heads;
@@ -743,10 +804,33 @@ __global__ void __launch_bounds__(BLOCK_THREADS, REC_MIN_BLOCKS)
         const __half *mqkv = static_cast<const __half *>(v);
         const size_t v_off = (static_cast<size_t>(bidx) * seq_len + left + vr) * static_cast<size_t>(conv_dim) +
                              static_cast<size_t>(v_head_base + head * DV + col_start + vc8);
-        vv_pre = __ldg(reinterpret_cast<const uint4 *>(mqkv + v_off));
+        if constexpr (REC_MODE == REC_MODE_80CTA_H4) {
+          if (vc8 + HALVES_PER_U4 <= bv) {
+            vv_pre = __ldg(reinterpret_cast<const uint4 *>(mqkv + v_off));
+          } else {
+            const uint2 lo = __ldg(reinterpret_cast<const uint2 *>(mqkv + v_off));
+            vv_pre = make_uint4(lo.x, lo.y, 0u, 0u);
+          }
+        } else {
+          vv_pre = __ldg(reinterpret_cast<const uint4 *>(mqkv + v_off));
+        }
       } else {
-        vv_pre = pack_f32x8_to_h8(static_cast<const float *>(v) +
-                                  (static_cast<size_t>(bh_idx) * seq_len + left + vr) * DV + col_start + vc8);
+        const float *vp = static_cast<const float *>(v) +
+                          (static_cast<size_t>(bh_idx) * seq_len + left + vr) * DV + col_start + vc8;
+        if constexpr (REC_MODE == REC_MODE_80CTA_H4) {
+          if (vc8 + HALVES_PER_U4 <= bv) {
+            vv_pre = pack_f32x8_to_h8(vp);
+          } else {
+            const float4 f0 = *reinterpret_cast<const float4 *>(vp);
+            uint4 out_v = make_uint4(0u, 0u, 0u, 0u);
+            __half2 *h = reinterpret_cast<__half2 *>(&out_v);
+            h[0] = __floats2half2_rn(f0.x, f0.y);
+            h[1] = __floats2half2_rn(f0.z, f0.w);
+            vv_pre = out_v;
+          }
+        } else {
+          vv_pre = pack_f32x8_to_h8(vp);
+        }
       }
     }
   };
@@ -1031,6 +1115,56 @@ cudaError_t launch_gdn_prefill(const float *q, const float *k, const float *v, c
           v, state, s, out, seq_len, chunks, slot_indices, num_heads, 0, 0, 0);
       return cudaGetLastError();
     }
+    if (num_heads == QWEN4_HEADS && bh == QWEN4_HEADS) {
+      static uint32_t configured_rec80_h8_mask = 0u;
+      if ((configured_rec80_h8_mask & dev_bit) == 0u) {
+        err = cudaFuncSetAttribute(
+            gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H8, false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(REC_SMEM));
+        if (err != cudaSuccess) {
+          return err;
+        }
+        configured_rec80_h8_mask |= dev_bit;
+      }
+      gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H8, false><<<dim3(V100_SMS, 1), BLOCK_THREADS, REC_SMEM, st>>>(
+          v, state, s, out, seq_len, chunks, slot_indices, num_heads, 0, 0, 0);
+      return cudaGetLastError();
+    }
+    if (num_heads == QWEN4_TP8_HEADS && bh == QWEN4_TP8_HEADS) {
+      static uint32_t configured_rec80_h4_mask = 0u;
+      if ((configured_rec80_h4_mask & dev_bit) == 0u) {
+        err = cudaFuncSetAttribute(
+            gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H4, false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(REC_SMEM));
+        if (err != cudaSuccess) {
+          return err;
+        }
+        configured_rec80_h4_mask |= dev_bit;
+      }
+      gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H4, false><<<dim3(V100_SMS, 1), BLOCK_THREADS, REC_SMEM, st>>>(
+          v, state, s, out, seq_len, chunks, slot_indices, num_heads, 0, 0, 0);
+      return cudaGetLastError();
+    }
+    if (num_heads == QWEN4_TP2_HEADS) {
+      static uint32_t configured_rec80_h16_mask = 0u;
+      if ((configured_rec80_h16_mask & dev_bit) == 0u) {
+        err = cudaFuncSetAttribute(
+            gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H16, false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(REC_SMEM));
+        if (err != cudaSuccess) {
+          return err;
+        }
+        configured_rec80_h16_mask |= dev_bit;
+      }
+      const int batch = bh / QWEN4_TP2_HEADS;
+      gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H16, false>
+          <<<dim3(V100_SMS, batch), BLOCK_THREADS, REC_SMEM, st>>>(
+              v, state, s, out, seq_len, chunks, slot_indices, num_heads, 0, 0, 0);
+      return cudaGetLastError();
+    }
   }
 
   static uint32_t configured_rec_gen_mask = 0u;
@@ -1122,6 +1256,57 @@ cudaError_t launch_gdn_prefill_convolved_f16(const __half *mixed_qkv, const __ha
       const int batch = bh / QWEN_TP8_HEADS;
       gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H6, true><<<dim3(V100_SMS, batch), BLOCK_THREADS, REC_SMEM, st>>>(
           mixed_qkv, state, s, out, seq_len, chunks, slot_indices, num_heads, 0, conv_dim, v_head_base);
+      return cudaGetLastError();
+    }
+    if (num_heads == QWEN4_HEADS && bh == QWEN4_HEADS) {
+      static uint32_t configured_rec80_h8_f16_mask = 0u;
+      if ((configured_rec80_h8_f16_mask & dev_bit) == 0u) {
+        err = cudaFuncSetAttribute(
+            gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H8, true>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(REC_SMEM));
+        if (err != cudaSuccess) {
+          return err;
+        }
+        configured_rec80_h8_f16_mask |= dev_bit;
+      }
+      gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H8, true><<<dim3(V100_SMS, 1), BLOCK_THREADS, REC_SMEM, st>>>(
+          mixed_qkv, state, s, out, seq_len, chunks, slot_indices, num_heads, 0, conv_dim, v_head_base);
+      return cudaGetLastError();
+    }
+    if (num_heads == QWEN4_TP8_HEADS && bh == QWEN4_TP8_HEADS) {
+      static uint32_t configured_rec80_h4_f16_mask = 0u;
+      if ((configured_rec80_h4_f16_mask & dev_bit) == 0u) {
+        err = cudaFuncSetAttribute(
+            gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H4, true>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(REC_SMEM));
+        if (err != cudaSuccess) {
+          return err;
+        }
+        configured_rec80_h4_f16_mask |= dev_bit;
+      }
+      gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H4, true><<<dim3(V100_SMS, 1), BLOCK_THREADS, REC_SMEM, st>>>(
+          mixed_qkv, state, s, out, seq_len, chunks, slot_indices, num_heads, 0, conv_dim, v_head_base);
+      return cudaGetLastError();
+    }
+    if (num_heads == QWEN4_TP2_HEADS) {
+      static uint32_t configured_rec80_h16_f16_mask = 0u;
+      if ((configured_rec80_h16_f16_mask & dev_bit) == 0u) {
+        err = cudaFuncSetAttribute(
+            gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H16, true>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(REC_SMEM));
+        if (err != cudaSuccess) {
+          return err;
+        }
+        configured_rec80_h16_f16_mask |= dev_bit;
+      }
+      const int batch = bh / QWEN4_TP2_HEADS;
+      gdn_recurrent_kernel<DK, DV, REC_MODE_80CTA_H16, true>
+          <<<dim3(V100_SMS, batch), BLOCK_THREADS, REC_SMEM, st>>>(
+              mixed_qkv, state, s, out, seq_len, chunks, slot_indices, num_heads, 0, conv_dim,
+              v_head_base);
       return cudaGetLastError();
     }
   }
