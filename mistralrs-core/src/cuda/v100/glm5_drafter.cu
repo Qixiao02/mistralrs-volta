@@ -16,6 +16,7 @@ namespace {
 constexpr int WARP = 32;
 constexpr unsigned FULL_MASK = 0xffffffffu;
 constexpr int HIDDEN = 4096;
+constexpr int HIDDEN_2560 = 2560;
 constexpr int HEAD_DIM = 128;
 constexpr int HALF_DIM = HEAD_DIM / 2;
 constexpr int GQA = 4;
@@ -39,6 +40,7 @@ constexpr int PACK_THREADS = 256;
 
 constexpr int NORM_THREADS = 256;
 constexpr int NORM_WARPS = NORM_THREADS / WARP;
+constexpr int NORM_THREADS_2560 = 128;
 constexpr int NORM_VEC_QUADS = HIDDEN / (NORM_THREADS * 4);
 
 constexpr int QK_THREADS = 128;
@@ -212,23 +214,28 @@ struct ConvArgs {
   float scale;
 };
 
+template <int H>
 __global__ void __launch_bounds__(CONV_THREADS) dyn_conv_kernel(const ConvArgs a) {
+  constexpr int QUADS = H / 4;
+  constexpr int GROUPS = H / CONV_GROUP;
+  constexpr int SIDE_W = CONV_TAPS * GROUPS;
+  constexpr int COEFF_W = 2 * SIDE_W;
   const int idx = blockIdx.x * CONV_THREADS + threadIdx.x;
-  if (idx >= a.rows * CONV_QUADS) {
+  if (idx >= a.rows * QUADS) {
     return;
   }
-  const int row = idx / CONV_QUADS;
-  const int ch = (idx % CONV_QUADS) * 4;
-  const size_t at = (size_t)row * HIDDEN + ch;
-  const size_t cbase = (size_t)row * COEFF_WIDTH + a.side * COEFF_SIDE + ch / CONV_GROUP;
+  const int row = idx / QUADS;
+  const int ch = (idx % QUADS) * 4;
+  const size_t at = (size_t)row * H + ch;
+  const size_t cbase = (size_t)row * COEFF_W + a.side * SIDE_W + ch / CONV_GROUP;
   const float c0 = load1(a.coeff, cbase, a.coeff_dt);
-  const float4 b0 = *reinterpret_cast<const float4 *>(a.base + (size_t)(a.side * CONV_TAPS) * HIDDEN + ch);
+  const float4 b0 = *reinterpret_cast<const float4 *>(a.base + (size_t)(a.side * CONV_TAPS) * H + ch);
   const float4 x = load4(a.x, at, a.x_dt);
   float4 o = make_float4((b0.x + c0) * x.x, (b0.y + c0) * x.y, (b0.z + c0) * x.z, (b0.w + c0) * x.w);
   if (row % BLOCK != 0) {
-    const float c1 = load1(a.coeff, cbase + CONV_GROUPS, a.coeff_dt);
-    const float4 b1 = *reinterpret_cast<const float4 *>(a.base + (size_t)(a.side * CONV_TAPS + 1) * HIDDEN + ch);
-    const float4 xp = load4(a.x, at - HIDDEN, a.x_dt);
+    const float c1 = load1(a.coeff, cbase + GROUPS, a.coeff_dt);
+    const float4 b1 = *reinterpret_cast<const float4 *>(a.base + (size_t)(a.side * CONV_TAPS + 1) * H + ch);
+    const float4 xp = load4(a.x, at - H, a.x_dt);
     o.x = fmaf(b1.x + c1, xp.x, o.x);
     o.y = fmaf(b1.y + c1, xp.y, o.y);
     o.z = fmaf(b1.z + c1, xp.z, o.z);
@@ -284,6 +291,33 @@ __global__ void __launch_bounds__(NORM_THREADS) rms_norm_kernel(const NormArgs a
     }
     return;
   }
+  if (a.n == HIDDEN_2560 && align_mask == 0u) {
+    constexpr int QUADS = HIDDEN_2560 / 4;
+    float4 rv[3];
+    float ss = 0.0f;
+#pragma unroll
+    for (int u = 0; u < 3; ++u) {
+      const int q = threadIdx.x + u * NORM_THREADS;
+      if (q < QUADS) {
+        const float4 v = load4(a.x, off + q * 4, a.x_dt);
+        rv[u] = v;
+        ss = fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, fmaf(v.x, v.x, ss))));
+      }
+    }
+    const float inv = rsqrtf(block_sum<NORM_WARPS>(ss, red) / static_cast<float>(HIDDEN_2560) + a.eps);
+#pragma unroll
+    for (int u = 0; u < 3; ++u) {
+      const int q = threadIdx.x + u * NORM_THREADS;
+      if (q < QUADS) {
+        const int ch = q * 4;
+        const float4 nw = *reinterpret_cast<const float4 *>(a.w + ch);
+        const float4 y =
+            make_float4(rv[u].x * inv * nw.x, rv[u].y * inv * nw.y, rv[u].z * inv * nw.z, rv[u].w * inv * nw.w);
+        store4_half(a.out + off + ch, y);
+      }
+    }
+    return;
+  }
   float ss = 0.0f;
   for (int i = threadIdx.x; i < a.n; i += NORM_THREADS) {
     const float v = load1(a.x, off + i, a.x_dt);
@@ -310,24 +344,31 @@ struct ConvAddNormArgs {
   int32_t pad;
 };
 
-__global__ void __launch_bounds__(NORM_THREADS) dyn_conv_add_rms_norm_kernel(const ConvAddNormArgs a) {
-  __shared__ float red[NORM_WARPS];
+template <int H, int THREADS>
+__global__ void __launch_bounds__(THREADS) dyn_conv_add_rms_norm_kernel(const ConvAddNormArgs a) {
+  constexpr int WARPS = THREADS / WARP;
+  constexpr int VEC_QUADS = H / (THREADS * 4);
+  constexpr int GROUPS = H / CONV_GROUP;
+  constexpr int SIDE_W = CONV_TAPS * GROUPS;
+  constexpr int COEFF_W = 2 * SIDE_W;
+  static_assert(H % (THREADS * 4) == 0, "hidden size must divide THREADS * 4");
+  __shared__ float red[WARPS];
   const int row = blockIdx.x;
-  float4 rv[NORM_VEC_QUADS];
+  float4 rv[VEC_QUADS];
   float ss = 0.0f;
 #pragma unroll
-  for (int u = 0; u < NORM_VEC_QUADS; ++u) {
-    const int ch = (threadIdx.x + u * NORM_THREADS) * 4;
-    const size_t at = (size_t)row * HIDDEN + ch;
-    const size_t cbase = (size_t)row * COEFF_WIDTH + COEFF_SIDE + ch / CONV_GROUP;
+  for (int u = 0; u < VEC_QUADS; ++u) {
+    const int ch = (threadIdx.x + u * THREADS) * 4;
+    const size_t at = (size_t)row * H + ch;
+    const size_t cbase = (size_t)row * COEFF_W + SIDE_W + ch / CONV_GROUP;
     const float c0 = load1(a.coeff, cbase, a.coeff_dt);
-    const float4 b0 = *reinterpret_cast<const float4 *>(a.base + (size_t)CONV_TAPS * HIDDEN + ch);
+    const float4 b0 = *reinterpret_cast<const float4 *>(a.base + (size_t)CONV_TAPS * H + ch);
     const float4 x = load4(a.x, at, a.x_dt);
     float4 o = make_float4((b0.x + c0) * x.x, (b0.y + c0) * x.y, (b0.z + c0) * x.z, (b0.w + c0) * x.w);
     if (row % BLOCK != 0) {
-      const float c1 = load1(a.coeff, cbase + CONV_GROUPS, a.coeff_dt);
-      const float4 b1 = *reinterpret_cast<const float4 *>(a.base + (size_t)(CONV_TAPS + 1) * HIDDEN + ch);
-      const float4 xp = load4(a.x, at - HIDDEN, a.x_dt);
+      const float c1 = load1(a.coeff, cbase + GROUPS, a.coeff_dt);
+      const float4 b1 = *reinterpret_cast<const float4 *>(a.base + (size_t)(CONV_TAPS + 1) * H + ch);
+      const float4 xp = load4(a.x, at - H, a.x_dt);
       o.x = fmaf(b1.x + c1, xp.x, o.x);
       o.y = fmaf(b1.y + c1, xp.y, o.y);
       o.z = fmaf(b1.z + c1, xp.z, o.z);
@@ -343,14 +384,14 @@ __global__ void __launch_bounds__(NORM_THREADS) dyn_conv_add_rms_norm_kernel(con
     rv[u] = v;
     ss = fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, fmaf(v.x, v.x, ss))));
   }
-  const float inv = rsqrtf(block_sum<NORM_WARPS>(ss, red) / static_cast<float>(HIDDEN) + a.eps);
+  const float inv = rsqrtf(block_sum<WARPS>(ss, red) / static_cast<float>(H) + a.eps);
 #pragma unroll
-  for (int u = 0; u < NORM_VEC_QUADS; ++u) {
-    const int ch = (threadIdx.x + u * NORM_THREADS) * 4;
+  for (int u = 0; u < VEC_QUADS; ++u) {
+    const int ch = (threadIdx.x + u * THREADS) * 4;
     const float4 nw = *reinterpret_cast<const float4 *>(a.norm_w + ch);
     const float4 y =
         make_float4(rv[u].x * inv * nw.x, rv[u].y * inv * nw.y, rv[u].z * inv * nw.z, rv[u].w * inv * nw.w);
-    store4_half(a.norm_out + (size_t)row * HIDDEN + ch, y);
+    store4_half(a.norm_out + (size_t)row * H + ch, y);
   }
 }
 
@@ -1258,18 +1299,20 @@ struct PackTapsArgs {
   int32_t dt[TAP_COUNT];
 };
 
+template <int H>
 __global__ void __launch_bounds__(PACK_THREADS) pack_taps_kernel(const PackTapsArgs a) {
+  constexpr int QUADS = H / 4;
   const size_t idx = (size_t)blockIdx.x * PACK_THREADS + threadIdx.x;
-  const size_t row_quads = TAP_COUNT * CONV_QUADS;
+  const size_t row_quads = TAP_COUNT * QUADS;
   if (idx >= (size_t)a.rows * row_quads) {
     return;
   }
   const size_t row = idx / row_quads;
   const size_t rem = idx % row_quads;
-  const int tap = static_cast<int>(rem / CONV_QUADS);
-  const int ch = static_cast<int>(rem % CONV_QUADS) * 4;
-  const size_t src_off = ((size_t)a.row_offset + row) * HIDDEN + ch;
-  const size_t dst_off = (row * TAP_COUNT + tap) * HIDDEN + ch;
+  const int tap = static_cast<int>(rem / QUADS);
+  const int ch = static_cast<int>(rem % QUADS) * 4;
+  const size_t src_off = ((size_t)a.row_offset + row) * H + ch;
+  const size_t dst_off = (row * TAP_COUNT + tap) * H + ch;
   store4_half(a.dst + dst_off, load4(a.taps[tap], src_off, a.dt[tap]));
 }
 
@@ -1281,9 +1324,11 @@ struct PackEmbedsArgs {
   int32_t mask_dt;
 };
 
+template <int H>
 __global__ void __launch_bounds__(PACK_THREADS) pack_block_embeds_kernel(const PackEmbedsArgs a) {
+  constexpr int QUADS = H / 4;
   const int idx = blockIdx.x * PACK_THREADS + threadIdx.x;
-  if (idx >= CONV_QUADS) {
+  if (idx >= QUADS) {
     return;
   }
   const int ch = idx * 4;
@@ -1291,7 +1336,7 @@ __global__ void __launch_bounds__(PACK_THREADS) pack_block_embeds_kernel(const P
   const float4 mv = load4(a.mask, ch, a.mask_dt);
 #pragma unroll
   for (int r = 1; r < BLOCK; ++r) {
-    *reinterpret_cast<float4 *>(a.dst + (size_t)r * HIDDEN + ch) = mv;
+    *reinterpret_cast<float4 *>(a.dst + (size_t)r * H + ch) = mv;
   }
 }
 
@@ -1617,9 +1662,11 @@ struct PackMultiTapsArgs {
   int32_t pad;
 };
 
+template <int H>
 __global__ void __launch_bounds__(PACK_THREADS) pack_multi_taps_kernel(const PackMultiTapsArgs a) {
+  constexpr int QUADS = H / 4;
   const size_t idx = (size_t)blockIdx.x * PACK_THREADS + threadIdx.x;
-  const size_t row_quads = TAP_COUNT * CONV_QUADS;
+  const size_t row_quads = TAP_COUNT * QUADS;
   if (idx >= (size_t)a.total_rows * row_quads) {
     return;
   }
@@ -1640,8 +1687,8 @@ __global__ void __launch_bounds__(PACK_THREADS) pack_multi_taps_kernel(const Pac
   if (local_row >= rows_s) {
     return;
   }
-  const int tap = static_cast<int>(rem / CONV_QUADS);
-  const int ch = static_cast<int>(rem % CONV_QUADS) * 4;
+  const int tap = static_cast<int>(rem / QUADS);
+  const int ch = static_cast<int>(rem % QUADS) * 4;
   const void *tap_ptr = a.taps[0];
   int32_t tap_dt = a.dt[0];
 #pragma unroll
@@ -1651,8 +1698,8 @@ __global__ void __launch_bounds__(PACK_THREADS) pack_multi_taps_kernel(const Pac
       tap_dt = a.dt[t];
     }
   }
-  const size_t src_off = (size_t)(src_off_s + local_row) * HIDDEN + ch;
-  const size_t dst_off = ((size_t)dst_row * TAP_COUNT + tap) * HIDDEN + ch;
+  const size_t src_off = (size_t)(src_off_s + local_row) * H + ch;
+  const size_t dst_off = ((size_t)dst_row * TAP_COUNT + tap) * H + ch;
   store4_half(a.dst + dst_off, load4(tap_ptr, src_off, tap_dt));
 }
 
@@ -1666,31 +1713,45 @@ struct PackMultiEmbedsArgs {
   int32_t pad;
 };
 
+template <int H>
 __global__ void __launch_bounds__(PACK_THREADS) pack_multi_block_embeds_kernel(const PackMultiEmbedsArgs a) {
+  constexpr int QUADS = H / 4;
   const int idx = blockIdx.x * PACK_THREADS + threadIdx.x;
   const int slot = blockIdx.y;
-  if (idx >= CONV_QUADS || slot >= a.n_slots) {
+  if (idx >= QUADS || slot >= a.n_slots) {
     return;
   }
   const int ch = idx * 4;
-  float *dst_slot = a.dst + (size_t)(slot * BLOCK) * HIDDEN;
-  *reinterpret_cast<float4 *>(dst_slot + ch) = load4(a.anchors, (size_t)slot * HIDDEN + ch, a.anchor_dt);
+  float *dst_slot = a.dst + (size_t)(slot * BLOCK) * H;
+  *reinterpret_cast<float4 *>(dst_slot + ch) = load4(a.anchors, (size_t)slot * H + ch, a.anchor_dt);
   const float4 mv = load4(a.mask, ch, a.mask_dt);
 #pragma unroll
   for (int r = 1; r < BLOCK; ++r) {
-    *reinterpret_cast<float4 *>(dst_slot + (size_t)r * HIDDEN + ch) = mv;
+    *reinterpret_cast<float4 *>(dst_slot + (size_t)r * H + ch) = mv;
   }
 }
 
 } // namespace
 
-extern "C" int32_t mistralrs_glm5_drafter_dyn_conv(const ConvArgs *a, cudaStream_t stream) {
+extern "C" int32_t mistralrs_glm5_drafter_dyn_conv_h(const ConvArgs *a, int32_t hidden, cudaStream_t stream) {
   if (a->rows < 1 || a->side < 0 || a->side > 1) {
     return cudaErrorInvalidValue;
   }
-  const int blocks = (a->rows * CONV_QUADS + CONV_THREADS - 1) / CONV_THREADS;
-  dyn_conv_kernel<<<blocks, CONV_THREADS, 0, stream>>>(*a);
-  return cudaGetLastError();
+  if (hidden == HIDDEN) {
+    const int blocks = (a->rows * (HIDDEN / 4) + CONV_THREADS - 1) / CONV_THREADS;
+    dyn_conv_kernel<HIDDEN><<<blocks, CONV_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (hidden == HIDDEN_2560) {
+    const int blocks = (a->rows * (HIDDEN_2560 / 4) + CONV_THREADS - 1) / CONV_THREADS;
+    dyn_conv_kernel<HIDDEN_2560><<<blocks, CONV_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_dyn_conv(const ConvArgs *a, cudaStream_t stream) {
+  return mistralrs_glm5_drafter_dyn_conv_h(a, HIDDEN, stream);
 }
 
 extern "C" int32_t mistralrs_glm5_drafter_rms_norm(const NormArgs *a, int32_t rows, cudaStream_t stream) {
@@ -1701,12 +1762,25 @@ extern "C" int32_t mistralrs_glm5_drafter_rms_norm(const NormArgs *a, int32_t ro
   return cudaGetLastError();
 }
 
-extern "C" int32_t mistralrs_glm5_drafter_conv_add_rms_norm(const ConvAddNormArgs *a, cudaStream_t stream) {
+extern "C" int32_t mistralrs_glm5_drafter_conv_add_rms_norm_h(const ConvAddNormArgs *a,
+                                                              int32_t hidden,
+                                                              cudaStream_t stream) {
   if (a->rows < 1) {
     return cudaErrorInvalidValue;
   }
-  dyn_conv_add_rms_norm_kernel<<<a->rows, NORM_THREADS, 0, stream>>>(*a);
-  return cudaGetLastError();
+  if (hidden == HIDDEN) {
+    dyn_conv_add_rms_norm_kernel<HIDDEN, NORM_THREADS><<<a->rows, NORM_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (hidden == HIDDEN_2560) {
+    dyn_conv_add_rms_norm_kernel<HIDDEN_2560, NORM_THREADS_2560><<<a->rows, NORM_THREADS_2560, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_conv_add_rms_norm(const ConvAddNormArgs *a, cudaStream_t stream) {
+  return mistralrs_glm5_drafter_conv_add_rms_norm_h(a, HIDDEN, stream);
 }
 
 extern "C" int32_t mistralrs_glm5_drafter_qk_norm_rope(const QkArgs *a, cudaStream_t stream) {
@@ -1856,37 +1930,93 @@ extern "C" int32_t mistralrs_glm5_drafter_block_attn_multi(const MultiAttnArgs *
   return cudaGetLastError();
 }
 
-extern "C" int32_t mistralrs_glm5_drafter_pack_taps(const PackTapsArgs *a, cudaStream_t stream) {
+extern "C" int32_t mistralrs_glm5_drafter_pack_taps_h(const PackTapsArgs *a, int32_t hidden, cudaStream_t stream) {
   if (a->rows < 1 || a->row_offset < 0) {
     return cudaErrorInvalidValue;
   }
-  const size_t quads = (size_t)a->rows * TAP_COUNT * CONV_QUADS;
-  const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
-  pack_taps_kernel<<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
-  return cudaGetLastError();
+  if (hidden == HIDDEN) {
+    const size_t quads = (size_t)a->rows * TAP_COUNT * (HIDDEN / 4);
+    const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
+    pack_taps_kernel<HIDDEN><<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (hidden == HIDDEN_2560) {
+    const size_t quads = (size_t)a->rows * TAP_COUNT * (HIDDEN_2560 / 4);
+    const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
+    pack_taps_kernel<HIDDEN_2560><<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
 }
 
-extern "C" int32_t mistralrs_glm5_drafter_pack_multi_taps(const PackMultiTapsArgs *a, cudaStream_t stream) {
+extern "C" int32_t mistralrs_glm5_drafter_pack_taps(const PackTapsArgs *a, cudaStream_t stream) {
+  return mistralrs_glm5_drafter_pack_taps_h(a, HIDDEN, stream);
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_pack_multi_taps_h(const PackMultiTapsArgs *a,
+                                                            int32_t hidden,
+                                                            cudaStream_t stream) {
   if (a->total_rows < 1 || a->n_slots < 1 || a->n_slots > MAX_MULTI_SLOTS) {
     return cudaErrorInvalidValue;
   }
-  const size_t quads = (size_t)a->total_rows * TAP_COUNT * CONV_QUADS;
-  const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
-  pack_multi_taps_kernel<<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
-  return cudaGetLastError();
+  if (hidden == HIDDEN) {
+    const size_t quads = (size_t)a->total_rows * TAP_COUNT * (HIDDEN / 4);
+    const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
+    pack_multi_taps_kernel<HIDDEN><<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (hidden == HIDDEN_2560) {
+    const size_t quads = (size_t)a->total_rows * TAP_COUNT * (HIDDEN_2560 / 4);
+    const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
+    pack_multi_taps_kernel<HIDDEN_2560><<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_pack_multi_taps(const PackMultiTapsArgs *a, cudaStream_t stream) {
+  return mistralrs_glm5_drafter_pack_multi_taps_h(a, HIDDEN, stream);
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_pack_embeds_h(const PackEmbedsArgs *a,
+                                                        int32_t hidden,
+                                                        cudaStream_t stream) {
+  if (hidden == HIDDEN) {
+    const int blocks = ((HIDDEN / 4) + PACK_THREADS - 1) / PACK_THREADS;
+    pack_block_embeds_kernel<HIDDEN><<<blocks, PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (hidden == HIDDEN_2560) {
+    const int blocks = ((HIDDEN_2560 / 4) + PACK_THREADS - 1) / PACK_THREADS;
+    pack_block_embeds_kernel<HIDDEN_2560><<<blocks, PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
 }
 
 extern "C" int32_t mistralrs_glm5_drafter_pack_embeds(const PackEmbedsArgs *a, cudaStream_t stream) {
-  const int blocks = (CONV_QUADS + PACK_THREADS - 1) / PACK_THREADS;
-  pack_block_embeds_kernel<<<blocks, PACK_THREADS, 0, stream>>>(*a);
-  return cudaGetLastError();
+  return mistralrs_glm5_drafter_pack_embeds_h(a, HIDDEN, stream);
 }
 
-extern "C" int32_t mistralrs_glm5_drafter_pack_multi_embeds(const PackMultiEmbedsArgs *a, cudaStream_t stream) {
+extern "C" int32_t mistralrs_glm5_drafter_pack_multi_embeds_h(const PackMultiEmbedsArgs *a,
+                                                              int32_t hidden,
+                                                              cudaStream_t stream) {
   if (a->n_slots < 1 || a->n_slots > MAX_MULTI_SLOTS) {
     return cudaErrorInvalidValue;
   }
-  const int blocks = (CONV_QUADS + PACK_THREADS - 1) / PACK_THREADS;
-  pack_multi_block_embeds_kernel<<<dim3(blocks, a->n_slots), PACK_THREADS, 0, stream>>>(*a);
-  return cudaGetLastError();
+  if (hidden == HIDDEN) {
+    const int blocks = ((HIDDEN / 4) + PACK_THREADS - 1) / PACK_THREADS;
+    pack_multi_block_embeds_kernel<HIDDEN><<<dim3(blocks, a->n_slots), PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (hidden == HIDDEN_2560) {
+    const int blocks = ((HIDDEN_2560 / 4) + PACK_THREADS - 1) / PACK_THREADS;
+    pack_multi_block_embeds_kernel<HIDDEN_2560><<<dim3(blocks, a->n_slots), PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_pack_multi_embeds(const PackMultiEmbedsArgs *a, cudaStream_t stream) {
+  return mistralrs_glm5_drafter_pack_multi_embeds_h(a, HIDDEN, stream);
 }

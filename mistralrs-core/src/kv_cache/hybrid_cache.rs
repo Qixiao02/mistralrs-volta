@@ -5088,6 +5088,15 @@ impl HybridCache {
         Ok(enabled_any)
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn disable_gdn_leapquant(&mut self) {
+        for cache in &mut self.caches {
+            if let HybridLayerCache::Recurrent(pool) = cache {
+                pool.leapquant = None;
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn enable_leapquant_for_test(&mut self) -> Result<()> {
         for cache in &mut self.caches {

@@ -1,35 +1,34 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 356" width="1200" height="356" role="img" aria-label="mistralrs-volta v0.1.5 V100-32GB Benchmark Overview for GLM-5.3-Flash and Qwen3.8-Flash-Next" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 356" width="1200" height="356" role="img" aria-label="mistralrs-volta V100-32GB Benchmark Overview for GLM-5.3-Flash and Qwen3.8-Flash-Next" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
 <rect x="0.5" y="0.5" width="1199" height="355" rx="14" fill="#0D1117" stroke="#30363D"/>
 
-<!-- Header -->
-<text x="28" y="38" font-size="16" font-weight="700" fill="#F0F6FC">Tesla V100-SXM2-32GB 双旗舰实测概览（v0.1.5）</text>
-<text x="1172" y="37" font-size="12" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">Real Source Corpus · DMAR=0 · Xid=0</text>
+<text x="28" y="38" font-size="16" font-weight="700" fill="#F0F6FC">Tesla V100-SXM2-32GB 双旗舰实测概览（v0.1.6 · DFlash2 + HTP8）</text>
+<text x="1172" y="37" font-size="12" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">Dual-Island PCIe · DMAR=0 · Xid=0</text>
 <line x1="28" y1="54" x2="1172" y2="54" stroke="#21262D"/>
 
 <!-- Left Column: GLM-5.3-Flash -->
 <g transform="translate(28, 72)">
   <rect x="0" y="0" width="560" height="258" rx="10" fill="#161B22" stroke="#30363D"/>
   <text x="24" y="32" font-size="15.5" font-weight="700" fill="#F0F6FC">GLM-5.3-Flash</text>
-  <text x="536" y="32" font-size="12" font-weight="600" fill="#3FB950" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">8×V100 · NVFP4 · HTP8 / PP2</text>
+  <text x="536" y="32" font-size="12" font-weight="600" fill="#3FB950" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">8×V100 · NVFP4 · HTP8 / PP2</text>
 
-  <text x="24" y="70" font-size="30" font-weight="800" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">104.2</text>
+  <text x="24" y="70" font-size="30" font-weight="800" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">104.2</text>
   <text x="128" y="68" font-size="13" font-weight="600" fill="#C9D1D9">tok/s · 4×500K 冷层解码（较 v0.1.4 提速 7.66×）</text>
   <line x1="24" y1="86" x2="536" y2="86" stroke="#21262D"/>
 
   <text x="24" y="110" font-size="12.5" fill="#8B949E">PP2 500K 冷层解码（原 13.6）</text>
   <rect x="24" y="118" width="512" height="8" rx="4" fill="#21262D"/>
   <rect x="24" y="118" width="440" height="8" rx="4" fill="#3FB950"/>
-  <text x="536" y="110" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">104.2 tok/s (7.66×)</text>
+  <text x="536" y="110" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">104.2 tok/s (7.66×)</text>
 
   <text x="24" y="152" font-size="12.5" fill="#8B949E">HTP8 500K 冷层解码（原 13.1）</text>
   <rect x="24" y="160" width="512" height="8" rx="4" fill="#21262D"/>
   <rect x="24" y="160" width="236" height="8" rx="4" fill="#2EA043"/>
-  <text x="536" y="152" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">48.4 tok/s (3.7×)</text>
+  <text x="536" y="152" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">48.4 tok/s (3.7×)</text>
 
   <text x="24" y="194" font-size="12.5" fill="#8B949E">128K 预填（PP2 / HTP8）· 128K 解码</text>
   <rect x="24" y="202" width="512" height="8" rx="4" fill="#21262D"/>
   <rect x="24" y="202" width="474" height="8" rx="4" fill="#8B949E"/>
-  <text x="536" y="194" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">6,673 / 5,907 · 161 tok/s</text>
+  <text x="536" y="194" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">6,673 / 5,907 · 161 tok/s</text>
 
   <text x="24" y="238" font-size="12" fill="#8B949E">4×500K 总墙钟 532.9s (-19.5%) · /dev/shm 仅 2.9 GiB · 4/4 Needle 命中</text>
 </g>
@@ -38,27 +37,27 @@
 <g transform="translate(612, 72)">
   <rect x="0" y="0" width="560" height="258" rx="10" fill="#161B22" stroke="#30363D"/>
   <text x="24" y="32" font-size="15.5" font-weight="700" fill="#F0F6FC">Qwen3.8-Flash-Next</text>
-  <text x="536" y="32" font-size="12" font-weight="600" fill="#58A6FF" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">4×V100 · NVFP4 · Host-KV + MTP4</text>
+  <text x="536" y="32" font-size="12" font-weight="600" fill="#58A6FF" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">4×/8×V100 · DFlash2 + HTP8</text>
 
-  <text x="24" y="70" font-size="30" font-weight="800" fill="#58A6FF" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">8M</text>
-  <text x="76" y="68" font-size="13" font-weight="600" fill="#C9D1D9">上下文池 (16×512K) · INT8 索引仅 3,537 MB/卡 (-46.9%)</text>
+  <text x="24" y="70" font-size="30" font-weight="800" fill="#58A6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">433.5</text>
+  <text x="128" y="68" font-size="13" font-weight="600" fill="#C9D1D9">tok/s · DFlash2 单发峰值（+58%，草稿仅 1.58 ms）</text>
   <line x1="24" y1="86" x2="536" y2="86" stroke="#21262D"/>
 
-  <text x="24" y="110" font-size="12.5" fill="#8B949E">16×16K Host-KV 并发解码（vs B=8 204.5）</text>
+  <text x="24" y="110" font-size="12.5" fill="#8B949E">8 卡 HTP8 + DFlash2 并发解码（B=8, T=0.6）</text>
   <rect x="24" y="118" width="512" height="8" rx="4" fill="#21262D"/>
-  <rect x="24" y="118" width="444" height="8" rx="4" fill="#58A6FF"/>
-  <text x="536" y="110" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">251.5 tok/s (+23.0%)</text>
+  <rect x="24" y="118" width="468" height="8" rx="4" fill="#58A6FF"/>
+  <text x="536" y="110" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,031.6 / 1,066.1 (+20%)</text>
 
-  <text x="24" y="152" font-size="12.5" fill="#8B949E">16×64K Host-KV 稳态解码（消除抖动，原 79.9）</text>
+  <text x="24" y="152" font-size="12.5" fill="#8B949E">8 卡 HTP8 对称 INT4G16 预填（16K×8 / 128K）</text>
   <rect x="24" y="160" width="512" height="8" rx="4" fill="#21262D"/>
-  <rect x="24" y="160" width="376" height="8" rx="4" fill="#388BFD"/>
-  <text x="536" y="152" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">209.4 tok/s (2.62×)</text>
+  <rect x="24" y="160" width="486" height="8" rx="4" fill="#388BFD"/>
+  <text x="536" y="152" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">10,910 / 11,112 (+36.7%)</text>
 
-  <text x="24" y="194" font-size="12.5" fill="#8B949E">482K 75% 深度大海捞针（362K 处，跨过旧 256K 限制）</text>
+  <text x="24" y="194" font-size="12.5" fill="#8B949E">4 卡 8M Host-KV 并发（16×16K / 16×64K · 上限 32M）</text>
   <rect x="24" y="202" width="512" height="8" rx="4" fill="#21262D"/>
-  <rect x="24" y="202" width="188" height="8" rx="4" fill="#8B949E"/>
-  <text x="536" y="194" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">63.0 tok/s · 1/1 HIT</text>
+  <rect x="24" y="202" width="384" height="8" rx="4" fill="#39C5CF"/>
+  <text x="536" y="194" font-size="12.5" font-weight="700" fill="#F0F6FC" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">251.5 / 209.4 (2.62×)</text>
 
-  <text x="24" y="238" font-size="12" fill="#8B949E">auto LRU 2,368 MiB · 纯 HBM 档 B=8 达 859.5 tok/s · 128K 预填 9,092</text>
+  <text x="24" y="238" font-size="12" fill="#8B949E">8 卡 FP16 KV 262K 池余 12.1 GiB/卡 · 482K 捞针 63.0 tok/s (1/1 HIT)</text>
 </g>
 </svg>

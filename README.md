@@ -27,7 +27,7 @@
 | 模型 | 硬件拓扑 | 上下文 / KV 池 | 核心速度（V100-SXM2-32GB） | 启动脚本 |
 | --- | --- | --- | --- | --- |
 | **GLM-5.3-Flash** NVFP4 | 8 卡 HTP8 / PP2×TP4 | 2M 池级冷存（可扩展至 8M） | 短文 **200–210** · 128K 预填 **6,673** / 解码 **161** · 4×500K 冷层 **104.2 tok/s** | `glm5-serve/glm5-serve.sh` |
-| **Qwen3.8-Flash-Next** NVFP4 | 4 卡 TP4+MTP4 / 8 卡 HTP8+MTP5 | 纯 HBM 256K / Host-KV **8M (16×512K)** | 纯 HBM B=8 **859.5** · Host-KV 482K 捞针 **63.0** / 16×64K **209.4 tok/s** | `start.sh` |
+| **Qwen3.8-Flash-Next** NVFP4 | 4 卡 TP4 / 8 卡 HTP8 + **DFlash2** | 纯 HBM 256K (FP16/I8G64) · Host-KV **8M–32M** | **DFlash2 单发峰 433.5** · **8 卡 B=8 1,031.6** · **128K 预填 11,112** · Host-KV `16×64K` 209.4 | `start.sh` |
 
 ---
 
@@ -91,22 +91,24 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features "cuda v100 ncc
 | 4×500K `/dev/shm` 冷存峰值 | 5.5 GiB | **2.9 GiB** | 同岛去重 4× · B=16 并发全过 |
 | 锁页前缀热恢复 / 启动就绪 | **0.24 s** (70K) · **0.58 s** (256K) | 暖页 **51 s** / 冷盘 **73 s** | 热恢复快 67.7× · 分片直读快 5× |
 
-### Qwen3.8-Flash-Next（4× V100-SXM2-32GB TP4 + MTP4）
+### Qwen3.8-Flash-Next（4× TP4 / 8× HTP8 · SM70 DFlash2 block8 + 8M–32M Host-KV）
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="res/volta/qwen38-charts-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="res/volta/qwen38-charts-light.svg">
-  <img alt="Qwen3.8-Flash-Next 4× V100 并发扩展与 8M Host-KV 实测" src="res/volta/qwen38-charts-dark.svg" width="100%">
+  <img alt="Qwen3.8-Flash-Next DFlash2 HTP8 跃迁与 8M Host-KV 实测" src="res/volta/qwen38-charts-dark.svg" width="100%">
 </picture>
 
-#### 纯 HBM 极速档（≤256K 池，L1/L2 LRU）
+#### 纯 HBM 极速档（SM70 `DFlash2 block8` + 8 卡对称 `HTP8`，≤256K 池）
 
-| 测试场景 | 实测指标 | 说明 |
-| --- | ---: | --- |
-| B=1 单流解码 / 首字延迟 (TTFT) | **212–248** tok/s（峰 **274.6**） / **163 ms** | 16K 上下文，T=0.6 |
-| B=4 / B=8 并发解码（公共窗口） | **592.6** / **859.5** tok/s | B=8 端到端 **672.6 tok/s**，零运行时图重捕 |
-| 16K×8 并发预填 / 128K 预填 | **7,982** / **9,092** tok/s | 4K–256K 16/16 大海捞针全过 |
-| 8 卡 HTP8 + MTP5 档 | 262K 池 · 每卡空余 **~14.2 GiB** | 支持 `MTP5 + EMA` |
+| 测试场景 | 旧 4 卡 `TP4 + MTP4` | **新 4 卡 `TP4 + DFlash2`** (`I8G64`) | **新 8 卡 `HTP8 + DFlash2`** (`FP16 KV` + 对称 `INT4G16`/`ZC_INT8`) | 对比与说明 |
+| --- | ---: | ---: | ---: | --- |
+| `B=1` 单发峰值（2s 窗, T=0） | `274.6` tok/s | **`433.5`** tok/s | `405.2` tok/s *(精确 FP16 AR `408.4`)* | **`+57.9%`**；草稿+校验仅 **`1.58 ms`** (`9.4%`) |
+| `B=1` 分域均速（json/math/py/prose） | 均 `247.8` | **`407.9 / 381.0 / 324.8 / 173.7`** (均 `287.8`) | `352.3 / 373.7 / 311.0 / 176.4` *(精确 AR 均 `296.2`)* | `T=0.6` 零分叉；结构化接收率 `65–75%` (`len 5.5–6.3`) |
+| `B=8` 短文并发（`T=0.6` 共同窗 / 逐路和） | `859.5` tok/s | `965.5` / `993.4` tok/s | **`1,031.6`** / **`1,066.1`** tok/s | **`+20.0%`**；草稿+校验仅 **`4.04 ms`** (`9.8%`) |
+| `16K×8` 并发预填（`125K` tok） | `7,982` tok/s | `10,115.2` tok/s | **`10,909.6`** tok/s (`11.49 s`) | **`+36.7%`**；`16K×8` 并发解码 **`628–631 tok/s`** |
+| `128K` 单发预填（`127.9K` tok） | `9,092` tok/s | `9,948.4` tok/s | **`11,112.4`** tok/s (`11.51 s`) | **`+22.2%`**；4K–256K `16/16` 大海捞针全过 |
+| 峰值显存 / 启动后余量 | — | `29.5 GiB` / `5.7 GiB` | **`25.4 GiB`** / **`12.1 GiB/卡`** | 8 卡带 `262K` **FP16 KV** 仍余 `12.1 GiB/卡`；跨岛 NVLink 节点可进一步释放 `B=1`/`B=8`/预填上限 |
 
 #### 4 卡 8M（`16×512K`）Host-KV 档（`HOST_KV=1 + INDEX_I8=1 + auto LRU`）
 
@@ -224,24 +226,37 @@ GLM5_NEXT="kv=i8g64,load=direct,decode=graph,handoff=sliced,chunk=4096,chunk_sha
 
 | 场景 | 推荐档位 | 适用需求 |
 | --- | --- | --- |
-| **4 卡高吞吐（纯 HBM，默认）** | `TOPOLOGY=tp4` + `MTP4` + `L1/L2 LRU` | ≤256K 池最高吞吐（`B=1` 248、`B=8` **859.5 tok/s**、TTFT 163 ms） |
-| **4 卡超长并发（`8M` = `16×512K`）** | `TOPOLOGY=tp4` + `HOST_KV=1` + `INDEX_I8=1` | 4 卡原生跑 `8M` 池 + `B=16`（索引仅 3,537 MB/卡，482K 捞针 63 tok/s，16×64K **209.4 tok/s**；需主机内存 ≥160 GiB） |
-| **8 卡双岛大池（`MTP5`）** | `TOPOLOGY=htp8` + `MTP5 + EMA` | 8 卡 `262K` 纯 HBM 池且每卡余 ~14.2 GiB 显存 |
+| **4 卡 DFlash2 单流极速（推荐）** | `TOPOLOGY=tp4` + `MTP_MODEL` (`DFlash2 block8`) | 4 卡最高单发（峰值 **`433.5 tok/s`**）、`B=8` `965.5–993.4`、`16K×8` 预填 **`10,115 tok/s`** |
+| **8 卡 HTP8 + DFlash2 极速大池（推荐）** | `TOPOLOGY=htp8` + `PROFILE=speed` + `MTP_MODEL` | 8 卡 **FP16 KV `262K` 池**仍余 **`12.1 GiB/卡`**；`B=8` **`1,031.6–1,066.1`**、`128K` 预填 **`11,112 tok/s`** |
+| **4 卡超长并发（`8M–32M` Host-KV）** | `TOPOLOGY=tp4` + `HOST_KV=1` + `INDEX_I8=1` | 4 卡原生跑 `8M`（`16×512K`，上限 `32M`）+ `B=16`（索引仅 `3,537 MB/卡`，`482K` 捞针 `63 tok/s`，`16×64K` **`209.4 tok/s`**） |
+| **无外置草稿权重（内置 MTP）** | `TOPOLOGY=tp4` (`MTP4`) / `htp8` (`MTP5+EMA`) | 无需额外草稿权重；4 卡 `B=8` `859.5 tok/s`、TTFT `163 ms` |
 
 <details>
-<summary><b>展开查看 Qwen3.8 三档完整最佳启动命令（直接复制运行）</b></summary>
+<summary><b>展开查看 Qwen3.8 四档完整最佳启动命令（直接复制运行）</b></summary>
 
-#### 档位 A：4 卡 TP4 + MTP4 纯 HBM 极致吞吐（高频前缀复用）
+#### 档位 A：4 卡 TP4 + SM70 DFlash2 block8（单流峰值 `433.5 tok/s`）
 ```bash
 MODEL_DIR=/path/to/Qwen3.8-Flash-Next-NVFP4 \
-TOPOLOGY=tp4 GPUS=0,1,2,3 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
+MTP_MODEL=/path/to/Qwen3.8-Flash-Next-DFlash2 \
+TOPOLOGY=tp4 PROFILE=capacity GPUS=0,1,2,3 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
 MAX_SEQS=8 MAX_BATCH_SIZE=8 PREFIX_CACHE_N=16 \
-MTP_ENABLE=1 MTP_N_PREDICT=4 \
 MISTRALRS_PAGED_L2_CACHE_MIB=16384 \
 ./start.sh --daemon
 ```
 
-#### 档位 B：4 卡 TP4 + 8M（`16×512K`）Host-KV + INT8 索引（超长高并发）
+#### 档位 B：8 卡双岛 HTP8 + DFlash2 + FP16 KV + 对称 INT4G16/ZC_INT8（`B=8 1,031.6` · `128K 11,112`）
+```bash
+# 跨岛 NVLink 节点（如 PG503）若追求无损跨岛通信，可追加：
+# MISTRALRS_V100_ISLAND_AR_COMPRESS=0 MISTRALRS_V100_ISLAND_AR_ZC_INT8=0
+MODEL_DIR=/path/to/Qwen3.8-Flash-Next-NVFP4 \
+MTP_MODEL=/path/to/Qwen3.8-Flash-Next-DFlash2 \
+TOPOLOGY=htp8 PROFILE=speed GPUS=0,1,2,3,4,5,6,7 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
+PREFIX_CACHE_N=16 \
+MISTRALRS_PAGED_L2_CACHE_MIB=16384 \
+./start.sh --daemon
+```
+
+#### 档位 C：4 卡 TP4 + 8M（`16×512K`，上限 `32M`）Host-KV + INT8 索引（超长高并发）
 ```bash
 # 注：若权重 config.json 原生上限为 262144，跑 512K 上下文需配置 YaRN factor=2.0
 MODEL_DIR=/path/to/Qwen3.8-Flash-Next-NVFP4 \
@@ -259,12 +274,12 @@ MISTRALRS_POOL_WASH_AVAIL_MIB=1024 \
 ./start.sh --daemon
 ```
 
-#### 档位 C：8 卡双岛 HTP8 + MTP5 + EMA
+#### 档位 D：无草稿权重兼容档（4 卡 `TP4 + MTP4` / 8 卡 `HTP8 + MTP5 + EMA`）
 ```bash
 MODEL_DIR=/path/to/Qwen3.8-Flash-Next-NVFP4 \
-TOPOLOGY=htp8 GPUS=0,1,2,3,4,5,6,7 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
+TOPOLOGY=tp4 GPUS=0,1,2,3 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
 MAX_SEQS=8 MAX_BATCH_SIZE=8 PREFIX_CACHE_N=16 \
-MTP_ENABLE=1 MTP_N_PREDICT=5 \
+MTP_ENABLE=1 MTP_N_PREDICT=4 \
 MISTRALRS_PAGED_L2_CACHE_MIB=16384 \
 ./start.sh --daemon
 ```

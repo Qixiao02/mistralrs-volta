@@ -34,6 +34,8 @@ use crate::{
 };
 
 pub(crate) mod config;
+#[cfg(feature = "v100")]
+mod dflash2;
 mod hyper;
 mod mtp;
 mod ple;
@@ -294,6 +296,8 @@ pub struct Qwen4ExpModel {
     mtp_auto_depth: std::sync::atomic::AtomicBool,
     mtp5_ema: Mutex<speculative::Mtp5EmaDepthController>,
     mtp_proposer: crate::speculative::builtin_mtp::BuiltinMtpProposer,
+    #[cfg(feature = "v100")]
+    dflash: Mutex<Option<Arc<dflash2::QwenDFlashProposer>>>,
     mtp_raw_tail_scope: Mutex<Option<speculative::MtpRawTailScope>>,
     draft_lm_head: Mutex<Option<Arc<dyn mistralrs_quant::QuantMethod>>>,
     #[cfg(feature = "cuda")]
@@ -359,6 +363,8 @@ impl Qwen4ExpModel {
                 }
             })),
             mtp_proposer: Default::default(),
+            #[cfg(feature = "v100")]
+            dflash: Mutex::new(None),
             mtp_raw_tail_scope: Mutex::new(None),
             draft_lm_head: Mutex::new(None),
             #[cfg(feature = "cuda")]

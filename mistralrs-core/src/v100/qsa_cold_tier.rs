@@ -27,7 +27,7 @@ pub const AUTO_CACHE_HEADROOM_MIB: usize = 2816;
 const AUTO_CACHE_TIGHT_HEADROOM_MIB: usize = 1536;
 pub const AUTO_CACHE_ALIGN_MIB: usize = 64;
 pub const DEFAULT_MAX_HOST_TOKENS: usize = 8 * 1024 * 1024;
-pub const MAX_HOST_TOKENS_CAP: usize = 16 * 1024 * 1024;
+pub const MAX_HOST_TOKENS_CAP: usize = 32 * 1024 * 1024;
 
 pub const COLD_HEAD_DIM: usize = 256;
 pub const COLD_I8_GROUP_SIZE: usize = 64;

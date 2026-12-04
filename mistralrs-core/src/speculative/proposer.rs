@@ -74,6 +74,16 @@ pub(crate) struct SpeculativeTapSpan {
 }
 
 impl SpeculativeTapSpan {
+    #[cfg(feature = "v100")]
+    pub(crate) fn capture_batch_idx(&self) -> usize {
+        self.capture_batch_idx
+    }
+
+    #[cfg(feature = "v100")]
+    pub(crate) fn capture_row_start(&self) -> usize {
+        self.capture_row_start
+    }
+
     pub(crate) fn rows(&self) -> usize {
         self.rows
     }

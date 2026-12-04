@@ -81,7 +81,7 @@ const HOST_KV_FAST_RING_MAX_CAPACITY: usize = HOST_KV_FAST_RING_MAX_SERVING_BATC
 #[cfg(feature = "v100")]
 const GDN_FAST_RING_MIN_LANES: usize = 6;
 #[cfg(feature = "v100")]
-const GDN_FAST_RING_MAX_LANES: usize = 7;
+const GDN_FAST_RING_MAX_LANES: usize = 9;
 #[cfg(feature = "v100")]
 const GDN_FAST_RING_VRAM_HEADROOM_BYTES: usize = 4 << 30;
 #[cfg(feature = "v100")]
@@ -171,7 +171,7 @@ const QWEN_OVERLAP_NUM_BANDS: usize = 2;
 #[cfg(all(feature = "v100", feature = "nccl"))]
 const QWEN_OVERLAP_COL_BANDS: usize = 4;
 const QWEN_OVERLAP_MIN_ROWS: usize = 512;
-const QWEN_OVERLAP_MAX_ROWS: usize = 8192;
+const QWEN_OVERLAP_MAX_ROWS: usize = 12288;
 #[cfg(all(feature = "v100", feature = "nccl"))]
 const QWEN_OVERLAP_ALIGN_BYTES: u64 = 16;
 #[cfg(all(feature = "v100", feature = "nccl"))]
@@ -1999,6 +1999,8 @@ pub struct Qwen4ExpTextModel {
     lm_head_gather: Option<mistralrs_quant::distributed::AllGather>,
     #[cfg(feature = "v100")]
     lm_head_shard: Option<LmHeadShard>,
+    #[cfg(feature = "v100")]
+    drafter_comm: Option<Arc<mistralrs_quant::Comm>>,
     rotary_emb: Arc<Qwen3VLRotaryEmbedding>,
     pub(super) qsa: QsaConfig,
     hc: usize,
@@ -2014,10 +2016,13 @@ pub struct Qwen4ExpTextModel {
     pub(super) dense_kv_cap: usize,
     pub(super) mtp: Option<Qwen4ExpMtpHead>,
     store_spec_hidden: AtomicBool,
+    dflash_tap_layers: Mutex<Vec<usize>>,
     // Pre-final-mixer residual of the rows the sampler sees, for the MTP proposer
     last_spec_capture: Mutex<Option<SpecCapture>>,
     // Same, over every row of a prompt chunk
     last_full_capture: Mutex<Option<SpecCapture>>,
+    // Final post-mixer hidden states of verify rows for full-vocab fallback logits
+    last_verify_xs: Mutex<Option<Tensor>>,
     gdn_replay_stash: Mutex<Option<GdnReplayStash>>,
     last_ple_verify: Mutex<Option<(Vec<u32>, usize)>>,
     #[cfg(feature = "v100")]
@@ -2182,11 +2187,26 @@ impl Qwen4ExpTextModel {
         let vb_m = text_model_vb(&vb);
         let real_device = normal_loading_metadata.real_device.clone();
 
+        #[cfg(feature = "v100")]
+        let root_comm = mapper.get_comm_for(0)?;
+        #[cfg(feature = "v100")]
+        let htp8_active = hierarchical_tp8_enabled() && root_comm.world_size() == HTP8_WORLD;
+        #[cfg(feature = "v100")]
+        let island_comm = if htp8_active {
+            root_comm.split_island(&real_device)?
+        } else {
+            None
+        };
+        #[cfg(feature = "v100")]
+        let drafter_comm = island_comm
+            .clone()
+            .or_else(|| (root_comm.world_size() > 1).then(|| root_comm.clone()));
+
         let embed_vb =
             mapper.set_nm_device(vb_m.pp("embed_tokens"), normal_loading_metadata.loading_isq);
-        // Vocab-parallel table under tensor parallelism, like the head; MTP and a tied head keep the full table
+        // Vocab-parallel table under tensor parallelism (intra-island under HTP8 to avoid cross-island sync)
         #[cfg(feature = "v100")]
-        let embed_comm = mapper.get_comm_for(0)?;
+        let embed_comm = island_comm.as_ref().unwrap_or(&root_comm);
         #[cfg(feature = "v100")]
         let embed_sharded = !tie
             && !mtp
@@ -2219,7 +2239,7 @@ impl Qwen4ExpTextModel {
             let shard = EmbedShard {
                 weight,
                 start: embed_comm.rank() * (cfg.vocab_size / world_size),
-                all_reduce: mistralrs_quant::SumAllReduce::new(&embed_comm),
+                all_reduce: mistralrs_quant::SumAllReduce::new(embed_comm),
             };
             (Arc::new(table) as Arc<dyn QuantMethod>, Some(shard))
         } else {
@@ -2277,16 +2297,6 @@ impl Qwen4ExpTextModel {
 
         let vb_l = vb_m.pp("layers");
         let use_paged = matches!(attention_mechanism, AttentionImplementation::PagedAttention);
-        #[cfg(feature = "v100")]
-        let root_comm = mapper.get_comm_for(0)?;
-        #[cfg(feature = "v100")]
-        let htp8_active = hierarchical_tp8_enabled() && root_comm.world_size() == HTP8_WORLD;
-        #[cfg(feature = "v100")]
-        let island_comm = if htp8_active {
-            root_comm.split_island(&real_device)?
-        } else {
-            None
-        };
         #[cfg(feature = "v100")]
         let dcp_comm = if htp8_active
             && island_comm.is_some()
@@ -2536,9 +2546,9 @@ impl Qwen4ExpTextModel {
             mapper.set_nm_device(vb_m.pp("hyper_connection_mixer"), false),
             false,
         )?;
-        // Vocab-parallel head under tensor parallelism
+        // Vocab-parallel head under tensor parallelism (intra-island under HTP8 to keep decode/verify local)
         #[cfg(feature = "v100")]
-        let lm_head_comm = mapper.get_comm_for(0)?;
+        let lm_head_comm = island_comm.as_ref().unwrap_or(&root_comm);
         #[cfg(feature = "v100")]
         let can_shard_head = lm_head_comm.world_size() > 1
             && cfg.vocab_size.is_multiple_of(lm_head_comm.world_size());
@@ -2556,7 +2566,7 @@ impl Qwen4ExpTextModel {
                     cfg.vocab_size,
                     &cfg.quantization_config,
                     false,
-                    &lm_head_comm,
+                    lm_head_comm,
                     lm_head_vb,
                 )?
             } else {
@@ -2608,10 +2618,10 @@ impl Qwen4ExpTextModel {
         };
         #[cfg(feature = "v100")]
         let lm_head_gather = head_sharded
-            .then(|| mistralrs_quant::distributed::AllGather::new(&lm_head_comm, LOGITS_VOCAB_DIM));
+            .then(|| mistralrs_quant::distributed::AllGather::new(lm_head_comm, LOGITS_VOCAB_DIM));
         #[cfg(feature = "v100")]
         let lm_head_shard = head_sharded.then(|| LmHeadShard {
-            all_reduce: mistralrs_quant::SumAllReduce::new(&lm_head_comm),
+            all_reduce: mistralrs_quant::SumAllReduce::new(lm_head_comm),
             rank: lm_head_comm.rank(),
             world_size: lm_head_comm.world_size(),
             local_vocab: cfg.vocab_size / lm_head_comm.world_size(),
@@ -2783,6 +2793,8 @@ impl Qwen4ExpTextModel {
             lm_head_gather,
             #[cfg(feature = "v100")]
             lm_head_shard,
+            #[cfg(feature = "v100")]
+            drafter_comm,
             cache: EitherCache::Hybrid(Arc::new(Mutex::new(hybrid_cache))),
             max_seq_len: cfg.max_position_embeddings,
             cfg: ModelConfigMetadata {
@@ -2801,8 +2813,10 @@ impl Qwen4ExpTextModel {
             mapper,
             mtp,
             store_spec_hidden: AtomicBool::new(false),
+            dflash_tap_layers: Mutex::new(Vec::new()),
             last_spec_capture: Mutex::new(None),
             last_full_capture: Mutex::new(None),
+            last_verify_xs: Mutex::new(None),
             gdn_replay_stash: Mutex::new(None),
             last_ple_verify: Mutex::new(None),
             #[cfg(feature = "v100")]
@@ -2843,6 +2857,38 @@ impl Qwen4ExpTextModel {
         let clamped = lanes.clamp(GDN_FAST_RING_MIN_LANES, GDN_FAST_RING_MAX_LANES);
         self.gdn_fast_ring_target_lanes
             .store(clamped, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn drafter_comm(&self) -> Option<&Arc<mistralrs_quant::Comm>> {
+        self.drafter_comm.as_ref()
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn lm_head_shard_info(
+        &self,
+    ) -> Option<(&mistralrs_quant::SumAllReduce, usize, usize, usize)> {
+        self.lm_head_shard
+            .as_ref()
+            .map(|s| (&s.all_reduce, s.rank, s.world_size, s.local_vocab))
+    }
+
+    pub(super) fn set_dflash_tap_layers(&self, layers: Vec<usize>) {
+        *self
+            .dflash_tap_layers
+            .lock()
+            .expect("dflash tap layers poisoned") = layers;
+    }
+
+    #[cfg(feature = "v100")]
+    pub(super) fn enable_gdn_fast_ring_for_spec(&self) -> Result<()> {
+        if self.raw_tail_enabled {
+            let cap = self.cache.hybrid().recurrent_capacity();
+            if cap > 0 {
+                self.ensure_qsa_commit_state(cap)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn supports_int8_paged_kv(&self) -> bool {
@@ -2946,6 +2992,40 @@ impl Qwen4ExpTextModel {
                         "QSA host-KV with B>8: disabled GDN fast ring and enabled batched LeapQuant GDN"
                     );
                 }
+            } else if config.recurrent_checkpoint_lanes > 1
+                && crate::v100::enabled()
+                && gdn_fast_ring_env_enabled()
+                && matches!(self.dtype, DType::F16 | DType::BF16)
+                && cache.recurrent_slots_used() == 0
+            {
+                let mut guard = self.gdn_fast_ring.lock().expect("gdn fast ring poisoned");
+                if matches!(*guard, GdnFastRingMode::Disabled) {
+                    let has_linear = self
+                        .layers
+                        .iter()
+                        .any(|l| matches!(l.mixer, Mixer::Linear(_)));
+                    let all_ok = self
+                        .layers
+                        .iter()
+                        .enumerate()
+                        .all(|(idx, l)| match &l.mixer {
+                            Mixer::Linear(gdn) => {
+                                let pool = match cache.get(idx) {
+                                    Some(HybridLayerCache::Recurrent(pool)) => Some(pool),
+                                    _ => None,
+                                };
+                                gdn.v100_fast_ring_dims(pool, self.dtype).is_some()
+                            }
+                            Mixer::Attention(_) => true,
+                        });
+                    if has_linear && all_ok {
+                        cache.disable_gdn_leapquant();
+                        cache.configure_transition_lanes(
+                            crate::v100::gdn_leapquant::LEAPQUANT_MAX_VERIFY_ROWS,
+                        )?;
+                        *guard = GdnFastRingMode::Pending;
+                    }
+                }
             }
         }
         if !super::config::raw_tail_requested() {
@@ -2988,7 +3068,7 @@ impl Qwen4ExpTextModel {
             }
         }
         #[cfg(feature = "v100")]
-        if self.mtp.is_some() && crate::v100::enabled() {
+        if (self.mtp.is_some() || config.recurrent_checkpoint_lanes > 1) && crate::v100::enabled() {
             self.ensure_qsa_commit_state(capacity)?;
         }
         let compact_aux = self.qsa.head_dim.div_ceil(self.qsa.compress_ratio);
@@ -3113,11 +3193,15 @@ impl Qwen4ExpTextModel {
     }
 
     pub(super) fn verify_full_logits_from_capture(&self) -> Result<Option<Tensor>> {
-        let capture = self.last_spec_capture();
-        let Some(xs) = capture.as_ref().and_then(|cap| cap.taps.first()) else {
+        let xs = self
+            .last_verify_xs
+            .lock()
+            .expect("verify xs poisoned")
+            .clone();
+        let Some(xs) = xs else {
             return Ok(None);
         };
-        self.lm_head_forward(&*self.lm_head, xs).map(Some)
+        self.lm_head_forward(&*self.lm_head, &xs).map(Some)
     }
 
     pub(super) fn speculative_verify_mutates_recurrent_state(&self) -> bool {
@@ -3151,14 +3235,7 @@ impl Qwen4ExpTextModel {
                 }
             }
         } else {
-            *self
-                .last_spec_capture
-                .lock()
-                .expect("spec capture poisoned") = None;
-            *self
-                .last_full_capture
-                .lock()
-                .expect("spec capture poisoned") = None;
+            self.clear_spec_captures();
             self.clear_speculative_stash();
         }
     }
@@ -3197,7 +3274,13 @@ impl Qwen4ExpTextModel {
                 .lock()
                 .expect("gdn stash poisoned")
                 .take(),
-            aux: Vec::new(),
+            aux: self
+                .last_verify_xs
+                .lock()
+                .expect("verify xs poisoned")
+                .take()
+                .into_iter()
+                .collect(),
         })
     }
 
@@ -3220,11 +3303,25 @@ impl Qwen4ExpTextModel {
             .last_full_capture
             .lock()
             .expect("spec capture poisoned") = state.full_capture.clone();
+        *self.last_verify_xs.lock().expect("verify xs poisoned") = state.aux.first().cloned();
         *self.gdn_replay_stash.lock().expect("gdn stash poisoned") = gdn_stash;
         Ok(())
     }
 
+    pub(super) fn clear_spec_captures(&self) {
+        *self
+            .last_full_capture
+            .lock()
+            .expect("spec capture poisoned") = None;
+        *self
+            .last_spec_capture
+            .lock()
+            .expect("spec capture poisoned") = None;
+        *self.last_verify_xs.lock().expect("verify xs poisoned") = None;
+    }
+
     pub(super) fn clear_speculative_stash(&self) {
+        // Keep last_spec_capture intact: speculative_propose runs right after speculative_commit.
         *self.gdn_replay_stash.lock().expect("gdn stash poisoned") = None;
         *self
             .last_ple_verify
@@ -3232,10 +3329,6 @@ impl Qwen4ExpTextModel {
             .expect("ple verify stash poisoned") = None;
         *self
             .last_full_capture
-            .lock()
-            .expect("spec capture poisoned") = None;
-        *self
-            .last_spec_capture
             .lock()
             .expect("spec capture poisoned") = None;
     }
@@ -4433,7 +4526,7 @@ impl Qwen4ExpTextModel {
                 );
             }
             #[cfg(feature = "v100")]
-            if self.mtp.is_some() && spec_ok {
+            if (self.mtp.is_some() || store_spec) && spec_ok {
                 self.ensure_qsa_commit_state(hybrid_cache.recurrent_capacity())?;
             }
             let owners = hybrid_cache.current_sequence_slots()?;
@@ -4525,6 +4618,15 @@ impl Qwen4ExpTextModel {
         #[cfg(feature = "v100")]
         let mut prefetched_qsa_ordinal: Option<usize> = None;
         let n_tokens = batch * seq_len;
+        let tap_layers = if store_spec {
+            self.dflash_tap_layers
+                .lock()
+                .expect("dflash tap layers poisoned")
+                .clone()
+        } else {
+            Vec::new()
+        };
+        let mut dflash_taps: Vec<Tensor> = Vec::with_capacity(tap_layers.len());
         for (i, layer) in self.layers.iter().enumerate() {
             res = self.mapper.map(res, i)?;
             // Start async cold-pool DMA at the head of each 3-layer GDN block to hide PCIe latency.
@@ -5051,6 +5153,39 @@ impl Qwen4ExpTextModel {
             };
             res = next_res;
             pending_norm = xn;
+            if !tap_layers.is_empty() && tap_layers.contains(&i) {
+                let hidden = self.cfg.hidden_size;
+                #[cfg(all(feature = "v100", feature = "nccl"))]
+                let tap = match rows {
+                    Some(r) => {
+                        let local = if r.len() == 0 {
+                            Tensor::zeros((0, hidden), res.dtype(), res.device())?
+                        } else {
+                            let streams = res.reshape((r.len(), self.hc, hidden))?;
+                            crate::v100::glm5_next_mhc::hc_mean(&streams)?
+                        };
+                        r.gather(&local)?.reshape((batch, seq_len, hidden))?
+                    }
+                    None => {
+                        let streams = res.reshape((batch, seq_len, self.hc, hidden))?;
+                        crate::v100::glm5_next_mhc::hc_mean(&streams)?
+                    }
+                };
+                #[cfg(all(feature = "v100", not(feature = "nccl")))]
+                let tap = {
+                    let streams = res.reshape((batch, seq_len, self.hc, hidden))?;
+                    crate::v100::glm5_next_mhc::hc_mean(&streams)?
+                };
+                #[cfg(not(feature = "v100"))]
+                let tap = {
+                    let streams = res.reshape((batch, seq_len, self.hc, hidden))?;
+                    streams
+                        .to_dtype(DType::F32)?
+                        .mean(2)?
+                        .to_dtype(res.dtype())?
+                };
+                dflash_taps.push(crate::v100::ordered_to_device(&tap, &self.device)?);
+            }
         }
         #[cfg(feature = "v100")]
         if self.mtp.is_some() && !cold_qsa_active_owners.is_empty() {
@@ -5092,12 +5227,13 @@ impl Qwen4ExpTextModel {
                     .then(|| SpecCapture {
                         hidden: res.clone(),
                         positions,
-                        taps: Vec::new(),
+                        taps: dflash_taps,
                     });
                 *self
                     .last_spec_capture
                     .lock()
                     .expect("spec capture poisoned") = None;
+                *self.last_verify_xs.lock().expect("verify xs poisoned") = None;
             }
             return Tensor::zeros((spans.len().max(1), 1, 1), res.dtype(), &self.device);
         }
@@ -5123,7 +5259,7 @@ impl Qwen4ExpTextModel {
                 .then(|| SpecCapture {
                     hidden: res.clone(),
                     positions: positions.clone(),
-                    taps: Vec::new(),
+                    taps: dflash_taps.clone(),
                 });
             let positions = ctx
                 .logits(&positions.permute((1, 2, 0))?.contiguous()?)?
@@ -5135,13 +5271,25 @@ impl Qwen4ExpTextModel {
             } else {
                 spec_hidden
             };
+            let spec_taps = dflash_taps
+                .into_iter()
+                .map(|tap| {
+                    let t = ctx.logits(&tap)?;
+                    if batch_kind == RecurrentBatchKind::Prefill && seq_len > 1 {
+                        t.copy()
+                    } else {
+                        t.contiguous()
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            *self.last_verify_xs.lock().expect("verify xs poisoned") = Some(xs.clone());
             *self
                 .last_spec_capture
                 .lock()
                 .expect("spec capture poisoned") = Some(SpecCapture {
                 hidden: spec_hidden,
                 positions,
-                taps: vec![xs.clone()],
+                taps: spec_taps,
             });
         }
         #[cfg(feature = "v100")]
@@ -5258,6 +5406,7 @@ mod tests {
         assert!(qwen_admits_overlap(true, 8, 512, 2560));
         assert!(qwen_admits_overlap(true, 8, 4096, 2560));
         assert!(qwen_admits_overlap(true, 8, 8192, 2560));
+        assert!(qwen_admits_overlap(true, 8, 12288, 2560));
         assert!(!qwen_admits_overlap(true, 8, 16384, 2560));
         assert!(!qwen_admits_overlap(true, 8, 256, 2560));
         assert!(!qwen_admits_overlap(true, 1, 1024, 2560));

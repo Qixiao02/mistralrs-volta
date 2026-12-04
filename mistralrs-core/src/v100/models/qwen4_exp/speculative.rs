@@ -15,6 +15,11 @@ use candle_core::cuda_backend::cudarc::driver::CudaStream;
 use candle_core::Var;
 use candle_core::{DType, Device, IndexOp, Result, Tensor};
 
+#[cfg(feature = "v100")]
+use super::dflash2::{
+    self, QwenDFlashConfig, QwenDFlashHeadShard, QwenDFlashProposeInputs, QwenDFlashProposeSlot,
+    QwenDFlashProposer, QwenDFlashSamplingSlot,
+};
 use super::{
     mtp::{MtpRawTailCall, MtpRawTailMode, Qwen4ExpMtpHead},
     Qwen4ExpModel,
@@ -36,6 +41,11 @@ use crate::speculative::{
     SpeculativePrefillCtx, SpeculativePrefixReplay, SpeculativeProposalBatch,
     SpeculativeProposeBatchCtx, SpeculativeProposePreparation, SpeculativeProposePrepareCtx,
     SpeculativeTargetMixin,
+};
+#[cfg(feature = "v100")]
+use crate::speculative::{
+    verifier::{can_greedy_device_verify, sparse_rejection_plan},
+    MtpDraftSamplingMethod, SpeculativeTapRouting,
 };
 #[cfg(feature = "cuda")]
 use crate::{
@@ -63,9 +73,11 @@ const MTP5_EMA_TP4_UP: f64 = 0.86;
 const MTP5_EMA_TP4_DOWN: f64 = 0.80;
 
 #[cfg(feature = "cuda")]
-const GROUPED_VERIFY_GRAPH_DEPTHS: [usize; 2] = [3, 4];
-#[cfg(feature = "cuda")]
 const GROUPED_VERIFY_GRAPH_MAX_BATCH: usize = 16;
+#[cfg(feature = "cuda")]
+const VERIFY_GRAPH_DEPTH5_MAX_BATCH: usize = 12;
+#[cfg(feature = "cuda")]
+const VERIFY_GRAPH_DEPTH7_MAX_BATCH: usize = 8;
 #[cfg(feature = "cuda")]
 const MAX_MTP_GRAPH_ROWS: usize = 80;
 #[cfg(feature = "cuda")]
@@ -1688,10 +1700,11 @@ impl MtpGraphCache {
 
 #[cfg(feature = "cuda")]
 fn max_verify_graph_batch(depth: usize) -> usize {
-    if GROUPED_VERIFY_GRAPH_DEPTHS.contains(&depth) {
-        GROUPED_VERIFY_GRAPH_MAX_BATCH
-    } else {
-        (crate::moe::GROUPED_PREFILL_MIN_TOKENS - 1) / (1 + depth)
+    match depth {
+        3 | 4 => GROUPED_VERIFY_GRAPH_MAX_BATCH,
+        5 => VERIFY_GRAPH_DEPTH5_MAX_BATCH,
+        7 => VERIFY_GRAPH_DEPTH7_MAX_BATCH,
+        _ => (crate::moe::GROUPED_PREFILL_MIN_TOKENS - 1) / (1 + depth),
     }
 }
 
@@ -1725,6 +1738,28 @@ impl Drop for MtpRawTailScopeGuard<'_> {
 impl Qwen4ExpModel {
     fn mtp_n_predict(&self) -> usize {
         self.mtp_n_predict.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "v100")]
+    fn dflash_proposer(&self) -> Option<Arc<QwenDFlashProposer>> {
+        self.dflash
+            .lock()
+            .expect("dflash proposer poisoned")
+            .clone()
+    }
+
+    fn has_dflash(&self) -> bool {
+        #[cfg(feature = "v100")]
+        {
+            self.dflash
+                .lock()
+                .expect("dflash proposer poisoned")
+                .is_some()
+        }
+        #[cfg(not(feature = "v100"))]
+        {
+            false
+        }
     }
 
     fn mtp_head(&self) -> Result<&Qwen4ExpMtpHead> {
@@ -2026,12 +2061,70 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
         let SpeculativeConfig::Mtp(config) = config else {
             self.mtp_n_predict.store(0, Ordering::Relaxed);
             self.mtp5_ema.lock().expect("mtp5 ema poisoned").reset();
+            #[cfg(feature = "v100")]
+            {
+                *self.dflash.lock().expect("dflash proposer poisoned") = None;
+            }
+            self.text.set_dflash_tap_layers(Vec::new());
             self.text.set_store_spec_hidden(false);
             return Ok(None);
         };
         if !config.is_builtin() {
+            #[cfg(feature = "v100")]
+            {
+                let dir = config.resolve_path()?;
+                let dflash_cfg = QwenDFlashConfig::read(&dir)?;
+                let max_drafts = dflash_cfg.block_size.saturating_sub(1);
+                let n_predict = config.n_predict.unwrap_or(max_drafts);
+                if n_predict == 0 || n_predict > max_drafts {
+                    candle_core::bail!(
+                        "Qwen3.8 DFlash2 n_predict {n_predict} must be in 1..={max_drafts}."
+                    );
+                }
+                let mask_id = Tensor::new(&[dflash_cfg.mask_token_id], &self.text.device)?;
+                let mask_embed = self.text.embed_tokens(&mask_id)?;
+                let drafter = Arc::new(QwenDFlashProposer::load(
+                    &config,
+                    &self.text.device,
+                    self.text.drafter_comm(),
+                    mask_embed,
+                )?);
+                self.mtp_n_predict.store(n_predict, Ordering::Relaxed);
+                self.mtp_auto_depth.store(false, Ordering::Relaxed);
+                self.mtp5_ema.lock().expect("mtp5 ema poisoned").reset();
+                self.text.set_dflash_tap_layers(drafter.tap_layers());
+                self.text
+                    .set_gdn_fast_ring_target_lanes(n_predict.saturating_add(2));
+                self.text.enable_gdn_fast_ring_for_spec()?;
+                self.text.set_store_spec_hidden(true);
+                let draft_head = match config.draft_lm_head_isq {
+                    Some(ty) => Some(self.text.lm_head().clone().apply_isq(
+                        Some(ty),
+                        self.text.device.clone(),
+                        &std::sync::atomic::AtomicUsize::new(0),
+                        None,
+                        mistralrs_quant::QuantizeOntoGuard::new(),
+                    )?),
+                    None if self.text.lm_head().unquant_weight_bias().is_some() => Some(
+                        mistralrs_quant::v100_quantize_linear_w8(self.text.lm_head().clone())?,
+                    ),
+                    None => None,
+                };
+                *self.draft_lm_head.lock().expect("draft lm_head poisoned") = draft_head;
+                #[cfg(feature = "cuda")]
+                self.mtp_graphs.lock().expect("mtp graphs poisoned").clear();
+                let label = format!("DFlash2 block{}", drafter.block_size());
+                *self.dflash.lock().expect("dflash proposer poisoned") = Some(drafter);
+                return Ok(Some(SpeculativeAttachInfo::mtp(label, n_predict)));
+            }
+            #[cfg(not(feature = "v100"))]
             candle_core::bail!("Qwen4-Exp supports only its built-in MTP head as a drafter.");
         }
+        #[cfg(feature = "v100")]
+        {
+            *self.dflash.lock().expect("dflash proposer poisoned") = None;
+        }
+        self.text.set_dflash_tap_layers(Vec::new());
         if self.text.mtp.is_none() {
             candle_core::bail!(
                 "The built-in MTP head was not loaded; pass `--mtp` when loading the model."
@@ -2081,11 +2174,14 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
     }
 
     fn speculative_prefix_replay(&self) -> SpeculativePrefixReplay {
-        if self.mtp_n_predict() > 0 {
-            BUILTIN_MTP_PREFIX_REPLAY
-        } else {
-            SpeculativePrefixReplay::NotRequired
+        if self.mtp_n_predict() == 0 {
+            return SpeculativePrefixReplay::NotRequired;
         }
+        #[cfg(feature = "v100")]
+        if self.has_dflash() {
+            return SpeculativePrefixReplay::Suffix(dflash2::WINDOW);
+        }
+        BUILTIN_MTP_PREFIX_REPLAY
     }
 
     fn supports_recurrent_speculative_transitions(&self) -> bool {
@@ -2117,6 +2213,15 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
         if n == 0 {
             return None;
         }
+        #[cfg(feature = "v100")]
+        if self.has_dflash() {
+            let depth = if batch_size <= dflash2::BLOCK_ROWS {
+                n
+            } else {
+                n.min(MTP_MULTI_BATCH_MAX_DEPTH)
+            };
+            return Some(SpeculativeBatchPlan::new(depth).without_target_hiddens());
+        }
         let single_depth = if self.mtp_auto_depth.load(Ordering::Relaxed) {
             n
         } else {
@@ -2130,6 +2235,9 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
     }
 
     fn speculative_observe(&self, observation: SpeculativeBatchObservation) {
+        if self.has_dflash() {
+            return;
+        }
         if self.mtp_n_predict() > MTP_MULTI_BATCH_MAX_DEPTH
             && !self.mtp_auto_depth.load(Ordering::Relaxed)
         {
@@ -2141,7 +2249,7 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
     }
 
     fn speculative_depth_candidates(&self) -> Vec<usize> {
-        if self.mtp_auto_depth.load(Ordering::Relaxed) {
+        if !self.has_dflash() && self.mtp_auto_depth.load(Ordering::Relaxed) {
             AUTO_DEPTHS.to_vec()
         } else {
             Vec::new()
@@ -2149,25 +2257,54 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
     }
 
     fn speculative_graph_plans(&self) -> Vec<SpeculativeGraphPlan> {
+        if self.has_dflash() {
+            let n = self.mtp_n_predict();
+            if n == 0 {
+                return Vec::new();
+            }
+            let mut depths = vec![n];
+            if n > MTP_MULTI_BATCH_MAX_DEPTH {
+                depths.push(MTP_MULTI_BATCH_MAX_DEPTH);
+            }
+            return depths
+                .into_iter()
+                .map(|depth| {
+                    #[cfg(feature = "cuda")]
+                    let max_batch = Some(max_verify_graph_batch(depth));
+                    #[cfg(not(feature = "cuda"))]
+                    let max_batch = None;
+                    SpeculativeGraphPlan::new(depth, max_batch)
+                })
+                .collect();
+        }
         let candidates = self.speculative_depth_candidates();
         build_speculative_graph_plans(self.mtp_n_predict(), &candidates)
     }
 
     fn evict_speculative_cuda_graphs(&self, max_entries: usize) -> usize {
         if max_entries == usize::MAX {
+            self.text.clear_spec_captures();
             self.text.purge_cold_qsa_scratch();
         }
+        #[cfg(feature = "v100")]
+        let dflash_evicted = self
+            .dflash_proposer()
+            .map_or(0, |d| d.evict_cuda_graphs(max_entries));
+        #[cfg(not(feature = "v100"))]
+        let dflash_evicted = 0;
         #[cfg(feature = "cuda")]
         {
-            self.mtp_graphs
-                .lock()
-                .expect("mtp graphs poisoned")
-                .evict_lru(max_entries)
+            dflash_evicted
+                + self
+                    .mtp_graphs
+                    .lock()
+                    .expect("mtp graphs poisoned")
+                    .evict_lru(max_entries)
         }
         #[cfg(not(feature = "cuda"))]
         {
             let _ = max_entries;
-            0
+            dflash_evicted
         }
     }
 
@@ -2204,6 +2341,94 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
         &mut self,
         ctx: SpeculativeProposeBatchCtx<'_>,
     ) -> Result<Option<SpeculativeProposalBatch>> {
+        #[cfg(feature = "v100")]
+        if let Some(drafter) = self.dflash_proposer() {
+            use rand::Rng;
+
+            let capture = match self.text.last_spec_capture() {
+                Some(cap) if cap.taps.len() == dflash2::TAP_LAYERS.len() => cap,
+                _ => return Ok(None),
+            };
+            let (capture_batch, source_rows, _) = capture.taps[0].dims3()?;
+            let flat_taps: Vec<Tensor> = capture
+                .taps
+                .iter()
+                .map(|t| {
+                    t.contiguous()?
+                        .reshape((capture_batch * source_rows, dflash2::HIDDEN))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let tap_refs: [&Tensor; 5] = [
+                &flat_taps[0],
+                &flat_taps[1],
+                &flat_taps[2],
+                &flat_taps[3],
+                &flat_taps[4],
+            ];
+            let steps = ctx.proposal_len.min(dflash2::DRAFTS);
+            let anchor_ids = Tensor::from_slice(
+                ctx.sampled_tokens,
+                (ctx.sampled_tokens.len(),),
+                &self.text.device,
+            )?;
+            let anchor_embeds = self.text.embed_tokens(&anchor_ids)?;
+            let allow_stochastic =
+                drafter.draft_sampling_method() != MtpDraftSamplingMethod::Greedy;
+            let mut slots = Vec::with_capacity(ctx.seq_ids.len());
+            for (i, &seq_id) in ctx.seq_ids.iter().enumerate() {
+                let (batch_idx, count) = ctx.target_rows[i];
+                let seq = ctx.sequences[i];
+                let sampling = if allow_stochastic && !can_greedy_device_verify(seq) {
+                    sparse_rejection_plan(seq).map(|sp| {
+                        let seq_rng = seq.sampling_rng(&ctx.rng);
+                        let mut guard = seq_rng
+                            .lock()
+                            .expect("could not lock sequence sampling rng");
+                        let uniforms: Vec<f32> =
+                            (0..steps).map(|_| guard.random::<f32>()).collect();
+                        QwenDFlashSamplingSlot {
+                            inv_temp: sp.inverse_temperature,
+                            top_k: sp.top_k,
+                            top_p: sp.top_p,
+                            min_p: sp.min_p,
+                            uniforms,
+                        }
+                    })
+                } else {
+                    None
+                };
+                slots.push(QwenDFlashProposeSlot {
+                    seq_id,
+                    anchor: ctx.sampled_tokens[i],
+                    batch_idx,
+                    base_len: ctx.base_lens[i],
+                    count,
+                    sampling,
+                });
+            }
+            let draft_head = self.draft_lm_head.lock().expect("draft lm_head poisoned");
+            let head = draft_head.as_ref().unwrap_or_else(|| self.text.lm_head());
+            let head_shard =
+                self.text
+                    .lm_head_shard_info()
+                    .map(|(ar, rank, world_size, local_vocab)| QwenDFlashHeadShard {
+                        all_reduce: ar,
+                        rank,
+                        world_size,
+                        local_vocab,
+                    });
+            let batch = drafter.propose_batch(&QwenDFlashProposeInputs {
+                taps: &tap_refs,
+                source_rows,
+                slots: &slots,
+                anchor_embeds: &anchor_embeds,
+                steps,
+                head: &**head,
+                head_shard,
+                use_graphs: crate::pipeline::cuda_graph::cuda_decode_graphs_enabled(),
+            })?;
+            return Ok(Some(batch));
+        }
         let _raw_tail_guard = if self.text.mtp_raw_tail_enabled {
             let (owners, capacity) = self.resolve_mtp_owners(ctx.seq_ids, Some(ctx.sequences))?;
             Some(self.enter_mtp_raw_tail_scope(MtpRawTailScope::Propose {
@@ -2220,6 +2445,10 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
 
     fn release_speculative_sequences(&mut self, seq_ids: &[usize]) -> Result<()> {
         let flush_result = self.text.flush_recurrent_transitions_for_sequences(seq_ids);
+        #[cfg(feature = "v100")]
+        if let Some(drafter) = self.dflash_proposer() {
+            drafter.release_sequences(seq_ids);
+        }
         self.mtp_proposer.release_sequences(seq_ids);
         flush_result
     }
@@ -2239,6 +2468,49 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
     fn speculative_prefill(&mut self, ctx: SpeculativePrefillCtx<'_>) -> Result<()> {
         if self.mtp_n_predict() == 0 {
             return Ok(());
+        }
+        #[cfg(feature = "v100")]
+        if let Some(drafter) = self.dflash_proposer() {
+            let Some(capture) = self.text.last_full_capture() else {
+                return Ok(());
+            };
+            if capture.taps.len() != dflash2::TAP_LAYERS.len() {
+                return Ok(());
+            }
+            let (capture_batch, capture_rows, _) = capture.taps[0].dims3()?;
+            let routing = SpeculativeTapRouting::new(
+                ctx.capture_layout(),
+                capture_batch,
+                capture_rows,
+                ctx.batch_indices,
+                ctx.chunk_ranges,
+            )?;
+            let flat_taps: Vec<Tensor> = capture
+                .taps
+                .iter()
+                .map(|t| {
+                    t.contiguous()?
+                        .reshape((capture_batch * capture_rows, dflash2::HIDDEN))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let tap_refs: [&Tensor; 5] = [
+                &flat_taps[0],
+                &flat_taps[1],
+                &flat_taps[2],
+                &flat_taps[3],
+                &flat_taps[4],
+            ];
+            let spans: Vec<(usize, usize, usize)> = routing
+                .spans()
+                .iter()
+                .zip(ctx.chunk_ranges)
+                .map(|(span, &(start_pos, _))| {
+                    let src_start =
+                        span.capture_batch_idx() * capture_rows + span.capture_row_start();
+                    (src_start, span.rows(), start_pos)
+                })
+                .collect();
+            return drafter.prefill_append(&tap_refs, ctx.seq_ids, &spans);
         }
         let _raw_tail_guard = if self.text.mtp_raw_tail_enabled {
             let (owners, capacity) = self.resolve_mtp_owners(ctx.seq_ids, None)?;
@@ -2294,7 +2566,7 @@ mod tests {
             }
             assert!(!SpeculativeGraphPlan::allows(&plans, depth + 1, 17));
         }
-        for (depth, max_batch) in [(1, 15), (2, 10), (6, 4), (7, 3), (15, 1), (31, 0)] {
+        for (depth, max_batch) in [(1, 15), (2, 10), (5, 12), (6, 4), (7, 8), (15, 1), (31, 0)] {
             assert_eq!(max_verify_graph_batch(depth), max_batch);
         }
     }
@@ -2477,5 +2749,11 @@ mod mtp5_policy_tests {
             fixed.observe(obs(1, 5, 0));
         }
         assert_eq!(fixed.single_batch_depth(5), 5);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn dflash2_depth7_verify_graph_supports_b8() {
+        assert_eq!(super::max_verify_graph_batch(7), 8);
     }
 }
