@@ -1437,6 +1437,11 @@ __device__ __forceinline__ float max_abs_f4(float cur, const float4 &f) {
   return fmaxf(cur, fabsf(f.w));
 }
 
+// Round dequantized remote values through fp16 to match stripe_local so all islands stay bit-exact.
+__device__ __forceinline__ float4 round_f4_f16(const float4 &v) {
+  return h4_to_f4(f4_to_h4(v));
+}
+
 template <int K>
 __global__ void __launch_bounds__(LARGE_THREADS)
     v100_island_large_rs_int8_kernel(int total_packs, int stripe_packs,
@@ -1484,17 +1489,6 @@ __global__ void __launch_bounds__(LARGE_THREADS)
       }
     }
 
-    if (p0 < stripe_packs) {
-      const uint2 h0 = f4_to_h4(sum0_lo);
-      const uint2 h1 = f4_to_h4(sum0_hi);
-      own->stripe_local[stripe_off + p0] = make_uint4(h0.x, h0.y, h1.x, h1.y);
-    }
-    if (p1 < stripe_packs) {
-      const uint2 h0 = f4_to_h4(sum1_lo);
-      const uint2 h1 = f4_to_h4(sum1_hi);
-      own->stripe_local[stripe_off + p1] = make_uint4(h0.x, h0.y, h1.x, h1.y);
-    }
-
     float max_abs = 0.0f;
     max_abs = max_abs_f4(max_abs, sum0_lo);
     max_abs = max_abs_f4(max_abs, sum0_hi);
@@ -1505,9 +1499,22 @@ __global__ void __launch_bounds__(LARGE_THREADS)
     const float inv_scale = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
 
     const int q_base = q_off + sb * INT8_SB_OUT_PACKS;
-    own->stripe_q_local[q_base + g] = make_uint4(
+    const uint4 loc_q = make_uint4(
         quant_f4_i8(sum0_lo, inv_scale), quant_f4_i8(sum0_hi, inv_scale),
         quant_f4_i8(sum1_lo, inv_scale), quant_f4_i8(sum1_hi, inv_scale));
+    own->stripe_q_local[q_base + g] = loc_q;
+
+    // Store dequantized local stripe so both islands sum identical operands.
+    if (p0 < stripe_packs) {
+      const uint2 h0 = f4_to_h4(dequant_i8_f4(loc_q.x, scale_f));
+      const uint2 h1 = f4_to_h4(dequant_i8_f4(loc_q.y, scale_f));
+      own->stripe_local[stripe_off + p0] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+    }
+    if (p1 < stripe_packs) {
+      const uint2 h0 = f4_to_h4(dequant_i8_f4(loc_q.z, scale_f));
+      const uint2 h1 = f4_to_h4(dequant_i8_f4(loc_q.w, scale_f));
+      own->stripe_local[stripe_off + p1] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+    }
 
     const uint32_t s_bits = static_cast<uint32_t>(__half_as_ushort(scale_h));
     uint32_t packed_scales[4];
@@ -1556,8 +1563,8 @@ __global__ void __launch_bounds__(LARGE_THREADS)
       if (p0 < stripe_packs) {
         const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p0])
                                   : own->stripe_local[stripe_off + p0];
-        const float4 rem_lo = dequant_i8_f4(rem_q.x, scale);
-        const float4 rem_hi = dequant_i8_f4(rem_q.y, scale);
+        const float4 rem_lo = round_f4_f16(dequant_i8_f4(rem_q.x, scale));
+        const float4 rem_hi = round_f4_f16(dequant_i8_f4(rem_q.y, scale));
         const float4 loc_lo = h4_to_f4(make_uint2(loc.x, loc.y));
         const float4 loc_hi = h4_to_f4(make_uint2(loc.z, loc.w));
         const float4 tot_lo =
@@ -1577,8 +1584,8 @@ __global__ void __launch_bounds__(LARGE_THREADS)
       if (p1 < stripe_packs) {
         const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p1])
                                   : own->stripe_local[stripe_off + p1];
-        const float4 rem_lo = dequant_i8_f4(rem_q.z, scale);
-        const float4 rem_hi = dequant_i8_f4(rem_q.w, scale);
+        const float4 rem_lo = round_f4_f16(dequant_i8_f4(rem_q.z, scale));
+        const float4 rem_hi = round_f4_f16(dequant_i8_f4(rem_q.w, scale));
         const float4 loc_lo = h4_to_f4(make_uint2(loc.x, loc.y));
         const float4 loc_hi = h4_to_f4(make_uint2(loc.z, loc.w));
         const float4 tot_lo =
@@ -1622,12 +1629,12 @@ __global__ void __launch_bounds__(LARGE_THREADS)
           const float scale = __half2float(__ushort_as_half(scales_h16[g]));
           const uint4 rem_q = own->stripe_remote[q_base + g];
           if (p0 < stripe_packs) {
-            sum0_lo = add_f4(sum0_lo, dequant_i8_f4(rem_q.x, scale));
-            sum0_hi = add_f4(sum0_hi, dequant_i8_f4(rem_q.y, scale));
+            sum0_lo = add_f4(sum0_lo, round_f4_f16(dequant_i8_f4(rem_q.x, scale)));
+            sum0_hi = add_f4(sum0_hi, round_f4_f16(dequant_i8_f4(rem_q.y, scale)));
           }
           if (p1 < stripe_packs) {
-            sum1_lo = add_f4(sum1_lo, dequant_i8_f4(rem_q.z, scale));
-            sum1_hi = add_f4(sum1_hi, dequant_i8_f4(rem_q.w, scale));
+            sum1_lo = add_f4(sum1_lo, round_f4_f16(dequant_i8_f4(rem_q.z, scale)));
+            sum1_hi = add_f4(sum1_hi, round_f4_f16(dequant_i8_f4(rem_q.w, scale)));
           }
         }
       }
@@ -2262,17 +2269,6 @@ __global__ void __launch_bounds__(LARGE_THREADS)
       }
     }
 
-    if (p0 < stripe_packs) {
-      const uint2 h0 = f4_to_h4(sum0_lo);
-      const uint2 h1 = f4_to_h4(sum0_hi);
-      own->stripe_local[stripe_off + p0] = make_uint4(h0.x, h0.y, h1.x, h1.y);
-    }
-    if (p1 < stripe_packs) {
-      const uint2 h0 = f4_to_h4(sum1_lo);
-      const uint2 h1 = f4_to_h4(sum1_hi);
-      own->stripe_local[stripe_off + p1] = make_uint4(h0.x, h0.y, h1.x, h1.y);
-    }
-
     float max_abs = 0.0f;
     max_abs = max_abs_f4(max_abs, sum0_lo);
     max_abs = max_abs_f4(max_abs, sum0_hi);
@@ -2299,6 +2295,34 @@ __global__ void __launch_bounds__(LARGE_THREADS)
     const uint32_t q13 = quant_bias_u(sum1_hi.y, inv_scale, INT4_MAX_Q);
     const uint32_t q14 = quant_bias_u(sum1_hi.z, inv_scale, INT4_MAX_Q);
     const uint32_t q15 = quant_bias_u(sum1_hi.w, inv_scale, INT4_MAX_Q);
+
+    // Store dequantized local stripe so both islands sum identical operands.
+    if (p0 < stripe_packs) {
+      const uint2 h0 = f4_to_h4(make_float4(
+          dequant_bias_f(q0, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q1, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q2, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q3, INT4_MAX_Q, scale_f)));
+      const uint2 h1 = f4_to_h4(make_float4(
+          dequant_bias_f(q4, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q5, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q6, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q7, INT4_MAX_Q, scale_f)));
+      own->stripe_local[stripe_off + p0] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+    }
+    if (p1 < stripe_packs) {
+      const uint2 h0 = f4_to_h4(make_float4(
+          dequant_bias_f(q8, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q9, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q10, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q11, INT4_MAX_Q, scale_f)));
+      const uint2 h1 = f4_to_h4(make_float4(
+          dequant_bias_f(q12, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q13, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q14, INT4_MAX_Q, scale_f),
+          dequant_bias_f(q15, INT4_MAX_Q, scale_f)));
+      own->stripe_local[stripe_off + p1] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+    }
 
     const uint32_t w0 = q0 | (q1 << 4) | (q2 << 8) | (q3 << 12) | (q4 << 16) |
                         (q5 << 20) | (q6 << 24) | (q7 << 28);
@@ -2361,16 +2385,16 @@ __global__ void __launch_bounds__(LARGE_THREADS)
       if (p0 < stripe_packs) {
         const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p0])
                                   : own->stripe_local[stripe_off + p0];
-        const float4 rem_lo = make_float4(
+        const float4 rem_lo = round_f4_f16(make_float4(
             dequant_bias_f(w0 & 0xfu, INT4_MAX_Q, scale),
             dequant_bias_f((w0 >> 4) & 0xfu, INT4_MAX_Q, scale),
             dequant_bias_f((w0 >> 8) & 0xfu, INT4_MAX_Q, scale),
-            dequant_bias_f((w0 >> 12) & 0xfu, INT4_MAX_Q, scale));
-        const float4 rem_hi = make_float4(
+            dequant_bias_f((w0 >> 12) & 0xfu, INT4_MAX_Q, scale)));
+        const float4 rem_hi = round_f4_f16(make_float4(
             dequant_bias_f((w0 >> 16) & 0xfu, INT4_MAX_Q, scale),
             dequant_bias_f((w0 >> 20) & 0xfu, INT4_MAX_Q, scale),
             dequant_bias_f((w0 >> 24) & 0xfu, INT4_MAX_Q, scale),
-            dequant_bias_f((w0 >> 28) & 0xfu, INT4_MAX_Q, scale));
+            dequant_bias_f((w0 >> 28) & 0xfu, INT4_MAX_Q, scale)));
         const float4 loc_lo = h4_to_f4(make_uint2(loc.x, loc.y));
         const float4 loc_hi = h4_to_f4(make_uint2(loc.z, loc.w));
         const float4 tot_lo =
@@ -2390,16 +2414,16 @@ __global__ void __launch_bounds__(LARGE_THREADS)
       if (p1 < stripe_packs) {
         const uint4 loc = SCATTER ? __ldg(&own->stripe_local[stripe_off + p1])
                                   : own->stripe_local[stripe_off + p1];
-        const float4 rem_lo = make_float4(
+        const float4 rem_lo = round_f4_f16(make_float4(
             dequant_bias_f(w1 & 0xfu, INT4_MAX_Q, scale),
             dequant_bias_f((w1 >> 4) & 0xfu, INT4_MAX_Q, scale),
             dequant_bias_f((w1 >> 8) & 0xfu, INT4_MAX_Q, scale),
-            dequant_bias_f((w1 >> 12) & 0xfu, INT4_MAX_Q, scale));
-        const float4 rem_hi = make_float4(
+            dequant_bias_f((w1 >> 12) & 0xfu, INT4_MAX_Q, scale)));
+        const float4 rem_hi = round_f4_f16(make_float4(
             dequant_bias_f((w1 >> 16) & 0xfu, INT4_MAX_Q, scale),
             dequant_bias_f((w1 >> 20) & 0xfu, INT4_MAX_Q, scale),
             dequant_bias_f((w1 >> 24) & 0xfu, INT4_MAX_Q, scale),
-            dequant_bias_f((w1 >> 28) & 0xfu, INT4_MAX_Q, scale));
+            dequant_bias_f((w1 >> 28) & 0xfu, INT4_MAX_Q, scale)));
         const float4 loc_lo = h4_to_f4(make_uint2(loc.x, loc.y));
         const float4 loc_hi = h4_to_f4(make_uint2(loc.z, loc.w));
         const float4 tot_lo =
@@ -2446,30 +2470,30 @@ __global__ void __launch_bounds__(LARGE_THREADS)
           const uint32_t w0 = q_u32[g];
           const uint32_t w1 = q_u32[8 + g];
           if (p0 < stripe_packs) {
-            const float4 rem_lo = make_float4(
+            const float4 rem_lo = round_f4_f16(make_float4(
                 dequant_bias_f(w0 & 0xfu, INT4_MAX_Q, scale),
                 dequant_bias_f((w0 >> 4) & 0xfu, INT4_MAX_Q, scale),
                 dequant_bias_f((w0 >> 8) & 0xfu, INT4_MAX_Q, scale),
-                dequant_bias_f((w0 >> 12) & 0xfu, INT4_MAX_Q, scale));
-            const float4 rem_hi = make_float4(
+                dequant_bias_f((w0 >> 12) & 0xfu, INT4_MAX_Q, scale)));
+            const float4 rem_hi = round_f4_f16(make_float4(
                 dequant_bias_f((w0 >> 16) & 0xfu, INT4_MAX_Q, scale),
                 dequant_bias_f((w0 >> 20) & 0xfu, INT4_MAX_Q, scale),
                 dequant_bias_f((w0 >> 24) & 0xfu, INT4_MAX_Q, scale),
-                dequant_bias_f((w0 >> 28) & 0xfu, INT4_MAX_Q, scale));
+                dequant_bias_f((w0 >> 28) & 0xfu, INT4_MAX_Q, scale)));
             sum0_lo = add_f4(sum0_lo, rem_lo);
             sum0_hi = add_f4(sum0_hi, rem_hi);
           }
           if (p1 < stripe_packs) {
-            const float4 rem_lo = make_float4(
+            const float4 rem_lo = round_f4_f16(make_float4(
                 dequant_bias_f(w1 & 0xfu, INT4_MAX_Q, scale),
                 dequant_bias_f((w1 >> 4) & 0xfu, INT4_MAX_Q, scale),
                 dequant_bias_f((w1 >> 8) & 0xfu, INT4_MAX_Q, scale),
-                dequant_bias_f((w1 >> 12) & 0xfu, INT4_MAX_Q, scale));
-            const float4 rem_hi = make_float4(
+                dequant_bias_f((w1 >> 12) & 0xfu, INT4_MAX_Q, scale)));
+            const float4 rem_hi = round_f4_f16(make_float4(
                 dequant_bias_f((w1 >> 16) & 0xfu, INT4_MAX_Q, scale),
                 dequant_bias_f((w1 >> 20) & 0xfu, INT4_MAX_Q, scale),
                 dequant_bias_f((w1 >> 24) & 0xfu, INT4_MAX_Q, scale),
-                dequant_bias_f((w1 >> 28) & 0xfu, INT4_MAX_Q, scale));
+                dequant_bias_f((w1 >> 28) & 0xfu, INT4_MAX_Q, scale)));
             sum1_lo = add_f4(sum1_lo, rem_lo);
             sum1_hi = add_f4(sum1_hi, rem_hi);
           }
@@ -3373,12 +3397,14 @@ __global__ void __launch_bounds__(ZC_1CTA_THREADS)
   const uint32_t sb_mask = 0xffu << warp_base;
   const int p0 = sb * INT8_SB_IN_PACKS + g;
   const int p1 = p0 + INT8_SB_GROUPS;
-  float4 sum0_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  float4 sum0_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  float4 sum1_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  float4 sum1_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  uint4 loc_q = make_uint4(0u, 0u, 0u, 0u);
+  float loc_scale = 0.0f;
 
   if (sb < n_sbs) {
+    float4 sum0_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 sum0_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 sum1_lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 sum1_hi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const int gp0 = base_pack + p0;
     const int gp1 = base_pack + p1;
     if (p0 < stripe_packs && gp0 < total_packs) {
@@ -3409,12 +3435,13 @@ __global__ void __launch_bounds__(ZC_1CTA_THREADS)
     const __half scale_h = __float2half(max_abs * (1.0f / 127.0f));
     const float scale_f = __half2float(scale_h);
     const float inv_scale = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
+    loc_scale = scale_f;
+    loc_q = make_uint4(quant_f4_i8(sum0_lo, inv_scale),
+                       quant_f4_i8(sum0_hi, inv_scale),
+                       quant_f4_i8(sum1_lo, inv_scale),
+                       quant_f4_i8(sum1_hi, inv_scale));
     // SoA layout keeps INT8 payload 128-byte aligned and packs scales contiguously at the tail.
-    st_wt_u4(&zc->tx_data[slot][sb * INT8_SB_GROUPS + g],
-             make_uint4(quant_f4_i8(sum0_lo, inv_scale),
-                        quant_f4_i8(sum0_hi, inv_scale),
-                        quant_f4_i8(sum1_lo, inv_scale),
-                        quant_f4_i8(sum1_hi, inv_scale)));
+    st_wt_u4(&zc->tx_data[slot][sb * INT8_SB_GROUPS + g], loc_q);
     const uint32_t s_bits = static_cast<uint32_t>(__half_as_ushort(scale_h));
     uint32_t packed_scales[4];
 #pragma unroll
@@ -3457,24 +3484,29 @@ __global__ void __launch_bounds__(ZC_1CTA_THREADS)
         static_cast<unsigned short>((g & 1) ? (sword >> 16) : (sword & 0xffffu));
     const float scale = __half2float(__ushort_as_half(s_h16));
     const uint4 rem_q = ld_cv_u4(&zc->rx_data[slot][sb * INT8_SB_GROUPS + g]);
+    // Sum symmetrically dequantized operands so both islands stay bit-exact.
     if (p0 < stripe_packs) {
+      const float4 loc_lo = dequant_i8_f4(loc_q.x, loc_scale);
+      const float4 loc_hi = dequant_i8_f4(loc_q.y, loc_scale);
       const float4 rem_lo = dequant_i8_f4(rem_q.x, scale);
       const float4 rem_hi = dequant_i8_f4(rem_q.y, scale);
       const float4 tot_lo =
-          (island == 0) ? add_f4(sum0_lo, rem_lo) : add_f4(rem_lo, sum0_lo);
+          (island == 0) ? add_f4(loc_lo, rem_lo) : add_f4(rem_lo, loc_lo);
       const float4 tot_hi =
-          (island == 0) ? add_f4(sum0_hi, rem_hi) : add_f4(rem_hi, sum0_hi);
+          (island == 0) ? add_f4(loc_hi, rem_hi) : add_f4(rem_hi, loc_hi);
       const uint2 h0 = f4_to_h4(tot_lo);
       const uint2 h1 = f4_to_h4(tot_hi);
       st_vol_u4(own_gath + p0, make_uint4(h0.x, h0.y, h1.x, h1.y));
     }
     if (p1 < stripe_packs) {
+      const float4 loc_lo = dequant_i8_f4(loc_q.z, loc_scale);
+      const float4 loc_hi = dequant_i8_f4(loc_q.w, loc_scale);
       const float4 rem_lo = dequant_i8_f4(rem_q.z, scale);
       const float4 rem_hi = dequant_i8_f4(rem_q.w, scale);
       const float4 tot_lo =
-          (island == 0) ? add_f4(sum1_lo, rem_lo) : add_f4(rem_lo, sum1_lo);
+          (island == 0) ? add_f4(loc_lo, rem_lo) : add_f4(rem_lo, loc_lo);
       const float4 tot_hi =
-          (island == 0) ? add_f4(sum1_hi, rem_hi) : add_f4(rem_hi, sum1_hi);
+          (island == 0) ? add_f4(loc_hi, rem_hi) : add_f4(rem_hi, loc_hi);
       const uint2 h0 = f4_to_h4(tot_lo);
       const uint2 h1 = f4_to_h4(tot_hi);
       st_vol_u4(own_gath + p1, make_uint4(h0.x, h0.y, h1.x, h1.y));
@@ -3564,8 +3596,8 @@ __global__ void __launch_bounds__(ZC_MCTA_THREADS)
   const int sbs_per_cta = ZC_MCTA_THREADS / INT8_SB_GROUPS;
   const int sb_stride = G * sbs_per_cta;
 
-  uint4 loc0[ZC_MCTA_MAX_ITERS];
-  uint4 loc1[ZC_MCTA_MAX_ITERS];
+  uint4 loc_q[ZC_MCTA_MAX_ITERS];
+  float loc_s[ZC_MCTA_MAX_ITERS];
   int iter = 0;
   for (int sb = b * sbs_per_cta + (t >> 3); sb < n_sbs;
        sb += sb_stride, ++iter) {
@@ -3597,12 +3629,6 @@ __global__ void __launch_bounds__(ZC_MCTA_THREADS)
         sum1_hi = add_f4(sum1_hi, h4_to_f4(make_uint2(raw.z, raw.w)));
       }
     }
-    const uint2 a0 = f4_to_h4(sum0_lo);
-    const uint2 a1 = f4_to_h4(sum0_hi);
-    const uint2 b0 = f4_to_h4(sum1_lo);
-    const uint2 b1 = f4_to_h4(sum1_hi);
-    loc0[iter] = make_uint4(a0.x, a0.y, a1.x, a1.y);
-    loc1[iter] = make_uint4(b0.x, b0.y, b1.x, b1.y);
 
     float max_abs = 0.0f;
     max_abs = max_abs_f4(max_abs, sum0_lo);
@@ -3612,11 +3638,13 @@ __global__ void __launch_bounds__(ZC_MCTA_THREADS)
     const __half scale_h = __float2half(max_abs * (1.0f / 127.0f));
     const float scale_f = __half2float(scale_h);
     const float inv_scale = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
-    st_wt_u4(&zc->tx_data[slot][sb * INT8_SB_GROUPS + g],
-             make_uint4(quant_f4_i8(sum0_lo, inv_scale),
-                        quant_f4_i8(sum0_hi, inv_scale),
-                        quant_f4_i8(sum1_lo, inv_scale),
-                        quant_f4_i8(sum1_hi, inv_scale)));
+    const uint4 q_pack = make_uint4(quant_f4_i8(sum0_lo, inv_scale),
+                                    quant_f4_i8(sum0_hi, inv_scale),
+                                    quant_f4_i8(sum1_lo, inv_scale),
+                                    quant_f4_i8(sum1_hi, inv_scale));
+    loc_q[iter] = q_pack;
+    loc_s[iter] = scale_f;
+    st_wt_u4(&zc->tx_data[slot][sb * INT8_SB_GROUPS + g], q_pack);
     const uint32_t s_bits = static_cast<uint32_t>(__half_as_ushort(scale_h));
     uint32_t packed_scales[4];
 #pragma unroll
@@ -3681,14 +3709,15 @@ __global__ void __launch_bounds__(ZC_MCTA_THREADS)
           static_cast<unsigned short>((g & 1) ? (sword >> 16) : (sword & 0xffffu));
       const float scale = __half2float(__ushort_as_half(s_h16));
       const uint4 rem_q = ld_cv_u4(&zc->rx_data[slot][sb * INT8_SB_GROUPS + g]);
+      const uint4 lq = loc_q[it];
+      const float ls = loc_s[it];
       const int p0 = sb * INT8_SB_IN_PACKS + g;
       const int p1 = p0 + INT8_SB_GROUPS;
       if (p0 < stripe_packs) {
-        const uint4 loc = loc0[it];
+        const float4 loc_lo = dequant_i8_f4(lq.x, ls);
+        const float4 loc_hi = dequant_i8_f4(lq.y, ls);
         const float4 rem_lo = dequant_i8_f4(rem_q.x, scale);
         const float4 rem_hi = dequant_i8_f4(rem_q.y, scale);
-        const float4 loc_lo = h4_to_f4(make_uint2(loc.x, loc.y));
-        const float4 loc_hi = h4_to_f4(make_uint2(loc.z, loc.w));
         const float4 tot_lo =
             (island == 0) ? add_f4(loc_lo, rem_lo) : add_f4(rem_lo, loc_lo);
         const float4 tot_hi =
@@ -3698,11 +3727,10 @@ __global__ void __launch_bounds__(ZC_MCTA_THREADS)
         st_vol_u4(own_gath + p0, make_uint4(h0.x, h0.y, h1.x, h1.y));
       }
       if (p1 < stripe_packs) {
-        const uint4 loc = loc1[it];
+        const float4 loc_lo = dequant_i8_f4(lq.z, ls);
+        const float4 loc_hi = dequant_i8_f4(lq.w, ls);
         const float4 rem_lo = dequant_i8_f4(rem_q.z, scale);
         const float4 rem_hi = dequant_i8_f4(rem_q.w, scale);
-        const float4 loc_lo = h4_to_f4(make_uint2(loc.x, loc.y));
-        const float4 loc_hi = h4_to_f4(make_uint2(loc.z, loc.w));
         const float4 tot_lo =
             (island == 0) ? add_f4(loc_lo, rem_lo) : add_f4(rem_lo, loc_lo);
         const float4 tot_hi =

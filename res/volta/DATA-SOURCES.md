@@ -14,6 +14,16 @@
 | --- | --- | --- |
 | `banner.svg` / `v015-host-kv.svg` | `v0.1.5`、8M (`16×512K`) Host-KV、GLM 500K 冷层解码 `7.66×` (`104.2 tok/s`)、Qwen 4 卡 `482K` 捞针 `63.0 tok/s`、`16×64K` `209.4 tok/s`、`0 DMAR / 0 Xid` | 详见下方 `1Z`（`v0.1.5`）与 `1A`（`v0.1.4`）实机口径 |
 
+## 1Y. `v0.1.6` Qwen3.8-Flash-Next SM70 DFlash2 block8 与 8 卡对称 HTP8 实测口径
+
+在双 4 卡 NVLink2 岛（岛间 PCIe Gen3 x16、严格 VT-d IOMMU）8 × V100-SXM2-32GB 节点上使用 `Swift-1.5-Qwen3.8-Flash-Next-NVFP4` 与官方 `incoai/Qwen3.8-Flash-Next-DFlash2`（`spec_k=7`、`enable_thinking=false`）通过 HTTP 端到端实测，全程 `DMAR_DELTA=0`、`XID_DELTA=0`：
+
+| 配置 | 关键实测指标 | 测量条件 |
+| --- | --- | --- |
+| **4 卡 `TP4 + DFlash2 block8` (`I8G64`)** | `B=1 T=0` (`1024 tok` × 4 域)：json **`407.9` (2s 峰 `433.5`)**、math **`381.0` (峰 `406.1`)**、python **`324.8` (峰 `367.6`)**、prose `173.7`（4 域均 `287.8`，峰值接收率 `74.5%` / `len 6.22`；`T=0.6` 4 域均 `280.7`）；`B=8` 短文 (`T=0.6`, `8,192 tok`) 共同窗 **`965.5`** / 逐路和 **`993.4 tok/s`**；`16K×8` (`125,384 tok`) 预填 **`10,115.2 tok/s`** (`12.40 s`)、并发解码 `611.9 tok/s`；`128K` (`127,936 tok`) 预填 **`9,948.4 tok/s`** (`12.86 s`) | `chunk=20480`, `kv=163840`, `MISTRALRS_V100_DFLASH_GRAPHS=1`, `MISTRALRS_DRAFTER_TP=1`, `MISTRALRS_DRAFTER_W8=1`, `29.5 GiB/卡`（启动后余 `5,710 MiB`）；`MISTRALRS_CUDA_PHASE_TIMINGS=1`：`B=1` `16.85 ms` (`target 15.25 + dflash/verify/host 1.58 ms`)、`B=8` `41.20 ms` (`target 37.14 + 4.04 ms`) |
+| **8 卡 `HTP8 + DFlash2 block8` (`I8G64`, 精确 FP16 AR)** | `B=1 T=0`：math `382.5`、json `382.4` (峰 **`408.4`**)、python `317.3`、prose `194.7`（均 **`296.2`**，`T=0.6` 均 `276.2`）；`B=8` 短文共同窗 `1,024.2` / 逐路和 `1,060.3 tok/s`；`16K×8` 预填 `9,768.3` / 并发解码 **`630.5 tok/s`**；`128K` 预填 `9,665.1 tok/s` | `QWEN_HIERARCHICAL_TP8=1`, `hybrid_ep2`, `chunk=12288`, `kv=262144`, `COMPRESS=0 ZC_INT8=0`, `23.5 GiB/卡`（余 `13,574 MiB`） |
+| **8 卡 `HTP8 + DFlash2 block8` (`FP16 KV` + 对称 `INT4G16`/`ZC_INT8`)** | `B=1 T=0` 峰 `405.2`（均 `278.1`；`T=0.6` 均 `271.9` 零跨岛分叉）；`B=8` 短文共同窗 **`1,031.6`** / 逐路和 **`1,066.1 tok/s`**；`16K×8` 预填 **`10,909.6 tok/s`** (`11.49 s`) / 并发解码 `628.1`；`128K` 单发预填 **`11,112.4 tok/s`** (`11.51 s`) | `pa-cache-type=native`, `chunk=12288`, `kv=262144`, 对称 `INT4G16` 预填 + 对称 `ZC_INT8` 解码，`25.4 GiB/卡`（启动后余 `12,102 MiB`）；SM70 单测 `qwen4_exp` `54/54` + `hidden_2560` `1/1` + `island_allreduce` `13/13` 全绿 |
+
 ## 1Z. `v0.1.5` Host-KV `16×512K` 全栈（GLM-5.3 + Qwen3.8）与 PP2 并发回归实测口径
 
 所有 `v0.1.5` 实测均在同台双岛 8 × V100-SXM2-32GB（Qwen3.8 使用单岛 4 × V100-SXM2-32GB NVLink2）上以真实多样源码语料实测，全线 **`DMAR_DELTA=0`、`XID_DELTA=0`、`0` 崩溃**：

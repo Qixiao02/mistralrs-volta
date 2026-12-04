@@ -4,10 +4,10 @@
 #   ./start.sh --daemon   run detached, log in LOG_DIR/serve.log
 # The model family is read from MODEL_DIR/config.json, and so is the vision tower (prepare-model.sh with VISION=1 keeps it).
 # Swift-1.5-Qwen3.8-Flash-Next (tuned and validated), TOPOLOGY=auto|tp4|tp8|htp8:
-#   tp4  (4 GPUs, default for 4 cards): I8G64 KV 163,840 tokens, MAX_SEQS=8, PREFIX_CACHE_N=12, chunk 20,480, MTP4, shortest-remaining.
+#   tp4  (4 GPUs, default for 4 cards): I8G64 KV 163,840 tokens, MAX_SEQS=8, PREFIX_CACHE_N=12, chunk 20,480, MTP4 (or DFlash2 block8 with MTP_MODEL), shortest-remaining.
 #   tp8  (8 GPUs, flat TP8 / NVSwitch): I8G64 KV 262,144 tokens, MAX_SEQS=8, PREFIX_CACHE_N=16, chunk 8,192, MTP4, adaptive.
-#   htp8 (8 GPUs, dual-NV2-island default for 8 cards): I8G64 KV 262,144 tokens, MAX_SEQS=8, PREFIX_CACHE_N=16, chunk 8,192, MTP5+EMA, hybrid_ep2 + island AR.
-#   PROFILE=speed: f16 KV cache, 614,400 tokens (four 128K contexts), up to 4 sequences, prefill 6-10% faster; text only.
+#   htp8 (8 GPUs, dual-NV2-island default for 8 cards): I8G64 KV 262,144 tokens, MAX_SEQS=8, PREFIX_CACHE_N=16, chunk 12,288, MTP5+EMA (or DFlash2 block8 with MTP_MODEL), hybrid_ep2 + symmetric island AR.
+#   PROFILE=speed: f16 KV cache (tp4: 614,400 tokens / 4 seqs / chunk 8,192; htp8: 262,144 tokens / 8 seqs / chunk 12,288); text only.
 # Any other model: conservative defaults, CUDA graphs off, KV pool sized by the engine unless KV_TOKENS is set.
 # GGUF (0.0.5, README 11): MODEL_DIR holds the .gguf files (prepare-model.sh builds it). Qwen3.8-27B GSQ-RCO IQ3_S loads with its
 #   vision projector (gguf-dense), Qwen3.8-Flash-Next GSQ-RCO IQ3_S loads from its two shards (gguf-moe); f16 KV cache, 4 GPUs.
@@ -85,7 +85,7 @@ if [ "$FAMILY" = swift ]; then
           PREFIX_CACHE_N="${PREFIX_CACHE_N:-12}"
           PREFILL_CHUNK="${PREFILL_CHUNK:-20480}"
           MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-20480}"
-          MTP_N_PREDICT="${MTP_N_PREDICT:-4}"
+          MTP_N_PREDICT="${MTP_N_PREDICT:-$([ -n "${MTP_MODEL:-}" ] && echo 7 || echo 4)}"
           PREFILL_POLICY_DEFAULT="shortest-remaining"
           ;;
         tp8)
@@ -93,26 +93,34 @@ if [ "$FAMILY" = swift ]; then
           PREFIX_CACHE_N="${PREFIX_CACHE_N:-16}"
           PREFILL_CHUNK="${PREFILL_CHUNK:-8192}"
           MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-8192}"
-          MTP_N_PREDICT="${MTP_N_PREDICT:-4}"
+          MTP_N_PREDICT="${MTP_N_PREDICT:-$([ -n "${MTP_MODEL:-}" ] && echo 7 || echo 4)}"
           PREFILL_POLICY_DEFAULT="adaptive"
           ;;
         htp8)
           KV_TOKENS="${KV_TOKENS:-$([ "$VISION" = 1 ] && echo 196608 || echo 262144)}"
           PREFIX_CACHE_N="${PREFIX_CACHE_N:-16}"
-          PREFILL_CHUNK="${PREFILL_CHUNK:-8192}"
-          MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-8192}"
-          MTP_N_PREDICT="${MTP_N_PREDICT:-5}"
+          PREFILL_CHUNK="${PREFILL_CHUNK:-12288}"
+          MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-12288}"
+          MTP_N_PREDICT="${MTP_N_PREDICT:-$([ -n "${MTP_MODEL:-}" ] && echo 7 || echo 5)}"
           PREFILL_POLICY_DEFAULT="adaptive"
           ;;
       esac
       ;;
     speed)
       [ "$VISION" = 0 ] || { echo "PROFILE=speed leaves no memory for the vision tower: use PROFILE=capacity, or a model-text dir" >&2; exit 2; }
-      CACHE_TYPE="${CACHE_TYPE:-native}"; KV_TOKENS="${KV_TOKENS:-614400}"; MAX_SEQS="${MAX_SEQS:-4}"
-      MAX_BATCH_SIZE="${MAX_BATCH_SIZE:-4}"; PREFIX_CACHE_N="${PREFIX_CACHE_N:-12}"
-      PREFILL_CHUNK="${PREFILL_CHUNK:-8192}"; MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-8192}"
-      MTP_ENABLE="${MTP_ENABLE:-1}"; MTP_N_PREDICT="${MTP_N_PREDICT:-4}"
+      CACHE_TYPE="${CACHE_TYPE:-native}"
+      MTP_ENABLE="${MTP_ENABLE:-1}"
+      MTP_N_PREDICT="${MTP_N_PREDICT:-$([ -n "${MTP_MODEL:-}" ] && echo 7 || echo 4)}"
       PREFILL_POLICY_DEFAULT="adaptive"
+      if [ "$SWIFT_TOPOLOGY" = htp8 ]; then
+        KV_TOKENS="${KV_TOKENS:-262144}"; MAX_SEQS="${MAX_SEQS:-8}"
+        MAX_BATCH_SIZE="${MAX_BATCH_SIZE:-8}"; PREFIX_CACHE_N="${PREFIX_CACHE_N:-16}"
+        PREFILL_CHUNK="${PREFILL_CHUNK:-12288}"; MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-12288}"
+      else
+        KV_TOKENS="${KV_TOKENS:-614400}"; MAX_SEQS="${MAX_SEQS:-4}"
+        MAX_BATCH_SIZE="${MAX_BATCH_SIZE:-4}"; PREFIX_CACHE_N="${PREFIX_CACHE_N:-12}"
+        PREFILL_CHUNK="${PREFILL_CHUNK:-8192}"; MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-8192}"
+      fi
       ;;
     *) echo "PROFILE must be capacity or speed, got $PROFILE" >&2; exit 2 ;;
   esac
@@ -227,9 +235,15 @@ if [ "$FAMILY" = swift ]; then
       export MISTRALRS_V100_ISLAND_AR="${MISTRALRS_V100_ISLAND_AR:-1}"
       export MISTRALRS_V100_ISLAND_ALLREDUCE="${MISTRALRS_V100_ISLAND_ALLREDUCE:-1}"
       export MISTRALRS_V100_ISLAND_AR_COMPRESS="${MISTRALRS_V100_ISLAND_AR_COMPRESS:-1}"
+      export MISTRALRS_V100_ISLAND_AR_PREFILL_BITS="${MISTRALRS_V100_ISLAND_AR_PREFILL_BITS:-4}"
+      export MISTRALRS_V100_ISLAND_AR_ZC_INT8="${MISTRALRS_V100_ISLAND_AR_ZC_INT8:-1}"
       export MISTRALRS_V100_QWEN4_MOE_MODE="${MISTRALRS_V100_QWEN4_MOE_MODE:-hybrid_ep2}"
       export MISTRALRS_V100_QWEN4_COMM_OVERLAP="${MISTRALRS_V100_QWEN4_COMM_OVERLAP:-1}"
-      export MISTRALRS_V100_MTP5_EMA="${MISTRALRS_V100_MTP5_EMA:-1}"
+      if [ -n "${MTP_MODEL:-}" ]; then
+        unset MISTRALRS_V100_MTP5_EMA || true
+      else
+        export MISTRALRS_V100_MTP5_EMA="${MISTRALRS_V100_MTP5_EMA:-1}"
+      fi
       ;;
     tp8)
       export QWEN_HIERARCHICAL_TP8="${QWEN_HIERARCHICAL_TP8:-0}"
@@ -242,6 +256,11 @@ if [ "$FAMILY" = swift ]; then
       unset QWEN_HIERARCHICAL_TP8 MISTRALRS_V100_ISLAND_AR MISTRALRS_V100_ISLAND_ALLREDUCE MISTRALRS_V100_QWEN4_MOE_MODE MISTRALRS_V100_MTP5_EMA || true
       ;;
   esac
+  if [ -n "${MTP_MODEL:-}" ] && [ "${MTP_ENABLE:-0}" = 1 ]; then
+    export MISTRALRS_V100_DFLASH_GRAPHS="${MISTRALRS_V100_DFLASH_GRAPHS:-1}"
+    export MISTRALRS_DRAFTER_TP="${MISTRALRS_DRAFTER_TP:-1}"
+    export MISTRALRS_DRAFTER_W8="${MISTRALRS_DRAFTER_W8:-1}"
+  fi
 fi
 if is_gguf_family "$FAMILY"; then
   # the environment of the 0.0.5 GGUF runs (README 11.3); the routes are policy values, see mistralrs-quant/src/gguf/capability.rs
@@ -280,7 +299,11 @@ else
   [ -z "${MAX_BATCHED_TOKENS:-}" ] || cmd+=(--max-num-batched-tokens "$MAX_BATCHED_TOKENS")
   [ -z "$KV_TOKENS" ] || cmd+=(--pa-context-len "$KV_TOKENS")
   if [ "$FAMILY" = swift ] && [ "${MTP_ENABLE:-0}" = 1 ]; then
-    cmd+=(--mtp --mtp-n-predict "${MTP_N_PREDICT:-4}")
+    if [ -n "${MTP_MODEL:-}" ]; then
+      cmd+=(--mtp-model "$MTP_MODEL" --mtp-n-predict "${MTP_N_PREDICT:-7}")
+    else
+      cmd+=(--mtp --mtp-n-predict "${MTP_N_PREDICT:-4}")
+    fi
   fi
   # bounded bytes instead of the default 32 entries; the cap counts toward the startup memory check
   [ "$VISION" = 0 ] || cmd+=(--encoder-cache-memory-mb "${ENCODER_CACHE_MB:-256}")

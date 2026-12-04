@@ -2,6 +2,20 @@
 
 发布标签按语义化版本 `v0.x.y` 维护；底层 Rust CLI crate 沿用上游 `0.9.4`。
 
+## v0.1.6 (2026-12-03)
+
+### 优化内容
+- **Qwen3.8-Flash-Next SM70 `DFlash2 block8` (`spec_k=7`) 投机解码**：
+  - 将 `glm5_drafter.cu` 模板化支持 `HIDDEN ∈ {4096, 2560}`，新增 [dflash2.rs](mistralrs-core/src/v100/models/qwen4_exp/dflash2.rs) 完整 SM70 `W8 + mma.m8n8k4 + PushAllReduce + Sharded Top-16 + Device Selector + MultiGraphCache (B=1..8)` 草稿管线，兼容官方 `incoai/Qwen3.8-Flash-Next-DFlash2`（5 层、taps `[5,15,25,35,45]` 4-stream HC 均值、2048 滑动窗、mask `248077`）；`rayon` 并行 BF16->F16/F32 转换将草稿加载从 `~51 s` 降至 `<3 s`。
+  - Phase 剖析实测 DFlash2 草稿+校验+主机总耗时仅 **`1.58 ms`**（`B=1`, 占整步 `9.4%`）与 **`4.04 ms`**（`B=8`, `9.8%`）；4 卡 `TP4 + DFlash2` 单发峰值达 **`433.5 tok/s`**（`+57.9%` vs MTP4 `274.6`），`16K×8` 预填 **`10,115.2 tok/s`**（`+26.7%`）。
+- **8 卡 `HTP8 (TP4EP2)` 极速化与 `32M` Host-KV 上限**：
+  - HTP8 下 `embed_tokens`、`lm_head` 与 `DFlash2` 全部岛内本地化，扩充 `QWEN_OVERLAP_MAX_ROWS=12288` 与 `MAX_HOST_TOKENS_CAP=32M`；8 卡 `HTP8 + DFlash2 + FP16 KV (262K 池余 12.1 GiB/卡) + 对称 INT4G16/ZC_INT8` 实测 `B=8` 短文并发 **`1,031.6` 共同窗 / `1,066.1` 逐路和**（`+20.0%`）、`16K×8` 预填 **`10,909.6 tok/s`**（`+36.7%`）、`128K` 单发预填 **`11,112.4 tok/s`**（`+22.2%`）。
+  - `scripts/v100/start.sh` 新增 `MTP_MODEL` 一键启用 DFlash2 block8、`HTP8` 默认 `PREFILL_CHUNK=12288` 与 `PROFILE=speed` 8 卡配置。
+
+### 问题修复
+- 修复 `qwen4_exp/text.rs::clear_speculative_stash()` 在 `speculative_commit()` 误清 `last_spec_capture` 导致每两步退化为单 token 解码并打穿草稿 KV 环的回归（拆分 `clear_spec_captures()`，JSON 单发 `155.5 -> 407.9–433.5 tok/s`）。
+- 修复 `v100_island_allreduce.cu` 中 `INT4G16` / `INT8G16` / `ZC_INT8` 本岛未量化与远岛反量化相加的非对称舍入，改为双岛对称反量化按固定岛序求和，彻底消除双岛 HTP8 在 `T=0.6` 锁步采样下的跨岛分叉与死锁（同步更新 `v100::island_allreduce::tests` 逐 bit 校验，13/13 全绿）。
+
 ## v0.1.5 (2026-12-02)
 
 ### 优化内容

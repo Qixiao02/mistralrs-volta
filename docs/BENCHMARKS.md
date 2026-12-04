@@ -39,12 +39,15 @@
 
 ---
 
-## 3. Qwen3.8-Flash-Next NVFP4（4× V100 TP4+MTP4 / 8× HTP8+MTP5）
+## 3. Qwen3.8-Flash-Next NVFP4（`v0.1.6` SM70 DFlash2 block8 + 8 卡对称 HTP8 + 8M–32M Host-KV）
 
 | 场景 | 实测指标 | 条件 |
 | --- | --- | --- |
-| **4 卡纯 HBM `TP4 + MTP4` (`16K, T=0.6, L2=16 GiB`)** | 冷预填 **`7,982.2`** · `B=1` TTFT **`163 ms`** / 均 **`247.8`** (峰 `274.6`) · `B=8` 公共 **`859.5`** / E2E **`672.6 tok/s`** | 零运行时图重捕（`capture=16`, `replay=1482`） |
-| **4 卡 32K–256K 长文基线（非推测 `I8G64`）** | `128K` 预填 **`9,091.8 tok/s`** · 4K–256K **`16/16` 大海捞针全过** | `MAX_SEQS=4`, CUDA Graph |
-| **4 卡 `8M` Host-KV + `INDEX_I8=1` (`v0.1.5`)** | `8,390,944 tok` 仅 `3,537 MB/卡` · `482K` 捞针 **`63.0 tok/s` (`1/1 HIT`)** · `16×16K` **`251.5`** · `16×64K` **`209.4 tok/s`** | `MISTRALRS_V100_QSA_HOST_KV=1`, `INDEX_I8=1`, `HOST_CACHE_MIB=auto` |
+| **4 卡 `TP4 + DFlash2 block8` (`I8G64`, `chunk=20480`, `kv=160K`)** | `B=1 T=0` json **`407.9` (峰 `433.5`)** / math **`381.0` (峰 `406.1`)** / py **`324.8`** / prose `173.7`（均 `287.8`；`T=0.6` 均 `280.7`）；`B=8` 短文 **`965.5` / `993.4`**；`16K×8` 预填 **`10,115.2`** / 解码 `611.9`；`128K` 预填 **`9,948.4 tok/s`** | `MTP_MODEL=Qwen3.8-Flash-Next-DFlash2`, `spec_k=7`, Phase 剖分 `B=1 16.85ms`（草稿+校验 `1.58ms`）、`B=8 41.20ms`（草稿+校验 `4.04ms`），余 `5.7 GiB/卡` |
+| **8 卡 `HTP8 + DFlash2 block8` (`I8G64`, 精确 FP16 AR, `kv=256K`)** | `B=1 T=0` math `382.5` / json `382.4` (峰 **`408.4`**) / py `317.3` / prose `194.7`（均 **`296.2`**）；`B=8` 短文 `1,024.2` / `1,060.3`；`16K×8` 预填 `9,768.3` / 解码 **`630.5`**；`128K` 预填 `9,665.1 tok/s` | `QWEN_HIERARCHICAL_TP8=1`, `hybrid_ep2`, `COMPRESS=0 ZC_INT8=0`, 余 `13.6 GiB/卡`, `DMAR=0 / Xid=0` |
+| **8 卡 `HTP8 + DFlash2 block8` (`FP16 KV` + 对称 `INT4G16`/`ZC_INT8`, `chunk=12288`, `kv=256K`)** | `B=1 T=0` 峰 `405.2`（均 `278.1`, `T=0.6` 均 `271.9` 零分叉）；`B=8` 短文 **`1,031.6` 共同窗 / `1,066.1` 逐路和**；`16K×8` 预填 **`10,909.6`** (`11.49 s`) / 解码 `628.1`；`128K` 单发预填 **`11,112.4 tok/s`** (`11.51 s`) | `PROFILE=speed`, `pa-cache-type=native`, 对称 bit-exact `IslandAR` (`PREFILL_BITS=4`, `ZC_INT8=1`), 峰值 `25.4 GiB`（余 **`12.1 GiB/卡`**）, `DMAR=0 / Xid=0` |
+| **4 卡旧基线 `TP4 + MTP4` (`16K, T=0.6, L2=16 GiB`)** | 冷预填 `7,982.2` · `B=1` TTFT `163 ms` / 均 `247.8` (峰 `274.6`) · `B=8` 公共 `859.5` / E2E `672.6 tok/s` | 零运行时图重捕（`capture=16`, `replay=1482`） |
+| **4 卡 32K–256K 长文基线（非推测 `I8G64`）** | `128K` 预填 `9,091.8 tok/s` · 4K–256K **`16/16` 大海捞针全过** | `MAX_SEQS=4`, CUDA Graph |
+| **4 卡 `8M` Host-KV + `INDEX_I8=1` (`v0.1.5`, 上限现扩至 `32M`)** | `8,390,944 tok` 仅 `3,537 MB/GPU` · `482K` 捞针 **`63.0 tok/s` (`1/1 HIT`)** · `16×16K` **`251.5`** · `16×64K` **`209.4 tok/s`** | `MISTRALRS_V100_QSA_HOST_KV=1`, `INDEX_I8=1`, `HOST_CACHE_MIB=auto` |
 
 > 历史分段图表留档：[swift-compare.svg](../res/volta/swift-compare.svg) · [perf.svg](../res/volta/perf.svg) · [kv.svg](../res/volta/kv.svg)

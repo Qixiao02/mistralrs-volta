@@ -7687,8 +7687,8 @@ mod tests {
                     let col = p0 % band_packs;
                     let dst_pack = row * dst_packs + col_off_packs + col;
                     for e in 0..8 {
-                        let loc_h = f16::from_f32(local_sum[p0 * 8 + e]).to_f32();
-                        expected[dst_pack * 8 + e] = f16::from_f32(loc_h + rem[e]).to_bits();
+                        let q_h = f16::from_f32(rem[e]).to_f32();
+                        expected[dst_pack * 8 + e] = f16::from_f32(q_h + q_h).to_bits();
                     }
                 }
                 if p1 < stripe_packs {
@@ -7696,8 +7696,8 @@ mod tests {
                     let col = p1 % band_packs;
                     let dst_pack = row * dst_packs + col_off_packs + col;
                     for e in 0..8 {
-                        let loc_h = f16::from_f32(local_sum[p1 * 8 + e]).to_f32();
-                        expected[dst_pack * 8 + e] = f16::from_f32(loc_h + rem[8 + e]).to_bits();
+                        let q_h = f16::from_f32(rem[8 + e]).to_f32();
+                        expected[dst_pack * 8 + e] = f16::from_f32(q_h + q_h).to_bits();
                     }
                 }
             }

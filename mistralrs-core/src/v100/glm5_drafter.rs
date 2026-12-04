@@ -8,7 +8,7 @@ use candle_core::{
 };
 
 use crate::models::glm5_next::drafter::{
-    BLOCK_ROWS, CANDIDATES, DRAFTS, HIDDEN, TAP_LAYERS, TAP_WIDTH, WINDOW,
+    BLOCK_ROWS, CANDIDATES, DRAFTS, HIDDEN, TAP_LAYERS, WINDOW,
 };
 
 pub const HEADS: usize = 32;
@@ -332,14 +332,19 @@ mod ffi {
     }
 
     extern "C" {
-        pub(super) fn mistralrs_glm5_drafter_dyn_conv(a: *const ConvArgs, stream: i64) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_dyn_conv_h(
+            a: *const ConvArgs,
+            hidden: i32,
+            stream: i64,
+        ) -> i32;
         pub(super) fn mistralrs_glm5_drafter_rms_norm(
             a: *const NormArgs,
             rows: i32,
             stream: i64,
         ) -> i32;
-        pub(super) fn mistralrs_glm5_drafter_conv_add_rms_norm(
+        pub(super) fn mistralrs_glm5_drafter_conv_add_rms_norm_h(
             a: *const ConvAddNormArgs,
+            hidden: i32,
             stream: i64,
         ) -> i32;
         pub(super) fn mistralrs_glm5_drafter_qk_norm_rope(a: *const QkArgs, stream: i64) -> i32;
@@ -374,17 +379,24 @@ mod ffi {
             a: *const MultiAttnArgs,
             stream: i64,
         ) -> i32;
-        pub(super) fn mistralrs_glm5_drafter_pack_taps(a: *const PackTapsArgs, stream: i64) -> i32;
-        pub(super) fn mistralrs_glm5_drafter_pack_multi_taps(
+        pub(super) fn mistralrs_glm5_drafter_pack_taps_h(
+            a: *const PackTapsArgs,
+            hidden: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_glm5_drafter_pack_multi_taps_h(
             a: *const PackMultiTapsArgs,
+            hidden: i32,
             stream: i64,
         ) -> i32;
-        pub(super) fn mistralrs_glm5_drafter_pack_embeds(
+        pub(super) fn mistralrs_glm5_drafter_pack_embeds_h(
             a: *const PackEmbedsArgs,
+            hidden: i32,
             stream: i64,
         ) -> i32;
-        pub(super) fn mistralrs_glm5_drafter_pack_multi_embeds(
+        pub(super) fn mistralrs_glm5_drafter_pack_multi_embeds_h(
             a: *const PackMultiEmbedsArgs,
+            hidden: i32,
             stream: i64,
         ) -> i32;
     }
@@ -549,15 +561,28 @@ struct ConvLaunch<'a> {
     out: &'a Tensor,
 }
 
+pub const HIDDEN_2560: usize = 2560;
+
+fn check_supported_hidden(what: &str, hidden: usize) -> Result<()> {
+    if hidden != HIDDEN && hidden != HIDDEN_2560 {
+        candle_core::bail!(
+            "glm5 drafter {what}: unsupported hidden {hidden} (expected {HIDDEN} or {HIDDEN_2560})"
+        );
+    }
+    Ok(())
+}
+
 fn conv_launch(c: ConvLaunch<'_>) -> Result<()> {
-    let rows = c.x.dim(0)?;
-    check("conv x", c.x, FLOATS, &[rows, HIDDEN])?;
-    check("conv coeff", c.coeff, FLOATS, &[rows, COEFF_WIDTH])?;
+    let (rows, hidden) = c.x.dims2()?;
+    check_supported_hidden("conv", hidden)?;
+    let coeff_width = CONV_SIDES * CONV_TAPS * (hidden / CONV_GROUP);
+    check("conv x", c.x, FLOATS, &[rows, hidden])?;
+    check("conv coeff", c.coeff, FLOATS, &[rows, coeff_width])?;
     check(
         "conv base",
         c.base,
         &[DType::F32],
-        &[CONV_SIDES, CONV_TAPS, HIDDEN],
+        &[CONV_SIDES, CONV_TAPS, hidden],
     )?;
     let args = ffi::ConvArgs {
         x: aligned_ptr("conv x", c.x, VEC_ALIGN)?,
@@ -572,7 +597,7 @@ fn conv_launch(c: ConvLaunch<'_>) -> Result<()> {
         scale: c.scale,
     };
     status("dyn_conv", unsafe {
-        ffi::mistralrs_glm5_drafter_dyn_conv(&args, stream(c.x.device())?)
+        ffi::mistralrs_glm5_drafter_dyn_conv_h(&args, int(hidden)?, stream(c.x.device())?)
     })
 }
 
@@ -657,35 +682,37 @@ pub struct ConvAddNormInputs<'a> {
     pub eps: f32,
 }
 
-/// Fused post-conv residual add (`residual += scale * conv_post(x)`) in fp32 plus fp32 RMSNorm to f16 `[rows, 4096]`.
+/// Fused post-conv residual add (`residual += scale * conv_post(x)`) in fp32 plus fp32 RMSNorm to f16 `[rows, hidden]`.
 pub fn dyn_conv_add_rms_norm(inp: &ConvAddNormInputs<'_>) -> Result<Tensor> {
-    let rows = inp.x.dim(0)?;
+    let (rows, hidden) = inp.x.dims2()?;
     if rows == 0 {
         candle_core::bail!("glm5 drafter dyn_conv_add_rms_norm needs rows >= 1");
     }
-    check("conv_add_norm x", inp.x, FLOATS, &[rows, HIDDEN])?;
+    check_supported_hidden("dyn_conv_add_rms_norm", hidden)?;
+    let coeff_width = CONV_SIDES * CONV_TAPS * (hidden / CONV_GROUP);
+    check("conv_add_norm x", inp.x, FLOATS, &[rows, hidden])?;
     check(
         "conv_add_norm coeff",
         inp.coeff,
         FLOATS,
-        &[rows, COEFF_WIDTH],
+        &[rows, coeff_width],
     )?;
     check(
         "conv_add_norm base",
         inp.base,
         &[DType::F32],
-        &[CONV_SIDES, CONV_TAPS, HIDDEN],
+        &[CONV_SIDES, CONV_TAPS, hidden],
     )?;
     check(
         "conv_add_norm residual",
         inp.residual,
         &[DType::F32],
-        &[rows, HIDDEN],
+        &[rows, hidden],
     )?;
-    check("conv_add_norm norm_w", inp.norm_w, &[DType::F32], &[HIDDEN])?;
+    check("conv_add_norm norm_w", inp.norm_w, &[DType::F32], &[hidden])?;
     let dev = inp.x.device();
     // Safety: the kernel writes every element of norm_out.
-    let norm_out = unsafe { Tensor::empty((rows, HIDDEN), DType::F16, dev)? };
+    let norm_out = unsafe { Tensor::empty((rows, hidden), DType::F16, dev)? };
     let args = ffi::ConvAddNormArgs {
         x: aligned_ptr("conv_add_norm x", inp.x, VEC_ALIGN)?,
         coeff: ptr(inp.coeff)?,
@@ -701,7 +728,7 @@ pub fn dyn_conv_add_rms_norm(inp: &ConvAddNormInputs<'_>) -> Result<Tensor> {
         pad: 0,
     };
     status("dyn_conv_add_rms_norm", unsafe {
-        ffi::mistralrs_glm5_drafter_conv_add_rms_norm(&args, stream(dev)?)
+        ffi::mistralrs_glm5_drafter_conv_add_rms_norm_h(&args, int(hidden)?, stream(dev)?)
     })?;
     Ok(norm_out)
 }
@@ -1273,19 +1300,22 @@ pub fn block_attention(a: &BlockAttnInputs) -> Result<Tensor> {
     Ok(out)
 }
 
-/// Gathers `rows` rows starting at `row_offset` from 5 target tap tensors into f16 `[rows, 20480]`.
-pub fn pack_taps_rows(
+/// Gathers `rows` rows starting at `row_offset` from 5 target tap tensors into f16 `[rows, 5 * hidden]`.
+pub fn pack_taps_rows_h(
     taps: &[&Tensor; TAP_COUNT],
     row_offset: usize,
     rows: usize,
+    hidden: usize,
     dst: Option<&Tensor>,
 ) -> Result<Tensor> {
     if rows == 0 {
         candle_core::bail!("glm5 drafter pack_taps_rows needs rows >= 1");
     }
+    check_supported_hidden("pack_taps_rows", hidden)?;
+    let tap_width = TAP_COUNT * hidden;
     let need_elems = row_offset
         .checked_add(rows)
-        .and_then(|r| r.checked_mul(HIDDEN))
+        .and_then(|r| r.checked_mul(hidden))
         .ok_or_else(|| candle_core::Error::Msg("glm5 drafter pack_taps_rows overflow".into()))?;
     let dev = taps[0].device();
     if !dev.is_cuda() {
@@ -1311,7 +1341,7 @@ pub fn pack_taps_rows(
     let owned_out = match dst {
         Some(d) => {
             let cap_rows = d.dim(0)?;
-            check("pack_taps dst", d, &[DType::F16], &[cap_rows, TAP_WIDTH])?;
+            check("pack_taps dst", d, &[DType::F16], &[cap_rows, tap_width])?;
             if cap_rows < rows || !d.device().same_device(dev) {
                 candle_core::bail!(
                     "glm5 drafter pack_taps_rows dst: expected >= {rows} rows on same CUDA device, got {cap_rows}"
@@ -1319,8 +1349,8 @@ pub fn pack_taps_rows(
             }
             None
         }
-        // Safety: the kernel writes every element of `[rows, TAP_WIDTH]`.
-        None => Some(unsafe { Tensor::empty((rows, TAP_WIDTH), DType::F16, dev)? }),
+        // Safety: the kernel writes every element of `[rows, tap_width]`.
+        None => Some(unsafe { Tensor::empty((rows, tap_width), DType::F16, dev)? }),
     };
     let target = match dst {
         Some(d) => d,
@@ -1334,7 +1364,7 @@ pub fn pack_taps_rows(
         dt: tap_dts,
     };
     status("pack_taps_rows", unsafe {
-        ffi::mistralrs_glm5_drafter_pack_taps(&args, stream(dev)?)
+        ffi::mistralrs_glm5_drafter_pack_taps_h(&args, int(hidden)?, stream(dev)?)
     })?;
     match owned_out {
         Some(out) => Ok(out),
@@ -1342,22 +1372,34 @@ pub fn pack_taps_rows(
     }
 }
 
-/// Packs `anchor_embed` (row 0) and `mask_embed` (rows 1..8) widened to f32 directly into `dst` `[8, 4096]`.
+/// Gathers `rows` rows starting at `row_offset` from 5 target tap tensors into f16 `[rows, 20480]`.
+pub fn pack_taps_rows(
+    taps: &[&Tensor; TAP_COUNT],
+    row_offset: usize,
+    rows: usize,
+    dst: Option<&Tensor>,
+) -> Result<Tensor> {
+    pack_taps_rows_h(taps, row_offset, rows, HIDDEN, dst)
+}
+
+/// Packs `anchor_embed` (row 0) and `mask_embed` (rows 1..8) widened to f32 directly into `dst` `[8, hidden]`.
 pub fn pack_block_embeds_into(
     anchor_embed: &Tensor,
     mask_embed: &Tensor,
     dst: &Tensor,
 ) -> Result<()> {
-    check("pack_embeds dst", dst, &[DType::F32], &[BLOCK_ROWS, HIDDEN])?;
+    let (_, hidden) = dst.dims2()?;
+    check_supported_hidden("pack_block_embeds_into", hidden)?;
+    check("pack_embeds dst", dst, &[DType::F32], &[BLOCK_ROWS, hidden])?;
     let dev = dst.device();
     for (what, emb) in [("anchor_embed", anchor_embed), ("mask_embed", mask_embed)] {
         if !FLOATS.contains(&emb.dtype())
             || !emb.is_contiguous()
             || !emb.device().same_device(dev)
-            || emb.elem_count() != HIDDEN
+            || emb.elem_count() != hidden
         {
             candle_core::bail!(
-                "glm5 drafter pack_block_embeds_into {what}: expected contiguous CUDA {FLOATS:?} with {HIDDEN} elements, got {:?} {:?}",
+                "glm5 drafter pack_block_embeds_into {what}: expected contiguous CUDA {FLOATS:?} with {hidden} elements, got {:?} {:?}",
                 emb.dtype(),
                 emb.dims()
             );
@@ -1371,7 +1413,7 @@ pub fn pack_block_embeds_into(
         mask_dt: dt_code(mask_embed),
     };
     status("pack_block_embeds_into", unsafe {
-        ffi::mistralrs_glm5_drafter_pack_embeds(&args, stream(dev)?)
+        ffi::mistralrs_glm5_drafter_pack_embeds_h(&args, int(hidden)?, stream(dev)?)
     })
 }
 
@@ -1648,9 +1690,10 @@ pub struct MultiTapRange {
     pub rows: usize,
 }
 
-pub fn pack_multi_taps_rows(
+pub fn pack_multi_taps_rows_h(
     taps: &[&Tensor; TAP_COUNT],
     ranges: &[MultiTapRange],
+    hidden: usize,
     dst: Option<&Tensor>,
 ) -> Result<Tensor> {
     let n_slots = ranges.len();
@@ -1659,6 +1702,8 @@ pub fn pack_multi_taps_rows(
             "glm5 drafter pack_multi_taps_rows takes 1..={MAX_MULTI_SLOTS} slots, got {n_slots}"
         );
     }
+    check_supported_hidden("pack_multi_taps_rows", hidden)?;
+    let tap_width = TAP_COUNT * hidden;
     let dev = taps[0].device();
     if !dev.is_cuda() {
         candle_core::bail!("glm5 drafter pack_multi_taps_rows expects CUDA tensors");
@@ -1679,7 +1724,7 @@ pub fn pack_multi_taps_rows(
         max_src_end = max_src_end.max(r.src_offset + r.rows);
     }
     let need_elems = max_src_end
-        .checked_mul(HIDDEN)
+        .checked_mul(hidden)
         .ok_or_else(|| candle_core::Error::Msg("pack_multi_taps_rows overflow".into()))?;
     let mut tap_ptrs = [0u64; TAP_COUNT];
     let mut tap_dts = [0i32; TAP_COUNT];
@@ -1703,15 +1748,15 @@ pub fn pack_multi_taps_rows(
                 "pack_multi_taps dst",
                 d,
                 &[DType::F16],
-                &[cap_rows, TAP_WIDTH],
+                &[cap_rows, tap_width],
             )?;
             if cap_rows < total_rows || !d.device().same_device(dev) {
                 candle_core::bail!("glm5 drafter pack_multi_taps dst too small");
             }
             None
         }
-        // Safety: kernel writes all `[total_rows, TAP_WIDTH]` elements.
-        None => Some(unsafe { Tensor::empty((total_rows, TAP_WIDTH), DType::F16, dev)? }),
+        // Safety: kernel writes all `[total_rows, tap_width]` elements.
+        None => Some(unsafe { Tensor::empty((total_rows, tap_width), DType::F16, dev)? }),
     };
     let target = dst.unwrap_or_else(|| owned_out.as_ref().unwrap());
     let args = ffi::PackMultiTapsArgs {
@@ -1726,7 +1771,7 @@ pub fn pack_multi_taps_rows(
         pad: 0,
     };
     status("pack_multi_taps_rows", unsafe {
-        ffi::mistralrs_glm5_drafter_pack_multi_taps(&args, stream(dev)?)
+        ffi::mistralrs_glm5_drafter_pack_multi_taps_h(&args, int(hidden)?, stream(dev)?)
     })?;
     match owned_out {
         Some(out) => Ok(out),
@@ -1734,10 +1779,19 @@ pub fn pack_multi_taps_rows(
     }
 }
 
-pub fn pack_multi_taps_rows_strided(
+pub fn pack_multi_taps_rows(
+    taps: &[&Tensor; TAP_COUNT],
+    ranges: &[MultiTapRange],
+    dst: Option<&Tensor>,
+) -> Result<Tensor> {
+    pack_multi_taps_rows_h(taps, ranges, HIDDEN, dst)
+}
+
+pub fn pack_multi_taps_rows_strided_h(
     taps: &[&Tensor; TAP_COUNT],
     ranges: &[MultiTapRange],
     slot_stride_rows: usize,
+    hidden: usize,
     dst: &Tensor,
 ) -> Result<()> {
     let n_slots = ranges.len();
@@ -1746,6 +1800,8 @@ pub fn pack_multi_taps_rows_strided(
             "glm5 drafter pack_multi_taps_rows_strided invalid slots={n_slots} stride={slot_stride_rows}"
         );
     }
+    check_supported_hidden("pack_multi_taps_rows_strided", hidden)?;
+    let tap_width = TAP_COUNT * hidden;
     let dev = taps[0].device();
     if !dev.is_cuda() {
         candle_core::bail!("glm5 drafter pack_multi_taps_rows_strided expects CUDA tensors");
@@ -1758,7 +1814,7 @@ pub fn pack_multi_taps_rows_strided(
         "pack_multi_taps dst",
         dst,
         &[DType::F16],
-        &[cap_rows, TAP_WIDTH],
+        &[cap_rows, tap_width],
     )?;
     if cap_rows < total_rows || !dst.device().same_device(dev) {
         candle_core::bail!("glm5 drafter pack_multi_taps_rows_strided dst too small");
@@ -1780,7 +1836,7 @@ pub fn pack_multi_taps_rows_strided(
         max_src_end = max_src_end.max(r.src_offset + r.rows);
     }
     let need_elems = max_src_end
-        .checked_mul(HIDDEN)
+        .checked_mul(hidden)
         .ok_or_else(|| candle_core::Error::Msg("pack_multi_taps_rows_strided overflow".into()))?;
     let mut tap_ptrs = [0u64; TAP_COUNT];
     let mut tap_dts = [0i32; TAP_COUNT];
@@ -1809,8 +1865,17 @@ pub fn pack_multi_taps_rows_strided(
         pad: 0,
     };
     status("pack_multi_taps_rows_strided", unsafe {
-        ffi::mistralrs_glm5_drafter_pack_multi_taps(&args, stream(dev)?)
+        ffi::mistralrs_glm5_drafter_pack_multi_taps_h(&args, int(hidden)?, stream(dev)?)
     })
+}
+
+pub fn pack_multi_taps_rows_strided(
+    taps: &[&Tensor; TAP_COUNT],
+    ranges: &[MultiTapRange],
+    slot_stride_rows: usize,
+    dst: &Tensor,
+) -> Result<()> {
+    pack_multi_taps_rows_strided_h(taps, ranges, slot_stride_rows, HIDDEN, dst)
 }
 
 pub fn pack_multi_block_embeds_into(
@@ -1824,31 +1889,33 @@ pub fn pack_multi_block_embeds_into(
             "glm5 drafter pack_multi_block_embeds_into takes 1..={MAX_MULTI_SLOTS} slots, got {n_slots}"
         );
     }
+    let (_, hidden) = dst.dims2()?;
+    check_supported_hidden("pack_multi_block_embeds_into", hidden)?;
     check(
         "pack_multi_embeds dst",
         dst,
         &[DType::F32],
-        &[n_slots * BLOCK_ROWS, HIDDEN],
+        &[n_slots * BLOCK_ROWS, hidden],
     )?;
     let dev = dst.device();
     if !FLOATS.contains(&anchors.dtype())
         || !anchors.is_contiguous()
         || !anchors.device().same_device(dev)
-        || anchors.elem_count() != n_slots * HIDDEN
+        || anchors.elem_count() != n_slots * hidden
     {
         candle_core::bail!(
             "glm5 drafter pack_multi_block_embeds_into anchors expected {} elements, got {:?}",
-            n_slots * HIDDEN,
+            n_slots * hidden,
             anchors.dims()
         );
     }
     if !FLOATS.contains(&mask_embed.dtype())
         || !mask_embed.is_contiguous()
         || !mask_embed.device().same_device(dev)
-        || mask_embed.elem_count() != HIDDEN
+        || mask_embed.elem_count() != hidden
     {
         candle_core::bail!(
-            "glm5 drafter pack_multi_block_embeds_into mask_embed expected {HIDDEN} elements, got {:?}",
+            "glm5 drafter pack_multi_block_embeds_into mask_embed expected {hidden} elements, got {:?}",
             mask_embed.dims()
         );
     }
@@ -1862,7 +1929,7 @@ pub fn pack_multi_block_embeds_into(
         pad: 0,
     };
     status("pack_multi_block_embeds_into", unsafe {
-        ffi::mistralrs_glm5_drafter_pack_multi_embeds(&args, stream(dev)?)
+        ffi::mistralrs_glm5_drafter_pack_multi_embeds_h(&args, int(hidden)?, stream(dev)?)
     })
 }
 
@@ -1878,12 +1945,15 @@ mod tests {
 
     use super::{
         block_attention, dyn_conv, dyn_conv_add, dyn_conv_add_rms_norm, kv_store, kv_store_packed,
-        linear_m8, linear_m8_w8, pack_block_embeds_into, pack_taps_rows, ptr, qk_norm_rope,
+        linear_m8, linear_m8_w8, pack_block_embeds_into, pack_multi_block_embeds_into,
+        pack_multi_taps_rows_h, pack_taps_rows, pack_taps_rows_h, ptr, qk_norm_rope,
         qkv_norm_rope_split, rms_norm, selector_lattice, selector_walk, swiglu_scaled, topk16_rows,
-        BlockAttnInputs, ConvAddNormInputs, ConvSide, DrafterW8Weight, SelectorInputs, BLOCK_ROWS,
-        CANDIDATES, COEFF_WIDTH, CONV_GROUP, CONV_GROUPS, CONV_SIDES, CONV_TAPS, DRAFTS, GQA,
-        HEADS, HEAD_DIM, HIDDEN, KV_HEADS, SELECTOR_RANK, TAP_WIDTH, W8_GROUP, WINDOW,
+        BlockAttnInputs, ConvAddNormInputs, ConvSide, DrafterW8Weight, MultiTapRange,
+        SelectorInputs, BLOCK_ROWS, CANDIDATES, COEFF_WIDTH, CONV_GROUP, CONV_GROUPS, CONV_SIDES,
+        CONV_TAPS, DRAFTS, GQA, HEADS, HEAD_DIM, HIDDEN, HIDDEN_2560, KV_HEADS, SELECTOR_RANK,
+        W8_GROUP, WINDOW,
     };
+    use crate::models::glm5_next::drafter::TAP_WIDTH;
     use crate::pipeline::cuda_graph::{
         disable_event_tracking_for_capture, end_cuda_capture_discard,
         prepare_cuda_graph_memory_pool, restore_event_tracking_after_capture, CudaGraphHandle,
@@ -3285,6 +3355,135 @@ mod tests {
             BLOCK_ROWS * HIDDEN * 6,
             || Ok(vec![qk_norm_rope(&qx, &qw, &pos, EPS)?]),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_2560_kernels_match_reference() -> Result<()> {
+        let dev = dev()?;
+        let h = HIDDEN_2560;
+        let groups = h / CONV_GROUP;
+        let coeff_w = CONV_SIDES * CONV_TAPS * groups;
+        let rows = BLOCK_ROWS * 2;
+        let x = randn(&dev, 0.5, &[rows, h], DType::F32)?;
+        let coeff = randn(&dev, 0.3, &[rows, coeff_w], DType::F32)?;
+        let base = randn(&dev, 0.25, &[CONV_SIDES, CONV_TAPS, h], DType::F32)?;
+        let res = randn(&dev, 0.4, &[rows, h], DType::F32)?;
+        let nw = randn(&dev, 0.7, &[h], DType::F32)?;
+
+        let x_v = x.flatten_all()?.to_vec1::<f32>()?;
+        let c_v = coeff.flatten_all()?.to_vec1::<f32>()?;
+        let b_v = base.flatten_all()?.to_vec1::<f32>()?;
+        let nw_v = nw.flatten_all()?.to_vec1::<f32>()?;
+
+        // Check dyn_conv Pre + Post
+        let got_pre = dyn_conv(&x, &coeff, &base, ConvSide::Pre, DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let mut max_err = 0.0f32;
+        for r in 0..rows {
+            for ch in 0..h {
+                let g = ch / CONV_GROUP;
+                let mut want = (b_v[ch] + c_v[r * coeff_w + g]) * x_v[r * h + ch];
+                if r % BLOCK_ROWS != 0 {
+                    want += (b_v[h + ch] + c_v[r * coeff_w + groups + g]) * x_v[(r - 1) * h + ch];
+                }
+                max_err = max_err.max((got_pre[r * h + ch] - want).abs());
+            }
+        }
+        assert!(max_err < 1e-4, "dyn_conv 2560 max_err={max_err}");
+
+        // Check rms_norm 2560 fast path
+        let got_rn = rms_norm(&x, &nw, EPS)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let mut rn_err = 0.0f32;
+        for r in 0..rows {
+            let ss: f32 = x_v[r * h..(r + 1) * h].iter().map(|v| v * v).sum();
+            let inv = (ss / h as f32 + EPS).sqrt().recip();
+            for ch in 0..h {
+                let want = f16::from_f32(x_v[r * h + ch] * inv * nw_v[ch]).to_f32();
+                rn_err = rn_err.max((got_rn[r * h + ch] - want).abs());
+            }
+        }
+        assert!(rn_err < 2e-3, "rms_norm 2560 rn_err={rn_err}");
+
+        // Check fused dyn_conv_add_rms_norm 2560
+        let res_ref = res.copy()?;
+        dyn_conv_add(&x, &coeff, &base, ConvSide::Post, 1.0, &res_ref)?;
+        let norm_ref = rms_norm(&res_ref, &nw, EPS)?;
+        let norm_got = dyn_conv_add_rms_norm(&ConvAddNormInputs {
+            x: &x,
+            coeff: &coeff,
+            base: &base,
+            residual: &res,
+            norm_w: &nw,
+            scale: 1.0,
+            eps: EPS,
+        })?;
+        let res_diff = (&res - &res_ref)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let norm_diff = (norm_got.to_dtype(DType::F32)? - norm_ref.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            res_diff < 1e-4,
+            "conv_add_rms_norm 2560 res_diff={res_diff}"
+        );
+        assert!(
+            norm_diff < 2e-3,
+            "conv_add_rms_norm 2560 norm_diff={norm_diff}"
+        );
+
+        // Check pack_taps_rows_h, pack_multi_taps_rows_h, pack_block_embeds_into, pack_multi_block_embeds_into
+        let taps: Vec<Tensor> = (0..5)
+            .map(|_| randn(&dev, 0.5, &[6, h], DType::F16))
+            .collect::<Result<_>>()?;
+        let tap_refs = [&taps[0], &taps[1], &taps[2], &taps[3], &taps[4]];
+        let packed = pack_taps_rows_h(&tap_refs, 1, 3, h, None)?;
+        assert_eq!(packed.dims(), [3, 5 * h]);
+        let expected = Tensor::cat(
+            &tap_refs
+                .iter()
+                .map(|t| t.narrow(0, 1, 3))
+                .collect::<Result<Vec<_>>>()?,
+            1,
+        )?;
+        let tap_diff = (packed.to_dtype(DType::F32)? - expected.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(tap_diff, 0.0);
+
+        let mpacked = pack_multi_taps_rows_h(
+            &tap_refs,
+            &[
+                MultiTapRange {
+                    src_offset: 0,
+                    rows: 2,
+                },
+                MultiTapRange {
+                    src_offset: 3,
+                    rows: 2,
+                },
+            ],
+            h,
+            None,
+        )?;
+        assert_eq!(mpacked.dims(), [4, 5 * h]);
+
+        let anchor = randn(&dev, 0.5, &[2, h], DType::F16)?;
+        let mask = randn(&dev, 0.5, &[1, h], DType::F16)?;
+        let emb1 = Tensor::zeros((BLOCK_ROWS, h), DType::F32, &dev)?;
+        pack_block_embeds_into(&anchor.narrow(0, 0, 1)?.contiguous()?, &mask, &emb1)?;
+        let emb2 = Tensor::zeros((2 * BLOCK_ROWS, h), DType::F32, &dev)?;
+        pack_multi_block_embeds_into(&anchor, &mask, 2, &emb2)?;
+        let e_diff = (emb1 - emb2.narrow(0, 0, BLOCK_ROWS)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(e_diff, 0.0);
         Ok(())
     }
 }
