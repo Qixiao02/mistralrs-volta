@@ -600,7 +600,7 @@ impl GGUFLoader {
             }
             None => bail!("GGUF metadata is missing `general.architecture`"),
         };
-        if architecture.eq_ignore_ascii_case(crate::gguf::qwen4exp::ARCHITECTURE) {
+        if crate::gguf::qwen4exp::is_qwen4exp_gguf_arch(architecture) {
             return self.load_native_qwen4exp(
                 archive,
                 NativeNormalLoadArgs {
@@ -1096,7 +1096,7 @@ impl GGUFLoader {
         let mmproj = mistralrs_quant::GgufArchive::open_components(mmproj_paths)?;
         archive.merge_components(mmproj)?;
         let archive = Arc::new(archive);
-        if architecture.eq_ignore_ascii_case(crate::gguf::qwen4exp::ARCHITECTURE) {
+        if crate::gguf::qwen4exp::is_qwen4exp_gguf_arch(&architecture) {
             validate_native_dynamic_lora(
                 self.dynamic_lora.as_ref(),
                 RopePairing::HalfSplit,
@@ -1242,7 +1242,7 @@ impl GGUFLoader {
         let synthesizes_config = matches!(
             model_archive.metadata_value("general.architecture"),
             Some(candle_core::quantized::gguf_file::Value::String(architecture))
-                if architecture.eq_ignore_ascii_case(crate::gguf::qwen4exp::ARCHITECTURE)
+                if crate::gguf::qwen4exp::is_qwen4exp_gguf_arch(architecture)
                     || architecture.eq_ignore_ascii_case(crate::gguf::deepseek41::ARCHITECTURE)
                     || crate::gguf::glm5_next::is_glm5_next_gguf_arch(architecture)
         );
@@ -1330,7 +1330,7 @@ impl GGUFLoader {
             }
         };
         let get_optional = |filename: &str| -> Option<PathBuf> {
-            if files.iter().any(|file| file == filename) {
+            if super::paths::repo_has_file(&files, model_id, filename) {
                 match get_file(&api, model_id, filename, revision) {
                     Ok(path) => Some(path),
                     Err(error) => {
@@ -1370,7 +1370,9 @@ impl GGUFLoader {
             None => get_optional("processor_config.json"),
         };
         let tokenizer_filename = if paths.get_tokenizer_filename().as_os_str().is_empty() {
-            get_optional("tokenizer.json").unwrap_or_default()
+            get_optional("tokenizer.json")
+                .or_else(|| get_optional("tokenizer-compat/tokenizer.json"))
+                .unwrap_or_default()
         } else {
             paths.get_tokenizer_filename().clone()
         };

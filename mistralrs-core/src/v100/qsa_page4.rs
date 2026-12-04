@@ -55,11 +55,17 @@ mod ffi {
             topk: i32,
             block_size: i32,
         ) -> bool;
-        pub(super) fn mistralrs_v100_qsa_page4_groups(tokens: i32) -> i32;
-        pub(super) fn mistralrs_v100_qsa_page4_plan_width(topk: i32) -> i32;
-        pub(super) fn mistralrs_v100_qsa_page4_plan(args: *const Plan, stream: i64) -> i32;
-        pub(super) fn mistralrs_v100_qsa_page4_attention(
+        pub(super) fn mistralrs_v100_qsa_page4_groups_for_group(tokens: i32, group: i32) -> i32;
+        pub(super) fn mistralrs_v100_qsa_page4_plan_width_for_group(topk: i32, group: i32) -> i32;
+        pub(super) fn mistralrs_v100_qsa_page4_plan_dcp_group(
+            args: *const Plan,
+            group: i32,
+            dcp_parity: i32,
+            stream: i64,
+        ) -> i32;
+        pub(super) fn mistralrs_v100_qsa_page4_attention_group(
             args: *const Attention,
+            group: i32,
             stream: i64,
         ) -> i32;
     }
@@ -78,6 +84,7 @@ pub(crate) struct Page4Plan {
 struct Page4Launch {
     tokens: usize,
     kv_heads: usize,
+    group: usize,
 }
 
 impl Page4Launch {
@@ -105,16 +112,21 @@ impl Page4Launch {
         {
             return Ok(None);
         }
+        let group = q_heads / kv_heads;
         let supported = unsafe {
             ffi::mistralrs_v100_qsa_page4_supported(
                 c_int(args.ratio, "ratio")?,
                 c_int(head_dim, "head_dim")?,
-                c_int(q_heads / kv_heads, "group")?,
+                c_int(group, "group")?,
                 c_int(topk, "topk")?,
                 c_int(block_size, "block_size")?,
             )
         };
-        Ok(supported.then_some(Self { tokens, kv_heads }))
+        Ok(supported.then_some(Self {
+            tokens,
+            kv_heads,
+            group,
+        }))
     }
 }
 
@@ -130,13 +142,19 @@ fn c_int(value: usize, name: &str) -> Result<i32> {
 /// 1Cat's grouped page4 planner: per group of eight adjacent queries, the union of their selected blocks and
 /// incomplete tails by the m-tiles that see them, ordered by first query then block, each category padded to
 /// whole 32-key tiles.
-pub(crate) fn plan(selected: &Tensor, n_selected: &Tensor, kv_len: usize) -> Result<Page4Plan> {
+pub(crate) fn plan_for_group(
+    selected: &Tensor,
+    n_selected: &Tensor,
+    kv_len: usize,
+    group: usize,
+) -> Result<Page4Plan> {
     let (tokens, topk) = selected.dims2()?;
     let device = selected.device();
     let tokens_i32 = c_int(tokens, "tokens")?;
     let topk_i32 = c_int(topk, "topk")?;
-    let groups = unsafe { ffi::mistralrs_v100_qsa_page4_groups(tokens_i32) };
-    let width = unsafe { ffi::mistralrs_v100_qsa_page4_plan_width(topk_i32) };
+    let group_i32 = c_int(group, "group")?;
+    let groups = unsafe { ffi::mistralrs_v100_qsa_page4_groups_for_group(tokens_i32, group_i32) };
+    let width = unsafe { ffi::mistralrs_v100_qsa_page4_plan_width_for_group(topk_i32, group_i32) };
     let (selected, n_selected) = (selected.contiguous()?, n_selected.contiguous()?);
     let shape = (
         usize::try_from(groups).map_err(candle_core::Error::wrap)?,
@@ -161,7 +179,9 @@ pub(crate) fn plan(selected: &Tensor, n_selected: &Tensor, kv_len: usize) -> Res
         topk: topk_i32,
         width,
     };
-    let status = unsafe { ffi::mistralrs_v100_qsa_page4_plan(&args, stream(device)?) };
+    let status = unsafe {
+        ffi::mistralrs_v100_qsa_page4_plan_dcp_group(&args, group_i32, -1, stream(device)?)
+    };
     if status != 0 {
         candle_core::bail!("v100 page4 QSA plan failed with CUDA status {status}");
     }
@@ -170,6 +190,11 @@ pub(crate) fn plan(selected: &Tensor, n_selected: &Tensor, kv_len: usize) -> Res
         token_masks,
         seq_lens,
     })
+}
+
+#[allow(dead_code)]
+pub(crate) fn plan(selected: &Tensor, n_selected: &Tensor, kv_len: usize) -> Result<Page4Plan> {
+    plan_for_group(selected, n_selected, kv_len, 6)
 }
 
 /// The sequence's K and V as contiguous `[rows, kv_heads, 256]` f16, `kv_len` rounded up to whole blocks since the
@@ -200,7 +225,7 @@ pub(crate) fn attention(args: &GroupedQsaArgs<'_>) -> Result<Option<Tensor>> {
         return Ok(None);
     };
     let device = args.q.device();
-    let plan = plan(args.selected, args.n_selected, args.kv_len)?;
+    let plan = plan_for_group(args.selected, args.n_selected, args.kv_len, launch.group)?;
     // 1Cat's paged K/V is token-major; ours keeps 32 tokens per dim in V, so the kernel reads gathered rows.
     let (k, v) = gather_rows(args)?;
     let q = args.q.contiguous()?;
@@ -224,7 +249,13 @@ pub(crate) fn attention(args: &GroupedQsaArgs<'_>) -> Result<Option<Tensor>> {
         kv_heads: c_int(launch.kv_heads, "kv_heads")?,
         scale: args.scale,
     };
-    let status = unsafe { ffi::mistralrs_v100_qsa_page4_attention(&call, stream(device)?) };
+    let status = unsafe {
+        ffi::mistralrs_v100_qsa_page4_attention_group(
+            &call,
+            c_int(launch.group, "group")?,
+            stream(device)?,
+        )
+    };
     if status != 0 {
         candle_core::bail!("v100 page4 QSA attention failed with CUDA status {status}");
     }
@@ -249,7 +280,10 @@ mod tests {
     const K_SPLIT: usize = 8;
     // The planner's contract: query i of a group owns CTA rows [6i, 6i + 6), split into 16-row m-tiles.
     const GROUP_QUERIES: usize = 8;
+    const GROUP_QUERIES_GQA8: usize = 4;
     const HEADS_PER_KV: usize = 6;
+    const HEADS_PER_KV_GQA4: usize = 4;
+    const HEADS_PER_KV_GQA8: usize = 8;
     const M_TILE_ROWS: usize = 16;
     const CATEGORIES: u32 = 8;
     const TILE_PAGES: usize = 8;
@@ -266,6 +300,7 @@ mod tests {
     // Wide enough queries that a few keys dominate a row, so one wrong key shows.
     const Q_RANGE: f32 = 4.0;
     const TP4_TOPK: usize = 512;
+    const MAX_TOPK: usize = 513;
 
     #[derive(Clone, Copy, Debug)]
     struct Case {
@@ -283,6 +318,26 @@ mod tests {
                 tokens,
                 topk: TP4_TOPK,
                 q_heads: HEADS_PER_KV,
+                kv_heads: 1,
+            }
+        }
+
+        fn gqa4(kv_len: usize, tokens: usize) -> Self {
+            Self {
+                kv_len,
+                tokens,
+                topk: TP4_TOPK,
+                q_heads: HEADS_PER_KV_GQA4,
+                kv_heads: 1,
+            }
+        }
+
+        fn tp2_gqa8(kv_len: usize, tokens: usize) -> Self {
+            Self {
+                kv_len,
+                tokens,
+                topk: TP4_TOPK,
+                q_heads: HEADS_PER_KV_GQA8,
                 kv_heads: 1,
             }
         }
@@ -463,13 +518,21 @@ mod tests {
         })
     }
 
-    /// The m-tiles of a 48-row CTA holding a query that sees some key of the page.
-    fn category(mask: u32) -> u32 {
-        (0..GROUP_QUERIES)
+    fn queries_for_group(heads_per_kv: usize) -> usize {
+        if heads_per_kv == HEADS_PER_KV_GQA8 {
+            GROUP_QUERIES_GQA8
+        } else {
+            GROUP_QUERIES
+        }
+    }
+
+    /// The m-tiles of a CTA holding a query that sees some key of the page.
+    fn category(mask: u32, heads_per_kv: usize) -> u32 {
+        (0..queries_for_group(heads_per_kv))
             .filter(|&i| (mask >> (NIBBLE * i)) & 0xf != 0)
             .fold(0, |c, i| {
-                let first = i * HEADS_PER_KV;
-                let last = first + HEADS_PER_KV - 1;
+                let first = i * heads_per_kv;
+                let last = first + heads_per_kv - 1;
                 c | 1 << (first / M_TILE_ROWS) | 1 << (last / M_TILE_ROWS)
             })
     }
@@ -477,12 +540,14 @@ mod tests {
     /// The planner's contract: per group, every block some query sees with its key bits, ordered by m-tile
     /// category and then by (first query, block), each category padded with (0, 0) to whole 8-page tiles.
     fn host_plan(case: &Case, selected: &[i32], n_selected: &[i32]) -> Vec<Vec<(i32, u32)>> {
-        (0..case.tokens.div_ceil(GROUP_QUERIES))
+        let heads_per_kv = case.q_heads / case.kv_heads;
+        let group_queries = queries_for_group(heads_per_kv);
+        (0..case.tokens.div_ceil(group_queries))
             .map(|grp| {
-                let t0 = grp * GROUP_QUERIES;
+                let t0 = grp * group_queries;
                 // block -> (key bits, owner)
                 let mut seen_by = HashMap::<usize, (u32, u32)>::new();
-                for i in 0..GROUP_QUERIES.min(case.tokens - t0) {
+                for i in 0..group_queries.min(case.tokens - t0) {
                     let t = t0 + i;
                     let seen = case.kv_len - case.tokens + t + 1;
                     let mut add = |block: usize, keys: u32| {
@@ -500,7 +565,9 @@ mod tests {
                 }
                 let mut order = seen_by
                     .into_iter()
-                    .map(|(block, (mask, owner))| (category(mask), owner, block as i32, mask))
+                    .map(|(block, (mask, owner))| {
+                        (category(mask, heads_per_kv), owner, block as i32, mask)
+                    })
                     .collect::<Vec<_>>();
                 order.sort_unstable();
                 let mut plan = Vec::new();
@@ -559,13 +626,24 @@ mod tests {
             },
             Case::tp4(9001, 21),
             Case::tp4(32766, 64),
+            Case {
+                topk: 16,
+                ..Case::gqa4(700, 37)
+            },
+            Case::gqa4(32766, 64),
+            Case {
+                topk: 16,
+                ..Case::tp2_gqa8(700, 37)
+            },
+            Case::tp2_gqa8(32766, 64),
         ];
         for case in cases {
             let mut rng = Rng::new(case.kv_len as u64);
             let (sel, nsel) = selections(&case, &mut rng);
             let selected = Tensor::from_vec(sel.clone(), (case.tokens, case.topk), &dev)?;
             let n_selected = Tensor::from_vec(nsel.clone(), case.tokens, &dev)?;
-            let plan = plan(&selected, &n_selected, case.kv_len)?;
+            let group = case.q_heads / case.kv_heads;
+            let plan = plan_for_group(&selected, &n_selected, case.kv_len, group)?;
             let pages = plan.pages.to_vec2::<i32>()?;
             let masks = plan.token_masks.to_vec2::<u32>()?;
             let seq_lens = plan.seq_lens.to_vec1::<i32>()?;
@@ -602,6 +680,24 @@ mod tests {
                 q_heads: 2 * HEADS_PER_KV,
                 kv_heads: 2,
             },
+            Case::gqa4(8189, 64),
+            Case::gqa4(32766, 333),
+            Case {
+                kv_len: 2003,
+                tokens: 333,
+                topk: 8,
+                q_heads: 2 * HEADS_PER_KV_GQA4,
+                kv_heads: 2,
+            },
+            Case::tp2_gqa8(8189, 64),
+            Case::tp2_gqa8(32766, 333),
+            Case {
+                kv_len: 2003,
+                tokens: 333,
+                topk: 8,
+                q_heads: 2 * HEADS_PER_KV_GQA8,
+                kv_heads: 2,
+            },
         ];
         for case in cases {
             let mut rng = Rng::new((case.kv_len * 31 + case.tokens) as u64);
@@ -633,6 +729,36 @@ mod tests {
     }
 
     #[test]
+    fn page4_tp2_group8_geometry_and_support() {
+        assert!(unsafe {
+            ffi::mistralrs_v100_qsa_page4_supported(
+                RATIO as i32,
+                HEAD_DIM as i32,
+                HEADS_PER_KV_GQA8 as i32,
+                TP4_TOPK as i32,
+                BLOCK_SIZE as i32,
+            )
+        });
+        assert_eq!(
+            unsafe { ffi::mistralrs_v100_qsa_page4_groups_for_group(65, HEADS_PER_KV_GQA8 as i32) },
+            17
+        );
+        assert_eq!(
+            unsafe { ffi::mistralrs_v100_qsa_page4_groups_for_group(65, HEADS_PER_KV_GQA4 as i32) },
+            9
+        );
+        assert_eq!(
+            unsafe {
+                ffi::mistralrs_v100_qsa_page4_plan_width_for_group(
+                    TP4_TOPK as i32,
+                    HEADS_PER_KV_GQA8 as i32,
+                )
+            },
+            4 * (TP4_TOPK as i32 + 1) + 56
+        );
+    }
+
+    #[test]
     fn admission_follows_the_1cat_route() -> Result<()> {
         let Some(dev) = sm70_device()? else {
             return Ok(());
@@ -644,7 +770,11 @@ mod tests {
                 ..Case::tp4(4000, MIN_ROWS)
             },
             Case {
-                topk: TP4_TOPK + 1,
+                q_heads: 2 * HEADS_PER_KV_GQA8,
+                ..Case::tp2_gqa8(4000, MIN_ROWS)
+            },
+            Case {
+                topk: MAX_TOPK + 1,
                 ..Case::tp4(4000, MIN_ROWS)
             },
         ];
@@ -652,6 +782,73 @@ mod tests {
             let x = inputs(&case, &mut Rng::new(case.tokens as u64), &dev)?;
             assert!(attention(&args(&case, &x))?.is_none(), "{case:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pairfast384_i8g64_tp2_group8_matches_scalar_reference() -> Result<()> {
+        let Some(dev) = sm70_device()? else {
+            return Ok(());
+        };
+        let case = Case {
+            kv_len: 4099,
+            tokens: 131,
+            topk: TP4_TOPK,
+            q_heads: HEADS_PER_KV_GQA8,
+            kv_heads: 1,
+        };
+        let mut rng = Rng::new(0x2808);
+        let x = inputs(&case, &mut rng, &dev)?;
+        let pages = x.key_cache.dim(0)?;
+        let keys = x.key_cache.transpose(2, 3)?.contiguous()?.reshape((
+            pages,
+            case.kv_heads,
+            BLOCK_SIZE,
+            HEAD_DIM,
+        ))?;
+        let values = x.value_cache.transpose(2, 3)?.contiguous()?;
+        let packed = crate::v100::qsa_int8_test::quantize_pages(&keys, &values)?;
+        let ref_k = packed
+            .reference_key
+            .reshape((
+                pages,
+                case.kv_heads,
+                BLOCK_SIZE,
+                HEAD_DIM / K_SPLIT,
+                K_SPLIT,
+            ))?
+            .transpose(2, 3)?
+            .contiguous()?;
+        let ref_v = packed.reference_value.transpose(2, 3)?.contiguous()?;
+        let ref_inputs = Inputs {
+            q: x.q.clone(),
+            key_cache: ref_k,
+            value_cache: ref_v,
+            block_table: x.block_table.clone(),
+            selected: x.selected.clone(),
+            n_selected: x.n_selected.clone(),
+        };
+        let want = scalar_reference(&case, &ref_inputs, &dev)?;
+        let pf_args = GroupedQsaArgs {
+            q: &x.q,
+            key_cache: &packed.key,
+            value_cache: &packed.value,
+            block_table: &x.block_table,
+            kv_len: case.kv_len,
+            selected: &x.selected,
+            n_selected: &x.n_selected,
+            ratio: RATIO,
+            scale: 1.0 / (HEAD_DIM as f32).sqrt(),
+            staging: None,
+        };
+        let (got, lse) = crate::v100::qsa_backend::pairfast384_i8g64(&pf_args, None)?
+            .expect("PairFast must admit TP2 group=8 without DCP");
+        assert!(lse.is_none());
+        let (max_abs, cosine) = agreement(&host_f32(&got)?, &host_f32(&want)?);
+        assert!(
+            max_abs <= MAX_ABS_TOLERANCE && cosine >= MIN_COSINE,
+            "TP2 group=8 PairFast mismatch: max_abs={max_abs} cosine={cosine}"
+        );
         Ok(())
     }
 }

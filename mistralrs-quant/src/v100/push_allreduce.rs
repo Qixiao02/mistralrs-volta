@@ -17,6 +17,7 @@ const ENABLE_ENV: &str = "MISTRALRS_V100_PUSH_ALLREDUCE";
 const P2P_RS_AG_ENV: &str = "MISTRALRS_V100_P2P_RS_AG";
 const P2P_RS_HC_COMBINE_ENV: &str = "MISTRALRS_V100_P2P_RS_HC_COMBINE";
 const PACK_BYTES: usize = 16;
+const P2P_WORLD_2: usize = 2;
 const P2P_WORLD_4: usize = 4;
 const P2P_WORLD_8: usize = 8;
 const NVSWITCH_1SHOT_MAX_BYTES: usize = 64 * 1024;
@@ -29,6 +30,10 @@ enum P2pRsAgSetting {
     Auto,
     On,
     Off,
+}
+
+fn is_p2p_world_eligible(world: usize, is_full_nvswitch: bool) -> bool {
+    world == P2P_WORLD_2 || world == P2P_WORLD_4 || (world == P2P_WORLD_8 && is_full_nvswitch)
 }
 
 fn p2p_rs_ag_setting() -> P2pRsAgSetting {
@@ -44,7 +49,7 @@ fn p2p_rs_ag_enabled(world: usize, is_full_nvswitch: bool) -> bool {
     match p2p_rs_ag_setting() {
         P2pRsAgSetting::On => true,
         P2pRsAgSetting::Off => false,
-        P2pRsAgSetting::Auto => world == P2P_WORLD_4 || (world == P2P_WORLD_8 && is_full_nvswitch),
+        P2pRsAgSetting::Auto => is_p2p_world_eligible(world, is_full_nvswitch),
     }
 }
 
@@ -387,7 +392,7 @@ impl PushAllReduce {
             drop(this);
             return fallback_island();
         }
-        let want_large_p2p = (world == P2P_WORLD_4 || (world == P2P_WORLD_8 && is_full_nvswitch))
+        let want_large_p2p = is_p2p_world_eligible(world, is_full_nvswitch)
             && (p2p_rs_ag_enabled(world, is_full_nvswitch) || p2p_rs_hc_combine_enabled());
         if want_large_p2p {
             let mut large_rec = vec![0u8; 1 + handle_bytes];
@@ -456,8 +461,7 @@ impl PushAllReduce {
     }
 
     fn p2p_world_eligible(&self) -> bool {
-        let world = self.bases.len();
-        world == P2P_WORLD_4 || (world == P2P_WORLD_8 && self.is_full_nvswitch)
+        is_p2p_world_eligible(self.bases.len(), self.is_full_nvswitch)
     }
 
     /// Safety: `src_ptr` and `dst_ptr` must address aligned `f16` buffers of `total_bytes` and `total_bytes / world` on `stream`'s device.
@@ -750,7 +754,7 @@ impl PushAllReduce {
             }
             return Ok(None);
         }
-        if world == P2P_WORLD_4 && bytes > self.max_bytes {
+        if (world == P2P_WORLD_2 || world == P2P_WORLD_4) && bytes > self.max_bytes {
             if xs.dtype() == DType::F16 && out_dtype == DType::F16 {
                 if let Some(out) = self.all_reduce_p2p_large(xs, bytes)? {
                     return Ok(Some(out));
@@ -881,5 +885,20 @@ impl Drop for PushAllReduce {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_p2p_world_eligible;
+
+    #[test]
+    fn p2p_world_eligible_unlocks_tp2_tp4_and_nvswitch_tp8() {
+        assert!(is_p2p_world_eligible(2, false));
+        assert!(is_p2p_world_eligible(4, false));
+        assert!(!is_p2p_world_eligible(8, false));
+        assert!(is_p2p_world_eligible(8, true));
+        assert!(!is_p2p_world_eligible(1, false));
+        assert!(!is_p2p_world_eligible(3, false));
     }
 }

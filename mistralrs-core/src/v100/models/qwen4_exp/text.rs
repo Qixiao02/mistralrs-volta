@@ -64,6 +64,125 @@ use crate::{
 #[cfg(feature = "cuda")]
 use crate::pipeline::cuda_graph::CudaPhaseTimer;
 
+const DFLASH_TAP_MODE_ENV: &str = "MISTRALRS_DFLASH_TAP_MODE";
+const QWEN4_35B_HIDDEN_SIZE: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DFlashTapMode {
+    Mean,
+    Mix,
+    PreMean,
+    Branch0,
+}
+
+impl DFlashTapMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mean => "mean",
+            Self::Mix => "mix",
+            Self::PreMean => "pre_mean",
+            Self::Branch0 => "branch0",
+        }
+    }
+
+    fn default_for_hidden(hidden_size: usize) -> Self {
+        if hidden_size == QWEN4_35B_HIDDEN_SIZE {
+            Self::Mix
+        } else {
+            Self::Mean
+        }
+    }
+
+    fn from_env_value(val: Option<&str>, hidden_size: usize) -> Self {
+        match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("auto") | Some("") | None => Self::default_for_hidden(hidden_size),
+            Some("mean") => Self::Mean,
+            Some("mix") => Self::Mix,
+            Some("pre_mean" | "pre-mean") => Self::PreMean,
+            Some("branch0" | "stream0") => Self::Branch0,
+            Some(other) => {
+                tracing::warn!(
+                    value = other,
+                    env = DFLASH_TAP_MODE_ENV,
+                    "Unknown DFlash tap mode; falling back to auto"
+                );
+                Self::default_for_hidden(hidden_size)
+            }
+        }
+    }
+
+    fn resolve(hidden_size: usize) -> Self {
+        Self::from_env_value(
+            std::env::var(DFLASH_TAP_MODE_ENV).ok().as_deref(),
+            hidden_size,
+        )
+    }
+}
+
+fn capture_res_tap_mean(
+    res: &Tensor,
+    #[cfg(all(feature = "v100", feature = "nccl"))] rows: Option<V100Rows<'_>>,
+    batch: usize,
+    seq_len: usize,
+    hc: usize,
+    hidden: usize,
+) -> Result<Tensor> {
+    #[cfg(all(feature = "v100", feature = "nccl"))]
+    {
+        match rows {
+            Some(r) => {
+                let local = if r.len() == 0 {
+                    Tensor::zeros((0, hidden), res.dtype(), res.device())?
+                } else {
+                    let streams = res.reshape((r.len(), hc, hidden))?;
+                    crate::v100::glm5_next_mhc::hc_mean(&streams)?
+                };
+                r.gather(&local)?.reshape((batch, seq_len, hidden))
+            }
+            None => {
+                let streams = res.reshape((batch, seq_len, hc, hidden))?;
+                crate::v100::glm5_next_mhc::hc_mean(&streams)
+            }
+        }
+    }
+    #[cfg(all(feature = "v100", not(feature = "nccl")))]
+    {
+        let streams = res.reshape((batch, seq_len, hc, hidden))?;
+        crate::v100::glm5_next_mhc::hc_mean(&streams)
+    }
+    #[cfg(not(feature = "v100"))]
+    {
+        let streams = res.reshape((batch, seq_len, hc, hidden))?;
+        streams.to_dtype(DType::F32)?.mean(2)?.to_dtype(res.dtype())
+    }
+}
+
+fn capture_res_tap_branch0(
+    res: &Tensor,
+    #[cfg(all(feature = "v100", feature = "nccl"))] rows: Option<V100Rows<'_>>,
+    batch: usize,
+    seq_len: usize,
+    hc: usize,
+    hidden: usize,
+) -> Result<Tensor> {
+    #[cfg(all(feature = "v100", feature = "nccl"))]
+    if let Some(r) = rows {
+        let local = if r.len() == 0 {
+            Tensor::zeros((0, hidden), res.dtype(), res.device())?
+        } else {
+            res.reshape((r.len(), hc, hidden))?
+                .narrow(1, 0, 1)?
+                .squeeze(1)?
+                .contiguous()?
+        };
+        return r.gather(&local)?.reshape((batch, seq_len, hidden));
+    }
+    res.reshape((batch, seq_len, hc, hidden))?
+        .narrow(2, 0, 1)?
+        .squeeze(2)?
+        .contiguous()
+}
+
 // Logits are `[batch, rows, vocab]`; a vocab-parallel head gathers the last axis.
 #[cfg(feature = "v100")]
 const LOGITS_VOCAB_DIM: usize = 2;
@@ -86,6 +205,10 @@ const GDN_FAST_RING_MAX_LANES: usize = 9;
 const GDN_FAST_RING_VRAM_HEADROOM_BYTES: usize = 4 << 30;
 #[cfg(feature = "v100")]
 const GDN_FAST_RING_GROW_HEADROOM_BYTES: usize = 512 << 20;
+#[cfg(feature = "v100")]
+const GDN_HEAD_DIM: usize = 128;
+#[cfg(feature = "v100")]
+const GDN_ZERO_SNAP_MAX_BATCH_HEADS: usize = 256;
 
 #[cfg(any(feature = "v100", test))]
 fn gdn_fast_ring_capacity_cap(host_kv: bool) -> usize {
@@ -165,8 +288,7 @@ pub(super) fn sample_mtp_ranked_step_into(
 
 const ROUTER_OUTPUT_SCALE: f32 = 1.0;
 
-const QWEN_OVERLAP_HIDDEN_COLS: usize = 2560;
-const QWEN_OVERLAP_BAND_COLS: usize = 1280;
+const QWEN_OVERLAP_HIDDEN_ALIGN: usize = 128;
 const QWEN_OVERLAP_NUM_BANDS: usize = 2;
 #[cfg(all(feature = "v100", feature = "nccl"))]
 const QWEN_OVERLAP_COL_BANDS: usize = 4;
@@ -187,15 +309,17 @@ fn qwen_force_2band_overlap() -> bool {
     *FORCE.get_or_init(|| std::env::var(QWEN_FORCE_2BAND_OVERLAP_ENV).is_ok_and(|v| v == "1"))
 }
 
+fn qwen_overlap_hidden_supported(hidden: usize) -> bool {
+    hidden > 0 && hidden.is_multiple_of(QWEN_OVERLAP_HIDDEN_ALIGN)
+}
+
 #[allow(dead_code)]
 pub(crate) fn qwen_two_bands(hidden: usize) -> Option<[(usize, usize); QWEN_OVERLAP_NUM_BANDS]> {
-    if hidden != QWEN_OVERLAP_HIDDEN_COLS {
+    if !qwen_overlap_hidden_supported(hidden) {
         return None;
     }
-    Some([
-        (0, QWEN_OVERLAP_BAND_COLS),
-        (QWEN_OVERLAP_BAND_COLS, QWEN_OVERLAP_BAND_COLS),
-    ])
+    let band_cols = hidden / QWEN_OVERLAP_NUM_BANDS;
+    Some([(0, band_cols), (band_cols, band_cols)])
 }
 
 #[allow(dead_code)]
@@ -207,36 +331,45 @@ pub(crate) fn qwen_admits_overlap(
 ) -> bool {
     enabled
         && world_size > 1
-        && hidden == QWEN_OVERLAP_HIDDEN_COLS
+        && qwen_overlap_hidden_supported(hidden)
         && (QWEN_OVERLAP_MIN_ROWS..=QWEN_OVERLAP_MAX_ROWS).contains(&rows)
 }
 
 #[cfg(test)]
-fn split_2band_host_f16(src: &[half::f16], rows: usize) -> (Vec<half::f16>, Vec<half::f16>) {
-    assert_eq!(src.len(), rows * QWEN_OVERLAP_HIDDEN_COLS);
-    let mut b0 = vec![half::f16::ZERO; rows * QWEN_OVERLAP_BAND_COLS];
-    let mut b1 = vec![half::f16::ZERO; rows * QWEN_OVERLAP_BAND_COLS];
+fn split_2band_host_f16(
+    src: &[half::f16],
+    rows: usize,
+    hidden: usize,
+) -> (Vec<half::f16>, Vec<half::f16>) {
+    assert!(qwen_overlap_hidden_supported(hidden));
+    let band_cols = hidden / QWEN_OVERLAP_NUM_BANDS;
+    assert_eq!(src.len(), rows * hidden);
+    let mut b0 = vec![half::f16::ZERO; rows * band_cols];
+    let mut b1 = vec![half::f16::ZERO; rows * band_cols];
     for r in 0..rows {
-        let row = &src[r * QWEN_OVERLAP_HIDDEN_COLS..(r + 1) * QWEN_OVERLAP_HIDDEN_COLS];
-        b0[r * QWEN_OVERLAP_BAND_COLS..(r + 1) * QWEN_OVERLAP_BAND_COLS]
-            .copy_from_slice(&row[..QWEN_OVERLAP_BAND_COLS]);
-        b1[r * QWEN_OVERLAP_BAND_COLS..(r + 1) * QWEN_OVERLAP_BAND_COLS]
-            .copy_from_slice(&row[QWEN_OVERLAP_BAND_COLS..]);
+        let row = &src[r * hidden..(r + 1) * hidden];
+        b0[r * band_cols..(r + 1) * band_cols].copy_from_slice(&row[..band_cols]);
+        b1[r * band_cols..(r + 1) * band_cols].copy_from_slice(&row[band_cols..]);
     }
     (b0, b1)
 }
 
 #[cfg(test)]
-fn stitch_2band_host_f16(band0: &[half::f16], band1: &[half::f16], rows: usize) -> Vec<half::f16> {
-    assert_eq!(band0.len(), rows * QWEN_OVERLAP_BAND_COLS);
-    assert_eq!(band1.len(), rows * QWEN_OVERLAP_BAND_COLS);
-    let mut dst = vec![half::f16::ZERO; rows * QWEN_OVERLAP_HIDDEN_COLS];
+fn stitch_2band_host_f16(
+    band0: &[half::f16],
+    band1: &[half::f16],
+    rows: usize,
+    hidden: usize,
+) -> Vec<half::f16> {
+    assert!(qwen_overlap_hidden_supported(hidden));
+    let band_cols = hidden / QWEN_OVERLAP_NUM_BANDS;
+    assert_eq!(band0.len(), rows * band_cols);
+    assert_eq!(band1.len(), rows * band_cols);
+    let mut dst = vec![half::f16::ZERO; rows * hidden];
     for r in 0..rows {
-        let row = &mut dst[r * QWEN_OVERLAP_HIDDEN_COLS..(r + 1) * QWEN_OVERLAP_HIDDEN_COLS];
-        row[..QWEN_OVERLAP_BAND_COLS]
-            .copy_from_slice(&band0[r * QWEN_OVERLAP_BAND_COLS..(r + 1) * QWEN_OVERLAP_BAND_COLS]);
-        row[QWEN_OVERLAP_BAND_COLS..]
-            .copy_from_slice(&band1[r * QWEN_OVERLAP_BAND_COLS..(r + 1) * QWEN_OVERLAP_BAND_COLS]);
+        let row = &mut dst[r * hidden..(r + 1) * hidden];
+        row[..band_cols].copy_from_slice(&band0[r * band_cols..(r + 1) * band_cols]);
+        row[band_cols..].copy_from_slice(&band1[r * band_cols..(r + 1) * band_cols]);
     }
     dst
 }
@@ -379,7 +512,7 @@ impl Qwen2BandOverlap {
         use candle_core::cuda::cudarc::driver::sys;
         let (batch, seq_len, hidden) = xs.dims3()?;
         let total_rows = batch * seq_len;
-        if hidden != QWEN_OVERLAP_HIDDEN_COLS
+        if !qwen_overlap_hidden_supported(hidden)
             || !(QWEN_OVERLAP_MIN_ROWS..=QWEN_OVERLAP_MAX_ROWS).contains(&total_rows)
             || xs.dtype() != DType::F16
             || !xs.device().is_cuda()
@@ -606,7 +739,7 @@ impl Qwen2BandOverlap {
         compute_stream: candle_core::cuda::cudarc::driver::sys::CUstream,
     ) -> Result<bool> {
         use candle_core::cuda::cudarc::driver::sys;
-        if hidden != QWEN_OVERLAP_HIDDEN_COLS
+        if !qwen_overlap_hidden_supported(hidden)
             || !(QWEN_OVERLAP_MIN_ROWS..=QWEN_OVERLAP_MAX_ROWS).contains(&total_rows)
         {
             return Ok(false);
@@ -846,7 +979,7 @@ impl SharedExpertMlp {
 }
 
 #[cfg(feature = "v100")]
-struct EpNvfp4Experts {
+struct EpExperts {
     gate: Arc<dyn QuantMethod>,
     up: Arc<dyn QuantMethod>,
     down: Arc<dyn QuantMethod>,
@@ -860,7 +993,7 @@ fn try_load_ep_nvfp4_experts(
     comm: &Arc<mistralrs_quant::Comm>,
     island_comm: Option<&Arc<mistralrs_quant::Comm>>,
     mode: Qwen4MoeMode,
-) -> Result<Option<EpNvfp4Experts>> {
+) -> Result<Option<EpExperts>> {
     if mode == Qwen4MoeMode::TensorParallel || comm.world_size() != HTP8_WORLD {
         return Ok(None);
     }
@@ -925,7 +1058,7 @@ fn try_load_ep_nvfp4_experts(
             .collect::<Result<Vec<_>>>()?;
         Ok(Arc::new(mistralrs_quant::Nvfp4Layer::stack(layers)?))
     };
-    Ok(Some(EpNvfp4Experts {
+    Ok(Some(EpExperts {
         gate: load_proj(
             cfg.hidden_size,
             cfg.moe_intermediate_size,
@@ -948,11 +1081,114 @@ fn try_load_ep_nvfp4_experts(
     }))
 }
 
+#[cfg(feature = "v100")]
+fn try_load_ep_fp8_experts(
+    cfg: &TextConfig,
+    vb: &ShardedVarBuilder,
+    layer_device: &Device,
+    comm: &Arc<mistralrs_quant::Comm>,
+    island_comm: Option<&Arc<mistralrs_quant::Comm>>,
+    mode: Qwen4MoeMode,
+) -> Result<Option<EpExperts>> {
+    const FP8_TILE_ALIGN: usize = 32;
+    const FP8_BLOCK_SIZE: [usize; 2] = [128, 128];
+
+    if mode == Qwen4MoeMode::TensorParallel
+        || comm.world_size() != HTP8_WORLD
+        || !crate::v100::enabled()
+        || !layer_device.is_cuda()
+    {
+        return Ok(None);
+    }
+    let Some(qcfg) = &cfg.quantization_config else {
+        return Ok(None);
+    };
+    if !matches!(
+        cfg.hidden_act,
+        crate::layers::Activation::Silu | crate::layers::Activation::Swish
+    ) {
+        return Ok(None);
+    }
+    let (tp_rank, tp_world) = match mode {
+        Qwen4MoeMode::HybridEp2Tp4 => {
+            let Some(ic) = island_comm else {
+                return Ok(None);
+            };
+            (ic.rank(), ic.world_size())
+        }
+        Qwen4MoeMode::PureEp8 => (0, 1),
+        Qwen4MoeMode::TensorParallel => return Ok(None),
+    };
+    if !cfg.hidden_size.is_multiple_of(FP8_TILE_ALIGN)
+        || !cfg.moe_intermediate_size.is_multiple_of(tp_world)
+        || !(cfg.moe_intermediate_size / tp_world).is_multiple_of(FP8_TILE_ALIGN)
+    {
+        return Ok(None);
+    }
+    let (expert_base, local_experts) =
+        qwen4_expert_range(cfg.num_experts, comm.rank(), comm.world_size(), mode);
+    let experts_vb = vb.pp("experts");
+    let is_blockwise_fp8 = match qcfg {
+        QuantizedConfig::Fp8 {
+            weight_block_size: Some(block),
+            ..
+        } if block.as_slice() == FP8_BLOCK_SIZE => {
+            experts_vb.contains_tensor("gate_up_proj.weight_scale_inv")
+                || experts_vb.contains_tensor("gate_up_proj_scale_inv")
+                || experts_vb
+                    .pp(expert_base)
+                    .pp("gate_proj")
+                    .contains_tensor("weight_scale_inv")
+                || experts_vb
+                    .pp(expert_base)
+                    .pp("gate_proj")
+                    .contains_tensor("weight_scale")
+        }
+        QuantizedConfig::ModelOpt { .. } | QuantizedConfig::CompressedTensors { .. } => {
+            let probe = if experts_vb.contains_tensor("gate_up_proj") {
+                experts_vb.pp("gate_up_proj").prefix()
+            } else {
+                experts_vb.pp(expert_base).pp("gate_proj").prefix()
+            };
+            matches!(
+                qcfg.resolve_checkpoint(&probe)?,
+                Some(mistralrs_quant::CheckpointLinearSpec::Fp8(spec))
+                    if spec.weight_scale
+                        == mistralrs_quant::Fp8WeightScaleLayout::Block(FP8_BLOCK_SIZE)
+            )
+        }
+        _ => false,
+    };
+    if !is_blockwise_fp8 {
+        return Ok(None);
+    }
+    let loaded = mistralrs_quant::PreQuantizedExperts::new_ep_tp_fp8(
+        cfg.hidden_size,
+        cfg.moe_intermediate_size,
+        expert_base,
+        local_experts,
+        cfg.num_experts,
+        qcfg,
+        vb.clone().set_device(layer_device.clone()),
+        tp_rank,
+        tp_world,
+    )?;
+    if loaded.fused_gate_proj.v100_nvfp4_experts().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(EpExperts {
+        gate: loaded.fused_gate_proj,
+        up: loaded.fused_up_proj,
+        down: loaded.fused_down_proj,
+        expert_base,
+    }))
+}
+
 pub(super) struct SparseMoeBlock {
     gate: Linear,
     experts: Option<MoEExperts>,
     #[cfg(feature = "v100")]
-    ep_experts: Option<EpNvfp4Experts>,
+    ep_experts: Option<EpExperts>,
     shared_expert: SharedExpertMlp,
     shared_expert_gate: Linear,
     num_experts_per_tok: usize,
@@ -977,14 +1213,21 @@ fn v100_moe_front(
     if !matches!(cfg.hidden_act, crate::layers::Activation::Silu) || gate.bias().is_some() {
         return Ok(None);
     }
-    let plain = |layer: &Arc<dyn QuantMethod>| {
-        layer
-            .unquant_weight_bias()
-            .filter(|(w, b)| b.is_none() && w.dtype() == DType::F16)
-            .map(|(w, _)| w)
+    let plain = |layer: &Arc<dyn QuantMethod>| -> Result<Option<Tensor>> {
+        if layer.has_bias() || layer.is_dynamic_lora_active() {
+            return Ok(None);
+        }
+        if let Some((w, None)) = layer.unquant_weight_bias() {
+            return Ok((w.dtype() == DType::F16).then_some(w));
+        }
+        if layer.name() == "v100-w8a16" {
+            return Ok(Some(layer.dequantize_w()?.to_dtype(DType::F16)?));
+        }
+        Ok(None)
     };
     let (sg, su, sd) = shared.weights();
-    let (Some(shared_gate), Some(shared_up), Some(shared_down)) = (plain(sg), plain(su), plain(sd))
+    let (Some(shared_gate), Some(shared_up), Some(shared_down)) =
+        (plain(sg)?, plain(su)?, plain(sd)?)
     else {
         return Ok(None);
     };
@@ -1358,7 +1601,17 @@ impl SparseMoeBlock {
         #[cfg(feature = "v100")]
         let ep_experts = if htp8 && island_comm.is_some() {
             let mode = qwen4_moe_mode(comm.world_size());
-            try_load_ep_nvfp4_experts(cfg, &experts_vb, comm, island_comm, mode)?
+            match try_load_ep_nvfp4_experts(cfg, &experts_vb, comm, island_comm, mode)? {
+                Some(ep) => Some(ep),
+                None => try_load_ep_fp8_experts(
+                    cfg,
+                    &experts_vb,
+                    &layer_device,
+                    comm,
+                    island_comm,
+                    mode,
+                )?,
+            }
         } else {
             None
         };
@@ -1585,9 +1838,74 @@ impl SparseMoeBlock {
         let shared = mistralrs_quant::V100SharedExpert {
             out: &front.shared_out,
             gate_weight: self.shared_expert_gate.weight(),
-            precomputed_gate: None,
+            precomputed_gate: front.shared_gate.as_ref(),
         };
         self.v100_experts_with_shared(xs, &front.weights, &front.ids, &shared)
+    }
+
+    #[cfg(feature = "v100")]
+    fn v100_decode_acc_buf(
+        &self,
+        xs: &Tensor,
+        distributed_ar: bool,
+    ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+        if distributed_ar && self.moe_all_reduce.is_none() {
+            return Ok(None);
+        }
+        let Some(front_exec) = &self.v100_front else {
+            return Ok(None);
+        };
+        let (b_size, seq_len, hidden_dim) = xs.dims3()?;
+        let tokens = b_size * seq_len;
+        let xs_flat = xs.reshape((tokens, hidden_dim))?;
+        let Some(front) = front_exec.forward(
+            &xs_flat,
+            self.num_experts_per_tok,
+            self.norm_topk_prob,
+            ROUTER_OUTPUT_SCALE,
+        )?
+        else {
+            return Ok(None);
+        };
+        let shared = mistralrs_quant::V100SharedExpert {
+            out: &front.shared_out,
+            gate_weight: self.shared_expert_gate.weight(),
+            precomputed_gate: front.shared_gate.as_ref(),
+        };
+        let acc_out = if let Some(ep) = &self.ep_experts {
+            mistralrs_quant::V100MoeDecodeFront::moe_forward_ep_acc_buf(
+                &*ep.gate,
+                &*ep.up,
+                &*ep.down,
+                &xs_flat,
+                &front.ids,
+                &front.weights,
+                Some(&shared),
+                ep.expert_base,
+            )?
+        } else if let Some(experts) = &self.experts {
+            experts.v100_forward_acc_buf_with_shared(
+                xs,
+                &front.weights,
+                &front.ids,
+                Some(&shared),
+            )?
+        } else {
+            None
+        };
+        let Some((acc_buf, sg_opt)) = acc_out else {
+            return Ok(None);
+        };
+        let shared_gate = match sg_opt {
+            Some(sg) => sg,
+            None => {
+                let sg_logit = linear_forward(&self.shared_expert_gate, &xs_flat)?;
+                candle_nn::ops::sigmoid(&sg_logit)?
+                    .to_dtype(DType::F32)?
+                    .reshape((tokens,))?
+            }
+        };
+        Ok(Some((acc_buf, front.shared_out, shared_gate)))
     }
 
     pub(super) fn add_residual_tensors(&self, uvb: &UnVarBuilder) {
@@ -1617,7 +1935,7 @@ impl SparseMoeBlock {
         };
         let (b_size, seq_len, hidden) = xs.dims3()?;
         let total_rows = b_size * seq_len;
-        if hidden != QWEN_OVERLAP_HIDDEN_COLS
+        if !qwen_overlap_hidden_supported(hidden)
             || !(QWEN_OVERLAP_MIN_ROWS..=QWEN_OVERLAP_MAX_ROWS).contains(&total_rows)
             || xs.dtype() != DType::F16
             || !xs.device().is_cuda()
@@ -1954,6 +2272,7 @@ fn ple_state_layer(cfg: &TextConfig) -> usize {
 #[cfg(feature = "v100")]
 struct LmHeadShard {
     all_reduce: mistralrs_quant::SumAllReduce,
+    peers: Option<mistralrs_quant::V100GatherPeers>,
     rank: usize,
     world_size: usize,
     local_vocab: usize,
@@ -1963,20 +2282,78 @@ struct LmHeadShard {
 struct GdnFastRingLayer {
     conv_ring: Tensor,
     rec_ring: Tensor,
+    zero_snap: Option<crate::v100::qwen4_spec::GdnZeroSnapStash>,
     num_k_heads: usize,
     num_v_heads: usize,
     conv_dim: usize,
     conv_width: usize,
+    tiled_v_heads: bool,
 }
 
 #[cfg(feature = "v100")]
 struct GdnFastRingState {
     capacity: usize,
     lanes: usize,
+    max_v_heads: usize,
+    zero_snap_max_rows: usize,
+    last_zero_snap_rows: u32,
     owners: Vec<Option<usize>>,
     ahead: Vec<bool>,
     cursors: HashMap<candle_core::DeviceLocation, (Device, Tensor)>,
     layers: HashMap<usize, GdnFastRingLayer>,
+    replay_tables:
+        HashMap<candle_core::DeviceLocation, crate::v100::qwen4_spec::GdnReplayBatchTable>,
+}
+
+#[cfg(feature = "v100")]
+impl GdnFastRingState {
+    fn can_zero_snap(&self, batch: usize, seq_len: usize) -> bool {
+        crate::v100::qwen4_spec::gdn_zero_snap_enabled()
+            && seq_len > 1
+            && seq_len <= self.zero_snap_max_rows
+            && batch.saturating_mul(self.max_v_heads) <= GDN_ZERO_SNAP_MAX_BATCH_HEADS
+            && !self.replay_tables.is_empty()
+    }
+
+    fn rebuild_replay_tables(&mut self, dtype: DType) -> Result<()> {
+        self.replay_tables.clear();
+        if !crate::v100::qwen4_spec::gdn_zero_snap_enabled() || self.zero_snap_max_rows == 0 {
+            return Ok(());
+        }
+        let mut by_loc: HashMap<candle_core::DeviceLocation, (Device, Vec<usize>)> = HashMap::new();
+        for (&idx, layer) in &self.layers {
+            if layer.zero_snap.is_none() {
+                return Ok(());
+            }
+            let dev = layer.rec_ring.device();
+            by_loc
+                .entry(dev.location())
+                .or_insert_with(|| (dev.clone(), Vec::new()))
+                .1
+                .push(idx);
+        }
+        for (loc, (dev, mut indices)) in by_loc {
+            indices.sort_unstable();
+            let specs = indices
+                .iter()
+                .map(|idx| {
+                    let l = &self.layers[idx];
+                    crate::v100::qwen4_spec::GdnReplayLayerSpec {
+                        rec_ring: &l.rec_ring,
+                        stash: l.zero_snap.as_ref().expect("checked above"),
+                        num_k_heads: l.num_k_heads,
+                        num_v_heads: l.num_v_heads,
+                        tiled_v_heads: l.tiled_v_heads,
+                    }
+                })
+                .collect::<Vec<_>>();
+            self.replay_tables.insert(
+                loc,
+                crate::v100::qwen4_spec::GdnReplayBatchTable::new(&specs, dtype, &dev)?,
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "v100")]
@@ -2017,6 +2394,7 @@ pub struct Qwen4ExpTextModel {
     pub(super) mtp: Option<Qwen4ExpMtpHead>,
     store_spec_hidden: AtomicBool,
     dflash_tap_layers: Mutex<Vec<usize>>,
+    dflash_tap_mode: DFlashTapMode,
     // Pre-final-mixer residual of the rows the sampler sees, for the MTP proposer
     last_spec_capture: Mutex<Option<SpecCapture>>,
     // Same, over every row of a prompt chunk
@@ -2622,6 +3000,7 @@ impl Qwen4ExpTextModel {
         #[cfg(feature = "v100")]
         let lm_head_shard = head_sharded.then(|| LmHeadShard {
             all_reduce: mistralrs_quant::SumAllReduce::new(lm_head_comm),
+            peers: lm_head_comm.v100_gather_peers(),
             rank: lm_head_comm.rank(),
             world_size: lm_head_comm.world_size(),
             local_vocab: cfg.vocab_size / lm_head_comm.world_size(),
@@ -2773,6 +3152,12 @@ impl Qwen4ExpTextModel {
                 .lines()
                 .for_each(|line| tracing::info!("{line}"));
         }
+        let dflash_tap_mode = DFlashTapMode::resolve(cfg.hidden_size);
+        tracing::info!(
+            mode = dflash_tap_mode.as_str(),
+            hidden = cfg.hidden_size,
+            "Qwen4-Exp DFlash tap contraction mode"
+        );
         Ok(Self {
             embed_tokens,
             #[cfg(feature = "v100")]
@@ -2814,6 +3199,7 @@ impl Qwen4ExpTextModel {
             mtp,
             store_spec_hidden: AtomicBool::new(false),
             dflash_tap_layers: Mutex::new(Vec::new()),
+            dflash_tap_mode,
             last_spec_capture: Mutex::new(None),
             last_full_capture: Mutex::new(None),
             last_verify_xs: Mutex::new(None),
@@ -2874,6 +3260,13 @@ impl Qwen4ExpTextModel {
     }
 
     pub(super) fn set_dflash_tap_layers(&self, layers: Vec<usize>) {
+        if !layers.is_empty() {
+            tracing::info!(
+                mode = self.dflash_tap_mode.as_str(),
+                ?layers,
+                "Qwen4-Exp DFlash tap layers active"
+            );
+        }
         *self
             .dflash_tap_layers
             .lock()
@@ -3159,11 +3552,12 @@ impl Qwen4ExpTextModel {
             .as_ref()
             .filter(|s| s.local_vocab == local_vocab);
         let packed = match shard {
-            Some(s) => crate::v100::qwen4_spec::sharded_vocab_topk_packed(
+            Some(s) => crate::v100::qwen4_spec::sharded_vocab_topk_packed_with_peers(
                 &local_logits,
                 k,
                 (s.rank * local_vocab) as u32,
                 Some((&s.all_reduce, s.rank, s.world_size)),
+                s.peers.as_ref(),
             )?,
             None => crate::v100::qwen4_spec::sharded_vocab_topk_packed(&local_logits, k, 0, None)?,
         };
@@ -3304,6 +3698,22 @@ impl Qwen4ExpTextModel {
             .lock()
             .expect("spec capture poisoned") = state.full_capture.clone();
         *self.last_verify_xs.lock().expect("verify xs poisoned") = state.aux.first().cloned();
+        #[cfg(feature = "v100")]
+        if let GdnFastRingMode::Active(ring) =
+            &mut *self.gdn_fast_ring.lock().expect("gdn fast ring poisoned")
+        {
+            ring.last_zero_snap_rows = if gdn_stash.is_some() {
+                state
+                    .spec_capture
+                    .as_ref()
+                    .and_then(|c| c.hidden.dims3().ok())
+                    .or_else(|| state.aux.first().and_then(|t| t.dims3().ok()))
+                    .filter(|&(b, s, _)| ring.can_zero_snap(b, s))
+                    .map_or(0, |(_, s, _)| s as u32)
+            } else {
+                0
+            };
+        }
         *self.gdn_replay_stash.lock().expect("gdn stash poisoned") = gdn_stash;
         Ok(())
     }
@@ -3537,7 +3947,7 @@ impl Qwen4ExpTextModel {
                             Some(HybridLayerCache::Recurrent(pool)) => Some(pool),
                             _ => None,
                         };
-                        let Some((_, num_v_heads, conv_dim, conv_width)) =
+                        let Some((num_k_heads, num_v_heads, conv_dim, conv_width)) =
                             gdn.v100_fast_ring_dims(pool, self.dtype)
                         else {
                             fits = false;
@@ -3546,11 +3956,24 @@ impl Qwen4ExpTextModel {
                         let dev = self.mapper.device_for(idx, false).unwrap_or(&self.device);
                         let conv_b =
                             delta * ring.lanes * conv_dim * conv_width * self.dtype.size_in_bytes();
-                        let rec_b = delta * ring.lanes * num_v_heads * 128 * 128 * 4;
+                        let rec_b =
+                            delta * ring.lanes * num_v_heads * GDN_HEAD_DIM * GDN_HEAD_DIM * 4;
+                        let stash_b = if ring.zero_snap_max_rows > 0 {
+                            let rows = ring.zero_snap_max_rows;
+                            let kv_b = delta
+                                * rows
+                                * (num_k_heads + num_v_heads)
+                                * GDN_HEAD_DIM
+                                * self.dtype.size_in_bytes();
+                            let gb_b = delta * rows * num_v_heads * 2 * 4;
+                            kv_b + gb_b
+                        } else {
+                            0
+                        };
                         let entry = per_dev_extra
                             .entry(dev.location())
                             .or_insert_with(|| (dev.clone(), 0));
-                        entry.1 = entry.1.saturating_add(conv_b + rec_b);
+                        entry.1 = entry.1.saturating_add(conv_b + rec_b + stash_b);
                     }
                     if fits {
                         for (_, (dev, extra)) in &per_dev_extra {
@@ -3585,10 +4008,14 @@ impl Qwen4ExpTextModel {
                                 Tensor::zeros(r_dims, DType::F32, layer_ring.rec_ring.device())?;
                             layer_ring.rec_ring =
                                 Tensor::cat(&[&layer_ring.rec_ring, &r_extra], 0)?;
+                            if let Some(stash) = layer_ring.zero_snap.as_mut() {
+                                stash.grow(delta)?;
+                            }
                         }
                         ring.owners.resize(cap, None);
                         ring.ahead.resize(cap, false);
                         ring.capacity = cap;
+                        ring.rebuild_replay_tables(self.dtype)?;
                         return Ok(ring.lanes);
                     }
                 }
@@ -3617,6 +4044,12 @@ impl Qwen4ExpTextModel {
                 let mut fits = cap <= max_cap && batch_allowed;
                 let mut per_dev_bytes: HashMap<candle_core::DeviceLocation, (Device, usize)> =
                     HashMap::new();
+                let zero_snap_rows =
+                    if crate::v100::qwen4_spec::gdn_zero_snap_enabled() && lanes > 1 {
+                        lanes - 1
+                    } else {
+                        0
+                    };
                 if fits {
                     for (idx, layer) in self.layers.iter().enumerate() {
                         let Mixer::Linear(gdn) = &layer.mixer else {
@@ -3626,7 +4059,7 @@ impl Qwen4ExpTextModel {
                             Some(HybridLayerCache::Recurrent(pool)) => Some(pool),
                             _ => None,
                         };
-                        let Some((_, num_v_heads, conv_dim, conv_width)) =
+                        let Some((num_k_heads, num_v_heads, conv_dim, conv_width)) =
                             gdn.v100_fast_ring_dims(pool, self.dtype)
                         else {
                             fits = false;
@@ -3639,11 +4072,22 @@ impl Qwen4ExpTextModel {
                         }
                         let conv_b =
                             cap * lanes * conv_dim * conv_width * self.dtype.size_in_bytes();
-                        let rec_b = cap * lanes * num_v_heads * 128 * 128 * 4;
+                        let rec_b = cap * lanes * num_v_heads * GDN_HEAD_DIM * GDN_HEAD_DIM * 4;
+                        let stash_b = if zero_snap_rows > 0 {
+                            let kv_b = cap
+                                * zero_snap_rows
+                                * (num_k_heads + num_v_heads)
+                                * GDN_HEAD_DIM
+                                * self.dtype.size_in_bytes();
+                            let gb_b = cap * zero_snap_rows * num_v_heads * 2 * 4;
+                            kv_b + gb_b
+                        } else {
+                            0
+                        };
                         let entry = per_dev_bytes
                             .entry(dev.location())
                             .or_insert_with(|| (dev.clone(), 0));
-                        entry.1 = entry.1.saturating_add(conv_b + rec_b);
+                        entry.1 = entry.1.saturating_add(conv_b + rec_b + stash_b);
                     }
                 }
                 if fits {
@@ -3671,10 +4115,12 @@ impl Qwen4ExpTextModel {
                 }
                 let mut cursors = HashMap::new();
                 for (loc, (dev, _)) in &per_dev_bytes {
+                    crate::v100::qwen4_spec::prewarm_gdn_l2_sync(dev)?;
                     cursors.insert(*loc, (dev.clone(), Tensor::zeros((cap,), DType::U32, dev)?));
                 }
                 let mut ring_layers = HashMap::new();
                 let mut total_mib = 0usize;
+                let mut max_v_heads = 0usize;
                 for (idx, layer) in self.layers.iter().enumerate() {
                     let Mixer::Linear(gdn) = &layer.mixer else {
                         continue;
@@ -3686,11 +4132,27 @@ impl Qwen4ExpTextModel {
                     let (num_k_heads, num_v_heads, conv_dim, conv_width) = gdn
                         .v100_fast_ring_dims(pool, self.dtype)
                         .expect("validated above");
+                    max_v_heads = max_v_heads.max(num_v_heads);
                     let dev = self.mapper.device_for(idx, false).unwrap_or(&self.device);
                     let conv_ring =
                         Tensor::zeros((cap, lanes, conv_dim, conv_width), self.dtype, dev)?;
-                    let rec_ring =
-                        Tensor::zeros((cap, lanes, num_v_heads, 128, 128), DType::F32, dev)?;
+                    let rec_ring = Tensor::zeros(
+                        (cap, lanes, num_v_heads, GDN_HEAD_DIM, GDN_HEAD_DIM),
+                        DType::F32,
+                        dev,
+                    )?;
+                    let zero_snap = if zero_snap_rows > 0 {
+                        Some(crate::v100::qwen4_spec::GdnZeroSnapStash::new(
+                            cap,
+                            zero_snap_rows,
+                            num_k_heads,
+                            num_v_heads,
+                            self.dtype,
+                            dev,
+                        )?)
+                    } else {
+                        None
+                    };
                     total_mib += (conv_ring.elem_count() * self.dtype.size_in_bytes()
                         + rec_ring.elem_count() * 4)
                         >> 20;
@@ -3699,21 +4161,29 @@ impl Qwen4ExpTextModel {
                         GdnFastRingLayer {
                             conv_ring,
                             rec_ring,
+                            zero_snap,
                             num_k_heads,
                             num_v_heads,
                             conv_dim,
                             conv_width,
+                            tiled_v_heads: gdn.is_tiled_v_heads(),
                         },
                     );
                 }
-                *guard = GdnFastRingMode::Active(GdnFastRingState {
+                let mut ring_state = GdnFastRingState {
                     capacity: cap,
                     lanes,
+                    max_v_heads,
+                    zero_snap_max_rows: zero_snap_rows,
+                    last_zero_snap_rows: 0,
                     owners: vec![None; cap],
                     ahead: vec![false; cap],
                     cursors,
                     layers: ring_layers,
-                });
+                    replay_tables: HashMap::new(),
+                };
+                ring_state.rebuild_replay_tables(self.dtype)?;
+                *guard = GdnFastRingMode::Active(ring_state);
                 tracing::info!(
                     capacity = cap,
                     lanes,
@@ -4270,6 +4740,22 @@ impl Qwen4ExpTextModel {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if ring.last_zero_snap_rows > 0 {
+                let written_rows = ring.last_zero_snap_rows;
+                for (loc, table) in &ring.replay_tables {
+                    if let Some((_, cursor)) = ring.cursors.get(loc) {
+                        crate::v100::qwen4_spec::replay_gdn_fast_ring_batch_inline(
+                            table,
+                            cursor,
+                            ring.lanes,
+                            &stash.slots,
+                            &keep_rows_host,
+                            written_rows,
+                        )?;
+                    }
+                }
+                ring.last_zero_snap_rows = 0;
+            }
             self.advance_ple_and_qsa_cursors(&cache, &stash.slots, &keep_rows_host, Some(ring))?;
             if !terminal_slots.is_empty() {
                 self.sync_gdn_fast_ring_slots(&cache, ring, &terminal_slots, true)?;
@@ -4427,40 +4913,56 @@ impl Qwen4ExpTextModel {
         #[cfg(not(feature = "v100"))]
         let use_fast_ring_step = false;
         #[cfg(feature = "v100")]
-        if fast_ring_active && !use_fast_ring_step {
-            let seq_owners = hybrid_cache.current_sequence_slots().ok();
+        let use_gdn_zero_snap = if fast_ring_active {
+            let seq_owners = (!use_fast_ring_step)
+                .then(|| hybrid_cache.current_sequence_slots().ok())
+                .flatten();
             let mut guard = self.gdn_fast_ring.lock().expect("gdn fast ring poisoned");
             if let GdnFastRingMode::Active(ring) = &mut *guard {
-                let mut pre_sync = Vec::new();
-                if let Some(owners) = &seq_owners {
-                    for &(owner, slot) in owners {
-                        if owner == HybridCache::GRAPH_PAD_OWNER || slot as usize >= ring.capacity {
-                            continue;
+                if use_fast_ring_step {
+                    let ok = ring.can_zero_snap(batch, seq_len);
+                    ring.last_zero_snap_rows = if ok { seq_len as u32 } else { 0 };
+                    ok
+                } else {
+                    ring.last_zero_snap_rows = 0;
+                    let mut pre_sync = Vec::new();
+                    if let Some(owners) = &seq_owners {
+                        for &(owner, slot) in owners {
+                            if owner == HybridCache::GRAPH_PAD_OWNER
+                                || slot as usize >= ring.capacity
+                            {
+                                continue;
+                            }
+                            let s = slot as usize;
+                            if ring.ahead[s] {
+                                if ring.owners[s] == Some(owner) {
+                                    pre_sync.push(slot);
+                                } else {
+                                    ring.ahead[s] = false;
+                                }
+                            }
+                            ring.owners[s] = Some(owner);
                         }
-                        let s = slot as usize;
-                        if ring.ahead[s] {
-                            if ring.owners[s] == Some(owner) {
+                    } else if let Some(host_slots) = recurrent_metadata.state_indices_host() {
+                        for &slot in host_slots {
+                            if slot != u32::MAX
+                                && ring.ahead.get(slot as usize).copied().unwrap_or(false)
+                            {
                                 pre_sync.push(slot);
-                            } else {
-                                ring.ahead[s] = false;
                             }
                         }
-                        ring.owners[s] = Some(owner);
                     }
-                } else if let Some(host_slots) = recurrent_metadata.state_indices_host() {
-                    for &slot in host_slots {
-                        if slot != u32::MAX
-                            && ring.ahead.get(slot as usize).copied().unwrap_or(false)
-                        {
-                            pre_sync.push(slot);
-                        }
+                    if !pre_sync.is_empty() {
+                        self.sync_gdn_fast_ring_slots(&hybrid_cache, ring, &pre_sync, true)?;
                     }
+                    false
                 }
-                if !pre_sync.is_empty() {
-                    self.sync_gdn_fast_ring_slots(&hybrid_cache, ring, &pre_sync, true)?;
-                }
+            } else {
+                false
             }
-        }
+        } else {
+            false
+        };
         let checkpoint_lanes = hybrid_cache.checkpoint_lanes();
         let transition_log = hybrid_cache.uses_recurrent_transition_log();
         let leapquant_gdn = self.uses_leapquant_gdn(&hybrid_cache);
@@ -4629,6 +5131,21 @@ impl Qwen4ExpTextModel {
         let mut dflash_taps: Vec<Tensor> = Vec::with_capacity(tap_layers.len());
         for (i, layer) in self.layers.iter().enumerate() {
             res = self.mapper.map(res, i)?;
+            if self.dflash_tap_mode == DFlashTapMode::PreMean
+                && !tap_layers.is_empty()
+                && tap_layers.contains(&i)
+            {
+                let tap = capture_res_tap_mean(
+                    &res,
+                    #[cfg(all(feature = "v100", feature = "nccl"))]
+                    rows,
+                    batch,
+                    seq_len,
+                    self.hc,
+                    self.cfg.hidden_size,
+                )?;
+                dflash_taps.push(crate::v100::ordered_to_device(&tap, &self.device)?);
+            }
             // Start async cold-pool DMA at the head of each 3-layer GDN block to hide PCIe latency.
             #[cfg(feature = "v100")]
             if let Some(tier) = &self.cold_qsa_tier {
@@ -4801,7 +5318,47 @@ impl Qwen4ExpTextModel {
             let (h, inject) = mix_inject_rows(&layer.attn_hc, &xn, rows, (batch, seq_len))?;
             #[cfg(not(all(feature = "v100", feature = "nccl")))]
             let (h, inject) = layer.attn_hc.mix_inject(&xn)?;
-            let out = match &layer.mixer {
+            if self.dflash_tap_mode == DFlashTapMode::Mix
+                && i > 0
+                && !tap_layers.is_empty()
+                && tap_layers.contains(&(i - 1))
+            {
+                dflash_taps.push(crate::v100::ordered_to_device(&h, &self.device)?);
+            }
+            #[cfg(feature = "v100")]
+            let fused_attn_w8: Option<(&Tensor, &Tensor)> = if !defer_out_proj
+                && packed_layout.is_none()
+                && res.dtype() == DType::F16
+                && h.dtype() == DType::F16
+                && res.device().is_cuda()
+            {
+                let pair = match &layer.mixer {
+                    Mixer::Attention(attn) => attn.o_proj_w8_weight(),
+                    Mixer::Linear(gdn) => {
+                        let ar_ok = !layer.attn_hc.can_allreduce_combine(n_tokens)
+                            || gdn.supports_deferred_output_reduce();
+                        (use_fast_ring_step && ar_ok)
+                            .then(|| gdn.out_proj_w8_weight())
+                            .flatten()
+                    }
+                };
+                pair.filter(|(w8, scales)| {
+                    w8.device().same_device(res.device())
+                        && scales.device().same_device(res.device())
+                        && w8.dims2().is_ok_and(|(n, k)| {
+                            n == self.cfg.hidden_size
+                                && layer.attn_hc.can_out_proj_w8_allreduce_combine(n_tokens, k)
+                        })
+                })
+            } else {
+                None
+            };
+            enum MixerStep {
+                Out(Tensor),
+                #[cfg(feature = "v100")]
+                Combined(Tensor, Option<Tensor>),
+            }
+            let mixer_step = match &layer.mixer {
                 Mixer::Attention(attn) => {
                     let Some(HybridLayerCache::Attention(kv_cache)) = hybrid_cache.get_mut(i)
                     else {
@@ -4813,7 +5370,49 @@ impl Qwen4ExpTextModel {
                     } else {
                         None
                     };
-                    let out = attn.forward_ext(
+                    #[cfg(feature = "v100")]
+                    let step_out = if let Some((w8, scales)) = fused_attn_w8 {
+                        let y = attn.forward_core_ext(
+                            &h,
+                            &attention_mask.get(h.device()),
+                            &cos_sin,
+                            Some(kv_cache),
+                            ctx.paged_layer(i),
+                            ctx.flash_params(),
+                            &step,
+                            is_verify && transition_log,
+                        )?;
+                        let (next_res, xn) = layer
+                            .attn_hc
+                            .out_proj_w8_allreduce_combine(super::hyper::OutProjW8CombineArgs {
+                                res: &res,
+                                x: &y,
+                                weight_i8: w8,
+                                scales,
+                                inject: &inject,
+                                next: Some(&layer.mlp_hc),
+                            })?
+                            .ok_or_else(|| {
+                                candle_core::Error::msg(
+                                    "Qwen4-Exp attn_hc fused out_proj_w8_allreduce_combine declined",
+                                )
+                            })?;
+                        MixerStep::Combined(next_res, xn)
+                    } else {
+                        MixerStep::Out(attn.forward_ext(
+                            &h,
+                            &attention_mask.get(h.device()),
+                            &cos_sin,
+                            Some(kv_cache),
+                            ctx.paged_layer(i),
+                            ctx.flash_params(),
+                            &step,
+                            hc_ar_attn,
+                            is_verify && transition_log,
+                        )?)
+                    };
+                    #[cfg(not(feature = "v100"))]
+                    let step_out = MixerStep::Out(attn.forward_ext(
                         &h,
                         &attention_mask.get(h.device()),
                         &cos_sin,
@@ -4823,12 +5422,12 @@ impl Qwen4ExpTextModel {
                         &step,
                         hc_ar_attn,
                         is_verify && transition_log,
-                    )?;
+                    )?);
                     #[cfg(feature = "cuda")]
                     if let Some(timer) = phase_timer {
                         timer.finish("qwen_attention", batch, seq_len)?;
                     }
-                    out
+                    step_out
                 }
                 Mixer::Linear(gdn) => {
                     #[cfg(feature = "cuda")]
@@ -4843,15 +5442,19 @@ impl Qwen4ExpTextModel {
                         ))
                     })?;
                     #[cfg(feature = "v100")]
-                    let fast_out = if use_fast_ring_step {
-                        let guard = self.gdn_fast_ring.lock().expect("gdn fast ring poisoned");
-                        if let GdnFastRingMode::Active(ring) = &*guard {
-                            let loc = h.device().location();
-                            if let (Some((_, cursor)), Some(layer_ring)) =
-                                (ring.cursors.get(&loc), ring.layers.get(&i))
-                            {
-                                Some(gdn.v100_fast_ring_forward(
-                                    &crate::v100::qwen4_spec::GdnFastRingExec {
+                    let fast_step = if use_fast_ring_step {
+                        enum FastRingRes {
+                            Core(Tensor),
+                            Out(Tensor),
+                        }
+                        let ring_res = {
+                            let guard = self.gdn_fast_ring.lock().expect("gdn fast ring poisoned");
+                            if let GdnFastRingMode::Active(ring) = &*guard {
+                                let loc = h.device().location();
+                                if let (Some((_, cursor)), Some(layer_ring)) =
+                                    (ring.cursors.get(&loc), ring.layers.get(&i))
+                                {
+                                    let exec = crate::v100::qwen4_spec::GdnFastRingExec {
                                         x: &h,
                                         batch_kind,
                                         defer_output_reduce: defer_out_proj || hc_ar_attn,
@@ -4864,20 +5467,58 @@ impl Qwen4ExpTextModel {
                                         num_v_heads: layer_ring.num_v_heads,
                                         conv_dim: layer_ring.conv_dim,
                                         conv_width: layer_ring.conv_width,
-                                    },
-                                )?)
+                                    };
+                                    let zero_snap = use_gdn_zero_snap
+                                        .then(|| layer_ring.zero_snap.as_ref())
+                                        .flatten();
+                                    if fused_attn_w8.is_some() {
+                                        Some(FastRingRes::Core(
+                                            gdn.v100_fast_ring_core(&exec, zero_snap)?,
+                                        ))
+                                    } else {
+                                        Some(FastRingRes::Out(
+                                            gdn.v100_fast_ring_forward_with_stash(
+                                                &exec, zero_snap,
+                                            )?,
+                                        ))
+                                    }
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
-                        } else {
-                            None
+                        };
+                        match (ring_res, fused_attn_w8) {
+                            (Some(FastRingRes::Core(y)), Some((w8, scales))) => {
+                                let (next_res, xn) = layer
+                                    .attn_hc
+                                    .out_proj_w8_allreduce_combine(
+                                        super::hyper::OutProjW8CombineArgs {
+                                            res: &res,
+                                            x: &y,
+                                            weight_i8: w8,
+                                            scales,
+                                            inject: &inject,
+                                            next: Some(&layer.mlp_hc),
+                                        },
+                                    )?
+                                    .ok_or_else(|| {
+                                        candle_core::Error::msg(
+                                            "Qwen4-Exp gdn fused out_proj_w8_allreduce_combine declined",
+                                        )
+                                    })?;
+                                Some(MixerStep::Combined(next_res, xn))
+                            }
+                            (Some(FastRingRes::Out(out)), _) => Some(MixerStep::Out(out)),
+                            _ => None,
                         }
                     } else {
                         None
                     };
                     #[cfg(not(feature = "v100"))]
-                    let fast_out: Option<Tensor> = None;
-                    let out = if let Some(out) = fast_out {
+                    let fast_step: Option<MixerStep> = None;
+                    let step_out = if let Some(done) = fast_step {
                         if let Some(stash) = gdn_stash.as_mut() {
                             let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get(i)
                             else {
@@ -4889,7 +5530,7 @@ impl Qwen4ExpTextModel {
                                 rollback: GdnLayerRollback::Transition(GdnTransitionStash),
                             });
                         }
-                        out
+                        done
                     } else {
                         let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(i)
                         else {
@@ -5002,71 +5643,93 @@ impl Qwen4ExpTextModel {
                                 }
                             }
                         }
-                        out
+                        MixerStep::Out(out)
                     };
                     #[cfg(feature = "cuda")]
                     if let Some(timer) = phase_timer {
                         timer.finish("qwen_gdn", batch, seq_len)?;
                     }
-                    out
+                    step_out
                 }
             };
-            #[cfg(feature = "v100")]
-            let fused_attn_mlp = if hc_ar_attn {
-                layer
-                    .attn_hc
-                    .hc_allreduce_mix_inject(&res, &out, &inject, &layer.mlp_hc)?
-            } else {
-                None
-            };
-            #[cfg(not(feature = "v100"))]
-            let fused_attn_mlp: Option<(Tensor, Tensor, Tensor)> = None;
-            let (h, inject) = match fused_attn_mlp {
-                Some((next_res, next_h, next_inject)) => {
-                    res = next_res;
-                    (next_h, next_inject)
-                }
-                None => {
-                    if hc_ar_attn {
-                        candle_core::bail!("Qwen4-Exp attn_hc fused allreduce_combine declined");
-                    }
-                    #[cfg(all(feature = "v100", feature = "nccl"))]
-                    let p2p_combined = match (rows, defer_out_proj) {
-                        (Some(r), true) => r.reduce_scatter_combine(
-                            &out,
-                            &res,
-                            &inject,
-                            &layer.attn_hc,
-                            Some(&layer.mlp_hc),
-                        )?,
-                        _ => None,
-                    };
-                    #[cfg(not(all(feature = "v100", feature = "nccl")))]
-                    let p2p_combined: Option<(Tensor, Option<Tensor>)> = None;
-                    let (next_res, xn) = match p2p_combined {
-                        Some(done) => done,
-                        None => {
-                            #[cfg(all(feature = "v100", feature = "nccl"))]
-                            let out = match (rows, defer_out_proj) {
-                                (Some(r), true) => r.reduce_scatter(&out)?,
-                                (Some(r), false) => r.narrow(&out)?,
-                                (None, _) => out,
-                            };
-                            layer
-                                .attn_hc
-                                .combine(&res, &out, &inject, Some(&layer.mlp_hc))?
-                        }
-                    };
+            let (h, inject) = match mixer_step {
+                #[cfg(feature = "v100")]
+                MixerStep::Combined(next_res, xn) => {
                     res = next_res;
                     let xn = match xn {
                         Some(xn) => xn,
                         None => layer.mlp_hc.norm(&res)?,
                     };
-                    #[cfg(all(feature = "v100", feature = "nccl"))]
-                    let mixed = mix_inject_rows(&layer.mlp_hc, &xn, rows, (batch, seq_len))?;
-                    #[cfg(not(all(feature = "v100", feature = "nccl")))]
-                    let mixed = layer.mlp_hc.mix_inject(&xn)?;
-                    mixed
+                    layer.mlp_hc.mix_inject(&xn)?
+                }
+                MixerStep::Out(out) => {
+                    #[cfg(feature = "v100")]
+                    let fused_attn_mlp = if hc_ar_attn {
+                        layer
+                            .attn_hc
+                            .hc_allreduce_mix_inject(&res, &out, &inject, &layer.mlp_hc)?
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "v100"))]
+                    let fused_attn_mlp: Option<(Tensor, Tensor, Tensor)> = None;
+                    match fused_attn_mlp {
+                        Some((next_res, next_h, next_inject)) => {
+                            res = next_res;
+                            (next_h, next_inject)
+                        }
+                        None => {
+                            if hc_ar_attn {
+                                candle_core::bail!(
+                                    "Qwen4-Exp attn_hc fused allreduce_combine declined"
+                                );
+                            }
+                            #[cfg(all(feature = "v100", feature = "nccl"))]
+                            let p2p_combined = match (rows, defer_out_proj) {
+                                (Some(r), true) => r.reduce_scatter_combine(
+                                    &out,
+                                    &res,
+                                    &inject,
+                                    &layer.attn_hc,
+                                    Some(&layer.mlp_hc),
+                                )?,
+                                _ => None,
+                            };
+                            #[cfg(not(all(feature = "v100", feature = "nccl")))]
+                            let p2p_combined: Option<(
+                                Tensor,
+                                Option<Tensor>,
+                            )> = None;
+                            let (next_res, xn) = match p2p_combined {
+                                Some(done) => done,
+                                None => {
+                                    #[cfg(all(feature = "v100", feature = "nccl"))]
+                                    let out = match (rows, defer_out_proj) {
+                                        (Some(r), true) => r.reduce_scatter(&out)?,
+                                        (Some(r), false) => r.narrow(&out)?,
+                                        (None, _) => out,
+                                    };
+                                    layer.attn_hc.combine(
+                                        &res,
+                                        &out,
+                                        &inject,
+                                        Some(&layer.mlp_hc),
+                                    )?
+                                }
+                            };
+                            res = next_res;
+                            let xn = match xn {
+                                Some(xn) => xn,
+                                None => layer.mlp_hc.norm(&res)?,
+                            };
+                            #[cfg(all(feature = "v100", feature = "nccl"))]
+                            let mixed =
+                                mix_inject_rows(&layer.mlp_hc, &xn, rows, (batch, seq_len))?;
+                            #[cfg(not(all(feature = "v100", feature = "nccl")))]
+                            let mixed = layer.mlp_hc.mix_inject(&xn)?;
+                            mixed
+                        }
+                    }
                 }
             };
             let next = match self.layers.get(i + 1) {
@@ -5075,19 +5738,65 @@ impl Qwen4ExpTextModel {
                 None => Some(&self.final_mixer),
             };
             #[cfg(feature = "v100")]
-            let can_mlp_ar = {
+            let no_rows = {
                 #[cfg(feature = "nccl")]
-                let no_rows = rows.is_none();
+                {
+                    rows.is_none()
+                }
                 #[cfg(not(feature = "nccl"))]
-                let no_rows = true;
-                no_rows
-                    && !layer.moe.should_overlap(n_tokens)
-                    && res.dtype() == DType::F16
-                    && layer.mlp_hc.can_allreduce_combine(n_tokens)
+                {
+                    true
+                }
             };
             #[cfg(feature = "v100")]
-            let fused_mlp = if can_mlp_ar {
-                match layer.moe.forward_partial(&h)? {
+            let can_mlp_ar = no_rows
+                && !layer.moe.should_overlap(n_tokens)
+                && res.dtype() == DType::F16
+                && layer.mlp_hc.can_allreduce_combine(n_tokens);
+            #[cfg(feature = "v100")]
+            let can_mlp_fused_finalize = no_rows
+                && !layer.moe.should_overlap(n_tokens)
+                && res.dtype() == DType::F16
+                && h.dtype() == DType::F16
+                && layer.mlp_hc.can_moe_finalize_allreduce_combine(n_tokens);
+            #[cfg(feature = "v100")]
+            let fused_mlp = if can_mlp_fused_finalize {
+                let phase_timer = if h.device().is_cuda() {
+                    CudaPhaseTimer::start(&h.device().as_cuda_device()?.cuda_stream())?
+                } else {
+                    None
+                };
+                match layer.moe.v100_decode_acc_buf(&h, can_mlp_ar)? {
+                    Some((acc_buf, shared_out, shared_gate)) => {
+                        let combined = layer
+                            .mlp_hc
+                            .moe_finalize_allreduce_combine(super::hyper::MoeFinalizeCombineArgs {
+                                res: &res,
+                                acc_buf: &acc_buf,
+                                shared_out: Some(&shared_out),
+                                shared_gate: Some(&shared_gate),
+                                inject: &inject,
+                                next,
+                            })?
+                            .ok_or_else(|| {
+                                candle_core::Error::msg(
+                                    "Qwen4-Exp mlp_hc fused moe_finalize_allreduce_combine failed",
+                                )
+                            })?;
+                        if let Some(timer) = phase_timer {
+                            timer.finish("qwen_moe", batch, seq_len)?;
+                        }
+                        Some(combined)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            #[cfg(feature = "v100")]
+            let fused_mlp = match fused_mlp {
+                Some(done) => Some(done),
+                None if can_mlp_ar => match layer.moe.forward_partial(&h)? {
                     Some(partial) => {
                         let combined = layer
                             .mlp_hc
@@ -5100,9 +5809,8 @@ impl Qwen4ExpTextModel {
                         Some(combined)
                     }
                     None => None,
-                }
-            } else {
-                None
+                },
+                None => None,
             };
             #[cfg(not(feature = "v100"))]
             let fused_mlp: Option<(Tensor, Option<Tensor>)> = None;
@@ -5155,36 +5863,30 @@ impl Qwen4ExpTextModel {
             pending_norm = xn;
             if !tap_layers.is_empty() && tap_layers.contains(&i) {
                 let hidden = self.cfg.hidden_size;
-                #[cfg(all(feature = "v100", feature = "nccl"))]
-                let tap = match rows {
-                    Some(r) => {
-                        let local = if r.len() == 0 {
-                            Tensor::zeros((0, hidden), res.dtype(), res.device())?
-                        } else {
-                            let streams = res.reshape((r.len(), self.hc, hidden))?;
-                            crate::v100::glm5_next_mhc::hc_mean(&streams)?
-                        };
-                        r.gather(&local)?.reshape((batch, seq_len, hidden))?
-                    }
-                    None => {
-                        let streams = res.reshape((batch, seq_len, self.hc, hidden))?;
-                        crate::v100::glm5_next_mhc::hc_mean(&streams)?
-                    }
+                let tap = match self.dflash_tap_mode {
+                    DFlashTapMode::Mean => Some(capture_res_tap_mean(
+                        &res,
+                        #[cfg(all(feature = "v100", feature = "nccl"))]
+                        rows,
+                        batch,
+                        seq_len,
+                        self.hc,
+                        hidden,
+                    )?),
+                    DFlashTapMode::Branch0 => Some(capture_res_tap_branch0(
+                        &res,
+                        #[cfg(all(feature = "v100", feature = "nccl"))]
+                        rows,
+                        batch,
+                        seq_len,
+                        self.hc,
+                        hidden,
+                    )?),
+                    DFlashTapMode::Mix | DFlashTapMode::PreMean => None,
                 };
-                #[cfg(all(feature = "v100", not(feature = "nccl")))]
-                let tap = {
-                    let streams = res.reshape((batch, seq_len, self.hc, hidden))?;
-                    crate::v100::glm5_next_mhc::hc_mean(&streams)?
-                };
-                #[cfg(not(feature = "v100"))]
-                let tap = {
-                    let streams = res.reshape((batch, seq_len, self.hc, hidden))?;
-                    streams
-                        .to_dtype(DType::F32)?
-                        .mean(2)?
-                        .to_dtype(res.dtype())?
-                };
-                dflash_taps.push(crate::v100::ordered_to_device(&tap, &self.device)?);
+                if let Some(tap) = tap {
+                    dflash_taps.push(crate::v100::ordered_to_device(&tap, &self.device)?);
+                }
             }
         }
         #[cfg(feature = "v100")]
@@ -5212,6 +5914,19 @@ impl Qwen4ExpTextModel {
             }
         }
         let res = crate::v100::ordered_to_device(&res, &self.device)?;
+        if self.dflash_tap_mode == DFlashTapMode::Mix
+            && !tap_layers.is_empty()
+            && n_layers > 0
+            && tap_layers.contains(&(n_layers - 1))
+        {
+            let tap_xn = match pending_norm.as_ref() {
+                Some(xn) if xn.device().same_device(&self.device) && xn.dims() == res.dims() => {
+                    xn.clone()
+                }
+                _ => self.final_mixer.norm(&res)?,
+            };
+            dflash_taps.push(self.final_mixer.mix(&tap_xn)?);
+        }
         if !ctx.needs_logits() {
             if store_spec {
                 *self.gdn_replay_stash.lock().expect("gdn stash poisoned") = gdn_stash;
@@ -5390,19 +6105,17 @@ impl IsqModel for Qwen4ExpTextModel {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        qwen_admits_overlap, qwen_two_bands, split_2band_host_f16, stitch_2band_host_f16,
-        QWEN_OVERLAP_BAND_COLS, QWEN_OVERLAP_HIDDEN_COLS,
-    };
+    use super::{qwen_admits_overlap, qwen_two_bands, split_2band_host_f16, stitch_2band_host_f16};
     use half::f16;
 
     #[test]
     fn qwen_two_band_geometry_and_admission() {
-        assert_eq!(
-            qwen_two_bands(QWEN_OVERLAP_HIDDEN_COLS),
-            Some([(0, 1280), (1280, 1280)])
-        );
-        assert_eq!(qwen_two_bands(4096), None);
+        assert_eq!(qwen_two_bands(2048), Some([(0, 1024), (1024, 1024)]));
+        assert_eq!(qwen_two_bands(2560), Some([(0, 1280), (1280, 1280)]));
+        assert_eq!(qwen_two_bands(0), None);
+        assert_eq!(qwen_two_bands(2000), None);
+        assert!(qwen_admits_overlap(true, 8, 512, 2048));
+        assert!(qwen_admits_overlap(true, 8, 4096, 2048));
         assert!(qwen_admits_overlap(true, 8, 512, 2560));
         assert!(qwen_admits_overlap(true, 8, 4096, 2560));
         assert!(qwen_admits_overlap(true, 8, 8192, 2560));
@@ -5411,20 +6124,24 @@ mod tests {
         assert!(!qwen_admits_overlap(true, 8, 256, 2560));
         assert!(!qwen_admits_overlap(true, 1, 1024, 2560));
         assert!(!qwen_admits_overlap(false, 8, 1024, 2560));
-        assert!(!qwen_admits_overlap(true, 8, 1024, 4096));
+        assert!(!qwen_admits_overlap(true, 8, 1024, 2000));
+        assert!(!qwen_admits_overlap(true, 8, 1024, 0));
     }
 
     #[test]
     fn qwen_two_band_split_stitch_exact() {
         let rows = 16;
-        let src: Vec<f16> = (0..rows * QWEN_OVERLAP_HIDDEN_COLS)
-            .map(|i| f16::from_f32(((i % 251) as f32 - 125.0) * 0.03125))
-            .collect();
-        let (b0, b1) = split_2band_host_f16(&src, rows);
-        assert_eq!(b0.len(), rows * QWEN_OVERLAP_BAND_COLS);
-        assert_eq!(b1.len(), rows * QWEN_OVERLAP_BAND_COLS);
-        let stitched = stitch_2band_host_f16(&b0, &b1, rows);
-        assert_eq!(stitched, src);
+        for hidden in [2048usize, 2560] {
+            let band_cols = hidden / 2;
+            let src: Vec<f16> = (0..rows * hidden)
+                .map(|i| f16::from_f32(((i % 251) as f32 - 125.0) * 0.03125))
+                .collect();
+            let (b0, b1) = split_2band_host_f16(&src, rows, hidden);
+            assert_eq!(b0.len(), rows * band_cols);
+            assert_eq!(b1.len(), rows * band_cols);
+            let stitched = stitch_2band_host_f16(&b0, &b1, rows, hidden);
+            assert_eq!(stitched, src);
+        }
     }
 
     #[test]
@@ -5448,5 +6165,63 @@ mod tests {
             17
         ));
         assert!(super::should_prefer_leapquant_for_host_kv(true, None, 10));
+    }
+
+    #[test]
+    fn dflash_tap_mode_env_parsing_and_defaults() {
+        use super::{DFlashTapMode, QWEN4_35B_HIDDEN_SIZE};
+
+        assert_eq!(
+            DFlashTapMode::from_env_value(None, QWEN4_35B_HIDDEN_SIZE),
+            DFlashTapMode::Mix
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(Some("auto"), QWEN4_35B_HIDDEN_SIZE),
+            DFlashTapMode::Mix
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(Some(""), QWEN4_35B_HIDDEN_SIZE),
+            DFlashTapMode::Mix
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(None, 4096),
+            DFlashTapMode::Mean
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(Some("auto"), 2560),
+            DFlashTapMode::Mean
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(Some("mean"), QWEN4_35B_HIDDEN_SIZE),
+            DFlashTapMode::Mean
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(Some("mix"), 4096),
+            DFlashTapMode::Mix
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(Some("pre_mean"), QWEN4_35B_HIDDEN_SIZE),
+            DFlashTapMode::PreMean
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(Some("pre-mean"), 4096),
+            DFlashTapMode::PreMean
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(Some("branch0"), QWEN4_35B_HIDDEN_SIZE),
+            DFlashTapMode::Branch0
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(Some("stream0"), 4096),
+            DFlashTapMode::Branch0
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(Some("unknown"), QWEN4_35B_HIDDEN_SIZE),
+            DFlashTapMode::Mix
+        );
+        assert_eq!(
+            DFlashTapMode::from_env_value(Some("unknown"), 4096),
+            DFlashTapMode::Mean
+        );
     }
 }

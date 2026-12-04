@@ -46,18 +46,10 @@ macro_rules! get_paths {
         let tokenizer_filename = if let Some(ref p) = $this.tokenizer_json {
             tracing::trace!("Using tokenizer.json at `{p}`");
             PathBuf::from_str(p)?
-        } else if dir_list.contains(&"tokenizer.json".to_string()) {
-            tracing::trace!("Loading `tokenizer.json` at `{}`", $this.model_id);
-            $crate::api_get_file!(api, "tokenizer.json", model_id, &revision)
-        } else if dir_list.contains(&"tekken.json".to_string()) {
-            tracing::trace!(
-                "Loading `tekken.json` (Mistral tokenizer) at `{}`",
-                $this.model_id
-            );
-            $crate::api_get_file!(api, "tekken.json", model_id, &revision)
         } else {
-            tracing::trace!("Loading `tokenizer.json` at `{}`", $this.model_id);
-            $crate::api_get_file!(api, "tokenizer.json", model_id, &revision)
+            let tok_rel = $crate::pipeline::paths::resolve_tokenizer_rel_path(&dir_list, model_id);
+            tracing::trace!("Loading `{tok_rel}` at `{}`", $this.model_id);
+            $crate::api_get_file!(api, tok_rel, model_id, &revision)
         };
         let config_filename = if dir_list.contains(&"params.json".to_string()) {
             tracing::trace!(
@@ -111,22 +103,21 @@ macro_rules! get_paths {
         } else {
             None
         };
-        let video_preprocessor_config = if dir_list
-            .contains(&"video_preprocessor_config.json".to_string())
-        {
-            tracing::trace!(
-                "Loading `video_preprocessor_config.json` at `{}`",
-                $this.model_id
-            );
-            Some($crate::api_get_file!(
-                api,
-                "video_preprocessor_config.json",
-                model_id,
-                &revision
-            ))
-        } else {
-            None
-        };
+        let video_preprocessor_config =
+            if dir_list.contains(&"video_preprocessor_config.json".to_string()) {
+                tracing::trace!(
+                    "Loading `video_preprocessor_config.json` at `{}`",
+                    $this.model_id
+                );
+                Some($crate::api_get_file!(
+                    api,
+                    "video_preprocessor_config.json",
+                    model_id,
+                    &revision
+                ))
+            } else {
+                None
+            };
         let processor_config = if dir_list.contains(&"processor_config.json".to_string()) {
             tracing::trace!("Loading `processor_config.json` at `{}`", $this.model_id);
             Some($crate::api_get_file!(
@@ -141,41 +132,16 @@ macro_rules! get_paths {
         let template_filename = if let Some(ref p) = $this.chat_template {
             tracing::debug!("Using chat template file at `{p}`");
             Some(PathBuf::from_str(p)?)
-        } else if dir_list.contains(&"chat_template.jinja".to_string()) {
-            tracing::trace!("Loading `chat_template.jinja` at `{}`", $this.model_id);
-            // The .jinja template renders bos/eos tokens which live in `tokenizer_config.json`, not the template; fetch it so `get_chat_template` finds it alongside the template.
-            if dir_list.contains(&"tokenizer_config.json".to_string()) {
-                let _ = $crate::api_get_file!(api, "tokenizer_config.json", model_id, &revision);
-            }
-            Some($crate::api_get_file!(
-                api,
-                "chat_template.jinja",
-                model_id,
-                &revision
-            ))
-        } else if dir_list.contains(&"tokenizer_config.json".to_string()) {
-            tracing::trace!("Loading `tokenizer_config.json` at `{}`", $this.model_id);
-            Some($crate::api_get_file!(
-                api,
-                "tokenizer_config.json",
-                model_id,
-                &revision
-            ))
         } else {
-            tracing::debug!(
-                "No chat template or `tokenizer_config.json` found at `{}`",
-                $this.model_id
-            );
-            None
+            $crate::pipeline::paths::resolve_chat_template_path(
+                &api, &dir_list, model_id, &revision,
+            )?
         };
-        let chat_template_json_filename = if dir_list.contains(&"chat_template.json".to_string()) {
-            tracing::trace!("Loading `chat_template.json` at `{}`", $this.model_id);
-            Some($crate::api_get_file!(
-                api,
-                "chat_template.json",
-                model_id,
-                &revision
-            ))
+        let chat_template_json_filename = if let Some(rel) =
+            $crate::pipeline::paths::resolve_chat_template_json_rel_path(&dir_list, model_id)
+        {
+            tracing::trace!("Loading `{rel}` at `{}`", $this.model_id);
+            Some($crate::api_get_file!(api, rel, model_id, &revision))
         } else {
             None
         };
@@ -220,18 +186,11 @@ macro_rules! get_embedding_paths {
         let tokenizer_filename = if let Some(ref p) = $this.tokenizer_json {
             tracing::trace!("Using tokenizer.json at `{p}`");
             PathBuf::from_str(p)?
-        } else if emb_dir_list.contains(&"tokenizer.json".to_string()) {
-            tracing::trace!("Loading `tokenizer.json` at `{}`", $this.model_id);
-            $crate::api_get_file!(api, "tokenizer.json", model_id, &revision)
-        } else if emb_dir_list.contains(&"tekken.json".to_string()) {
-            tracing::trace!(
-                "Loading `tekken.json` (Mistral tokenizer) at `{}`",
-                $this.model_id
-            );
-            $crate::api_get_file!(api, "tekken.json", model_id, &revision)
         } else {
-            tracing::trace!("Loading `tokenizer.json` at `{}`", $this.model_id);
-            $crate::api_get_file!(api, "tokenizer.json", model_id, &revision)
+            let tok_rel =
+                $crate::pipeline::paths::resolve_tokenizer_rel_path(&emb_dir_list, model_id);
+            tracing::trace!("Loading `{tok_rel}` at `{}`", $this.model_id);
+            $crate::api_get_file!(api, tok_rel, model_id, &revision)
         };
         let config_filename = if emb_dir_list.contains(&"params.json".to_string()) {
             tracing::trace!(
@@ -440,7 +399,10 @@ macro_rules! get_paths_gguf {
     ) => {{
         let api = $crate::pipeline::hf::build_api($token_source, !$silent)?;
         let revision = $revision.unwrap_or("main".to_string());
-        let this_model_id = $this.model_id.clone().unwrap_or($this.quantized_model_id.clone());
+        let this_model_id = $this
+            .model_id
+            .clone()
+            .unwrap_or($this.quantized_model_id.clone());
         let api = api.repo(Repo::with_revision(
             this_model_id.clone(),
             RepoType::Model,
@@ -448,8 +410,7 @@ macro_rules! get_paths_gguf {
         ));
         let model_id = std::path::Path::new(&this_model_id);
 
-        let dir_list = $crate::api_dir_list!(api, model_id, false, &revision)
-            .collect::<Vec<_>>();
+        let dir_list = $crate::api_dir_list!(api, model_id, false, &revision).collect::<Vec<_>>();
 
         let chat_template = if let Some(ref p) = $this.chat_template {
             if p.ends_with(".json") || p.ends_with(".jinja") {
@@ -458,34 +419,12 @@ macro_rules! get_paths_gguf {
             } else {
                 panic!("Specified chat template file must end with .json or .jinja");
             }
+        } else if $this.model_id.is_none() {
+            None
         } else {
-            if $this.model_id.is_none() {
-                None
-            } else if dir_list.contains(&"chat_template.jinja".to_string()) {
-                tracing::trace!("Loading `chat_template.jinja` at `{}`", this_model_id);
-                // The .jinja template renders bos/eos tokens which live in `tokenizer_config.json`, not the template; fetch it so `get_chat_template` finds it alongside the template.
-                if dir_list.contains(&"tokenizer_config.json".to_string()) {
-                    let _ = $crate::api_get_file!(api, "tokenizer_config.json", model_id, &revision);
-                }
-                Some($crate::api_get_file!(
-                    api,
-                    "chat_template.jinja",
-                    model_id,
-                    &revision
-                ))
-            } else if dir_list.contains(&"tokenizer_config.json".to_string()) {
-                tracing::trace!("Loading `tokenizer_config.json` at `{}` because no chat template file was specified.", this_model_id);
-                let res = $crate::api_get_file!(
-                    api,
-                    "tokenizer_config.json",
-                    model_id,
-                    &revision
-                );
-                Some(res)
-            } else {
-                tracing::debug!("No chat template or `tokenizer_config.json` found at `{}`", this_model_id);
-                None
-            }
+            $crate::pipeline::paths::resolve_chat_template_path(
+                &api, &dir_list, model_id, &revision,
+            )?
         };
 
         let filenames = get_model_paths(
@@ -527,8 +466,7 @@ macro_rules! get_paths_gguf {
             None
         };
 
-        let preprocessor_config = if dir_list.contains(&"preprocessor_config.json".to_string())
-        {
+        let preprocessor_config = if dir_list.contains(&"preprocessor_config.json".to_string()) {
             tracing::trace!("Loading `preprocessor_config.json` at `{}`", this_model_id);
             Some($crate::api_get_file!(
                 api,
@@ -540,22 +478,21 @@ macro_rules! get_paths_gguf {
             None
         };
 
-        let video_preprocessor_config = if dir_list
-            .contains(&"video_preprocessor_config.json".to_string())
-        {
-            tracing::trace!(
-                "Loading `video_preprocessor_config.json` at `{}`",
-                this_model_id
-            );
-            Some($crate::api_get_file!(
-                api,
-                "video_preprocessor_config.json",
-                model_id,
-                &revision
-            ))
-        } else {
-            None
-        };
+        let video_preprocessor_config =
+            if dir_list.contains(&"video_preprocessor_config.json".to_string()) {
+                tracing::trace!(
+                    "Loading `video_preprocessor_config.json` at `{}`",
+                    this_model_id
+                );
+                Some($crate::api_get_file!(
+                    api,
+                    "video_preprocessor_config.json",
+                    model_id,
+                    &revision
+                ))
+            } else {
+                None
+            };
 
         let processor_config = if dir_list.contains(&"processor_config.json".to_string()) {
             tracing::trace!("Loading `processor_config.json` at `{}`", this_model_id);
@@ -569,9 +506,11 @@ macro_rules! get_paths_gguf {
             None
         };
 
-        let tokenizer_filename = if dir_list.contains(&"tokenizer.json".to_string()) {
-            tracing::trace!("Loading `tokenizer.json` at `{}`", this_model_id);
-            $crate::api_get_file!(api, "tokenizer.json", model_id, &revision)
+        let tokenizer_filename = if let Some(tok_rel) =
+            $crate::pipeline::paths::resolve_optional_tokenizer_rel_path(&dir_list, model_id)
+        {
+            tracing::trace!("Loading `{tok_rel}` at `{}`", this_model_id);
+            $crate::api_get_file!(api, tok_rel, model_id, &revision)
         } else {
             PathBuf::from_str("")?
         };
@@ -585,14 +524,11 @@ macro_rules! get_paths_gguf {
             PathBuf::from_str("")?
         };
 
-        let chat_template_json_filename = if dir_list.contains(&"chat_template.json".to_string()) {
-            tracing::trace!("Loading `chat_template.json` at `{}`", this_model_id);
-            Some($crate::api_get_file!(
-                api,
-                "chat_template.json",
-                model_id,
-                &revision
-            ))
+        let chat_template_json_filename = if let Some(rel) =
+            $crate::pipeline::paths::resolve_chat_template_json_rel_path(&dir_list, model_id)
+        {
+            tracing::trace!("Loading `{rel}` at `{}`", this_model_id);
+            Some($crate::api_get_file!(api, rel, model_id, &revision))
         } else {
             None
         };

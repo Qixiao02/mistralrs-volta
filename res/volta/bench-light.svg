@@ -1,63 +1,97 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 356" width="1200" height="356" role="img" aria-label="mistralrs-volta V100-32GB Benchmark Overview for GLM-5.3-Flash and Qwen3.8-Flash-Next" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
-<rect x="0.5" y="0.5" width="1199" height="355" rx="14" fill="#FFFFFF" stroke="#D0D7DE"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 370" width="1200" height="370" role="img" aria-label="mistralrs-volta v0.1.6 V100-32GB Three-Flagship Benchmark Overview" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<rect x="0.5" y="0.5" width="1199" height="369" rx="14" fill="#FFFFFF" stroke="#D0D7DE"/>
 
-<text x="28" y="38" font-size="16" font-weight="700" fill="#0F172A">Tesla V100-SXM2-32GB 双旗舰实测概览（v0.1.6 · DFlash2 + HTP8）</text>
-<text x="1172" y="37" font-size="12" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">Dual-Island PCIe · DMAR=0 · Xid=0</text>
-<line x1="28" y1="54" x2="1172" y2="54" stroke="#E2E8F0"/>
+<text x="24" y="37" font-size="16" font-weight="700" fill="#0F172A">Tesla V100-SXM2-32GB 三旗舰实测概览（v0.1.6 · DFlash2 + HTP8 + FP8/NVFP4）</text>
+<text x="1176" y="36" font-size="12" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">Dual-Island PCIe · DMAR=0 · Xid=0</text>
+<line x1="24" y1="53" x2="1176" y2="53" stroke="#E2E8F0"/>
 
-<!-- Left Column: GLM-5.3-Flash -->
-<g transform="translate(28, 72)">
-  <rect x="0" y="0" width="560" height="258" rx="10" fill="#F8FAFC" stroke="#D0D7DE"/>
-  <text x="24" y="32" font-size="15.5" font-weight="700" fill="#0F172A">GLM-5.3-Flash</text>
-  <text x="536" y="32" font-size="12" font-weight="600" fill="#15803D" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">8×V100 · NVFP4 · HTP8 / PP2</text>
+<!-- Card 1: GLM-5.3-Flash -->
+<g transform="translate(24, 68)">
+  <rect x="0" y="0" width="372" height="278" rx="10" fill="#F8FAFC" stroke="#D0D7DE"/>
+  <text x="18" y="30" font-size="15" font-weight="700" fill="#0F172A">GLM-5.3-Flash</text>
+  <text x="354" y="30" font-size="11" font-weight="600" fill="#15803D" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">8×V100 · NVFP4 · HTP8/PP2</text>
 
-  <text x="24" y="70" font-size="30" font-weight="800" fill="#15803D" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">104.2</text>
-  <text x="128" y="68" font-size="13" font-weight="600" fill="#334155">tok/s · 4×500K 冷层解码（较 v0.1.4 提速 7.66×）</text>
-  <line x1="24" y1="86" x2="536" y2="86" stroke="#E2E8F0"/>
+  <text x="18" y="68" font-size="28" font-weight="800" fill="#15803D" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">104.2</text>
+  <text x="112" y="65" font-size="12" font-weight="600" fill="#334155">tok/s · 4×500K 冷层 (7.66×)</text>
+  <line x1="18" y1="84" x2="354" y2="84" stroke="#E2E8F0"/>
 
-  <text x="24" y="110" font-size="12.5" fill="#64748B">PP2 500K 冷层解码（原 13.6）</text>
-  <rect x="24" y="118" width="512" height="8" rx="4" fill="#E2E8F0"/>
-  <rect x="24" y="118" width="440" height="8" rx="4" fill="#15803D"/>
-  <text x="536" y="110" font-size="12.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">104.2 tok/s (7.66×)</text>
+  <text x="18" y="108" font-size="11.5" fill="#64748B">PP2 500K 冷层解码</text>
+  <text x="354" y="108" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">104.2 tok/s (7.66×)</text>
+  <rect x="18" y="116" width="336" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="18" y="116" width="290" height="8" rx="4" fill="#15803D"/>
 
-  <text x="24" y="152" font-size="12.5" fill="#64748B">HTP8 500K 冷层解码（原 13.1）</text>
-  <rect x="24" y="160" width="512" height="8" rx="4" fill="#E2E8F0"/>
-  <rect x="24" y="160" width="236" height="8" rx="4" fill="#16A34A"/>
-  <text x="536" y="152" font-size="12.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">48.4 tok/s (3.7×)</text>
+  <text x="18" y="152" font-size="11.5" fill="#64748B">HTP8 短文 / 128K 解码</text>
+  <text x="354" y="152" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">210 / 161 tok/s</text>
+  <rect x="18" y="160" width="336" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="18" y="160" width="262" height="8" rx="4" fill="#16A34A"/>
 
-  <text x="24" y="194" font-size="12.5" fill="#64748B">128K 预填（PP2 / HTP8）· 128K 解码</text>
-  <rect x="24" y="202" width="512" height="8" rx="4" fill="#E2E8F0"/>
-  <rect x="24" y="202" width="474" height="8" rx="4" fill="#64748B"/>
-  <text x="536" y="194" font-size="12.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">6,673 / 5,907 · 161 tok/s</text>
+  <text x="18" y="196" font-size="11.5" fill="#64748B">128K 预填 (PP2 / HTP8)</text>
+  <text x="354" y="196" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">6,673 / 5,907</text>
+  <rect x="18" y="204" width="336" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="18" y="204" width="308" height="8" rx="4" fill="#64748B"/>
 
-  <text x="24" y="238" font-size="12" fill="#64748B">4×500K 总墙钟 532.9s (-19.5%) · /dev/shm 仅 2.9 GiB · 4/4 Needle 命中</text>
+  <line x1="18" y1="230" x2="354" y2="230" stroke="#E2E8F0"/>
+  <text x="18" y="250" font-size="11" fill="#64748B">4×500K 墙钟 532.9s (-19.5%) · SHM 2.9G</text>
+  <text x="18" y="267" font-size="11" fill="#64748B">4/4 Needle 命中 · 2M-8M 池级异步冷存</text>
 </g>
 
-<!-- Right Column: Qwen3.8-Flash-Next -->
-<g transform="translate(612, 72)">
-  <rect x="0" y="0" width="560" height="258" rx="10" fill="#F8FAFC" stroke="#D0D7DE"/>
-  <text x="24" y="32" font-size="15.5" font-weight="700" fill="#0F172A">Qwen3.8-Flash-Next</text>
-  <text x="536" y="32" font-size="12" font-weight="600" fill="#0369A1" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">4×/8×V100 · DFlash2 + HTP8</text>
+<!-- Card 2: Qwen3.8-Flash-Next -->
+<g transform="translate(414, 68)">
+  <rect x="0" y="0" width="372" height="278" rx="10" fill="#F8FAFC" stroke="#D0D7DE"/>
+  <text x="18" y="30" font-size="15" font-weight="700" fill="#0F172A">Qwen3.8-Flash-Next</text>
+  <text x="354" y="30" font-size="11" font-weight="600" fill="#0369A1" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">4/8×V100 · DF2 + HTP8</text>
 
-  <text x="24" y="70" font-size="30" font-weight="800" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">433.5</text>
-  <text x="128" y="68" font-size="13" font-weight="600" fill="#334155">tok/s · DFlash2 单发峰值（+58%，草稿仅 1.58 ms）</text>
-  <line x1="24" y1="86" x2="536" y2="86" stroke="#E2E8F0"/>
+  <text x="18" y="68" font-size="28" font-weight="800" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">433.5</text>
+  <text x="112" y="65" font-size="12" font-weight="600" fill="#334155">tok/s · DF2 单发峰 (+57.9%)</text>
+  <line x1="18" y1="84" x2="354" y2="84" stroke="#E2E8F0"/>
 
-  <text x="24" y="110" font-size="12.5" fill="#64748B">8 卡 HTP8 + DFlash2 并发解码（B=8, T=0.6）</text>
-  <rect x="24" y="118" width="512" height="8" rx="4" fill="#E2E8F0"/>
-  <rect x="24" y="118" width="468" height="8" rx="4" fill="#0369A1"/>
-  <text x="536" y="110" font-size="12.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,031.6 / 1,066.1 (+20%)</text>
+  <text x="18" y="108" font-size="11.5" fill="#64748B">8卡 HTP8 B=8 (T=0.6)</text>
+  <text x="354" y="108" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,032 / 1,066 (+20%)</text>
+  <rect x="18" y="116" width="336" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="18" y="116" width="302" height="8" rx="4" fill="#0369A1"/>
 
-  <text x="24" y="152" font-size="12.5" fill="#64748B">8 卡 HTP8 对称 INT4G16 预填（16K×8 / 128K）</text>
-  <rect x="24" y="160" width="512" height="8" rx="4" fill="#E2E8F0"/>
-  <rect x="24" y="160" width="486" height="8" rx="4" fill="#0284C7"/>
-  <text x="536" y="152" font-size="12.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">10,910 / 11,112 (+36.7%)</text>
+  <text x="18" y="152" font-size="11.5" fill="#64748B">8卡 预填 (16K×8 / 128K)</text>
+  <text x="354" y="152" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">10,910 / 11,112</text>
+  <rect x="18" y="160" width="336" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="18" y="160" width="316" height="8" rx="4" fill="#0284C7"/>
 
-  <text x="24" y="194" font-size="12.5" fill="#64748B">4 卡 8M Host-KV 并发（16×16K / 16×64K · 上限 32M）</text>
-  <rect x="24" y="202" width="512" height="8" rx="4" fill="#E2E8F0"/>
-  <rect x="24" y="202" width="384" height="8" rx="4" fill="#0E7490"/>
-  <text x="536" y="194" font-size="12.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">251.5 / 209.4 (2.62×)</text>
+  <text x="18" y="196" font-size="11.5" fill="#64748B">4卡 8M Host-KV (16×64K)</text>
+  <text x="354" y="196" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">209.4 (2.62×) · 32M</text>
+  <rect x="18" y="204" width="336" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="18" y="204" width="250" height="8" rx="4" fill="#0E7490"/>
 
-  <text x="24" y="238" font-size="12" fill="#64748B">8 卡 FP16 KV 262K 池余 12.1 GiB/卡 · 482K 捞针 63.0 tok/s (1/1 HIT)</text>
+  <line x1="18" y1="230" x2="354" y2="230" stroke="#E2E8F0"/>
+  <text x="18" y="250" font-size="11" fill="#64748B">8卡 FP16 262K 池余 12.1G · 草稿仅 1.58ms</text>
+  <text x="18" y="267" font-size="11" fill="#64748B">482K 捞针 63.0 tok/s (1/1) · 上限 32M KV</text>
+</g>
+
+<!-- Card 3: Qwen4-35B-A3B -->
+<g transform="translate(804, 68)">
+  <rect x="0" y="0" width="372" height="278" rx="10" fill="#F8FAFC" stroke="#7C3AED"/>
+  <text x="18" y="30" font-size="15" font-weight="700" fill="#0F172A">Qwen4-35B-A3B</text>
+  <text x="354" y="30" font-size="11" font-weight="600" fill="#7C3AED" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">2/4/8×V100 · FP8/NVFP4</text>
+
+  <text x="18" y="68" font-size="28" font-weight="800" fill="#7C3AED" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">714.8</text>
+  <text x="112" y="65" font-size="12" font-weight="600" fill="#334155">tok/s · GSM8K (峰 819.4)</text>
+  <line x1="18" y1="84" x2="354" y2="84" stroke="#E2E8F0"/>
+
+  <text x="18" y="108" font-size="11.5" fill="#64748B">B=8 短文并发 (8卡 / 4卡)</text>
+  <text x="354" y="108" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,802 / 1,694 tok/s</text>
+  <rect x="18" y="116" width="336" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="18" y="116" width="322" height="8" rx="4" fill="#7C3AED"/>
+
+  <text x="18" y="152" font-size="11.5" fill="#64748B">16K×8 并发预填 (8卡 / 4卡)</text>
+  <text x="354" y="152" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">18,701 / 17,627</text>
+  <rect x="18" y="160" width="336" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="18" y="160" width="330" height="8" rx="4" fill="#6D28D9"/>
+
+  <text x="18" y="196" font-size="11.5" fill="#64748B">2卡 64GB 1M (B=1 / B=8)</text>
+  <text x="354" y="196" font-size="11.5" font-weight="700" fill="#0F172A" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">353 / 965 tok/s</text>
+  <rect x="18" y="204" width="336" height="8" rx="4" fill="#E2E8F0"/>
+  <rect x="18" y="204" width="218" height="8" rx="4" fill="#8B5CF6"/>
+
+  <line x1="18" y1="230" x2="354" y2="230" stroke="#E2E8F0"/>
+  <text x="18" y="250" font-size="11" fill="#64748B">无投机 r=1 192 · T=0.6 异步链 · tap=mix</text>
+  <text x="18" y="267" font-size="11" fill="#64748B">630K 捞针 HIT (42.1s) · 325/325 单测全绿</text>
 </g>
 </svg>

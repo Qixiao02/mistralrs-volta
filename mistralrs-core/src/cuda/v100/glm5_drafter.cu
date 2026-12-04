@@ -17,9 +17,12 @@ constexpr int WARP = 32;
 constexpr unsigned FULL_MASK = 0xffffffffu;
 constexpr int HIDDEN = 4096;
 constexpr int HIDDEN_2560 = 2560;
+constexpr int HIDDEN_2048 = 2048;
 constexpr int HEAD_DIM = 128;
 constexpr int HALF_DIM = HEAD_DIM / 2;
+constexpr int GQA_2 = 2;
 constexpr int GQA = 4;
+constexpr int GQA_8 = 8;
 constexpr int BLOCK = 8;
 constexpr int WINDOW = 2048;
 constexpr int TAP_COUNT = 5;
@@ -48,6 +51,17 @@ constexpr int QK_WARPS = QK_THREADS / WARP;
 
 constexpr int W8_GROUP = 64;
 constexpr int W8_QMAX = 127;
+constexpr int W4_GROUP = 64;
+constexpr int W4_QMIN = -8;
+constexpr int W4_QMAX = 7;
+constexpr int W4_BIAS = 8;
+constexpr int W4_PACKED_PER_GROUP = W4_GROUP / 8;
+constexpr uint32_t W4_MASK_LO = 0x000f000fu;
+constexpr uint32_t W4_MASK_HI = 0x00f000f0u;
+constexpr uint32_t W4_EXP_1024 = 0x64006400u;
+constexpr uint32_t W4_BIAS_1032 = 0x64086408u;
+constexpr uint32_t W4_INV16_F16 = 0x2c002c00u;
+constexpr uint32_t W4_NEG72_F16 = 0xd480d480u;
 // Smallest normal f16 so no stored scale underflows to zero or subnormal.
 constexpr float W8_MIN_SCALE = 0x1p-14f;
 constexpr int QUANT_WARPS = 8;
@@ -88,7 +102,6 @@ constexpr int SEL_ROW_VECS = SEL_RANK / VEC_HALVES;
 
 constexpr int AT_KEYS = 32;
 constexpr int AT_GQA_SUB = 2;
-constexpr int AT_SUBGROUPS = GQA / AT_GQA_SUB;
 constexpr int AT_Q_TILE = BLOCK;
 constexpr int AT_ROWS = AT_GQA_SUB * AT_Q_TILE;
 constexpr int AT_WARPS = 4;
@@ -106,6 +119,8 @@ constexpr int AT_SMEM = AT_Q_BYTES + AT_K_BYTES + AT_V_BYTES + AT_P_BYTES;
 constexpr int AT_ROW_VECS = HEAD_DIM / VEC_HALVES;
 constexpr int AT_ROWS_PER_WARP = AT_ROWS / AT_WARPS;
 constexpr int AT_MERGE_THREADS = HALF_DIM;
+static_assert(GQA_2 % AT_GQA_SUB == 0 && GQA % AT_GQA_SUB == 0 && GQA_8 % AT_GQA_SUB == 0,
+              "supported GQA ratios must divide AT_GQA_SUB");
 static_assert(AT_ROWS == 16, "one 16-row wmma tile of queries per subgroup CTA");
 static_assert(AT_SMEM <= 24 * 1024, "22 KB static shared memory fits multiple CTAs per SM");
 static_assert(2 * AT_ROWS * AT_S_LD * 4 <= AT_K_BYTES, "two S partial tiles overlay the K tile");
@@ -131,8 +146,29 @@ __constant__ float C_INV_FREQ[HALF_DIM] = {
     0x1.74eea6p-13f, 0x1.42f22ep-13f, 0x1.17a8e4p-13f, 0x1.e459c6p-14f,
 };
 
+// Precomputed static_cast<float>(1.0 / pow(10000000.0, (2.0 * i) / 128.0)) for i in 0..64.
+__constant__ float C_INV_FREQ_1E7[HALF_DIM] = {
+    0x1.000000p+0f,  0x1.8e02cap-1f,  0x1.356656p-1f,  0x1.e10878p-2f,
+    0x1.75f034p-2f,  0x1.22afc2p-2f,  0x1.c3f06cp-3f,  0x1.5f525ap-3f,
+    0x1.111aeep-3f,  0x1.a89ad8p-4f,  0x1.4a12aep-4f,  0x1.009652p-4f,
+    0x1.8eec7ep-5f,  0x1.361c02p-5f,  0x1.e222ecp-6f,  0x1.76cbc6p-6f,
+    0x1.235a72p-6f,  0x1.c4f9cap-7f,  0x1.6020a4p-7f,  0x1.11bb4ap-7f,
+    0x1.a99428p-8f,  0x1.4ad47ep-8f,  0x1.012cfap-8f,  0x1.8fd6bcp-9f,
+    0x1.36d21ap-9f,  0x1.e33e06p-10f, 0x1.77a7d8p-10f, 0x1.240586p-10f,
+    0x1.c603c4p-11f, 0x1.60ef66p-11f, 0x1.125c04p-11f, 0x1.aa8e0cp-12f,
+    0x1.4b96bep-12f, 0x1.01c3fcp-12f, 0x1.90c182p-13f, 0x1.37889ap-13f,
+    0x1.e459c6p-14f, 0x1.78846cp-14f, 0x1.24b0fep-14f, 0x1.c70e5ap-15f,
+    0x1.61bea2p-15f, 0x1.12fd1ep-15f, 0x1.ab8884p-16f, 0x1.4c5972p-16f,
+    0x1.025b58p-16f, 0x1.91acd2p-17f, 0x1.383f88p-17f, 0x1.e5762cp-18f,
+    0x1.796182p-18f, 0x1.255cdap-18f, 0x1.c8198cp-19f, 0x1.628e58p-19f,
+    0x1.139e96p-19f, 0x1.ac838cp-20f, 0x1.4d1c98p-20f, 0x1.02f30ap-20f,
+    0x1.9298acp-21f, 0x1.38f6e0p-21f, 0x1.e69338p-22f, 0x1.7a3f18p-22f,
+    0x1.26091cp-22f, 0x1.c9255cp-23f, 0x1.635e88p-23f, 0x1.14406cp-23f,
+};
+
 enum DtypeCode : int32_t { DT_F16 = 0, DT_F32 = 1 };
 enum ConvMode : int32_t { CONV_OUT_F16 = 0, CONV_OUT_F32 = 1, CONV_ADD = 2 };
+enum RopeThetaMode : int32_t { ROPE_THETA_1E4 = 0, ROPE_THETA_1E7 = 1 };
 
 __device__ __forceinline__ float4 load4(const void *base, size_t i, int32_t dt) {
   if (dt == DT_F32) {
@@ -167,6 +203,14 @@ __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
   for (int off = WARP / 2; off > 0; off >>= 1) {
     v = fmaxf(v, __shfl_xor_sync(FULL_MASK, v, off));
+  }
+  return v;
+}
+
+__device__ __forceinline__ float warp_min(float v) {
+#pragma unroll
+  for (int off = WARP / 2; off > 0; off >>= 1) {
+    v = fminf(v, __shfl_xor_sync(FULL_MASK, v, off));
   }
   return v;
 }
@@ -318,6 +362,28 @@ __global__ void __launch_bounds__(NORM_THREADS) rms_norm_kernel(const NormArgs a
     }
     return;
   }
+  if (a.n == HIDDEN_2048 && align_mask == 0u) {
+    constexpr int VEC_QUADS = HIDDEN_2048 / (NORM_THREADS * 4);
+    float4 rv[VEC_QUADS];
+    float ss = 0.0f;
+#pragma unroll
+    for (int u = 0; u < VEC_QUADS; ++u) {
+      const int ch = (threadIdx.x + u * NORM_THREADS) * 4;
+      const float4 v = load4(a.x, off + ch, a.x_dt);
+      rv[u] = v;
+      ss = fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, fmaf(v.x, v.x, ss))));
+    }
+    const float inv = rsqrtf(block_sum<NORM_WARPS>(ss, red) / static_cast<float>(HIDDEN_2048) + a.eps);
+#pragma unroll
+    for (int u = 0; u < VEC_QUADS; ++u) {
+      const int ch = (threadIdx.x + u * NORM_THREADS) * 4;
+      const float4 nw = *reinterpret_cast<const float4 *>(a.w + ch);
+      const float4 y =
+          make_float4(rv[u].x * inv * nw.x, rv[u].y * inv * nw.y, rv[u].z * inv * nw.z, rv[u].w * inv * nw.w);
+      store4_half(a.out + off + ch, y);
+    }
+    return;
+  }
   float ss = 0.0f;
   for (int i = threadIdx.x; i < a.n; i += NORM_THREADS) {
     const float v = load1(a.x, off + i, a.x_dt);
@@ -428,39 +494,44 @@ struct QkvSplitArgs {
   float eps;
 };
 
-// 48-bit FMA range reduction keeps sincosf exact at multi-million positions under fast-math.
+// 48-bit FMA reduction into [-pi, pi] lets hardware __sincosf avoid libdevice's 48B stack frame.
 __device__ __forceinline__ void rope_pair(float a, float b, float angle, float &oa, float &ob) {
   const float periods = nearbyintf(angle * ROPE_INV_TWO_PI);
   const float reduced = __fmaf_rn(-periods, ROPE_TWO_PI_LO, __fmaf_rn(-periods, ROPE_TWO_PI_HI, angle));
   float s, c;
-  sincosf(reduced, &s, &c);
+  __sincosf(reduced, &s, &c);
   oa = a * c - b * s;
   ob = b * c + a * s;
 }
 
-__device__ __forceinline__ void qk_norm_rope_head(const void *src_base, size_t src_off, int32_t dt, const float *w,
-                                                  float fpos, float eps, int lane, __half *dst) {
-  float x[4];
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    x[j] = load1(src_base, src_off + lane + j * WARP, dt);
-  }
-  const float ss = warp_sum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
-  const float inv = rsqrtf(ss / HEAD_DIM + eps);
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    x[j] = x[j] * inv * w[lane + j * WARP];
-  }
-  float y[4];
-  rope_pair(x[0], x[2], fpos * C_INV_FREQ[lane], y[0], y[2]);
-  rope_pair(x[1], x[3], fpos * C_INV_FREQ[lane + WARP], y[1], y[3]);
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    dst[lane + j * WARP] = __float2half_rn(y[j]);
-  }
+template <int ROPE_MODE> __device__ __forceinline__ float rope_inv_freq(int idx) {
+  return ROPE_MODE == ROPE_THETA_1E7 ? C_INV_FREQ_1E7[idx] : C_INV_FREQ[idx];
 }
 
-__global__ void __launch_bounds__(QK_THREADS) qk_norm_rope_kernel(const QkArgs a) {
+template <int ROPE_MODE>
+__device__ __forceinline__ void qk_norm_rope_head(const void *src_base, size_t src_off, int32_t dt, const float *w,
+                                                  float fpos, float eps, int lane, __half *dst) {
+  float x0 = load1(src_base, src_off + lane, dt);
+  float x1 = load1(src_base, src_off + lane + WARP, dt);
+  float x2 = load1(src_base, src_off + lane + 2 * WARP, dt);
+  float x3 = load1(src_base, src_off + lane + 3 * WARP, dt);
+  const float ss = warp_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
+  const float inv = rsqrtf(ss / HEAD_DIM + eps);
+  x0 *= inv * w[lane];
+  x1 *= inv * w[lane + WARP];
+  x2 *= inv * w[lane + 2 * WARP];
+  x3 *= inv * w[lane + 3 * WARP];
+  float y0, y2;
+  rope_pair(x0, x2, fpos * rope_inv_freq<ROPE_MODE>(lane), y0, y2);
+  dst[lane] = __float2half_rn(y0);
+  dst[lane + 2 * WARP] = __float2half_rn(y2);
+  float y1, y3;
+  rope_pair(x1, x3, fpos * rope_inv_freq<ROPE_MODE>(lane + WARP), y1, y3);
+  dst[lane + WARP] = __float2half_rn(y1);
+  dst[lane + 3 * WARP] = __float2half_rn(y3);
+}
+
+template <int ROPE_MODE> __global__ void __launch_bounds__(QK_THREADS) qk_norm_rope_kernel(const QkArgs a) {
   const int item = blockIdx.x * QK_WARPS + threadIdx.x / WARP;
   const int lane = threadIdx.x % WARP;
   if (item >= a.rows * a.heads) {
@@ -476,7 +547,7 @@ __global__ void __launch_bounds__(QK_THREADS) qk_norm_rope_kernel(const QkArgs a
     drow = ((pos % a.ring_cap) + a.ring_cap) % a.ring_cap;
   }
   const size_t dst = ((size_t)drow * a.heads + head) * HEAD_DIM;
-  qk_norm_rope_head(a.x, x_src, a.x_dt, a.w, fpos, a.eps, lane, a.out + dst);
+  qk_norm_rope_head<ROPE_MODE>(a.x, x_src, a.x_dt, a.w, fpos, a.eps, lane, a.out + dst);
   if (a.out_v != nullptr) {
     const size_t v_src = (size_t)row * a.v_stride + (size_t)head * HEAD_DIM;
 #pragma unroll
@@ -486,7 +557,7 @@ __global__ void __launch_bounds__(QK_THREADS) qk_norm_rope_kernel(const QkArgs a
   }
 }
 
-__global__ void __launch_bounds__(QK_THREADS) qkv_split_kernel(const QkvSplitArgs a) {
+template <int ROPE_MODE> __global__ void __launch_bounds__(QK_THREADS) qkv_split_kernel(const QkvSplitArgs a) {
   const int total_heads = a.q_heads + 2 * a.kv_heads;
   const int item = blockIdx.x * QK_WARPS + threadIdx.x / WARP;
   const int lane = threadIdx.x % WARP;
@@ -508,11 +579,11 @@ __global__ void __launch_bounds__(QK_THREADS) qkv_split_kernel(const QkvSplitArg
   const float fpos = static_cast<float>(*a.pos0 + row);
   if (h < a.q_heads) {
     const size_t dst = ((size_t)row * a.q_heads + h) * HEAD_DIM;
-    qk_norm_rope_head(a.qkv, src, a.dt, a.q_w, fpos, a.eps, lane, a.q_out + dst);
+    qk_norm_rope_head<ROPE_MODE>(a.qkv, src, a.dt, a.q_w, fpos, a.eps, lane, a.q_out + dst);
   } else {
     const int kh = h - a.q_heads;
     const size_t dst = ((size_t)row * a.kv_heads + kh) * HEAD_DIM;
-    qk_norm_rope_head(a.qkv, src, a.dt, a.k_w, fpos, a.eps, lane, a.k_out + dst);
+    qk_norm_rope_head<ROPE_MODE>(a.qkv, src, a.dt, a.k_w, fpos, a.eps, lane, a.k_out + dst);
   }
 }
 
@@ -545,6 +616,44 @@ __global__ void __launch_bounds__(QUANT_THREADS) w8_quantize_kernel(const QuantA
 #pragma unroll
   for (int i = 0; i < QUANT_PER_LANE; ++i) {
     a.q[first + i * WARP] = static_cast<int8_t>(max(-W8_QMAX, min(W8_QMAX, __float2int_rn(__fdiv_rn(v[i], step)))));
+  }
+  if (lane == 0) {
+    a.scales[group] = scale;
+  }
+}
+
+struct QuantW4Args {
+  const __half *w;
+  uint32_t *q;
+  __half *scales;
+  int32_t n;
+  int32_t k;
+};
+
+__global__ void __launch_bounds__(QUANT_THREADS) w4_quantize_kernel(const QuantW4Args a) {
+  const size_t groups = (size_t)a.n * (a.k / W4_GROUP);
+  const size_t group = (size_t)blockIdx.x * QUANT_WARPS + threadIdx.x / WARP;
+  if (group >= groups) {
+    return;
+  }
+  const int lane = threadIdx.x % WARP;
+  const __half2 hv = *reinterpret_cast<const __half2 *>(a.w + group * W4_GROUP + lane * 2);
+  const float2 fv = __half22float2(hv);
+  const float mn = warp_min(fminf(fv.x, fv.y));
+  const float mx = warp_max(fmaxf(fv.x, fv.y));
+  const float raw_scale =
+      fmaxf(fmaxf(__fdiv_rn(-mn, static_cast<float>(-W4_QMIN)), __fdiv_rn(mx, static_cast<float>(W4_QMAX))),
+            W8_MIN_SCALE);
+  const __half scale = __float2half_rn(raw_scale);
+  const float step = __half2float(scale);
+  const int q0 = max(W4_QMIN, min(W4_QMAX, __float2int_rn(__fdiv_rn(fv.x, step))));
+  const int q1 = max(W4_QMIN, min(W4_QMAX, __float2int_rn(__fdiv_rn(fv.y, step))));
+  const uint32_t pair = static_cast<uint32_t>(q0 + W4_BIAS) | (static_cast<uint32_t>(q1 + W4_BIAS) << 16);
+  const uint32_t p1 = __shfl_down_sync(FULL_MASK, pair, 1);
+  const uint32_t p2 = __shfl_down_sync(FULL_MASK, pair, 2);
+  const uint32_t p3 = __shfl_down_sync(FULL_MASK, pair, 3);
+  if ((lane & 3) == 0) {
+    a.q[group * W4_PACKED_PER_GROUP + (lane >> 2)] = pair | (p1 << 4) | (p2 << 8) | (p3 << 12);
   }
   if (lane == 0) {
     a.scales[group] = scale;
@@ -622,6 +731,55 @@ __device__ __forceinline__ uint4 dequant_w8_vec(uint2 qv, __half sc) {
     h[j] = __hmul2(__floats2half2_rn(static_cast<float>(qb[2 * j]), static_cast<float>(qb[2 * j + 1])), sc2);
   }
   return out;
+}
+
+__device__ __forceinline__ uint32_t lop3_and_or(uint32_t a, uint32_t b, uint32_t c) {
+  uint32_t r;
+  asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+  return r;
+}
+
+// Interleaved nibble layout [u0,u2,u4,u6 | u1,u3,u5,u7] unpacks 8 signed [-8,7] weights via 0x6400 f16 bias.
+__device__ __forceinline__ uint4 dequant_w4_vec(uint32_t packed, __half sc) {
+  const uint32_t b_u = W4_BIAS_1032;
+  const uint32_t inv16_u = W4_INV16_F16;
+  const uint32_t neg72_u = W4_NEG72_F16;
+  const __half2 bias = *reinterpret_cast<const __half2 *>(&b_u);
+  const __half2 inv16 = *reinterpret_cast<const __half2 *>(&inv16_u);
+  const __half2 neg72 = *reinterpret_cast<const __half2 *>(&neg72_u);
+  const __half2 sc2 = __half2half2(sc);
+
+  const uint32_t p0 = lop3_and_or(packed, W4_MASK_LO, W4_EXP_1024);
+  const uint32_t p1 = lop3_and_or(packed, W4_MASK_HI, W4_EXP_1024);
+  const uint32_t hi = packed >> 8;
+  const uint32_t p2 = lop3_and_or(hi, W4_MASK_LO, W4_EXP_1024);
+  const uint32_t p3 = lop3_and_or(hi, W4_MASK_HI, W4_EXP_1024);
+
+  uint4 out;
+  __half2 *h = reinterpret_cast<__half2 *>(&out);
+  h[0] = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p0), bias), sc2);
+  h[1] = __hmul2(__hfma2(*reinterpret_cast<const __half2 *>(&p1), inv16, neg72), sc2);
+  h[2] = __hmul2(__hsub2(*reinterpret_cast<const __half2 *>(&p2), bias), sc2);
+  h[3] = __hmul2(__hfma2(*reinterpret_cast<const __half2 *>(&p3), inv16, neg72), sc2);
+  return out;
+}
+
+__device__ __forceinline__ uint2 load_x_vec_w4(const void *x, int32_t x_dt, int32_t m, int32_t k, int row_base,
+                                               int grp, int pass, int lane) {
+  const int row = row_base + (lane >> 2);
+  if (row >= m) {
+    return make_uint2(0u, 0u);
+  }
+  const int k_in_grp = ((lane & 2) ? 32 : 0) + pass * 8 + (lane & 1) * 4;
+  const size_t off = (size_t)row * k + (size_t)grp * W4_GROUP + k_in_grp;
+  if (x_dt == DT_F32) {
+    const float4 v = *reinterpret_cast<const float4 *>(static_cast<const float *>(x) + off);
+    uint2 raw;
+    *reinterpret_cast<__half2 *>(&raw.x) = __floats2half2_rn(v.x, v.y);
+    *reinterpret_cast<__half2 *>(&raw.y) = __floats2half2_rn(v.z, v.w);
+    return raw;
+  }
+  return *reinterpret_cast<const uint2 *>(static_cast<const __half *>(x) + off);
 }
 
 __device__ __forceinline__ void lin_store(const LinArgs &a, int m, int n, float v) {
@@ -768,6 +926,116 @@ template <bool W8, int MT> __global__ void __launch_bounds__(LIN_THREADS) linear
           mma_m8n8k4(acc[mt], av.z, av.w, bv.z, bv.w);
         }
         __syncwarp();
+      }
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[mt][i] += __shfl_xor_sync(FULL_MASK, acc[mt][i], 8);
+      if (k_sub == 0) {
+        const int m_idx = mt * LIN_M_TILE + tc_acc_col(lane, i);
+        const int n_idx = n_sub * LIN_M_TILE + tc_acc_row(lane, i);
+        smem.red[warp][m_idx * LIN_CTA_N + n_idx] = acc[mt][i];
+      }
+    }
+  }
+  __syncthreads();
+  for (int idx = threadIdx.x; idx < MT * LIN_M_TILE * LIN_CTA_N; idx += LIN_THREADS) {
+    const int m = idx / LIN_CTA_N;
+    const int n = n0 + idx % LIN_CTA_N;
+    if (m < a.m) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < LIN_WARPS; ++w) {
+        sum += smem.red[w][idx];
+      }
+      if (a.splits == 1) {
+        lin_store(a, m, n, sum);
+      } else {
+        a.part[((size_t)blockIdx.y * a.m + m) * a.n + n] = sum;
+      }
+    }
+  }
+}
+
+template <int MT> __global__ void __launch_bounds__(LIN_THREADS) linear_tc_w4_kernel(const LinArgs a) {
+  __shared__ __align__(32) LinTcSmem<MT> smem;
+  const int warp = threadIdx.x / WARP;
+  const int lane = threadIdx.x % WARP;
+  const int n0 = blockIdx.x * LIN_CTA_N;
+  const int groups = a.k / W4_GROUP;
+  const int first = blockIdx.y * a.steps_per_split;
+  const int last = min(groups, first + a.steps_per_split);
+  const int w_row = lane >> 1;
+  const int w_half = lane & 1;
+  const int w_col = w_half * VEC_HALVES;
+  const int x_row = lane >> 2;
+  const int x_col = (lane & 3) * 4;
+  const int qp = (lane >> 2) & 3;
+  const int n_sub = qp & 1;
+  const int k_sub = qp >> 1;
+  const int slot = tc_slot(lane);
+  __half *ws = smem.stage.w[warp];
+  __half *xs = smem.stage.x[warp];
+
+  float acc[MT][8];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[mt][i] = 0.0f;
+    }
+  }
+
+  const uint8_t *w_row_ptr =
+      static_cast<const uint8_t *>(a.w) + (size_t)(n0 + w_row) * (a.k / 2) + (size_t)w_half * 16;
+  const __half *sc_row_ptr = a.scales + (size_t)(n0 + w_row) * groups;
+
+  int grp = first + warp;
+  if (grp < last) {
+    uint4 wp = __ldg(reinterpret_cast<const uint4 *>(w_row_ptr + (size_t)grp * 32));
+    __half sc = __ldg(sc_row_ptr + grp);
+    for (; grp < last; grp += LIN_WARPS) {
+      const int next_grp = grp + LIN_WARPS;
+      uint4 next_wp = {};
+      __half next_sc = __float2half_rn(0.0f);
+      if constexpr (MT <= 4) {
+        if (next_grp < last) {
+          next_wp = __ldg(reinterpret_cast<const uint4 *>(w_row_ptr + (size_t)next_grp * 32));
+          next_sc = __ldg(sc_row_ptr + next_grp);
+        }
+      }
+      const uint32_t words[4] = {wp.x, wp.y, wp.z, wp.w};
+#pragma unroll
+      for (int pass = 0; pass < 4; ++pass) {
+        const uint4 wd = dequant_w4_vec(words[pass], sc);
+        *reinterpret_cast<uint4 *>(ws + w_row * LIN_STAGE_LD + w_col) = wd;
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          *reinterpret_cast<uint2 *>(xs + (mt * LIN_M_TILE + x_row) * LIN_STAGE_LD + x_col) =
+              load_x_vec_w4(a.x, a.x_dt, a.m, a.k, mt * LIN_M_TILE, grp, pass, lane);
+        }
+        __syncwarp();
+        const uint4 av =
+            *reinterpret_cast<const uint4 *>(ws + (n_sub * LIN_M_TILE + slot) * LIN_STAGE_LD + k_sub * VEC_HALVES);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          const uint4 bv =
+              *reinterpret_cast<const uint4 *>(xs + (mt * LIN_M_TILE + slot) * LIN_STAGE_LD + k_sub * VEC_HALVES);
+          mma_m8n8k4(acc[mt], av.x, av.y, bv.x, bv.y);
+          mma_m8n8k4(acc[mt], av.z, av.w, bv.z, bv.w);
+        }
+        __syncwarp();
+      }
+      if constexpr (MT <= 4) {
+        wp = next_wp;
+        sc = next_sc;
+      } else if (next_grp < last) {
+        wp = __ldg(reinterpret_cast<const uint4 *>(w_row_ptr + (size_t)next_grp * 32));
+        sc = __ldg(sc_row_ptr + next_grp);
       }
     }
   }
@@ -1115,7 +1383,7 @@ struct AttnArgs {
   int32_t q_rows;
   int32_t splits;
   float scale;
-  int32_t pad;
+  int32_t is_causal;
 };
 
 __device__ __forceinline__ int attn_ctx_rows(const AttnArgs &a) {
@@ -1132,7 +1400,8 @@ __device__ __forceinline__ const __half *attn_key_row(const AttnArgs &a, const _
   return blk + ((size_t)(j - n_ctx) * a.kv_heads + kvh) * HEAD_DIM;
 }
 
-__global__ void __launch_bounds__(AT_THREADS) block_attn_kernel(const AttnArgs a) {
+template <int GQA_N> __global__ void __launch_bounds__(AT_THREADS) block_attn_kernel(const AttnArgs a) {
+  constexpr int SUBGROUPS = GQA_N / AT_GQA_SUB;
   using HFragA = wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major>;
   using HFragBc = wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major>;
   using HFragBr = wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major>;
@@ -1148,11 +1417,11 @@ __global__ void __launch_bounds__(AT_THREADS) block_attn_kernel(const AttnArgs a
   const int split = blockIdx.x;
   const int hg = blockIdx.y;
   const int qb = blockIdx.z;
-  const int kvh = hg / AT_SUBGROUPS;
-  const int hg_count = a.kv_heads * AT_SUBGROUPS;
+  const int kvh = hg / SUBGROUPS;
+  const int hg_count = a.kv_heads * SUBGROUPS;
   const int q_blocks = (a.q_rows + AT_Q_TILE - 1) / AT_Q_TILE;
   const int group_idx = qb * hg_count + hg;
-  const int heads = a.kv_heads * GQA;
+  const int heads = a.kv_heads * GQA_N;
   const int warp = threadIdx.x / WARP;
   const int lane = threadIdx.x % WARP;
   const int n_ctx = attn_ctx_rows(a);
@@ -1217,7 +1486,8 @@ __global__ void __launch_bounds__(AT_THREADS) block_attn_kernel(const AttnArgs a
     const int qr = warp * AT_ROWS_PER_WARP + rr;
     const int r_global = qb * AT_Q_TILE + qr % AT_Q_TILE;
     const int j = j0 + lane;
-    const bool visible = r_global < a.q_rows && j < n_total && (j >= n_ctx || r_global + n_ctx - j < WINDOW);
+    const bool visible = r_global < a.q_rows && j < n_total && (j >= n_ctx || r_global + n_ctx - j < WINDOW) &&
+                         (!a.is_causal || j <= n_ctx + r_global);
     const float sv = visible ? (ss0[qr * AT_S_LD + lane] + ss1[qr * AT_S_LD + lane]) * a.scale : -INFINITY;
     const float mx = warp_max(sv);
     const float p = mx == -INFINITY ? 0.0f : __expf(sv - mx);
@@ -1254,9 +1524,10 @@ __global__ void __launch_bounds__(AT_THREADS) block_attn_kernel(const AttnArgs a
   }
 }
 
-// Grid (kv_heads * 2, q_blocks * AT_ROWS, 2), 64 threads per CTA, reading only splits < active_splits.
-__global__ void __launch_bounds__(AT_MERGE_THREADS) block_attn_merge_kernel(const AttnArgs a) {
-  const int hg_count = a.kv_heads * AT_SUBGROUPS;
+// Grid (kv_heads * SUBGROUPS, q_blocks * AT_ROWS, 2), 64 threads per CTA, reading only splits < active_splits.
+template <int GQA_N> __global__ void __launch_bounds__(AT_MERGE_THREADS) block_attn_merge_kernel(const AttnArgs a) {
+  constexpr int SUBGROUPS = GQA_N / AT_GQA_SUB;
+  const int hg_count = a.kv_heads * SUBGROUPS;
   const int q_blocks = (a.q_rows + AT_Q_TILE - 1) / AT_Q_TILE;
   const int hg = blockIdx.x;
   const int qb = blockIdx.y / AT_ROWS;
@@ -1286,7 +1557,7 @@ __global__ void __launch_bounds__(AT_MERGE_THREADS) block_attn_merge_kernel(cons
     l = fmaf(ls, w, l);
     o = fmaf(a.part_o[row * HEAD_DIM + d], w, o);
   }
-  const int heads = a.kv_heads * GQA;
+  const int heads = a.kv_heads * GQA_N;
   const int head = hg * AT_GQA_SUB + qr / AT_Q_TILE;
   a.out[((size_t)r_global * heads + head) * HEAD_DIM + d] = __float2half_rn(l > 0.0f ? o / l : 0.0f);
 }
@@ -1297,22 +1568,26 @@ struct PackTapsArgs {
   int32_t row_offset;
   int32_t rows;
   int32_t dt[TAP_COUNT];
+  int32_t col_start;
+  int32_t col_len;
+  int32_t pad;
 };
 
 template <int H>
 __global__ void __launch_bounds__(PACK_THREADS) pack_taps_kernel(const PackTapsArgs a) {
   constexpr int QUADS = H / 4;
   const size_t idx = (size_t)blockIdx.x * PACK_THREADS + threadIdx.x;
-  const size_t row_quads = TAP_COUNT * QUADS;
-  if (idx >= (size_t)a.rows * row_quads) {
+  const size_t col_quads = static_cast<size_t>(a.col_len / 4);
+  if (idx >= (size_t)a.rows * col_quads) {
     return;
   }
-  const size_t row = idx / row_quads;
-  const size_t rem = idx % row_quads;
-  const int tap = static_cast<int>(rem / QUADS);
-  const int ch = static_cast<int>(rem % QUADS) * 4;
+  const size_t row = idx / col_quads;
+  const size_t local_q = idx % col_quads;
+  const size_t global_q = static_cast<size_t>(a.col_start / 4) + local_q;
+  const int tap = static_cast<int>(global_q / QUADS);
+  const int ch = static_cast<int>(global_q % QUADS) * 4;
   const size_t src_off = ((size_t)a.row_offset + row) * H + ch;
-  const size_t dst_off = (row * TAP_COUNT + tap) * H + ch;
+  const size_t dst_off = row * static_cast<size_t>(a.col_len) + local_q * 4;
   store4_half(a.dst + dst_off, load4(a.taps[tap], src_off, a.dt[tap]));
 }
 
@@ -1365,7 +1640,7 @@ struct QkMultiArgs {
   MultiKvSlot slots[MAX_MULTI_SLOTS];
 };
 
-__global__ void __launch_bounds__(QK_THREADS) qk_norm_rope_multi_kernel(const QkMultiArgs a) {
+template <int ROPE_MODE> __global__ void __launch_bounds__(QK_THREADS) qk_norm_rope_multi_kernel(const QkMultiArgs a) {
   const int item = blockIdx.x * QK_WARPS + threadIdx.x / WARP;
   const int lane = threadIdx.x % WARP;
   if (item >= a.total_rows * a.heads) {
@@ -1373,29 +1648,36 @@ __global__ void __launch_bounds__(QK_THREADS) qk_norm_rope_multi_kernel(const Qk
   }
   const int row = item / a.heads;
   const int head = item % a.heads;
-  int si = 0;
+  __half *ring_k = a.slots[0].ring_k;
+  __half *ring_v = a.slots[0].ring_v;
+  const int32_t *pos0 = a.slots[0].pos0;
+  int32_t row_off = a.slots[0].row_offset;
+  int32_t slot_rows = a.slots[0].rows;
 #pragma unroll
   for (int i = 1; i < MAX_MULTI_SLOTS; ++i) {
     if (i < a.n_slots && row >= a.slots[i].row_offset) {
-      si = i;
+      ring_k = a.slots[i].ring_k;
+      ring_v = a.slots[i].ring_v;
+      pos0 = a.slots[i].pos0;
+      row_off = a.slots[i].row_offset;
+      slot_rows = a.slots[i].rows;
     }
   }
-  const MultiKvSlot &sl = a.slots[si];
-  const int local_row = row - sl.row_offset;
-  if (local_row >= sl.rows) {
+  const int local_row = row - row_off;
+  if (local_row >= slot_rows) {
     return;
   }
   const size_t x_src = (size_t)row * a.x_stride + (size_t)head * HEAD_DIM;
-  const int pos = *sl.pos0 + local_row;
+  const int pos = *pos0 + local_row;
   const float fpos = static_cast<float>(pos);
   const int drow = ((pos % a.ring_cap) + a.ring_cap) % a.ring_cap;
   const size_t dst = ((size_t)drow * a.heads + head) * HEAD_DIM;
-  qk_norm_rope_head(a.x, x_src, a.x_dt, a.w, fpos, a.eps, lane, sl.ring_k + dst);
-  if (sl.ring_v != nullptr) {
+  qk_norm_rope_head<ROPE_MODE>(a.x, x_src, a.x_dt, a.w, fpos, a.eps, lane, ring_k + dst);
+  if (ring_v != nullptr) {
     const size_t v_src = (size_t)row * a.v_stride + (size_t)head * HEAD_DIM;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      sl.ring_v[dst + lane + j * WARP] = __float2half_rn(load1(a.v, v_src + lane + j * WARP, a.v_dt));
+      ring_v[dst + lane + j * WARP] = __float2half_rn(load1(a.v, v_src + lane + j * WARP, a.v_dt));
     }
   }
 }
@@ -1416,7 +1698,7 @@ struct QkvSplitMultiArgs {
   int32_t pad;
 };
 
-__global__ void __launch_bounds__(QK_THREADS) qkv_split_multi_kernel(const QkvSplitMultiArgs a) {
+template <int ROPE_MODE> __global__ void __launch_bounds__(QK_THREADS) qkv_split_multi_kernel(const QkvSplitMultiArgs a) {
   const int total_rows = a.n_slots * BLOCK;
   const int total_heads = a.q_heads + 2 * a.kv_heads;
   const int item = blockIdx.x * QK_WARPS + threadIdx.x / WARP;
@@ -1448,11 +1730,11 @@ __global__ void __launch_bounds__(QK_THREADS) qkv_split_multi_kernel(const QkvSp
   const float fpos = static_cast<float>(*pos_ptr + local_row);
   if (h < a.q_heads) {
     const size_t dst = ((size_t)row * a.q_heads + h) * HEAD_DIM;
-    qk_norm_rope_head(a.qkv, src, a.dt, a.q_w, fpos, a.eps, lane, a.q_out + dst);
+    qk_norm_rope_head<ROPE_MODE>(a.qkv, src, a.dt, a.q_w, fpos, a.eps, lane, a.q_out + dst);
   } else {
     const int kh = h - a.q_heads;
     const size_t dst = ((size_t)row * a.kv_heads + kh) * HEAD_DIM;
-    qk_norm_rope_head(a.qkv, src, a.dt, a.k_w, fpos, a.eps, lane, a.k_out + dst);
+    qk_norm_rope_head<ROPE_MODE>(a.qkv, src, a.dt, a.k_w, fpos, a.eps, lane, a.k_out + dst);
   }
 }
 
@@ -1476,6 +1758,8 @@ struct MultiAttnArgs {
   int32_t kv_heads;
   int32_t splits;
   float scale;
+  int32_t is_causal;
+  int32_t pad;
   MultiAttnSlot slots[MAX_MULTI_SLOTS];
 };
 
@@ -1494,7 +1778,8 @@ __device__ __forceinline__ const __half *multi_attn_key_row(const MultiAttnSlot 
   return blk + ((size_t)(j - n_ctx) * kv_heads + kvh) * HEAD_DIM;
 }
 
-__global__ void __launch_bounds__(AT_THREADS) block_attn_multi_kernel(const MultiAttnArgs a) {
+template <int GQA_N> __global__ void __launch_bounds__(AT_THREADS) block_attn_multi_kernel(const MultiAttnArgs a) {
+  constexpr int SUBGROUPS = GQA_N / AT_GQA_SUB;
   using HFragA = wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major>;
   using HFragBc = wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major>;
   using HFragBr = wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major>;
@@ -1511,10 +1796,10 @@ __global__ void __launch_bounds__(AT_THREADS) block_attn_multi_kernel(const Mult
   const int hg = blockIdx.y;
   const int qb = blockIdx.z;
   const MultiAttnSlot &sl = a.slots[qb];
-  const int kvh = hg / AT_SUBGROUPS;
-  const int hg_count = a.kv_heads * AT_SUBGROUPS;
+  const int kvh = hg / SUBGROUPS;
+  const int hg_count = a.kv_heads * SUBGROUPS;
   const int group_idx = qb * hg_count + hg;
-  const int heads = a.kv_heads * GQA;
+  const int heads = a.kv_heads * GQA_N;
   const int warp = threadIdx.x / WARP;
   const int lane = threadIdx.x % WARP;
   const int n_ctx = multi_attn_ctx_rows(sl);
@@ -1581,7 +1866,8 @@ __global__ void __launch_bounds__(AT_THREADS) block_attn_multi_kernel(const Mult
     const int qr = warp * AT_ROWS_PER_WARP + rr;
     const int r_local = qr % AT_Q_TILE;
     const int j = j0 + lane;
-    const bool visible = j < n_total && (j >= n_ctx || r_local + n_ctx - j < WINDOW);
+    const bool visible =
+        j < n_total && (j >= n_ctx || r_local + n_ctx - j < WINDOW) && (!a.is_causal || j <= n_ctx + r_local);
     const float sv = visible ? (ss0[qr * AT_S_LD + lane] + ss1[qr * AT_S_LD + lane]) * a.scale : -INFINITY;
     const float mx = warp_max(sv);
     const float p = mx == -INFINITY ? 0.0f : __expf(sv - mx);
@@ -1618,8 +1904,10 @@ __global__ void __launch_bounds__(AT_THREADS) block_attn_multi_kernel(const Mult
   }
 }
 
+template <int GQA_N>
 __global__ void __launch_bounds__(AT_MERGE_THREADS) block_attn_multi_merge_kernel(const MultiAttnArgs a) {
-  const int hg_count = a.kv_heads * AT_SUBGROUPS;
+  constexpr int SUBGROUPS = GQA_N / AT_GQA_SUB;
+  const int hg_count = a.kv_heads * SUBGROUPS;
   const int hg = blockIdx.x;
   const int qb = blockIdx.y / AT_ROWS;
   const int qr = blockIdx.y % AT_ROWS;
@@ -1645,7 +1933,7 @@ __global__ void __launch_bounds__(AT_MERGE_THREADS) block_attn_multi_merge_kerne
     l = fmaf(ls, w, l);
     o = fmaf(a.part_o[row * HEAD_DIM + d], w, o);
   }
-  const int heads = a.kv_heads * GQA;
+  const int heads = a.kv_heads * GQA_N;
   const int head = hg * AT_GQA_SUB + qr / AT_Q_TILE;
   a.out[((size_t)r_global * heads + head) * HEAD_DIM + d] = __float2half_rn(l > 0.0f ? o / l : 0.0f);
 }
@@ -1659,6 +1947,8 @@ struct PackMultiTapsArgs {
   int32_t src_offsets[MAX_MULTI_SLOTS];
   int32_t dst_offsets[MAX_MULTI_SLOTS];
   int32_t rows[MAX_MULTI_SLOTS];
+  int32_t col_start;
+  int32_t col_len;
   int32_t pad;
 };
 
@@ -1666,12 +1956,12 @@ template <int H>
 __global__ void __launch_bounds__(PACK_THREADS) pack_multi_taps_kernel(const PackMultiTapsArgs a) {
   constexpr int QUADS = H / 4;
   const size_t idx = (size_t)blockIdx.x * PACK_THREADS + threadIdx.x;
-  const size_t row_quads = TAP_COUNT * QUADS;
-  if (idx >= (size_t)a.total_rows * row_quads) {
+  const size_t col_quads = static_cast<size_t>(a.col_len / 4);
+  if (idx >= (size_t)a.total_rows * col_quads) {
     return;
   }
-  const int dst_row = static_cast<int>(idx / row_quads);
-  const size_t rem = idx % row_quads;
+  const int dst_row = static_cast<int>(idx / col_quads);
+  const size_t local_q = idx % col_quads;
   int dst_off_s = a.dst_offsets[0];
   int rows_s = a.rows[0];
   int src_off_s = a.src_offsets[0];
@@ -1687,8 +1977,9 @@ __global__ void __launch_bounds__(PACK_THREADS) pack_multi_taps_kernel(const Pac
   if (local_row >= rows_s) {
     return;
   }
-  const int tap = static_cast<int>(rem / QUADS);
-  const int ch = static_cast<int>(rem % QUADS) * 4;
+  const size_t global_q = static_cast<size_t>(a.col_start / 4) + local_q;
+  const int tap = static_cast<int>(global_q / QUADS);
+  const int ch = static_cast<int>(global_q % QUADS) * 4;
   const void *tap_ptr = a.taps[0];
   int32_t tap_dt = a.dt[0];
 #pragma unroll
@@ -1699,7 +1990,7 @@ __global__ void __launch_bounds__(PACK_THREADS) pack_multi_taps_kernel(const Pac
     }
   }
   const size_t src_off = (size_t)(src_off_s + local_row) * H + ch;
-  const size_t dst_off = ((size_t)dst_row * TAP_COUNT + tap) * H + ch;
+  const size_t dst_off = (size_t)dst_row * static_cast<size_t>(a.col_len) + local_q * 4;
   store4_half(a.dst + dst_off, load4(tap_ptr, src_off, tap_dt));
 }
 
@@ -1731,6 +2022,40 @@ __global__ void __launch_bounds__(PACK_THREADS) pack_multi_block_embeds_kernel(c
   }
 }
 
+struct EmbedPackBlockArgs {
+  const __half *table;
+  const uint32_t *anchor_ids;
+  const void *mask;
+  float *dst;
+  uint32_t vocab;
+  int32_t n_slots;
+  int32_t mask_dt;
+  int32_t pad;
+};
+
+template <int H>
+__global__ void __launch_bounds__(PACK_THREADS) embed_and_pack_block_kernel(const EmbedPackBlockArgs a) {
+  constexpr int QUADS = H / 4;
+  const int slot = blockIdx.x;
+  if (slot >= a.n_slots) {
+    return;
+  }
+  uint32_t tok = a.anchor_ids[slot];
+  if (tok >= a.vocab) {
+    tok = 0u;
+  }
+  float *dst_slot = a.dst + (size_t)(slot * BLOCK) * H;
+  for (int idx = threadIdx.x; idx < QUADS; idx += PACK_THREADS) {
+    const int ch = idx * 4;
+    *reinterpret_cast<float4 *>(dst_slot + ch) = load4(a.table, (size_t)tok * H + ch, DT_F16);
+    const float4 mv = load4(a.mask, ch, a.mask_dt);
+#pragma unroll
+    for (int r = 1; r < BLOCK; ++r) {
+      *reinterpret_cast<float4 *>(dst_slot + (size_t)r * H + ch) = mv;
+    }
+  }
+}
+
 } // namespace
 
 extern "C" int32_t mistralrs_glm5_drafter_dyn_conv_h(const ConvArgs *a, int32_t hidden, cudaStream_t stream) {
@@ -1745,6 +2070,11 @@ extern "C" int32_t mistralrs_glm5_drafter_dyn_conv_h(const ConvArgs *a, int32_t 
   if (hidden == HIDDEN_2560) {
     const int blocks = (a->rows * (HIDDEN_2560 / 4) + CONV_THREADS - 1) / CONV_THREADS;
     dyn_conv_kernel<HIDDEN_2560><<<blocks, CONV_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (hidden == HIDDEN_2048) {
+    const int blocks = (a->rows * (HIDDEN_2048 / 4) + CONV_THREADS - 1) / CONV_THREADS;
+    dyn_conv_kernel<HIDDEN_2048><<<blocks, CONV_THREADS, 0, stream>>>(*a);
     return cudaGetLastError();
   }
   return cudaErrorInvalidValue;
@@ -1776,6 +2106,10 @@ extern "C" int32_t mistralrs_glm5_drafter_conv_add_rms_norm_h(const ConvAddNormA
     dyn_conv_add_rms_norm_kernel<HIDDEN_2560, NORM_THREADS_2560><<<a->rows, NORM_THREADS_2560, 0, stream>>>(*a);
     return cudaGetLastError();
   }
+  if (hidden == HIDDEN_2048) {
+    dyn_conv_add_rms_norm_kernel<HIDDEN_2048, NORM_THREADS><<<a->rows, NORM_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
   return cudaErrorInvalidValue;
 }
 
@@ -1783,45 +2117,95 @@ extern "C" int32_t mistralrs_glm5_drafter_conv_add_rms_norm(const ConvAddNormArg
   return mistralrs_glm5_drafter_conv_add_rms_norm_h(a, HIDDEN, stream);
 }
 
-extern "C" int32_t mistralrs_glm5_drafter_qk_norm_rope(const QkArgs *a, cudaStream_t stream) {
+extern "C" int32_t mistralrs_glm5_drafter_qk_norm_rope_theta(const QkArgs *a, int32_t rope_mode, cudaStream_t stream) {
   if (a->rows < 1 || a->heads < 1 || a->x_stride < a->heads * HEAD_DIM ||
       (a->out_v != nullptr && a->v_stride < a->heads * HEAD_DIM)) {
     return cudaErrorInvalidValue;
   }
   const int blocks = (a->rows * a->heads + QK_WARPS - 1) / QK_WARPS;
-  qk_norm_rope_kernel<<<blocks, QK_THREADS, 0, stream>>>(*a);
-  return cudaGetLastError();
+  if (rope_mode == ROPE_THETA_1E4) {
+    qk_norm_rope_kernel<ROPE_THETA_1E4><<<blocks, QK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (rope_mode == ROPE_THETA_1E7) {
+    qk_norm_rope_kernel<ROPE_THETA_1E7><<<blocks, QK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
 }
 
-extern "C" int32_t mistralrs_glm5_drafter_qk_norm_rope_multi(const QkMultiArgs *a, cudaStream_t stream) {
+extern "C" int32_t mistralrs_glm5_drafter_qk_norm_rope(const QkArgs *a, cudaStream_t stream) {
+  return mistralrs_glm5_drafter_qk_norm_rope_theta(a, ROPE_THETA_1E4, stream);
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_qk_norm_rope_multi_theta(const QkMultiArgs *a,
+                                                                   int32_t rope_mode,
+                                                                   cudaStream_t stream) {
   if (a->total_rows < 1 || a->heads < 1 || a->ring_cap < 1 || a->n_slots < 1 || a->n_slots > MAX_MULTI_SLOTS ||
       a->x_stride < a->heads * HEAD_DIM || (a->v != nullptr && a->v_stride < a->heads * HEAD_DIM)) {
     return cudaErrorInvalidValue;
   }
   const int blocks = (a->total_rows * a->heads + QK_WARPS - 1) / QK_WARPS;
-  qk_norm_rope_multi_kernel<<<blocks, QK_THREADS, 0, stream>>>(*a);
-  return cudaGetLastError();
+  if (rope_mode == ROPE_THETA_1E4) {
+    qk_norm_rope_multi_kernel<ROPE_THETA_1E4><<<blocks, QK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (rope_mode == ROPE_THETA_1E7) {
+    qk_norm_rope_multi_kernel<ROPE_THETA_1E7><<<blocks, QK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
 }
 
-extern "C" int32_t mistralrs_glm5_drafter_qkv_split(const QkvSplitArgs *a, cudaStream_t stream) {
+extern "C" int32_t mistralrs_glm5_drafter_qk_norm_rope_multi(const QkMultiArgs *a, cudaStream_t stream) {
+  return mistralrs_glm5_drafter_qk_norm_rope_multi_theta(a, ROPE_THETA_1E4, stream);
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_qkv_split_theta(const QkvSplitArgs *a,
+                                                          int32_t rope_mode,
+                                                          cudaStream_t stream) {
   if (a->rows < 1 || a->q_heads < 1 || a->kv_heads < 1) {
     return cudaErrorInvalidValue;
   }
   const int total_heads = a->q_heads + 2 * a->kv_heads;
   const int blocks = (a->rows * total_heads + QK_WARPS - 1) / QK_WARPS;
-  qkv_split_kernel<<<blocks, QK_THREADS, 0, stream>>>(*a);
-  return cudaGetLastError();
+  if (rope_mode == ROPE_THETA_1E4) {
+    qkv_split_kernel<ROPE_THETA_1E4><<<blocks, QK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (rope_mode == ROPE_THETA_1E7) {
+    qkv_split_kernel<ROPE_THETA_1E7><<<blocks, QK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
 }
 
-extern "C" int32_t mistralrs_glm5_drafter_qkv_split_multi(const QkvSplitMultiArgs *a, cudaStream_t stream) {
+extern "C" int32_t mistralrs_glm5_drafter_qkv_split(const QkvSplitArgs *a, cudaStream_t stream) {
+  return mistralrs_glm5_drafter_qkv_split_theta(a, ROPE_THETA_1E4, stream);
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_qkv_split_multi_theta(const QkvSplitMultiArgs *a,
+                                                                int32_t rope_mode,
+                                                                cudaStream_t stream) {
   if (a->n_slots < 1 || a->n_slots > MAX_MULTI_SLOTS || a->q_heads < 1 || a->kv_heads < 1) {
     return cudaErrorInvalidValue;
   }
   const int total_rows = a->n_slots * BLOCK;
   const int total_heads = a->q_heads + 2 * a->kv_heads;
   const int blocks = (total_rows * total_heads + QK_WARPS - 1) / QK_WARPS;
-  qkv_split_multi_kernel<<<blocks, QK_THREADS, 0, stream>>>(*a);
-  return cudaGetLastError();
+  if (rope_mode == ROPE_THETA_1E4) {
+    qkv_split_multi_kernel<ROPE_THETA_1E4><<<blocks, QK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (rope_mode == ROPE_THETA_1E7) {
+    qkv_split_multi_kernel<ROPE_THETA_1E7><<<blocks, QK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_qkv_split_multi(const QkvSplitMultiArgs *a, cudaStream_t stream) {
+  return mistralrs_glm5_drafter_qkv_split_multi_theta(a, ROPE_THETA_1E4, stream);
 }
 
 extern "C" int32_t mistralrs_glm5_drafter_w8_quantize(const QuantArgs *a, cudaStream_t stream) {
@@ -1831,6 +2215,46 @@ extern "C" int32_t mistralrs_glm5_drafter_w8_quantize(const QuantArgs *a, cudaSt
   const size_t groups = (size_t)a->n * (a->k / W8_GROUP);
   const size_t blocks = (groups + QUANT_WARPS - 1) / QUANT_WARPS;
   w8_quantize_kernel<<<static_cast<unsigned int>(blocks), QUANT_THREADS, 0, stream>>>(*a);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_w4_quantize(const QuantW4Args *a, cudaStream_t stream) {
+  if (a->n < 1 || a->n % LIN_CTA_N != 0 || a->k < 1 || a->k % W4_GROUP != 0) {
+    return cudaErrorInvalidValue;
+  }
+  const size_t groups = (size_t)a->n * (a->k / W4_GROUP);
+  const size_t blocks = (groups + QUANT_WARPS - 1) / QUANT_WARPS;
+  w4_quantize_kernel<<<static_cast<unsigned int>(blocks), QUANT_THREADS, 0, stream>>>(*a);
+  return cudaGetLastError();
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_linear_m8_w4(const LinArgs *a, cudaStream_t stream) {
+  if (a->m < 1 || a->m > LIN_MAX_M || a->n < 1 || a->n % LIN_W8_N_ALIGN != 0 || a->k < 1 || a->k % W4_GROUP != 0 ||
+      a->scales == nullptr || a->splits < 1 || a->steps_per_split * a->splits < a->k / W4_GROUP ||
+      (a->splits > 1 && a->part == nullptr)) {
+    return cudaErrorInvalidValue;
+  }
+  LinArgs b = *a;
+  if (a->splits == 1) {
+    b.part = nullptr;
+  }
+  const dim3 grid(a->n / LIN_CTA_N, a->splits);
+  const int mt = (b.m + LIN_M_TILE - 1) / LIN_M_TILE;
+  switch (mt) {
+    case 1: linear_tc_w4_kernel<1><<<grid, LIN_THREADS, 0, stream>>>(b); break;
+    case 2: linear_tc_w4_kernel<2><<<grid, LIN_THREADS, 0, stream>>>(b); break;
+    case 3: linear_tc_w4_kernel<3><<<grid, LIN_THREADS, 0, stream>>>(b); break;
+    case 4: linear_tc_w4_kernel<4><<<grid, LIN_THREADS, 0, stream>>>(b); break;
+    case 5: linear_tc_w4_kernel<5><<<grid, LIN_THREADS, 0, stream>>>(b); break;
+    case 6: linear_tc_w4_kernel<6><<<grid, LIN_THREADS, 0, stream>>>(b); break;
+    case 7: linear_tc_w4_kernel<7><<<grid, LIN_THREADS, 0, stream>>>(b); break;
+    default: linear_tc_w4_kernel<8><<<grid, LIN_THREADS, 0, stream>>>(b); break;
+  }
+  if (b.splits > 1) {
+    const int total = b.m * b.n;
+    const int blocks = (total + LIN_SPLITK_THREADS - 1) / LIN_SPLITK_THREADS;
+    linear_splitk_reduce_kernel<<<blocks, LIN_SPLITK_THREADS, 0, stream>>>(b);
+  }
   return cudaGetLastError();
 }
 
@@ -1902,19 +2326,43 @@ extern "C" int32_t mistralrs_glm5_drafter_selector(const SelectorArgs *a, int32_
   return cudaGetLastError();
 }
 
-extern "C" int32_t mistralrs_glm5_drafter_block_attn(const AttnArgs *a, cudaStream_t stream) {
+extern "C" int32_t mistralrs_glm5_drafter_block_attn_gqa(const AttnArgs *a, int32_t gqa, cudaStream_t stream) {
   if (a->cap < 1 || a->kv_heads < 1 || a->q_rows < 1 || a->q_rows > LIN_MAX_M ||
       a->splits != (std::min(a->cap, WINDOW - 1) + a->q_rows + AT_KEYS - 1) / AT_KEYS) {
     return cudaErrorInvalidValue;
   }
-  const int hg_count = a->kv_heads * AT_SUBGROUPS;
   const int q_blocks = (a->q_rows + AT_Q_TILE - 1) / AT_Q_TILE;
-  block_attn_kernel<<<dim3(a->splits, hg_count, q_blocks), AT_THREADS, 0, stream>>>(*a);
-  block_attn_merge_kernel<<<dim3(hg_count, q_blocks * AT_ROWS, HEAD_DIM / AT_MERGE_THREADS), AT_MERGE_THREADS, 0, stream>>>(*a);
-  return cudaGetLastError();
+  if (gqa == GQA) {
+    const int hg_count = a->kv_heads * (GQA / AT_GQA_SUB);
+    block_attn_kernel<GQA><<<dim3(a->splits, hg_count, q_blocks), AT_THREADS, 0, stream>>>(*a);
+    block_attn_merge_kernel<GQA><<<dim3(hg_count, q_blocks * AT_ROWS, HEAD_DIM / AT_MERGE_THREADS), AT_MERGE_THREADS, 0,
+                                   stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (gqa == GQA_8) {
+    const int hg_count = a->kv_heads * (GQA_8 / AT_GQA_SUB);
+    block_attn_kernel<GQA_8><<<dim3(a->splits, hg_count, q_blocks), AT_THREADS, 0, stream>>>(*a);
+    block_attn_merge_kernel<GQA_8><<<dim3(hg_count, q_blocks * AT_ROWS, HEAD_DIM / AT_MERGE_THREADS), AT_MERGE_THREADS,
+                                     0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (gqa == GQA_2) {
+    const int hg_count = a->kv_heads * (GQA_2 / AT_GQA_SUB);
+    block_attn_kernel<GQA_2><<<dim3(a->splits, hg_count, q_blocks), AT_THREADS, 0, stream>>>(*a);
+    block_attn_merge_kernel<GQA_2><<<dim3(hg_count, q_blocks * AT_ROWS, HEAD_DIM / AT_MERGE_THREADS), AT_MERGE_THREADS,
+                                     0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
 }
 
-extern "C" int32_t mistralrs_glm5_drafter_block_attn_multi(const MultiAttnArgs *a, cudaStream_t stream) {
+extern "C" int32_t mistralrs_glm5_drafter_block_attn(const AttnArgs *a, cudaStream_t stream) {
+  return mistralrs_glm5_drafter_block_attn_gqa(a, GQA, stream);
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_block_attn_multi_gqa(const MultiAttnArgs *a,
+                                                               int32_t gqa,
+                                                               cudaStream_t stream) {
   if (a->n_slots < 1 || a->n_slots > MAX_MULTI_SLOTS || a->kv_heads < 1 || a->splits < 1) {
     return cudaErrorInvalidValue;
   }
@@ -1923,30 +2371,55 @@ extern "C" int32_t mistralrs_glm5_drafter_block_attn_multi(const MultiAttnArgs *
       return cudaErrorInvalidValue;
     }
   }
-  const int hg_count = a->kv_heads * AT_SUBGROUPS;
-  block_attn_multi_kernel<<<dim3(a->splits, hg_count, a->n_slots), AT_THREADS, 0, stream>>>(*a);
-  block_attn_multi_merge_kernel<<<dim3(hg_count, a->n_slots * AT_ROWS, HEAD_DIM / AT_MERGE_THREADS), AT_MERGE_THREADS, 0,
-                                  stream>>>(*a);
-  return cudaGetLastError();
+  if (gqa == GQA) {
+    const int hg_count = a->kv_heads * (GQA / AT_GQA_SUB);
+    block_attn_multi_kernel<GQA><<<dim3(a->splits, hg_count, a->n_slots), AT_THREADS, 0, stream>>>(*a);
+    block_attn_multi_merge_kernel<GQA><<<dim3(hg_count, a->n_slots * AT_ROWS, HEAD_DIM / AT_MERGE_THREADS),
+                                         AT_MERGE_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (gqa == GQA_8) {
+    const int hg_count = a->kv_heads * (GQA_8 / AT_GQA_SUB);
+    block_attn_multi_kernel<GQA_8><<<dim3(a->splits, hg_count, a->n_slots), AT_THREADS, 0, stream>>>(*a);
+    block_attn_multi_merge_kernel<GQA_8><<<dim3(hg_count, a->n_slots * AT_ROWS, HEAD_DIM / AT_MERGE_THREADS),
+                                           AT_MERGE_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (gqa == GQA_2) {
+    const int hg_count = a->kv_heads * (GQA_2 / AT_GQA_SUB);
+    block_attn_multi_kernel<GQA_2><<<dim3(a->splits, hg_count, a->n_slots), AT_THREADS, 0, stream>>>(*a);
+    block_attn_multi_merge_kernel<GQA_2><<<dim3(hg_count, a->n_slots * AT_ROWS, HEAD_DIM / AT_MERGE_THREADS),
+                                           AT_MERGE_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_block_attn_multi(const MultiAttnArgs *a, cudaStream_t stream) {
+  return mistralrs_glm5_drafter_block_attn_multi_gqa(a, GQA, stream);
 }
 
 extern "C" int32_t mistralrs_glm5_drafter_pack_taps_h(const PackTapsArgs *a, int32_t hidden, cudaStream_t stream) {
-  if (a->rows < 1 || a->row_offset < 0) {
+  if (hidden != HIDDEN && hidden != HIDDEN_2560 && hidden != HIDDEN_2048) {
     return cudaErrorInvalidValue;
   }
+  const int32_t full_cols = TAP_COUNT * hidden;
+  if (a->rows < 1 || a->row_offset < 0 || a->col_start < 0 || a->col_len < 4 || a->col_start % 4 != 0 ||
+      a->col_len % 4 != 0 || a->col_len > full_cols || a->col_start > full_cols - a->col_len) {
+    return cudaErrorInvalidValue;
+  }
+  const size_t quads = (size_t)a->rows * static_cast<size_t>(a->col_len / 4);
+  const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
   if (hidden == HIDDEN) {
-    const size_t quads = (size_t)a->rows * TAP_COUNT * (HIDDEN / 4);
-    const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
     pack_taps_kernel<HIDDEN><<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
     return cudaGetLastError();
   }
   if (hidden == HIDDEN_2560) {
-    const size_t quads = (size_t)a->rows * TAP_COUNT * (HIDDEN_2560 / 4);
-    const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
     pack_taps_kernel<HIDDEN_2560><<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
     return cudaGetLastError();
   }
-  return cudaErrorInvalidValue;
+  pack_taps_kernel<HIDDEN_2048><<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
+  return cudaGetLastError();
 }
 
 extern "C" int32_t mistralrs_glm5_drafter_pack_taps(const PackTapsArgs *a, cudaStream_t stream) {
@@ -1956,22 +2429,27 @@ extern "C" int32_t mistralrs_glm5_drafter_pack_taps(const PackTapsArgs *a, cudaS
 extern "C" int32_t mistralrs_glm5_drafter_pack_multi_taps_h(const PackMultiTapsArgs *a,
                                                             int32_t hidden,
                                                             cudaStream_t stream) {
-  if (a->total_rows < 1 || a->n_slots < 1 || a->n_slots > MAX_MULTI_SLOTS) {
+  if (hidden != HIDDEN && hidden != HIDDEN_2560 && hidden != HIDDEN_2048) {
     return cudaErrorInvalidValue;
   }
+  const int32_t full_cols = TAP_COUNT * hidden;
+  if (a->total_rows < 1 || a->n_slots < 1 || a->n_slots > MAX_MULTI_SLOTS || a->col_start < 0 || a->col_len < 4 ||
+      a->col_start % 4 != 0 || a->col_len % 4 != 0 || a->col_len > full_cols ||
+      a->col_start > full_cols - a->col_len) {
+    return cudaErrorInvalidValue;
+  }
+  const size_t quads = (size_t)a->total_rows * static_cast<size_t>(a->col_len / 4);
+  const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
   if (hidden == HIDDEN) {
-    const size_t quads = (size_t)a->total_rows * TAP_COUNT * (HIDDEN / 4);
-    const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
     pack_multi_taps_kernel<HIDDEN><<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
     return cudaGetLastError();
   }
   if (hidden == HIDDEN_2560) {
-    const size_t quads = (size_t)a->total_rows * TAP_COUNT * (HIDDEN_2560 / 4);
-    const size_t blocks = (quads + PACK_THREADS - 1) / PACK_THREADS;
     pack_multi_taps_kernel<HIDDEN_2560><<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
     return cudaGetLastError();
   }
-  return cudaErrorInvalidValue;
+  pack_multi_taps_kernel<HIDDEN_2048><<<static_cast<unsigned int>(blocks), PACK_THREADS, 0, stream>>>(*a);
+  return cudaGetLastError();
 }
 
 extern "C" int32_t mistralrs_glm5_drafter_pack_multi_taps(const PackMultiTapsArgs *a, cudaStream_t stream) {
@@ -1989,6 +2467,11 @@ extern "C" int32_t mistralrs_glm5_drafter_pack_embeds_h(const PackEmbedsArgs *a,
   if (hidden == HIDDEN_2560) {
     const int blocks = ((HIDDEN_2560 / 4) + PACK_THREADS - 1) / PACK_THREADS;
     pack_block_embeds_kernel<HIDDEN_2560><<<blocks, PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (hidden == HIDDEN_2048) {
+    const int blocks = ((HIDDEN_2048 / 4) + PACK_THREADS - 1) / PACK_THREADS;
+    pack_block_embeds_kernel<HIDDEN_2048><<<blocks, PACK_THREADS, 0, stream>>>(*a);
     return cudaGetLastError();
   }
   return cudaErrorInvalidValue;
@@ -2014,9 +2497,35 @@ extern "C" int32_t mistralrs_glm5_drafter_pack_multi_embeds_h(const PackMultiEmb
     pack_multi_block_embeds_kernel<HIDDEN_2560><<<dim3(blocks, a->n_slots), PACK_THREADS, 0, stream>>>(*a);
     return cudaGetLastError();
   }
+  if (hidden == HIDDEN_2048) {
+    const int blocks = ((HIDDEN_2048 / 4) + PACK_THREADS - 1) / PACK_THREADS;
+    pack_multi_block_embeds_kernel<HIDDEN_2048><<<dim3(blocks, a->n_slots), PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
   return cudaErrorInvalidValue;
 }
 
 extern "C" int32_t mistralrs_glm5_drafter_pack_multi_embeds(const PackMultiEmbedsArgs *a, cudaStream_t stream) {
   return mistralrs_glm5_drafter_pack_multi_embeds_h(a, HIDDEN, stream);
+}
+
+extern "C" int32_t mistralrs_glm5_drafter_embed_pack_h(const EmbedPackBlockArgs *a,
+                                                       int32_t hidden,
+                                                       cudaStream_t stream) {
+  if (a->n_slots < 1 || a->n_slots > MAX_MULTI_SLOTS || a->vocab == 0u) {
+    return cudaErrorInvalidValue;
+  }
+  if (hidden == HIDDEN) {
+    embed_and_pack_block_kernel<HIDDEN><<<a->n_slots, PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (hidden == HIDDEN_2560) {
+    embed_and_pack_block_kernel<HIDDEN_2560><<<a->n_slots, PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  if (hidden == HIDDEN_2048) {
+    embed_and_pack_block_kernel<HIDDEN_2048><<<a->n_slots, PACK_THREADS, 0, stream>>>(*a);
+    return cudaGetLastError();
+  }
+  return cudaErrorInvalidValue;
 }

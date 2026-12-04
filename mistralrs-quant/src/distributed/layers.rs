@@ -2720,9 +2720,22 @@ impl PreQuantizedExperts {
         {
             // Stacked format with FP8 quantization
             // Keep weights as FP8 using BlockwiseFP8 to leverage native FP8 GEMM in gather_forward
-            let has_fp8_scales = experts_vb.contains_tensor("gate_up_proj.weight_scale_inv");
+            let gu_scale_name = if experts_vb.contains_tensor("gate_up_proj.weight_scale_inv") {
+                Some("gate_up_proj.weight_scale_inv")
+            } else if experts_vb.contains_tensor("gate_up_proj_scale_inv") {
+                Some("gate_up_proj_scale_inv")
+            } else {
+                None
+            };
+            let down_scale_name = if experts_vb.contains_tensor("down_proj.weight_scale_inv") {
+                Some("down_proj.weight_scale_inv")
+            } else if experts_vb.contains_tensor("down_proj_scale_inv") {
+                Some("down_proj_scale_inv")
+            } else {
+                None
+            };
 
-            if has_fp8_scales {
+            if let (Some(gu_scale_name), Some(down_scale_name)) = (gu_scale_name, down_scale_name) {
                 let (weight_block_size, activation_scheme) = match quantization_config {
                     Some(QuantizedConfig::Fp8 {
                         weight_block_size,
@@ -2743,73 +2756,115 @@ impl PreQuantizedExperts {
                     );
                 }
 
-                // Load gate_up_proj FP8 tensor and scale
-                // Shape: [num_experts, hidden_size, intermediate_size * 2]
-                let gate_up_fp8 = experts_vb.get_with_hints_dtype(
-                    (num_experts, hidden_size, moe_intermediate_size * 2),
-                    "gate_up_proj",
-                    Default::default(),
-                    candle_core::DType::F8E4M3,
-                )?;
-                let gate_up_scale = experts_vb.get_with_hints_dtype(
+                let enk_layout = experts_vb
+                    .tensor_shape("gate_up_proj")
+                    .is_some_and(|s| s == [num_experts, moe_intermediate_size * 2, hidden_size]);
+
+                let (gate_fp8, gate_scale, up_fp8, up_scale, down_fp8, down_scale) = if enk_layout {
+                    let gate_up_fp8 = experts_vb.get_with_hints_dtype(
+                        (num_experts, moe_intermediate_size * 2, hidden_size),
+                        "gate_up_proj",
+                        Default::default(),
+                        candle_core::DType::F8E4M3,
+                    )?;
+                    let gate_up_scale = experts_vb.get_with_hints_dtype(
+                        (
+                            num_experts,
+                            (moe_intermediate_size * 2).div_ceil(weight_block_size[0]),
+                            hidden_size.div_ceil(weight_block_size[1]),
+                        ),
+                        gu_scale_name,
+                        Default::default(),
+                        candle_core::DType::F32,
+                    )?;
+                    let down_fp8 = experts_vb.get_with_hints_dtype(
+                        (num_experts, hidden_size, moe_intermediate_size),
+                        "down_proj",
+                        Default::default(),
+                        candle_core::DType::F8E4M3,
+                    )?;
+                    let down_scale = experts_vb.get_with_hints_dtype(
+                        (
+                            num_experts,
+                            hidden_size.div_ceil(weight_block_size[0]),
+                            moe_intermediate_size.div_ceil(weight_block_size[1]),
+                        ),
+                        down_scale_name,
+                        Default::default(),
+                        candle_core::DType::F32,
+                    )?;
+                    let half_scales = moe_intermediate_size.div_ceil(weight_block_size[0]);
                     (
-                        num_experts,
-                        hidden_size.div_ceil(weight_block_size[0]),
-                        (moe_intermediate_size * 2).div_ceil(weight_block_size[1]),
-                    ),
-                    "gate_up_proj.weight_scale_inv",
-                    Default::default(),
-                    candle_core::DType::F32,
-                )?;
-
-                // Load down_proj FP8 tensor and scale
-                // Shape: [num_experts, intermediate_size, hidden_size]
-                let down_fp8 = experts_vb.get_with_hints_dtype(
-                    (num_experts, moe_intermediate_size, hidden_size),
-                    "down_proj",
-                    Default::default(),
-                    candle_core::DType::F8E4M3,
-                )?;
-                let down_scale = experts_vb.get_with_hints_dtype(
+                        gate_up_fp8
+                            .narrow(1, 0, moe_intermediate_size)?
+                            .contiguous()?,
+                        gate_up_scale.narrow(1, 0, half_scales)?.contiguous()?,
+                        gate_up_fp8
+                            .narrow(1, moe_intermediate_size, moe_intermediate_size)?
+                            .contiguous()?,
+                        gate_up_scale
+                            .narrow(1, half_scales, half_scales)?
+                            .contiguous()?,
+                        down_fp8.contiguous()?,
+                        down_scale.contiguous()?,
+                    )
+                } else {
+                    // Transposed stacked shape: [num_experts, hidden_size, intermediate_size * 2]
+                    let gate_up_fp8 = experts_vb.get_with_hints_dtype(
+                        (num_experts, hidden_size, moe_intermediate_size * 2),
+                        "gate_up_proj",
+                        Default::default(),
+                        candle_core::DType::F8E4M3,
+                    )?;
+                    let gate_up_scale = experts_vb.get_with_hints_dtype(
+                        (
+                            num_experts,
+                            hidden_size.div_ceil(weight_block_size[0]),
+                            (moe_intermediate_size * 2).div_ceil(weight_block_size[1]),
+                        ),
+                        gu_scale_name,
+                        Default::default(),
+                        candle_core::DType::F32,
+                    )?;
+                    let down_fp8 = experts_vb.get_with_hints_dtype(
+                        (num_experts, moe_intermediate_size, hidden_size),
+                        "down_proj",
+                        Default::default(),
+                        candle_core::DType::F8E4M3,
+                    )?;
+                    let down_scale = experts_vb.get_with_hints_dtype(
+                        (
+                            num_experts,
+                            moe_intermediate_size.div_ceil(weight_block_size[0]),
+                            hidden_size.div_ceil(weight_block_size[1]),
+                        ),
+                        down_scale_name,
+                        Default::default(),
+                        candle_core::DType::F32,
+                    )?;
+                    let half_scales = moe_intermediate_size.div_ceil(weight_block_size[1]);
                     (
-                        num_experts,
-                        moe_intermediate_size.div_ceil(weight_block_size[0]),
-                        hidden_size.div_ceil(weight_block_size[1]),
-                    ),
-                    "down_proj.weight_scale_inv",
-                    Default::default(),
-                    candle_core::DType::F32,
-                )?;
+                        gate_up_fp8
+                            .narrow(2, 0, moe_intermediate_size)?
+                            .transpose(1, 2)?
+                            .contiguous()?,
+                        gate_up_scale
+                            .narrow(2, 0, half_scales)?
+                            .transpose(1, 2)?
+                            .contiguous()?,
+                        gate_up_fp8
+                            .narrow(2, moe_intermediate_size, moe_intermediate_size)?
+                            .transpose(1, 2)?
+                            .contiguous()?,
+                        gate_up_scale
+                            .narrow(2, half_scales, half_scales)?
+                            .transpose(1, 2)?
+                            .contiguous()?,
+                        down_fp8.transpose(1, 2)?.contiguous()?,
+                        down_scale.transpose(1, 2)?.contiguous()?,
+                    )
+                };
 
-                // Split gate_up into gate and up
-                let gate_fp8 = gate_up_fp8.narrow(2, 0, moe_intermediate_size)?;
-                let up_fp8 = gate_up_fp8.narrow(2, moe_intermediate_size, moe_intermediate_size)?;
-
-                // Split scales similarly
-                let gate_scale = gate_up_scale.narrow(
-                    2,
-                    0,
-                    moe_intermediate_size.div_ceil(weight_block_size[1]),
-                )?;
-                let up_scale = gate_up_scale.narrow(
-                    2,
-                    moe_intermediate_size.div_ceil(weight_block_size[1]),
-                    moe_intermediate_size.div_ceil(weight_block_size[1]),
-                )?;
-
-                // Transpose to match expected format: [num_experts, N, K]
-                // gate/up: [num_experts, hidden_size, intermediate_size] -> [num_experts, intermediate_size, hidden_size]
-                let gate_fp8 = gate_fp8.transpose(1, 2)?.contiguous()?;
-                let up_fp8 = up_fp8.transpose(1, 2)?.contiguous()?;
-                // down: [num_experts, intermediate_size, hidden_size] -> [num_experts, hidden_size, intermediate_size]
-                let down_fp8 = down_fp8.transpose(1, 2)?.contiguous()?;
-
-                // Transpose scales to match weight layout
-                let gate_scale = gate_scale.transpose(1, 2)?.contiguous()?;
-                let up_scale = up_scale.transpose(1, 2)?.contiguous()?;
-                let down_scale = down_scale.transpose(1, 2)?.contiguous()?;
-
-                // Create BlockwiseFP8Linear for each projection
                 let fused_gate_proj = blockwise_fp8_moe(
                     gate_fp8,
                     gate_scale,
@@ -2906,6 +2961,18 @@ impl PreQuantizedExperts {
             let mut down_fp8_vec = Vec::new();
             let mut down_scale_vec = Vec::new();
 
+            let scale_key = |proj: &str| {
+                let inv = format!("{proj}.weight_scale_inv");
+                if experts_vb.pp(0).contains_tensor(&inv) {
+                    inv
+                } else {
+                    format!("{proj}.weight_scale")
+                }
+            };
+            let gate_s_key = scale_key("gate_proj");
+            let up_s_key = scale_key("up_proj");
+            let down_s_key = scale_key("down_proj");
+
             for i in 0..num_experts {
                 let expert_vb = experts_vb.pp(i);
 
@@ -2921,7 +2988,7 @@ impl PreQuantizedExperts {
                         moe_intermediate_size.div_ceil(weight_block_size[0]),
                         hidden_size.div_ceil(weight_block_size[1]),
                     ),
-                    "gate_proj.weight_scale_inv",
+                    &gate_s_key,
                     Default::default(),
                     candle_core::DType::F32,
                 )?;
@@ -2937,7 +3004,7 @@ impl PreQuantizedExperts {
                         moe_intermediate_size.div_ceil(weight_block_size[0]),
                         hidden_size.div_ceil(weight_block_size[1]),
                     ),
-                    "up_proj.weight_scale_inv",
+                    &up_s_key,
                     Default::default(),
                     candle_core::DType::F32,
                 )?;
@@ -2953,7 +3020,7 @@ impl PreQuantizedExperts {
                         hidden_size.div_ceil(weight_block_size[0]),
                         moe_intermediate_size.div_ceil(weight_block_size[1]),
                     ),
-                    "down_proj.weight_scale_inv",
+                    &down_s_key,
                     Default::default(),
                     candle_core::DType::F32,
                 )?;

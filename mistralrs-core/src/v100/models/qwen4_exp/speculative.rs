@@ -44,6 +44,10 @@ use crate::speculative::{
 };
 #[cfg(feature = "v100")]
 use crate::speculative::{
+    driver::{
+        is_greedy_chain_prep_request, is_sparse_chain_prep_request,
+        take_greedy_chain_verify_request, take_sparse_chain_verify_request,
+    },
     verifier::{can_greedy_device_verify, sparse_rejection_plan},
     MtpDraftSamplingMethod, SpeculativeTapRouting,
 };
@@ -88,6 +92,8 @@ const MAX_MTP_CHAIN_GRAPH_ENTRIES: usize = 12;
 const MTP_CHAIN_BATCH_BUCKETS: [usize; 4] = [1, 4, 8, 16];
 #[cfg(all(feature = "cuda", feature = "v100"))]
 const MTP_GREEDY_ROW_PARAMS: [f32; CHAIN_ROW_PARAM_STRIDE] = [1.0, 1.0, 1.0, 0.0];
+#[cfg(feature = "v100")]
+const W4_HEAD_N_ALIGN: usize = 16;
 #[cfg(feature = "cuda")]
 const MIN_MTP_GRAPH_BUCKET_BLOCKS: usize = 2048;
 #[cfg(feature = "cuda")]
@@ -2078,37 +2084,76 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
                 let n_predict = config.n_predict.unwrap_or(max_drafts);
                 if n_predict == 0 || n_predict > max_drafts {
                     candle_core::bail!(
-                        "Qwen3.8 DFlash2 n_predict {n_predict} must be in 1..={max_drafts}."
+                        "Qwen DFlash2 n_predict {n_predict} must be in 1..={max_drafts}."
                     );
                 }
                 let mask_id = Tensor::new(&[dflash_cfg.mask_token_id], &self.text.device)?;
                 let mask_embed = self.text.embed_tokens(&mask_id)?;
-                let drafter = Arc::new(QwenDFlashProposer::load(
+                let mut drafter = QwenDFlashProposer::load(
                     &config,
                     &self.text.device,
                     self.text.drafter_comm(),
                     mask_embed,
-                )?);
+                )?;
+                let mut attached_w4_head = false;
+                if config.draft_lm_head_isq.is_none()
+                    && dflash2::draft_head_w4_enabled(&self.text.device)
+                {
+                    let lm_head = self.text.lm_head();
+                    let weight_f16 = match lm_head.unquant_weight_bias() {
+                        Some((w, None)) => Some(w.to_dtype(DType::F16)?.contiguous()?),
+                        Some((_, Some(_))) => None,
+                        None => lm_head
+                            .dequantize_w()
+                            .ok()
+                            .and_then(|w| w.to_dtype(DType::F16).ok())
+                            .and_then(|w| w.contiguous().ok()),
+                    };
+                    if let Some(w_f16) = weight_f16 {
+                        if let Ok((n, k)) = w_f16.dims2() {
+                            if n >= dflash2::CANDIDATES
+                                && n.is_multiple_of(W4_HEAD_N_ALIGN)
+                                && k == drafter.hidden_size()
+                                && k.is_multiple_of(crate::v100::glm5_drafter::W4_GROUP)
+                            {
+                                let w4 =
+                                    crate::v100::glm5_drafter::DrafterW4Weight::quantize(&w_f16)?;
+                                let peers = self
+                                    .text
+                                    .drafter_comm()
+                                    .and_then(|comm| comm.v100_gather_peers());
+                                drafter = drafter.with_draft_head_w4(w4, peers);
+                                attached_w4_head = true;
+                            }
+                        }
+                    }
+                }
+                let drafter = Arc::new(drafter);
                 self.mtp_n_predict.store(n_predict, Ordering::Relaxed);
                 self.mtp_auto_depth.store(false, Ordering::Relaxed);
                 self.mtp5_ema.lock().expect("mtp5 ema poisoned").reset();
-                self.text.set_dflash_tap_layers(drafter.tap_layers());
+                self.text
+                    .set_dflash_tap_layers(drafter.tap_layers().to_vec());
                 self.text
                     .set_gdn_fast_ring_target_lanes(n_predict.saturating_add(2));
                 self.text.enable_gdn_fast_ring_for_spec()?;
                 self.text.set_store_spec_hidden(true);
-                let draft_head = match config.draft_lm_head_isq {
-                    Some(ty) => Some(self.text.lm_head().clone().apply_isq(
-                        Some(ty),
-                        self.text.device.clone(),
-                        &std::sync::atomic::AtomicUsize::new(0),
-                        None,
-                        mistralrs_quant::QuantizeOntoGuard::new(),
-                    )?),
-                    None if self.text.lm_head().unquant_weight_bias().is_some() => Some(
-                        mistralrs_quant::v100_quantize_linear_w8(self.text.lm_head().clone())?,
-                    ),
-                    None => None,
+                let draft_head = if attached_w4_head {
+                    None
+                } else {
+                    match config.draft_lm_head_isq {
+                        Some(ty) => Some(self.text.lm_head().clone().apply_isq(
+                            Some(ty),
+                            self.text.device.clone(),
+                            &std::sync::atomic::AtomicUsize::new(0),
+                            None,
+                            mistralrs_quant::QuantizeOntoGuard::new(),
+                        )?),
+                        None if self.text.lm_head().unquant_weight_bias().is_some() => Some(
+                            mistralrs_quant::v100_quantize_linear_w8(self.text.lm_head().clone())?,
+                        ),
+                        None => None,
+                    }
                 };
                 *self.draft_lm_head.lock().expect("draft lm_head poisoned") = draft_head;
                 #[cfg(feature = "cuda")]
@@ -2334,6 +2379,76 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
                 .verify_full_logits_from_capture()?
                 .map(|logits| Box::new(ShardedVerifyFullLogits(logits)) as _));
         }
+        #[cfg(feature = "v100")]
+        if is_greedy_chain_prep_request(&ctx) || is_sparse_chain_prep_request(&ctx) {
+            let is_sparse = is_sparse_chain_prep_request(&ctx);
+            let Some(drafter) = self.dflash_proposer() else {
+                return Ok(None);
+            };
+            let Some(capture) = self.text.last_spec_capture() else {
+                return Ok(None);
+            };
+            if capture.taps.len() != drafter.tap_layers().len() {
+                return Ok(None);
+            }
+            let (capture_batch, source_rows, _) = capture.taps[0].dims3()?;
+            let hidden_size = drafter.hidden_size();
+            let flat_taps: Vec<Tensor> = capture
+                .taps
+                .iter()
+                .map(|t| {
+                    t.contiguous()?
+                        .reshape((capture_batch * source_rows, hidden_size))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let tap_refs: [&Tensor; 5] = [
+                &flat_taps[0],
+                &flat_taps[1],
+                &flat_taps[2],
+                &flat_taps[3],
+                &flat_taps[4],
+            ];
+            let draft_head = self.draft_lm_head.lock().expect("draft lm_head poisoned");
+            let head = draft_head.as_ref().unwrap_or_else(|| self.text.lm_head());
+            if is_sparse {
+                let Some(req) = take_sparse_chain_verify_request() else {
+                    return Ok(None);
+                };
+                return Ok(drafter
+                    .try_chain_sparse_b1(&dflash2::SparseChainInputs {
+                        seq_id: req.seq_id,
+                        base_len: req.base_len,
+                        staged_len: req.staged_len,
+                        vocab_bound: req.vocab_bound,
+                        packed_logits: &req.packed_logits,
+                        prev_drafts: &req.prev_drafts,
+                        q_token_ids: req.q_token_ids.as_ref(),
+                        q_probs: req.q_probs.as_ref(),
+                        sampling: req.sampling,
+                        seq_rng: &req.seq_rng,
+                        taps: &tap_refs,
+                        source_rows,
+                        head: &**head,
+                    })?
+                    .map(|handle| Box::new(handle) as Box<dyn SpeculativeProposePreparation>));
+            }
+            let Some(req) = take_greedy_chain_verify_request() else {
+                return Ok(None);
+            };
+            return Ok(drafter
+                .try_chain_greedy_b1(&dflash2::GreedyChainInputs {
+                    seq_id: req.seq_id,
+                    base_len: req.base_len,
+                    staged_len: req.staged_len,
+                    vocab_bound: req.vocab_bound,
+                    packed_logits: &req.packed_logits,
+                    prev_drafts: &req.prev_drafts,
+                    taps: &tap_refs,
+                    source_rows,
+                    head: &**head,
+                })?
+                .map(|handle| Box::new(handle) as Box<dyn SpeculativeProposePreparation>));
+        }
         Ok(None)
     }
 
@@ -2345,17 +2460,52 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
         if let Some(drafter) = self.dflash_proposer() {
             use rand::Rng;
 
+            let steps = ctx.proposal_len.min(dflash2::DRAFTS);
+            let allow_stochastic =
+                drafter.draft_sampling_method() != MtpDraftSamplingMethod::Greedy;
+            if let Some(ready) = ctx
+                .preparation
+                .and_then(|p| p.as_any().downcast_ref::<dflash2::ChainedProposeReady>())
+            {
+                let expected_sampling_key = if allow_stochastic
+                    && ctx.sequences.len() == 1
+                    && !can_greedy_device_verify(ctx.sequences[0])
+                {
+                    sparse_rejection_plan(ctx.sequences[0]).map(|sp| {
+                        (
+                            sp.inverse_temperature.to_bits(),
+                            sp.top_k,
+                            sp.top_p.to_bits(),
+                            sp.min_p.to_bits(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                if ctx.seq_ids == [ready.seq_id]
+                    && ctx.sampled_tokens == [ready.bonus]
+                    && ctx.base_lens == [ready.next_base_len]
+                    && ctx.target_rows == [(0, ready.keep_rows)]
+                    && steps == ready.steps
+                    && steps == ctx.proposal_len
+                    && ready.sampling_key == expected_sampling_key
+                {
+                    return Ok(Some(dflash2::finalize_chained_propose(ready)?));
+                }
+            }
+
             let capture = match self.text.last_spec_capture() {
-                Some(cap) if cap.taps.len() == dflash2::TAP_LAYERS.len() => cap,
+                Some(cap) if cap.taps.len() == drafter.tap_layers().len() => cap,
                 _ => return Ok(None),
             };
             let (capture_batch, source_rows, _) = capture.taps[0].dims3()?;
+            let hidden_size = drafter.hidden_size();
             let flat_taps: Vec<Tensor> = capture
                 .taps
                 .iter()
                 .map(|t| {
                     t.contiguous()?
-                        .reshape((capture_batch * source_rows, dflash2::HIDDEN))
+                        .reshape((capture_batch * source_rows, hidden_size))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let tap_refs: [&Tensor; 5] = [
@@ -2365,15 +2515,6 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
                 &flat_taps[3],
                 &flat_taps[4],
             ];
-            let steps = ctx.proposal_len.min(dflash2::DRAFTS);
-            let anchor_ids = Tensor::from_slice(
-                ctx.sampled_tokens,
-                (ctx.sampled_tokens.len(),),
-                &self.text.device,
-            )?;
-            let anchor_embeds = self.text.embed_tokens(&anchor_ids)?;
-            let allow_stochastic =
-                drafter.draft_sampling_method() != MtpDraftSamplingMethod::Greedy;
             let mut slots = Vec::with_capacity(ctx.seq_ids.len());
             for (i, &seq_id) in ctx.seq_ids.iter().enumerate() {
                 let (batch_idx, count) = ctx.target_rows[i];
@@ -2417,11 +2558,12 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
                         world_size,
                         local_vocab,
                     });
+            let embed_fn = |ids: &Tensor| self.text.embed_tokens(ids);
             let batch = drafter.propose_batch(&QwenDFlashProposeInputs {
                 taps: &tap_refs,
                 source_rows,
                 slots: &slots,
-                anchor_embeds: &anchor_embeds,
+                embed_fn: &embed_fn,
                 steps,
                 head: &**head,
                 head_shard,
@@ -2444,6 +2586,10 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
     }
 
     fn release_speculative_sequences(&mut self, seq_ids: &[usize]) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if !seq_ids.is_empty() {
+            crate::pipeline::cuda_graph::invalidate_b1_spec_input_ready();
+        }
         let flush_result = self.text.flush_recurrent_transitions_for_sequences(seq_ids);
         #[cfg(feature = "v100")]
         if let Some(drafter) = self.dflash_proposer() {
@@ -2474,7 +2620,7 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
             let Some(capture) = self.text.last_full_capture() else {
                 return Ok(());
             };
-            if capture.taps.len() != dflash2::TAP_LAYERS.len() {
+            if capture.taps.len() != drafter.tap_layers().len() {
                 return Ok(());
             }
             let (capture_batch, capture_rows, _) = capture.taps[0].dims3()?;
@@ -2485,12 +2631,13 @@ impl SpeculativeTargetMixin for Qwen4ExpModel {
                 ctx.batch_indices,
                 ctx.chunk_ranges,
             )?;
+            let hidden_size = drafter.hidden_size();
             let flat_taps: Vec<Tensor> = capture
                 .taps
                 .iter()
                 .map(|t| {
                     t.contiguous()?
-                        .reshape((capture_batch * capture_rows, dflash2::HIDDEN))
+                        .reshape((capture_batch * capture_rows, hidden_size))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let tap_refs: [&Tensor; 5] = [

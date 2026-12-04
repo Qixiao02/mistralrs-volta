@@ -7,12 +7,23 @@ use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::Linear;
 
 use super::Nvfp4Layer;
+use crate::v100::gemv::{w8_enabled, V100W8Linear};
 use crate::v100::nvfp4::{lane_major, pad_to_tile, ExpertTensors};
 use crate::{PackedLinear, QuantMethod, QuantMethodConfig, UnquantLinear};
+
+const W8_VEC_HALVES: usize = 8;
 
 /// SM70 runs NVFP4 experts weight-only (W4A16), ignoring any activation calibration, as 1Cat-vLLM does.
 pub(super) fn w4a16(device: &Device) -> bool {
     crate::v100::sm70(device)
+}
+
+fn dense_w8_eligible(weight: &Tensor) -> bool {
+    w8_enabled()
+        && crate::v100::sm70(weight.device())
+        && weight
+            .dims2()
+            .is_ok_and(|(n, k)| n > 0 && k > 0 && k.is_multiple_of(W8_VEC_HALVES))
 }
 
 impl Nvfp4Layer {
@@ -23,6 +34,9 @@ impl Nvfp4Layer {
             .bias
             .map(|bias| bias.to_dtype(DType::F16))
             .transpose()?;
+        if dense_w8_eligible(&weight) {
+            return Ok(Arc::new(V100W8Linear::from_weight(&weight, bias)?));
+        }
         Ok(Arc::new(UnquantLinear::new(
             QuantMethodConfig::Unquantized(Linear::new(weight, bias)),
         )?))
@@ -30,6 +44,20 @@ impl Nvfp4Layer {
 
     pub(super) fn into_v100_dense_group(self, rows_per_rank: Vec<usize>) -> Result<PackedLinear> {
         let weight = self.dequantize_f16()?;
+        if dense_w8_eligible(&weight) {
+            let w8 = V100W8Linear::from_weight(&weight, None)?;
+            let mut constituents = Vec::with_capacity(rows_per_rank.len());
+            let mut offset = 0;
+            for &rows in &rows_per_rank {
+                constituents.push(Arc::new(w8.narrow_rows(offset, rows)?) as Arc<dyn QuantMethod>);
+                offset += rows;
+            }
+            return Ok(PackedLinear {
+                packed: Arc::new(w8),
+                constituents,
+                rows_per_rank,
+            });
+        }
         let mut constituents = Vec::with_capacity(rows_per_rank.len());
         let mut offset = 0;
         for &rows in &rows_per_rank {
@@ -131,6 +159,55 @@ mod tests {
             assert_eq!(scales.dims(), &[EXPERTS, padded_rows, padded_k / BLOCK]);
             assert_eq!(global.dims(), &[EXPERTS, padded_rows]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_nvfp4_quantizes_to_w8_on_sm70() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        if !crate::v100::sm70(&dev) {
+            return Ok(());
+        }
+        const ROWS: usize = 64;
+        const K: usize = 256;
+        let layer = expert(ROWS, K, &dev)?;
+        let w_ref = layer.dequantize_f16()?.to_dtype(DType::F32)?;
+        let dense = layer.into_v100_dense()?;
+        assert_eq!(
+            dense.v100_w8_linear().is_some(),
+            crate::v100::gemv::w8_enabled()
+        );
+        let x = Tensor::randn(0f32, 0.5, (8, K), &dev)?.to_dtype(DType::F16)?;
+        let got = dense.forward(&x)?.to_dtype(DType::F32)?;
+        let want = x.to_dtype(DType::F32)?.matmul(&w_ref.t()?)?;
+        let err = ((got - &want)?.abs()? / (want.abs()? + 1.0)?)?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        assert!(err < 5e-2, "dense_nvfp4 W8 max_rel_err={err}");
+
+        let group_layer = expert(ROWS, K, &dev)?;
+        let group = group_layer.into_v100_dense_group(vec![40, 24])?;
+        assert_eq!(
+            group.packed.v100_w8_linear().is_some(),
+            crate::v100::gemv::w8_enabled()
+        );
+        assert_eq!(group.constituents.len(), 2);
+        let packed_out = group.packed.forward(&x)?.to_dtype(DType::F32)?;
+        let c0 = group.constituents[0].forward(&x)?.to_dtype(DType::F32)?;
+        let c1 = group.constituents[1].forward(&x)?.to_dtype(DType::F32)?;
+        let cat = Tensor::cat(&[&c0, &c1], 1)?;
+        let diff = (packed_out - cat)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        assert!(
+            diff < 2e-2,
+            "dense_group packed vs constituents diff={diff}"
+        );
         Ok(())
     }
 }

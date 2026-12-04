@@ -24,9 +24,11 @@ constexpr float kXQANegInf = -1.0e30f;
 constexpr int kPageKeys = 4;
 
 constexpr int kGroupedVerifyQ8MaxQ = 8;
+constexpr int kGroupedVerifyQ4MaxQ = 4;
 constexpr int kGroupedVerifyHeads = 6;
+constexpr int kGroupedVerifyHeads4 = 4;
+constexpr int kGroupedVerifyHeads8 = 8;
 constexpr int kGroupedVerifyHeadDim = 256;
-constexpr int kGroupedVerifyRows = 48;
 constexpr int kGroupedVerifyBlockN = 32;
 constexpr int kGroupedVerifyQStride = 264;
 constexpr int kGroupedVerifyKVStride = 264;
@@ -34,19 +36,36 @@ constexpr int kGroupedVerifyScoreStride = 32;
 constexpr int kGroupedVerifyProbStride = 40;
 constexpr int kGroupedVerifyThreads = 512;
 constexpr int kGroupedVerifyWarps = kGroupedVerifyThreads / kWarpSize;
-constexpr int kGroupedVerifyQKWarps = (kGroupedVerifyRows / 16) * (kGroupedVerifyBlockN / 16);
-constexpr int kGroupedVerifyOutputTiles = (kGroupedVerifyRows / 16) * (kGroupedVerifyHeadDim / 16);
-constexpr int kGroupedVerifyOutputTilesPerWarp = kGroupedVerifyOutputTiles / kGroupedVerifyWarps;
-// PairFast384: 12 warps (384 threads) with <= 48 KiB smem runs 2 CTAs/SM and decodes I8G64 directly.
-constexpr int kPairFastThreads = 384;
-constexpr int kPairFastWarps = kPairFastThreads / kWarpSize;
-constexpr int kPairFastRowsPerWarp = kGroupedVerifyRows / kPairFastWarps;
-constexpr int kPairFastOutputTilesPerWarp = kGroupedVerifyOutputTiles / kPairFastWarps;
+// PairFast: 4 warps per 16-row M-tile (12 warps/384T for group=6, 8 warps/256T for group=4/8), <= 48 KiB smem -> 2 CTAs/SM.
+constexpr int kPairFastWarpsPerMTile = 4;
 constexpr int kPairFastMinCtasPerSm = 2;
 constexpr int kPairFastMaxSmemBytes = 48 * 1024;
-constexpr int kPairFastDTilesPerWarp = (kGroupedVerifyHeadDim / 16) / (kPairFastWarps / (kGroupedVerifyRows / 16));
-// q8 packs all six q heads of one KV head into a CTA: row = token * 6 + head.
-constexpr int kHeadsPerCta = kGroupedVerifyRows / kGroupedVerifyQ8MaxQ;
+constexpr int kPairFastDTilesPerWarp = (kGroupedVerifyHeadDim / 16) / kPairFastWarpsPerMTile;
+
+template <int HEADS>
+struct Page4Geometry {
+  static constexpr int kHeads = HEADS;
+  static constexpr int kQueries =
+      (HEADS == kGroupedVerifyHeads8) ? kGroupedVerifyQ4MaxQ : kGroupedVerifyQ8MaxQ;
+  static constexpr int kRows = kQueries * HEADS;
+  static constexpr int kMTiles = kRows / 16;
+  static constexpr int kQKWarps = kMTiles * (kGroupedVerifyBlockN / 16);
+  static constexpr int kOutputTiles = kMTiles * (kGroupedVerifyHeadDim / 16);
+  static constexpr int kOutputTilesPerWarp = kOutputTiles / kGroupedVerifyWarps;
+  static constexpr int kPairFastWarps = kMTiles * kPairFastWarpsPerMTile;
+  static constexpr int kPairFastThreads = kPairFastWarps * kWarpSize;
+  static constexpr int kPairFastRowsPerWarp = kRows / kPairFastWarps;
+  static constexpr int kPairFastOutputTilesPerWarp = kOutputTiles / kPairFastWarps;
+  static_assert(kRows % 16 == 0, "CTA rows must be whole WMMA M-tiles");
+  static_assert(kOutputTiles % kGroupedVerifyWarps == 0, "output tiles must divide evenly across warps");
+  static_assert(kRows % kPairFastWarps == 0 && kPairFastRowsPerWarp == 4, "PairFast must map 4 rows per warp");
+  static_assert(kOutputTiles % kPairFastWarps == 0 && kPairFastOutputTilesPerWarp == kPairFastDTilesPerWarp,
+                "PairFast output tiles divide warps evenly");
+};
+
+__host__ __device__ __forceinline__ int page4_queries_for_group(int group) {
+  return (group == kGroupedVerifyHeads8) ? kGroupedVerifyQ4MaxQ : kGroupedVerifyQ8MaxQ;
+}
 
 constexpr int kGroupedSparseQueries = 8;
 constexpr int kGroupedSparsePlannerThreads = 512;
@@ -68,48 +87,59 @@ static_assert(kGroupedSparseQueries * (kGroupedSparseMaxTopk + 1) <= kGroupedSpa
               "a group's pages fit the hash table");
 static_assert(kGroupedSparseQueries == kGroupedVerifyQ8MaxQ, "a planned group is one attention CTA");
 
+template <int HEADS>
 struct alignas(256) GroupedVerifySmem {
+  static constexpr int kRows = Page4Geometry<HEADS>::kRows;
   union {
     struct {
-      alignas(16) __half q[kGroupedVerifyRows * kGroupedVerifyQStride];
+      alignas(16) __half q[kRows * kGroupedVerifyQStride];
       alignas(16) __half kv[kGroupedVerifyBlockN * kGroupedVerifyKVStride];
-      alignas(16) float scores[kGroupedVerifyRows * kGroupedVerifyScoreStride];
-      alignas(16) __half probs[kGroupedVerifyRows * kGroupedVerifyProbStride];
+      alignas(16) float scores[kRows * kGroupedVerifyScoreStride];
+      alignas(16) __half probs[kRows * kGroupedVerifyProbStride];
     } compute;
-    alignas(16) float output[kGroupedVerifyRows * kGroupedVerifyHeadDim];
+    alignas(16) float output[kRows * kGroupedVerifyHeadDim];
   } storage;
-  alignas(16) float row_max[kGroupedVerifyRows];
-  alignas(16) float row_sum[kGroupedVerifyRows];
-  alignas(16) float row_scale[kGroupedVerifyRows];
+  alignas(16) float row_max[kRows];
+  alignas(16) float row_sum[kRows];
+  alignas(16) float row_scale[kRows];
   alignas(16) uint32_t sparse_token_masks[kGroupedVerifyBlockN / 4];
 };
-static_assert(sizeof(GroupedVerifySmem) <= 64 * 1024, "packed grouped verifier must fit Volta's 64 KiB opt-in budget");
-static_assert(kGroupedVerifyOutputTiles % kGroupedVerifyWarps == 0, "output tiles must divide evenly across warps");
+static_assert(sizeof(GroupedVerifySmem<kGroupedVerifyHeads>) <= 64 * 1024,
+              "packed grouped verifier (group=6) must fit Volta's 64 KiB opt-in budget");
+static_assert(sizeof(GroupedVerifySmem<kGroupedVerifyHeads4>) <= 48 * 1024,
+              "packed grouped verifier (group=4) must fit Volta's 48 KiB budget");
+static_assert(sizeof(GroupedVerifySmem<kGroupedVerifyHeads8>) <= 48 * 1024,
+              "packed grouped verifier (group=8) must fit Volta's 48 KiB budget");
 
-struct alignas(128) PairFast384Smem {
+template <int HEADS>
+struct alignas(128) PairFastSmem {
+  static constexpr int kRows = Page4Geometry<HEADS>::kRows;
   union {
     struct {
-      alignas(16) __half q[kGroupedVerifyRows * kGroupedVerifyQStride];
+      alignas(16) __half q[kRows * kGroupedVerifyQStride];
       alignas(16) __half kv[kGroupedVerifyBlockN * kGroupedVerifyKVStride];
       union {
-        alignas(16) float scores[kGroupedVerifyRows * kGroupedVerifyScoreStride];
-        alignas(16) __half probs[kGroupedVerifyRows * kGroupedVerifyProbStride];
+        alignas(16) float scores[kRows * kGroupedVerifyScoreStride];
+        alignas(16) __half probs[kRows * kGroupedVerifyProbStride];
       } sp;
     } compute;
     alignas(16) float output[16 * kGroupedVerifyHeadDim];
   } storage;
-  alignas(16) float row_max[kGroupedVerifyRows];
-  alignas(16) float row_sum[kGroupedVerifyRows];
-  alignas(16) float row_scale[kGroupedVerifyRows];
+  alignas(16) float row_max[kRows];
+  alignas(16) float row_sum[kRows];
+  alignas(16) float row_scale[kRows];
   alignas(16) uint32_t sparse_token_masks[kGroupedVerifyBlockN / 4];
   int total_kv;
   int query_len;
   const int *page_ids;
   const uint32_t *sparse_masks_base;
 };
-static_assert(sizeof(PairFast384Smem) <= kPairFastMaxSmemBytes, "PairFast384 must fit 2 CTAs/SM in 96 KiB Volta smem");
-static_assert(kGroupedVerifyRows % kPairFastWarps == 0, "PairFast384 rows divide warps evenly");
-static_assert(kGroupedVerifyOutputTiles % kPairFastWarps == 0, "PairFast384 output tiles divide warps evenly");
+static_assert(sizeof(PairFastSmem<kGroupedVerifyHeads>) <= kPairFastMaxSmemBytes,
+              "PairFast384 (group=6) must fit 2 CTAs/SM in 96 KiB Volta smem");
+static_assert(sizeof(PairFastSmem<kGroupedVerifyHeads4>) <= kPairFastMaxSmemBytes,
+              "PairFast256 (group=4) must fit 2 CTAs/SM in 96 KiB Volta smem");
+static_assert(sizeof(PairFastSmem<kGroupedVerifyHeads8>) <= kPairFastMaxSmemBytes,
+              "PairFast256 (group=8) must fit 2 CTAs/SM in 96 KiB Volta smem");
 
 // Element strides of the gathered [rows, kv_heads, 256] K and V viewed as [rows / 4, 4, kv_heads, 256] pages.
 struct Page4Strides {
@@ -168,12 +198,13 @@ __device__ __forceinline__ void load_xqa_tc_kv_panel(__half *__restrict__ shared
   }
 }
 
+template <int QK_WARPS>
 __device__ __forceinline__ void grouped_verify_qk(const __half *__restrict__ shared_q,
                                                   const __half *__restrict__ shared_k,
                                                   float *__restrict__ shared_scores, const float qk_scale,
                                                   const int active_m_tiles) {
   const int warp_id = threadIdx.x / kWarpSize;
-  if (warp_id >= kGroupedVerifyQKWarps) {
+  if (warp_id >= QK_WARPS) {
     return;
   }
 
@@ -239,6 +270,7 @@ __device__ __forceinline__ bool grouped_verify_key_visible(const uint32_t *__res
 // flash_attention_grouped_verify_e5m2_partial_kernel<8, false, 4, false, false, false, FP16, true> as
 // flash_attention_grouped_sparse_page4 launches it, one CTA per (group, KV head) of grid (groups, kv_heads).
 // block_table, sparse_token_masks: [groups, max_num_blocks] from the planner; seq_lens: planned keys per group.
+template <int HEADS>
 __global__ void __launch_bounds__(kGroupedVerifyThreads, 1)
     grouped_sparse_page4_attention_kernel(const __half *__restrict__ q, const __half *__restrict__ k_cache,
                                           const __half *__restrict__ v_cache, const int *__restrict__ block_table,
@@ -247,18 +279,21 @@ __global__ void __launch_bounds__(kGroupedVerifyThreads, 1)
                                           __half *__restrict__ partial_out, const int tokens, const int q_heads,
                                           const int max_num_blocks, const Page4Strides kv_strides,
                                           const float qk_scale) {
+  using Geo = Page4Geometry<HEADS>;
+  constexpr int kQueries = Geo::kQueries;
+  constexpr int kRows = Geo::kRows;
+  constexpr int kOutputTilesPerWarp = Geo::kOutputTilesPerWarp;
   const int group_idx = blockIdx.x;
   const int kv_head_idx = blockIdx.y;
-  // the last group of a chunk whose length is not a multiple of eight runs short
-  const int query_len = min(kGroupedVerifyQ8MaxQ, tokens - group_idx * kGroupedVerifyQ8MaxQ);
+  const int query_len = min(kQueries, tokens - group_idx * kQueries);
   const int total_kv = seq_lens[group_idx];
-  const int head_start = kv_head_idx * kHeadsPerCta;
+  const int head_start = kv_head_idx * HEADS;
   const int tid = threadIdx.x;
   const int warp_id = tid / kWarpSize;
   const int lane_id = tid % kWarpSize;
 
   extern __shared__ char grouped_verify_smem_raw[];
-  GroupedVerifySmem &smem = *reinterpret_cast<GroupedVerifySmem *>(grouped_verify_smem_raw);
+  GroupedVerifySmem<HEADS> &smem = *reinterpret_cast<GroupedVerifySmem<HEADS> *>(grouped_verify_smem_raw);
   __half *shared_q = smem.storage.compute.q;
   __half *shared_kv = smem.storage.compute.kv;
   float *shared_scores = smem.storage.compute.scores;
@@ -269,21 +304,21 @@ __global__ void __launch_bounds__(kGroupedVerifyThreads, 1)
   constexpr int kSharedQVecsPerRow = kGroupedVerifyQStride / 8;
   const uint4 *q_vec = reinterpret_cast<const uint4 *>(q);
   uint4 *shared_q_vec = reinterpret_cast<uint4 *>(shared_q);
-  for (int idx = tid; idx < kGroupedVerifyRows * kVecsPerRow; idx += kGroupedVerifyThreads) {
+  for (int idx = tid; idx < kRows * kVecsPerRow; idx += kGroupedVerifyThreads) {
     const int row = idx / kVecsPerRow;
     const int vec_col = idx % kVecsPerRow;
-    const int token_idx = row / kHeadsPerCta;
-    const int local_head = row % kHeadsPerCta;
+    const int token_idx = row / HEADS;
+    const int local_head = row % HEADS;
     const int head_idx = head_start + local_head;
     if (token_idx < query_len) {
-      const int64_t query_row = static_cast<int64_t>(group_idx) * kGroupedVerifyQ8MaxQ + token_idx;
+      const int64_t query_row = static_cast<int64_t>(group_idx) * kQueries + token_idx;
       shared_q_vec[row * kSharedQVecsPerRow + vec_col] =
           __ldg(q_vec + (query_row * q_heads + head_idx) * kVecsPerRow + vec_col);
     } else {
       shared_q_vec[row * kSharedQVecsPerRow + vec_col] = make_uint4(0, 0, 0, 0);
     }
   }
-  if (tid < kGroupedVerifyRows) {
+  if (tid < kRows) {
     smem.row_max[tid] = kXQANegInf;
     smem.row_sum[tid] = 0.0f;
     smem.row_scale[tid] = 1.0f;
@@ -293,9 +328,9 @@ __global__ void __launch_bounds__(kGroupedVerifyThreads, 1)
   constexpr int kPanelStrideVec = kGroupedVerifyHeadDim / 8;
   constexpr int kSharedStrideVec = kGroupedVerifyKVStride / 8;
 
-  wmma::fragment<wmma::accumulator, 16, 16, 16, float> output_fragments[kGroupedVerifyOutputTilesPerWarp];
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> output_fragments[kOutputTilesPerWarp];
 #pragma unroll
-  for (int fragment_idx = 0; fragment_idx < kGroupedVerifyOutputTilesPerWarp; ++fragment_idx) {
+  for (int fragment_idx = 0; fragment_idx < kOutputTilesPerWarp; ++fragment_idx) {
     wmma::fill_fragment(output_fragments[fragment_idx], 0.0f);
   }
 
@@ -333,20 +368,20 @@ __global__ void __launch_bounds__(kGroupedVerifyThreads, 1)
     }
     int active_m_tiles = 0;
 #pragma unroll
-    for (int token = 0; token < kGroupedVerifyQ8MaxQ; ++token) {
+    for (int token = 0; token < kQueries; ++token) {
       if ((active_query_nibbles & (0xFu << (token * 4))) != 0) {
-        const int first_row = token * kGroupedVerifyHeads;
-        const int last_row = first_row + kGroupedVerifyHeads - 1;
+        const int first_row = token * HEADS;
+        const int last_row = first_row + HEADS - 1;
         active_m_tiles |= 1 << (first_row / 16);
         active_m_tiles |= 1 << (last_row / 16);
       }
     }
-    grouped_verify_qk(shared_q, shared_kv, shared_scores, qk_scale, active_m_tiles);
+    grouped_verify_qk<Geo::kQKWarps>(shared_q, shared_kv, shared_scores, qk_scale, active_m_tiles);
     __syncthreads();
 
 #pragma unroll
-    for (int row = warp_id; row < kGroupedVerifyRows; row += kGroupedVerifyWarps) {
-      const int token_idx = row / kHeadsPerCta;
+    for (int row = warp_id; row < kRows; row += kGroupedVerifyWarps) {
+      const int token_idx = row / HEADS;
       const int kv_idx = tile_start + lane_id;
       const bool visible =
           grouped_verify_key_visible(smem.sparse_token_masks, token_idx, query_len, kv_idx, valid_k_rows, lane_id);
@@ -372,7 +407,7 @@ __global__ void __launch_bounds__(kGroupedVerifyThreads, 1)
     }
     __syncthreads();
 #pragma unroll
-    for (int fragment_idx = 0; fragment_idx < kGroupedVerifyOutputTilesPerWarp; ++fragment_idx) {
+    for (int fragment_idx = 0; fragment_idx < kOutputTilesPerWarp; ++fragment_idx) {
       const int output_tile = warp_id + fragment_idx * kGroupedVerifyWarps;
       const int m_tile = output_tile / (kGroupedVerifyHeadDim / 16);
       grouped_verify_scale_output_fragment(output_fragments[fragment_idx], smem.row_scale, m_tile * 16);
@@ -396,7 +431,7 @@ __global__ void __launch_bounds__(kGroupedVerifyThreads, 1)
     __syncthreads();
 
 #pragma unroll
-    for (int fragment_idx = 0; fragment_idx < kGroupedVerifyOutputTilesPerWarp; ++fragment_idx) {
+    for (int fragment_idx = 0; fragment_idx < kOutputTilesPerWarp; ++fragment_idx) {
       const int output_tile = warp_id + fragment_idx * kGroupedVerifyWarps;
       const int m_tile = output_tile / (kGroupedVerifyHeadDim / 16);
       const int d_tile = output_tile % (kGroupedVerifyHeadDim / 16);
@@ -423,7 +458,7 @@ __global__ void __launch_bounds__(kGroupedVerifyThreads, 1)
   __syncthreads();
   float *shared_output = smem.storage.output;
 #pragma unroll
-  for (int fragment_idx = 0; fragment_idx < kGroupedVerifyOutputTilesPerWarp; ++fragment_idx) {
+  for (int fragment_idx = 0; fragment_idx < kOutputTilesPerWarp; ++fragment_idx) {
     const int output_tile = warp_id + fragment_idx * kGroupedVerifyWarps;
     const int m_tile = output_tile / (kGroupedVerifyHeadDim / 16);
     const int d_tile = output_tile % (kGroupedVerifyHeadDim / 16);
@@ -432,28 +467,29 @@ __global__ void __launch_bounds__(kGroupedVerifyThreads, 1)
   }
   __syncthreads();
 
-  for (int idx = tid; idx < kGroupedVerifyRows * kGroupedVerifyHeadDim; idx += kGroupedVerifyThreads) {
+  for (int idx = tid; idx < kRows * kGroupedVerifyHeadDim; idx += kGroupedVerifyThreads) {
     const int row = idx / kGroupedVerifyHeadDim;
     const int d = idx % kGroupedVerifyHeadDim;
-    const int token_idx = row / kHeadsPerCta;
-    const int local_head = row % kHeadsPerCta;
+    const int token_idx = row / HEADS;
+    const int local_head = row % HEADS;
     const int head_idx = head_start + local_head;
     if (token_idx < query_len) {
       const float sum = smem.row_sum[row];
       const float scale = sum > 0.0f ? 1.0f / sum : 0.0f;
-      const int64_t global_token_idx = static_cast<int64_t>(group_idx) * kGroupedVerifyQ8MaxQ + token_idx;
+      const int64_t global_token_idx = static_cast<int64_t>(group_idx) * kQueries + token_idx;
       const int64_t output_idx = (global_token_idx * q_heads + head_idx) * kGroupedVerifyHeadDim + d;
       partial_out[output_idx] = __float2half_rn(shared_output[idx] * scale);
     }
   }
 }
 
+template <int QK_WARPS>
 __device__ __forceinline__ void pairfast_qk(const __half *__restrict__ shared_q,
                                             const __half *__restrict__ shared_k,
                                             float *__restrict__ shared_scores, const float qk_scale,
                                             const int active_m_tiles) {
   const int warp_id = threadIdx.x / kWarpSize;
-  if (warp_id >= kGroupedVerifyQKWarps) {
+  if (warp_id >= QK_WARPS) {
     return;
   }
   const int m_tile = warp_id / (kGroupedVerifyBlockN / 16);
@@ -482,6 +518,7 @@ __device__ __forceinline__ void pairfast_qk(const __half *__restrict__ shared_q,
                           kGroupedVerifyScoreStride, wmma::mem_row_major);
 }
 
+template <int THREADS>
 __device__ __forceinline__ void load_pairfast_i8g64_panel(
     __half *__restrict__ shared_kv, const void *__restrict__ kv_cache, const int *__restrict__ kv_page_table,
     const int *__restrict__ page_ids, const uint32_t *__restrict__ sparse_masks, const int valid_kv_tile_rows,
@@ -492,7 +529,7 @@ __device__ __forceinline__ void load_pairfast_i8g64_panel(
   const int total_vecs = kGroupedVerifyBlockN * kPanelStrideVec;
   const __half2 bias = mistralrs_qsa_i8g64::as_half2(mistralrs_qsa_i8g64::I8_BIAS_HALF2);
 #pragma unroll 1
-  for (int copy_idx = threadIdx.x; copy_idx < total_vecs; copy_idx += kPairFastThreads) {
+  for (int copy_idx = threadIdx.x; copy_idx < total_vecs; copy_idx += THREADS) {
     const int row = copy_idx / kPanelStrideVec;
     const int vec_col = copy_idx % kPanelStrideVec;
     uint4 val = make_uint4(0u, 0u, 0u, 0u);
@@ -536,8 +573,9 @@ __device__ __forceinline__ void load_pairfast_i8g64_panel(
   }
 }
 
-// PairFast384: 2 CTAs/SM, register-direct I8G64 (__byte_perm) QSA prefill without dequant scratch, optional LSE out.
-__global__ void __launch_bounds__(kPairFastThreads, kPairFastMinCtasPerSm)
+// PairFast: 2 CTAs/SM, register-direct I8G64 (__byte_perm) QSA prefill without dequant scratch, optional LSE out.
+template <int HEADS>
+__global__ void __launch_bounds__(Page4Geometry<HEADS>::kPairFastThreads, kPairFastMinCtasPerSm)
     qsa_page4_pairfast384_i8g64_kernel(const __half *__restrict__ q, const void *__restrict__ k_cache,
                                        const void *__restrict__ v_cache, const int *__restrict__ kv_page_table,
                                        const int *__restrict__ block_table, const int *__restrict__ seq_lens,
@@ -545,28 +583,34 @@ __global__ void __launch_bounds__(kPairFastThreads, kPairFastMinCtasPerSm)
                                        __half *__restrict__ partial_out, float *__restrict__ lse_out,
                                        const int tokens, const int q_heads, const int kv_heads,
                                        const int max_num_blocks, const float qk_scale) {
+  using Geo = Page4Geometry<HEADS>;
+  constexpr int kQueries = Geo::kQueries;
+  constexpr int kRows = Geo::kRows;
+  constexpr int kPairFastWarps = Geo::kPairFastWarps;
+  constexpr int kPairFastThreads = Geo::kPairFastThreads;
+  constexpr int kPairFastOutputTilesPerWarp = Geo::kPairFastOutputTilesPerWarp;
   extern __shared__ char smem_raw[];
-  PairFast384Smem &smem = *reinterpret_cast<PairFast384Smem *>(smem_raw);
+  PairFastSmem<HEADS> &smem = *reinterpret_cast<PairFastSmem<HEADS> *>(smem_raw);
   const int tid = threadIdx.x;
   const int warp_id = tid / kWarpSize;
   const int lane_id = tid % kWarpSize;
 
   {
     const int group_idx = blockIdx.x;
-    const int query_len = min(kGroupedVerifyQ8MaxQ, tokens - group_idx * kGroupedVerifyQ8MaxQ);
-    const int head_start = blockIdx.y * kHeadsPerCta;
+    const int query_len = min(kQueries, tokens - group_idx * kQueries);
+    const int head_start = blockIdx.y * HEADS;
     constexpr int kVecsPerRow = kGroupedVerifyHeadDim / 8;
     constexpr int kSharedQVecsPerRow = kGroupedVerifyQStride / 8;
     const uint4 *q_vec = reinterpret_cast<const uint4 *>(q);
     uint4 *shared_q_vec = reinterpret_cast<uint4 *>(smem.storage.compute.q);
-    for (int idx = tid; idx < kGroupedVerifyRows * kVecsPerRow; idx += kPairFastThreads) {
+    for (int idx = tid; idx < kRows * kVecsPerRow; idx += kPairFastThreads) {
       const int row = idx / kVecsPerRow;
       const int vec_col = idx % kVecsPerRow;
-      const int token_idx = row / kHeadsPerCta;
-      const int local_head = row % kHeadsPerCta;
+      const int token_idx = row / HEADS;
+      const int local_head = row % HEADS;
       const int head_idx = head_start + local_head;
       if (token_idx < query_len) {
-        const int64_t query_row = static_cast<int64_t>(group_idx) * kGroupedVerifyQ8MaxQ + token_idx;
+        const int64_t query_row = static_cast<int64_t>(group_idx) * kQueries + token_idx;
         shared_q_vec[row * kSharedQVecsPerRow + vec_col] =
             __ldg(q_vec + (query_row * q_heads + head_idx) * kVecsPerRow + vec_col);
       } else {
@@ -574,7 +618,7 @@ __global__ void __launch_bounds__(kPairFastThreads, kPairFastMinCtasPerSm)
       }
     }
   }
-  if (tid < kGroupedVerifyRows) {
+  if (tid < kRows) {
     smem.row_max[tid] = kXQANegInf;
     smem.row_sum[tid] = 0.0f;
     smem.row_scale[tid] = 1.0f;
@@ -583,7 +627,7 @@ __global__ void __launch_bounds__(kPairFastThreads, kPairFastMinCtasPerSm)
     const int group_idx = static_cast<int>(blockIdx.x);
     const int64_t group_off = static_cast<int64_t>(group_idx) * max_num_blocks;
     smem.total_kv = seq_lens[group_idx];
-    smem.query_len = min(kGroupedVerifyQ8MaxQ, tokens - group_idx * kGroupedVerifyQ8MaxQ);
+    smem.query_len = min(kQueries, tokens - group_idx * kQueries);
     smem.page_ids = block_table + group_off;
     smem.sparse_masks_base = sparse_token_masks + group_off;
   }
@@ -604,8 +648,9 @@ __global__ void __launch_bounds__(kPairFastThreads, kPairFastMinCtasPerSm)
     }
     __syncthreads();
 
-    load_pairfast_i8g64_panel(smem.storage.compute.kv, k_cache, kv_page_table, smem.page_ids, smem.sparse_token_masks,
-                              valid_k_rows, tile_start, blockIdx.y, kv_heads);
+    load_pairfast_i8g64_panel<kPairFastThreads>(smem.storage.compute.kv, k_cache, kv_page_table, smem.page_ids,
+                                                smem.sparse_token_masks, valid_k_rows, tile_start, blockIdx.y,
+                                                kv_heads);
     __syncthreads();
 
     uint32_t active_query_nibbles = 0u;
@@ -615,21 +660,21 @@ __global__ void __launch_bounds__(kPairFastThreads, kPairFastMinCtasPerSm)
     }
     int active_m_tiles = 0;
 #pragma unroll
-    for (int token = 0; token < kGroupedVerifyQ8MaxQ; ++token) {
+    for (int token = 0; token < kQueries; ++token) {
       if ((active_query_nibbles & (0xFu << (token * 4))) != 0u) {
-        const int first_row = token * kGroupedVerifyHeads;
-        const int last_row = first_row + kGroupedVerifyHeads - 1;
+        const int first_row = token * HEADS;
+        const int last_row = first_row + HEADS - 1;
         active_m_tiles |= 1 << (first_row / 16);
         active_m_tiles |= 1 << (last_row / 16);
       }
     }
-    pairfast_qk(smem.storage.compute.q, smem.storage.compute.kv, smem.storage.compute.sp.scores, qk_scale,
-                active_m_tiles);
+    pairfast_qk<Geo::kQKWarps>(smem.storage.compute.q, smem.storage.compute.kv, smem.storage.compute.sp.scores,
+                               qk_scale, active_m_tiles);
     __syncthreads();
 
     const int query_len = smem.query_len;
     auto do_softmax_row = [&](int row) -> __half {
-      const int token_idx = row / kHeadsPerCta;
+      const int token_idx = row / HEADS;
       const int kv_idx = tile_start + lane_id;
       const bool visible =
           grouped_verify_key_visible(smem.sparse_token_masks, token_idx, query_len, kv_idx, valid_k_rows, lane_id);
@@ -661,18 +706,19 @@ __global__ void __launch_bounds__(kPairFastThreads, kPairFastMinCtasPerSm)
     smem.storage.compute.sp.probs[(warp_id + 3 * kPairFastWarps) * kGroupedVerifyProbStride + lane_id] =
         __high2half(p23);
 
-    const int out_m_tile = warp_id / (kPairFastWarps / (kGroupedVerifyRows / 16));
+    const int out_m_tile = warp_id / kPairFastWarpsPerMTile;
 #pragma unroll
     for (int f = 0; f < kPairFastOutputTilesPerWarp; ++f) {
       grouped_verify_scale_output_fragment(output_fragments[f], smem.row_scale, out_m_tile * 16);
     }
 
-    load_pairfast_i8g64_panel(smem.storage.compute.kv, v_cache, kv_page_table, smem.page_ids, smem.sparse_token_masks,
-                              valid_k_rows, tile_start, blockIdx.y, kv_heads);
+    load_pairfast_i8g64_panel<kPairFastThreads>(smem.storage.compute.kv, v_cache, kv_page_table, smem.page_ids,
+                                                smem.sparse_token_masks, valid_k_rows, tile_start, blockIdx.y,
+                                                kv_heads);
     __syncthreads();
 
     if ((active_m_tiles & (1 << out_m_tile)) != 0) {
-      const int out_d_base = (warp_id % (kPairFastWarps / (kGroupedVerifyRows / 16))) * kPairFastDTilesPerWarp;
+      const int out_d_base = (warp_id % kPairFastWarpsPerMTile) * kPairFastDTilesPerWarp;
 #pragma unroll 1
       for (int k_offset = 0; k_offset < kGroupedVerifyBlockN; k_offset += 16) {
         wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> probability_fragment;
@@ -693,14 +739,14 @@ __global__ void __launch_bounds__(kPairFastThreads, kPairFastMinCtasPerSm)
     __syncthreads();
   }
 
-  const int out_m_tile = warp_id / (kPairFastWarps / (kGroupedVerifyRows / 16));
-  const int out_d_base = (warp_id % (kPairFastWarps / (kGroupedVerifyRows / 16))) * kPairFastDTilesPerWarp;
+  const int out_m_tile = warp_id / kPairFastWarpsPerMTile;
+  const int out_d_base = (warp_id % kPairFastWarpsPerMTile) * kPairFastDTilesPerWarp;
   const int group_idx = blockIdx.x;
-  const int query_len = min(kGroupedVerifyQ8MaxQ, tokens - group_idx * kGroupedVerifyQ8MaxQ);
-  const int head_start = blockIdx.y * kHeadsPerCta;
+  const int query_len = min(kQueries, tokens - group_idx * kQueries);
+  const int head_start = blockIdx.y * HEADS;
   float *shared_output = smem.storage.output;
 #pragma unroll
-  for (int m_tile = 0; m_tile < kGroupedVerifyRows / 16; ++m_tile) {
+  for (int m_tile = 0; m_tile < Geo::kMTiles; ++m_tile) {
     __syncthreads();
     if (out_m_tile == m_tile) {
 #pragma unroll
@@ -715,13 +761,13 @@ __global__ void __launch_bounds__(kPairFastThreads, kPairFastMinCtasPerSm)
       const int local_row = idx / kGroupedVerifyHeadDim;
       const int d = idx % kGroupedVerifyHeadDim;
       const int row = m_tile * 16 + local_row;
-      const int token_idx = row / kHeadsPerCta;
-      const int local_head = row % kHeadsPerCta;
+      const int token_idx = row / HEADS;
+      const int local_head = row % HEADS;
       const int head_idx = head_start + local_head;
       if (token_idx < query_len) {
         const float sum = smem.row_sum[row];
         const float scale = sum > 0.0f ? 1.0f / sum : 0.0f;
-        const int64_t global_token_idx = static_cast<int64_t>(group_idx) * kGroupedVerifyQ8MaxQ + token_idx;
+        const int64_t global_token_idx = static_cast<int64_t>(group_idx) * kQueries + token_idx;
         const int64_t out_row_idx = global_token_idx * q_heads + head_idx;
         partial_out[out_row_idx * kGroupedVerifyHeadDim + d] = __float2half_rn(shared_output[idx] * scale);
         if (lse_out != nullptr && d == 0) {
@@ -757,13 +803,15 @@ __device__ __forceinline__ void grouped_sparse_hash_insert(unsigned long long *_
   }
 }
 
+template <int HEADS>
 __device__ __forceinline__ int grouped_sparse_active_m_tiles(const uint32_t token_mask) {
+  constexpr int kQueries = Page4Geometry<HEADS>::kQueries;
   int active_m_tiles = 0;
 #pragma unroll
-  for (int query = 0; query < kGroupedSparseQueries; ++query) {
+  for (int query = 0; query < kQueries; ++query) {
     if ((token_mask & (0xFu << (query * 4))) != 0) {
-      const int first_row = query * kGroupedVerifyHeads;
-      const int last_row = first_row + kGroupedVerifyHeads - 1;
+      const int first_row = query * HEADS;
+      const int last_row = first_row + HEADS - 1;
       active_m_tiles |= 1 << (first_row / 16);
       active_m_tiles |= 1 << (last_row / 16);
     }
@@ -774,11 +822,13 @@ __device__ __forceinline__ int grouped_sparse_active_m_tiles(const uint32_t toke
 // grid (groups), kGroupedSparsePlannerThreads threads, kGroupedSparsePlannerSharedMemory dynamic shared memory.
 // Row t of `selected` holds n_selected[t] blocks for the query at sequence_length - tokens + t; K and V arrive
 // gathered in logical order, so a page's physical microblock is its logical block.
+template <int HEADS>
 __global__ void __launch_bounds__(kGroupedSparsePlannerThreads, 1)
     grouped_sparse_page4_plan_kernel(const int *__restrict__ selected, const int *__restrict__ n_selected,
                                      int *__restrict__ output_blocks, uint32_t *__restrict__ output_masks,
                                      int *__restrict__ output_seq_lens, const int tokens, const int sequence_length,
                                      const int selection_width, const int output_width, const int dcp_parity) {
+  constexpr int kQueries = Page4Geometry<HEADS>::kQueries;
   const int group_idx = blockIdx.x;
   const int tid = threadIdx.x;
   extern __shared__ unsigned long long hash_table[];
@@ -791,8 +841,8 @@ __global__ void __launch_bounds__(kGroupedSparsePlannerThreads, 1)
 
   for (int selected_page = tid; selected_page < selection_width; selected_page += kGroupedSparsePlannerThreads) {
 #pragma unroll
-    for (int query = 0; query < kGroupedSparseQueries; ++query) {
-      const int row = group_idx * kGroupedSparseQueries + query;
+    for (int query = 0; query < kQueries; ++query) {
+      const int row = group_idx * kQueries + query;
       if (row >= tokens) {
         continue;
       }
@@ -809,9 +859,9 @@ __global__ void __launch_bounds__(kGroupedSparsePlannerThreads, 1)
       grouped_sparse_hash_insert(hash_table, logical_owners, blk, 0xFu << (query * 4), query, first_token);
     }
   }
-  if (tid < kGroupedSparseQueries) {
+  if (tid < kQueries) {
     const int query = tid;
-    const int row = group_idx * kGroupedSparseQueries + query;
+    const int row = group_idx * kQueries + query;
     if (row < tokens) {
       const int visible_tokens = sequence_length - tokens + row + 1;
       const int tail_count = visible_tokens & 3;
@@ -833,7 +883,7 @@ __global__ void __launch_bounds__(kGroupedSparsePlannerThreads, 1)
     const int slot = tid * kGroupedSparseItemsPerThread + item;
     const unsigned long long entry = hash_table[slot];
     entries[item] = entry;
-    const int category = grouped_sparse_active_m_tiles(static_cast<uint32_t>(entry >> 32));
+    const int category = grouped_sparse_active_m_tiles<HEADS>(static_cast<uint32_t>(entry >> 32));
     sort_keys[item] = static_cast<uint32_t>(entry) == 0xffffffffu
                           ? ULLONG_MAX
                           : (static_cast<unsigned long long>(category) << 32) | logical_owners[slot];
@@ -862,7 +912,7 @@ __global__ void __launch_bounds__(kGroupedSparsePlannerThreads, 1)
   for (int slot = tid; slot < kGroupedSparseHashCapacity; slot += kGroupedSparsePlannerThreads) {
     const unsigned long long entry = hash_table[slot];
     if (static_cast<uint32_t>(entry) != 0xffffffffu) {
-      const int category = grouped_sparse_active_m_tiles(static_cast<uint32_t>(entry >> 32));
+      const int category = grouped_sparse_active_m_tiles<HEADS>(static_cast<uint32_t>(entry >> 32));
       atomicAdd(category_counts + category, 1);
     }
   }
@@ -886,7 +936,7 @@ __global__ void __launch_bounds__(kGroupedSparsePlannerThreads, 1)
     int category = 0;
     if (physical_microblock != 0xffffffffu) {
       const uint32_t token_mask = static_cast<uint32_t>(entry >> 32);
-      category = grouped_sparse_active_m_tiles(token_mask);
+      category = grouped_sparse_active_m_tiles<HEADS>(token_mask);
     }
     unsigned category_lanes = 0;
 #pragma unroll
@@ -985,35 +1035,43 @@ struct MistralrsV100QsaPage4PairFastI8Args {
   float scale;
 };
 
-// The shapes 1Cat's route admits: ratio-4 blocks, 256-dim heads, six q heads per KV head, at most 512 selected
+// The shapes page4 admits: ratio-4 blocks, 256-dim heads, 4, 6 or 8 q heads per KV head, at most 513 selected
 // blocks per query, and pages that hold whole blocks.
 extern "C" bool mistralrs_v100_qsa_page4_supported(int32_t ratio, int32_t head_dim, int32_t group, int32_t topk,
                                                    int32_t block_size) {
-  return ratio == kPageKeys && head_dim == kGroupedVerifyHeadDim && group == kGroupedVerifyHeads && topk >= 1 &&
-         topk <= kGroupedSparseMaxTopk && block_size > 0 && block_size % kPageKeys == 0;
+  return ratio == kPageKeys && head_dim == kGroupedVerifyHeadDim &&
+         (group == kGroupedVerifyHeads || group == kGroupedVerifyHeads4 || group == kGroupedVerifyHeads8) &&
+         topk >= 1 && topk <= kGroupedSparseMaxTopk && block_size > 0 && block_size % kPageKeys == 0;
+}
+
+extern "C" int32_t mistralrs_v100_qsa_page4_groups_for_group(int32_t tokens, int32_t group) {
+  const int q = page4_queries_for_group(group);
+  return (tokens + q - 1) / q;
+}
+
+extern "C" int32_t mistralrs_v100_qsa_page4_plan_width_for_group(int32_t topk, int32_t group) {
+  return page4_queries_for_group(group) * (topk + 1) + kGroupedSparsePlanSlack;
 }
 
 extern "C" int32_t mistralrs_v100_qsa_page4_groups(int32_t tokens) {
-  return (tokens + kGroupedSparseQueries - 1) / kGroupedSparseQueries;
+  return mistralrs_v100_qsa_page4_groups_for_group(tokens, kGroupedVerifyHeads);
 }
 
 // Plan entries per group: every query's selection and tail, plus each category's padding to whole tiles.
 extern "C" int32_t mistralrs_v100_qsa_page4_plan_width(int32_t topk) {
-  return kGroupedSparseQueries * (topk + 1) + kGroupedSparsePlanSlack;
+  return mistralrs_v100_qsa_page4_plan_width_for_group(topk, kGroupedVerifyHeads);
 }
 
-extern "C" int32_t mistralrs_v100_qsa_page4_plan_dcp(const MistralrsV100QsaPage4Plan *args, int32_t dcp_parity,
-                                                     int64_t stream) {
-  if (args->tokens < 1 || args->kv_len < args->tokens || args->topk < 1 || args->topk > kGroupedSparseMaxTopk ||
-      args->width < mistralrs_v100_qsa_page4_plan_width(args->topk) || dcp_parity < -1 || dcp_parity > 1) {
-    return cudaErrorInvalidValue;
-  }
+namespace {
+
+template <int HEADS>
+int32_t launch_page4_plan_dcp(const MistralrsV100QsaPage4Plan *args, int32_t dcp_parity, int64_t stream) {
   static std::atomic<uint32_t> plan_smem_mask{0u};
   int dev = 0;
   if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) {
     const uint32_t bit = 1u << static_cast<unsigned int>(dev);
     if ((plan_smem_mask.load(std::memory_order_relaxed) & bit) == 0u) {
-      const cudaError_t err = cudaFuncSetAttribute(grouped_sparse_page4_plan_kernel,
+      const cudaError_t err = cudaFuncSetAttribute(grouped_sparse_page4_plan_kernel<HEADS>,
                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                    static_cast<int>(kGroupedSparsePlannerSharedMemory));
       if (err != cudaSuccess) {
@@ -1022,66 +1080,142 @@ extern "C" int32_t mistralrs_v100_qsa_page4_plan_dcp(const MistralrsV100QsaPage4
       plan_smem_mask.fetch_or(bit, std::memory_order_relaxed);
     }
   }
-  grouped_sparse_page4_plan_kernel<<<mistralrs_v100_qsa_page4_groups(args->tokens), kGroupedSparsePlannerThreads,
-                                     kGroupedSparsePlannerSharedMemory, (cudaStream_t)stream>>>(
+  grouped_sparse_page4_plan_kernel<HEADS><<<mistralrs_v100_qsa_page4_groups_for_group(args->tokens, HEADS),
+                                            kGroupedSparsePlannerThreads, kGroupedSparsePlannerSharedMemory,
+                                            (cudaStream_t)stream>>>(
       args->selected, args->n_selected, args->pages, args->token_masks, args->seq_lens, args->tokens, args->kv_len,
       args->topk, args->width, dcp_parity);
   return cudaGetLastError();
 }
 
-// selected: [tokens, topk] i32, the first n_selected[t] valid; the tokens are the last of a kv_len sequence.
-// pages, token_masks: [groups, width]; seq_lens: [groups], planned keys (a multiple of 32) per group.
-extern "C" int32_t mistralrs_v100_qsa_page4_plan(const MistralrsV100QsaPage4Plan *args, int64_t stream) {
-  return mistralrs_v100_qsa_page4_plan_dcp(args, -1, stream);
-}
-
-extern "C" int32_t mistralrs_v100_qsa_page4_pairfast384_i8g64(const MistralrsV100QsaPage4PairFastI8Args *args,
-                                                              int64_t stream) {
-  if (args == nullptr || args->tokens < 1 || args->kv_heads < 1 || args->kv_page_table == nullptr) {
-    return cudaErrorInvalidValue;
-  }
+template <int HEADS>
+int32_t launch_page4_pairfast_i8g64(const MistralrsV100QsaPage4PairFastI8Args *args, int64_t stream) {
+  using Geo = Page4Geometry<HEADS>;
   static std::atomic<uint32_t> pf_smem_mask{0u};
   int dev = 0;
   if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) {
     const uint32_t bit = 1u << static_cast<unsigned int>(dev);
     if ((pf_smem_mask.load(std::memory_order_relaxed) & bit) == 0u) {
       const cudaError_t err =
-          cudaFuncSetAttribute(qsa_page4_pairfast384_i8g64_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                               static_cast<int>(sizeof(PairFast384Smem)));
+          cudaFuncSetAttribute(qsa_page4_pairfast384_i8g64_kernel<HEADS>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(sizeof(PairFastSmem<HEADS>)));
       if (err != cudaSuccess) {
         return err;
       }
       pf_smem_mask.fetch_or(bit, std::memory_order_relaxed);
     }
   }
-  const dim3 grid(mistralrs_v100_qsa_page4_groups(args->tokens), args->kv_heads);
-  qsa_page4_pairfast384_i8g64_kernel<<<grid, kPairFastThreads, sizeof(PairFast384Smem), (cudaStream_t)stream>>>(
+  const dim3 grid(mistralrs_v100_qsa_page4_groups_for_group(args->tokens, HEADS), args->kv_heads);
+  qsa_page4_pairfast384_i8g64_kernel<HEADS><<<grid, Geo::kPairFastThreads, sizeof(PairFastSmem<HEADS>),
+                                              (cudaStream_t)stream>>>(
       static_cast<const __half *>(args->q), args->k_i8, args->v_i8, args->kv_page_table, args->pages, args->seq_lens,
-      args->token_masks, static_cast<__half *>(args->out), args->lse_out, args->tokens,
-      args->kv_heads * kGroupedVerifyHeads, args->kv_heads, args->width, args->scale);
+      args->token_masks, static_cast<__half *>(args->out), args->lse_out, args->tokens, args->kv_heads * HEADS,
+      args->kv_heads, args->width, args->scale);
   return cudaGetLastError();
 }
 
-// q, out: [tokens, 6 * kv_heads, 256] f16; k, v: [rows, kv_heads, 256] f16 gathered in logical order with rows a
-// multiple of four; the plan comes from mistralrs_v100_qsa_page4_plan for the same tokens.
-extern "C" int32_t mistralrs_v100_qsa_page4_attention(const MistralrsV100QsaPage4Attention *args, int64_t stream) {
-  if (args->tokens < 1 || args->kv_heads < 1) {
-    return cudaErrorInvalidValue;
-  }
-  const cudaError_t err =
-      cudaFuncSetAttribute(grouped_sparse_page4_attention_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(sizeof(GroupedVerifySmem)));
-  if (err != cudaSuccess) {
-    return err;
+template <int HEADS>
+int32_t launch_page4_attention(const MistralrsV100QsaPage4Attention *args, int64_t stream) {
+  static std::atomic<uint32_t> attn_smem_mask{0u};
+  int dev = 0;
+  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) {
+    const uint32_t bit = 1u << static_cast<unsigned int>(dev);
+    if ((attn_smem_mask.load(std::memory_order_relaxed) & bit) == 0u) {
+      const cudaError_t err = cudaFuncSetAttribute(grouped_sparse_page4_attention_kernel<HEADS>,
+                                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                   static_cast<int>(sizeof(GroupedVerifySmem<HEADS>)));
+      if (err != cudaSuccess) {
+        return err;
+      }
+      attn_smem_mask.fetch_or(bit, std::memory_order_relaxed);
+    }
   }
   const int64_t token_stride = static_cast<int64_t>(args->kv_heads) * kGroupedVerifyHeadDim;
   const Page4Strides kv_strides{kPageKeys * token_stride, token_stride, kGroupedVerifyHeadDim};
-  const dim3 grid(mistralrs_v100_qsa_page4_groups(args->tokens), args->kv_heads);
-  grouped_sparse_page4_attention_kernel<<<grid, kGroupedVerifyThreads, sizeof(GroupedVerifySmem),
-                                          (cudaStream_t)stream>>>(
+  const dim3 grid(mistralrs_v100_qsa_page4_groups_for_group(args->tokens, HEADS), args->kv_heads);
+  grouped_sparse_page4_attention_kernel<HEADS><<<grid, kGroupedVerifyThreads, sizeof(GroupedVerifySmem<HEADS>),
+                                                 (cudaStream_t)stream>>>(
       static_cast<const __half *>(args->q), static_cast<const __half *>(args->k),
       static_cast<const __half *>(args->v), args->pages, args->seq_lens, args->token_masks,
-      static_cast<__half *>(args->out), args->tokens, args->kv_heads * kGroupedVerifyHeads, args->width, kv_strides,
-      args->scale);
+      static_cast<__half *>(args->out), args->tokens, args->kv_heads * HEADS, args->width, kv_strides, args->scale);
   return cudaGetLastError();
+}
+
+}  // namespace
+
+extern "C" int32_t mistralrs_v100_qsa_page4_plan_dcp_group(const MistralrsV100QsaPage4Plan *args, int32_t group,
+                                                           int32_t dcp_parity, int64_t stream) {
+  if (args == nullptr || args->tokens < 1 || args->kv_len < args->tokens || args->topk < 1 ||
+      args->topk > kGroupedSparseMaxTopk ||
+      args->width < mistralrs_v100_qsa_page4_plan_width_for_group(args->topk, group) ||
+      dcp_parity < -1 || dcp_parity > 1) {
+    return cudaErrorInvalidValue;
+  }
+  if (group == kGroupedVerifyHeads) {
+    return launch_page4_plan_dcp<kGroupedVerifyHeads>(args, dcp_parity, stream);
+  }
+  if (group == kGroupedVerifyHeads4) {
+    return launch_page4_plan_dcp<kGroupedVerifyHeads4>(args, dcp_parity, stream);
+  }
+  if (group == kGroupedVerifyHeads8) {
+    return launch_page4_plan_dcp<kGroupedVerifyHeads8>(args, dcp_parity, stream);
+  }
+  return cudaErrorInvalidValue;
+}
+
+extern "C" int32_t mistralrs_v100_qsa_page4_plan_dcp(const MistralrsV100QsaPage4Plan *args, int32_t dcp_parity,
+                                                     int64_t stream) {
+  return mistralrs_v100_qsa_page4_plan_dcp_group(args, kGroupedVerifyHeads, dcp_parity, stream);
+}
+
+// selected: [tokens, topk] i32, the first n_selected[t] valid; the tokens are the last of a kv_len sequence.
+// pages, token_masks: [groups, width]; seq_lens: [groups], planned keys (a multiple of 32) per group.
+extern "C" int32_t mistralrs_v100_qsa_page4_plan(const MistralrsV100QsaPage4Plan *args, int64_t stream) {
+  return mistralrs_v100_qsa_page4_plan_dcp_group(args, kGroupedVerifyHeads, -1, stream);
+}
+
+extern "C" int32_t mistralrs_v100_qsa_page4_pairfast384_i8g64_group(const MistralrsV100QsaPage4PairFastI8Args *args,
+                                                                    int32_t group, int64_t stream) {
+  if (args == nullptr || args->tokens < 1 || args->kv_heads < 1 || args->kv_page_table == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  if (group == kGroupedVerifyHeads) {
+    return launch_page4_pairfast_i8g64<kGroupedVerifyHeads>(args, stream);
+  }
+  if (group == kGroupedVerifyHeads4) {
+    return launch_page4_pairfast_i8g64<kGroupedVerifyHeads4>(args, stream);
+  }
+  if (group == kGroupedVerifyHeads8) {
+    return launch_page4_pairfast_i8g64<kGroupedVerifyHeads8>(args, stream);
+  }
+  return cudaErrorInvalidValue;
+}
+
+extern "C" int32_t mistralrs_v100_qsa_page4_pairfast384_i8g64(const MistralrsV100QsaPage4PairFastI8Args *args,
+                                                              int64_t stream) {
+  return mistralrs_v100_qsa_page4_pairfast384_i8g64_group(args, kGroupedVerifyHeads, stream);
+}
+
+extern "C" int32_t mistralrs_v100_qsa_page4_attention_group(const MistralrsV100QsaPage4Attention *args, int32_t group,
+                                                            int64_t stream) {
+  if (args == nullptr || args->tokens < 1 || args->kv_heads < 1) {
+    return cudaErrorInvalidValue;
+  }
+  if (group == kGroupedVerifyHeads) {
+    return launch_page4_attention<kGroupedVerifyHeads>(args, stream);
+  }
+  if (group == kGroupedVerifyHeads4) {
+    return launch_page4_attention<kGroupedVerifyHeads4>(args, stream);
+  }
+  if (group == kGroupedVerifyHeads8) {
+    return launch_page4_attention<kGroupedVerifyHeads8>(args, stream);
+  }
+  return cudaErrorInvalidValue;
+}
+
+// q, out: [tokens, group * kv_heads, 256] f16; k, v: [rows, kv_heads, 256] f16 gathered in logical order with rows a
+// multiple of four; the plan comes from mistralrs_v100_qsa_page4_plan for the same tokens.
+extern "C" int32_t mistralrs_v100_qsa_page4_attention(const MistralrsV100QsaPage4Attention *args, int64_t stream) {
+  return mistralrs_v100_qsa_page4_attention_group(args, kGroupedVerifyHeads, stream);
 }

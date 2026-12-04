@@ -73,7 +73,8 @@ constexpr int BITMAP_WORDS = MAX_SINGLE_LEN / WORD_BITS;
 // Threshold-bin blocks kept in shared memory (1Cat's decode DBUF); past it a pass rescans the row.
 constexpr int CANDIDATES = 3708;
 constexpr int MAX_TOPK = 2048;
-constexpr int MAX_GROUP_CTAS = 16;
+// 32 CTAs * 8192 keys/CTA = 262144 blocks (1M tokens at ratio=4).
+constexpr int MAX_GROUP_CTAS = 32;
 // Ordered keys a CTA of a group holds.
 constexpr int MAX_CHUNK = 8192;
 constexpr int RADIX_ROUNDS = 4;

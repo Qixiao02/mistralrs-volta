@@ -355,7 +355,9 @@ impl ChunkCosts {
 pub(crate) const QSA_PAIRFAST_MIN_ROWS: usize = 64;
 const QSA_PAIRFAST_RATIO: usize = 4;
 const QSA_PAIRFAST_HEAD_DIM: usize = 256;
-const QSA_PAIRFAST_GROUP: usize = 6;
+const QSA_PAIRFAST_GROUP_4: usize = 4;
+const QSA_PAIRFAST_GROUP_6: usize = 6;
+const QSA_PAIRFAST_GROUP_8: usize = 8;
 const QSA_PAIRFAST_MAX_TOPK: usize = 513;
 const QSA_PAIRFAST_F16_VEC: usize = 8;
 
@@ -393,22 +395,24 @@ mod pairfast_ffi {
     }
 
     extern "C" {
-        pub(super) fn mistralrs_v100_qsa_page4_groups(tokens: i32) -> i32;
-        pub(super) fn mistralrs_v100_qsa_page4_plan_width(topk: i32) -> i32;
-        pub(super) fn mistralrs_v100_qsa_page4_plan_dcp(
+        pub(super) fn mistralrs_v100_qsa_page4_groups_for_group(tokens: i32, group: i32) -> i32;
+        pub(super) fn mistralrs_v100_qsa_page4_plan_width_for_group(topk: i32, group: i32) -> i32;
+        pub(super) fn mistralrs_v100_qsa_page4_plan_dcp_group(
             args: *const Plan,
+            group: i32,
             dcp_parity: i32,
             stream: i64,
         ) -> i32;
-        pub(super) fn mistralrs_v100_qsa_page4_pairfast384_i8g64(
+        pub(super) fn mistralrs_v100_qsa_page4_pairfast384_i8g64_group(
             args: *const PairFastI8Args,
+            group: i32,
             stream: i64,
         ) -> i32;
     }
 }
 
-/// Register-direct 2-CTAs/SM I8G64 QSA prefill (`PairFast384`) eliminating `qsa_i8g64_dequant` scratch,
-/// with optional `dcp_parity` (`0` = even blocks, `1` = odd blocks) and `(max, sum)` LSE output.
+/// Register-direct 2-CTAs/SM I8G64 QSA prefill (`PairFast`, group 4, 6 or 8) eliminating `qsa_i8g64_dequant`
+/// scratch, with optional `dcp_parity` (`0` = even blocks, `1` = odd blocks) and `(max, sum)` LSE output.
 pub(crate) fn pairfast384_i8g64(
     args: &GroupedQsaArgs<'_>,
     dcp_parity: Option<usize>,
@@ -421,7 +425,12 @@ pub(crate) fn pairfast384_i8g64(
         return Ok(None);
     };
     let (_, topk) = args.selected.dims2()?;
-    if dcp_parity.is_none()
+    let group = if kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
+        return Ok(None);
+    } else {
+        q_heads / kv_heads
+    };
+    if (dcp_parity.is_none() && group != QSA_PAIRFAST_GROUP_8)
         || args.q.dtype() != DType::F16
         || args.key_cache.dtype() != DType::U8
         || args.value_cache.dtype() != DType::U8
@@ -433,8 +442,10 @@ pub(crate) fn pairfast384_i8g64(
         || args.kv_len < tokens
         || args.ratio != QSA_PAIRFAST_RATIO
         || head_dim != QSA_PAIRFAST_HEAD_DIM
-        || kv_heads == 0
-        || q_heads != kv_heads * QSA_PAIRFAST_GROUP
+        || !matches!(
+            group,
+            QSA_PAIRFAST_GROUP_4 | QSA_PAIRFAST_GROUP_6 | QSA_PAIRFAST_GROUP_8
+        )
         || topk == 0
         || topk > QSA_PAIRFAST_MAX_TOPK
         || block_size != 32
@@ -446,8 +457,13 @@ pub(crate) fn pairfast384_i8g64(
     let stream = device.as_cuda_device()?.cuda_stream().cu_stream() as i64;
     let tokens_i32 = tokens as i32;
     let topk_i32 = topk as i32;
-    let groups = unsafe { pairfast_ffi::mistralrs_v100_qsa_page4_groups(tokens_i32) } as usize;
-    let width = unsafe { pairfast_ffi::mistralrs_v100_qsa_page4_plan_width(topk_i32) } as usize;
+    let group_i32 = group as i32;
+    let groups =
+        unsafe { pairfast_ffi::mistralrs_v100_qsa_page4_groups_for_group(tokens_i32, group_i32) }
+            as usize;
+    let width =
+        unsafe { pairfast_ffi::mistralrs_v100_qsa_page4_plan_width_for_group(topk_i32, group_i32) }
+            as usize;
     let selected = args.selected.contiguous()?;
     let n_selected = args.n_selected.contiguous()?;
     let block_table = args.block_table.contiguous()?;
@@ -470,7 +486,9 @@ pub(crate) fn pairfast384_i8g64(
         width: width as i32,
     };
     let parity = dcp_parity.map_or(-1, |p| p as i32);
-    let plan_st = unsafe { pairfast_ffi::mistralrs_v100_qsa_page4_plan_dcp(&plan, parity, stream) };
+    let plan_st = unsafe {
+        pairfast_ffi::mistralrs_v100_qsa_page4_plan_dcp_group(&plan, group_i32, parity, stream)
+    };
     if plan_st != 0 {
         candle_core::bail!("v100 PairFast384 QSA plan failed with CUDA status {plan_st}");
     }
@@ -508,7 +526,9 @@ pub(crate) fn pairfast384_i8g64(
         kv_heads: kv_heads as i32,
         scale: args.scale,
     };
-    let st = unsafe { pairfast_ffi::mistralrs_v100_qsa_page4_pairfast384_i8g64(&call, stream) };
+    let st = unsafe {
+        pairfast_ffi::mistralrs_v100_qsa_page4_pairfast384_i8g64_group(&call, group_i32, stream)
+    };
     if st != 0 {
         candle_core::bail!("v100 PairFast384 I8G64 attention failed with CUDA status {st}");
     }

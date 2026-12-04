@@ -12,35 +12,80 @@ use super::{MoEExperts, MoEExpertsBackendImpl, MoEExpertsConfig};
 use crate::layers::Activation;
 
 impl FastExpertsWeights {
-    /// ModelOpt NVFP4 experts split over the intermediate dimension across tensor-parallel ranks;
-    /// `None` when there is no tensor parallelism or the checkpoint is not ModelOpt.
+    /// Pre-quantized NVFP4 or blockwise FP8 experts split over the intermediate dimension for TP;
+    /// `None` when single-rank or the checkpoint does not ship sharded pre-quantized experts.
     pub(super) fn load_prequantized_tp(
         cfg: &MoEExpertsConfig,
         vb: &ShardedVarBuilder,
         quantization_config: &Option<QuantizedConfig>,
         comm: &Arc<mistralrs_quant::Comm>,
     ) -> Result<Option<FastExpertsWeights>> {
-        let Some(config @ QuantizedConfig::ModelOpt { .. }) = quantization_config else {
-            return Ok(None);
-        };
+        let experts_vb = vb.pp("experts");
         if !crate::v100::enabled()
             || comm.world_size() == 1
-            || !experts_are_prequantized(quantization_config, &vb.pp("experts"))
+            || !experts_are_prequantized(quantization_config, &experts_vb)
         {
             return Ok(None);
         }
+        let experts = match quantization_config {
+            Some(
+                config @ (QuantizedConfig::ModelOpt { .. }
+                | QuantizedConfig::CompressedTensors { .. }),
+            ) => {
+                let probe_prefix = if experts_vb.contains_tensor("gate_up_proj") {
+                    experts_vb.pp("gate_up_proj").prefix()
+                } else {
+                    experts_vb.pp(0).pp("gate_proj").prefix()
+                };
+                match config.resolve_checkpoint(&probe_prefix)? {
+                    Some(mistralrs_quant::CheckpointLinearSpec::Nvfp4(_)) => {
+                        PreQuantizedExperts::new_tp_nvfp4(
+                            cfg.hidden_size,
+                            cfg.moe_intermediate_size,
+                            cfg.num_experts,
+                            config,
+                            vb.clone(),
+                            comm,
+                        )?
+                    }
+                    Some(mistralrs_quant::CheckpointLinearSpec::Fp8(spec))
+                        if matches!(
+                            spec.weight_scale,
+                            mistralrs_quant::Fp8WeightScaleLayout::Block(_)
+                        ) =>
+                    {
+                        PreQuantizedExperts::new_tp_fp8(
+                            cfg.hidden_size,
+                            cfg.moe_intermediate_size,
+                            cfg.num_experts,
+                            config,
+                            vb.clone(),
+                            comm,
+                        )?
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Some(
+                config @ QuantizedConfig::Fp8 {
+                    weight_block_size: Some(_),
+                    ..
+                },
+            ) => PreQuantizedExperts::new_tp_fp8(
+                cfg.hidden_size,
+                cfg.moe_intermediate_size,
+                cfg.num_experts,
+                config,
+                vb.clone(),
+                comm,
+            )?,
+            _ => return Ok(None),
+        };
         let PreQuantizedExperts {
             fused_gate_proj,
             fused_up_proj,
             fused_down_proj,
-        } = PreQuantizedExperts::new_tp_nvfp4(
-            cfg.hidden_size,
-            cfg.moe_intermediate_size,
-            cfg.num_experts,
-            config,
-            vb.clone(),
-            comm,
-        )?;
+        } = experts;
         Ok(Some(FastExpertsWeights {
             fused_gate_proj,
             fused_up_proj,
@@ -82,6 +127,25 @@ impl FastExpertsWeights {
             topk_ids,
             topk_weights,
             shared,
+        )
+    }
+
+    fn fused_decode_acc_buf(
+        &self,
+        xs_flat: &Tensor,
+        topk_ids: &Tensor,
+        topk_weights: &Tensor,
+        shared: Option<&mistralrs_quant::V100SharedExpert<'_>>,
+    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        mistralrs_quant::V100MoeDecodeFront::moe_forward_ep_acc_buf(
+            &*self.fused_gate_proj,
+            &*self.fused_up_proj,
+            &*self.fused_down_proj,
+            xs_flat,
+            topk_ids,
+            topk_weights,
+            shared,
+            0,
         )
     }
 
@@ -205,5 +269,35 @@ impl MoEExperts {
         }
         out.map(|ys| ys.to_dtype(xs.dtype())?.reshape((b_size, seq_len, hidden)))
             .transpose()
+    }
+
+    /// Routed FP8/NVFP4 decode (`tokens in 1..=8`) accumulated into the L2-hot FP32 `acc_buf` without launching
+    /// `finalize`, for fused AR-combine which reads and zeroes `acc_buf`.
+    pub fn v100_forward_acc_buf_with_shared(
+        &self,
+        xs: &Tensor,
+        topk_weights: &Tensor,
+        topk_ids: &Tensor,
+        shared: Option<&mistralrs_quant::V100SharedExpert<'_>>,
+    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        let MoEExpertsBackendImpl::Fast(w) = &self.backend else {
+            return Ok(None);
+        };
+        if self.lora_site.is_some()
+            || (self.world_size > 1 && !self.defer_all_reduce)
+            || !matches!(self.act, Activation::Silu | Activation::Swish)
+            || w.fused_gate_proj.stats_snapshot().is_some()
+        {
+            return Ok(None);
+        }
+        let xs_flat = match xs.rank() {
+            2 => xs.clone(),
+            3 => {
+                let (b_size, seq_len, hidden) = xs.dims3()?;
+                xs.reshape((b_size * seq_len, hidden))?
+            }
+            _ => return Ok(None),
+        };
+        w.fused_decode_acc_buf(&xs_flat, topk_ids, topk_weights, shared)
     }
 }

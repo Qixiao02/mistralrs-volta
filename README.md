@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="res/volta/hero-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="res/volta/hero-light.svg">
-  <img alt="mistralrs-volta v0.1.5" src="res/volta/hero-dark.svg" width="100%">
+  <img alt="mistralrs-volta v0.1.6" src="res/volta/hero-dark.svg" width="100%">
 </picture>
 
 <br/>
@@ -22,21 +22,22 @@
 
 ## 支持模型
 
-基于 [mistral.rs](https://github.com/EricLBuehler/mistral.rs) 针对 **NVIDIA Tesla V100（SM70）** 重写 NVFP4 算子、双岛通信与超长上下文分层缓存，提供兼容 OpenAI（`/v1/chat/completions`、`/v1/responses`）与 Anthropic（`/v1/messages`）的 HTTP 服务及内置 Web UI（`/ui`）。
+基于 [mistral.rs](https://github.com/EricLBuehler/mistral.rs) 针对 **NVIDIA Tesla V100（SM70）** 重写 NVFP4 / 块级 FP8 算子、SM70 DFlash2 投机链、双岛通信与超长上下文分层缓存，提供兼容 OpenAI（`/v1/chat/completions`、`/v1/responses`）与 Anthropic（`/v1/messages`）的 HTTP 服务及内置 Web UI（`/ui`）。
 
 | 模型 | 硬件拓扑 | 上下文 / KV 池 | 核心速度（V100-SXM2-32GB） | 启动脚本 |
 | --- | --- | --- | --- | --- |
 | **GLM-5.3-Flash** NVFP4 | 8 卡 HTP8 / PP2×TP4 | 2M 池级冷存（可扩展至 8M） | 短文 **200–210** · 128K 预填 **6,673** / 解码 **161** · 4×500K 冷层 **104.2 tok/s** | `glm5-serve/glm5-serve.sh` |
 | **Qwen3.8-Flash-Next** NVFP4 | 4 卡 TP4 / 8 卡 HTP8 + **DFlash2** | 纯 HBM 256K (FP16/I8G64) · Host-KV **8M–32M** | **DFlash2 单发峰 433.5** · **8 卡 B=8 1,031.6** · **128K 预填 11,112** · Host-KV `16×64K` 209.4 | `start.sh` |
+| **Qwen4-35B-A3B** FP8 / NVFP4 | **2 卡 TP2 (64GB)** / 4 卡 TP4 / 8 卡 HTP8 + **DFlash2** | **纯 HBM 1M** (`I8G64`) / 262K (`FP16`) | **GSM8K 714.8（峰 819.4）** · **8 卡 B=8 1,802** · **16K×8 预填 18,701** · **2 卡 64GB 1M 353 / 965** | `start.sh` |
 
 ---
 
 ## 快速开始
 
-> 运行环境：Linux x86_64（`glibc >= 2.35`，AVX2）、4× 或 8× Tesla V100-32GB、NVIDIA 驱动 `>= 525`。
+> 运行环境：Linux x86_64（`glibc >= 2.35`，AVX2）、2× / 4× / 8× Tesla V100-32GB、NVIDIA 驱动 `>= 525`。
 
 ```bash
-VER=0.1.5
+VER=0.1.6
 BASE="https://github.com/Qixiao02/mistralrs-volta/releases/download/v${VER}"
 # 国内网络可改用镜像加速：
 # BASE="https://gh-proxy.com/${BASE}"
@@ -48,7 +49,7 @@ tar -xzf "mistralrs-v100-${VER}-linux-x86_64.tar.gz" && cd "mistralrs-v100-${VER
 ./check-env.sh
 ```
 
-> 宿主机若缺少 CUDA 12.x / NCCL 2.x 运行库，可额外下载同版本的 `mistralrs-v100-0.1.5-cuda12-libs.tar.gz` 解压到同一目录（不改动系统库）。
+> 宿主机若缺少 CUDA 12.x / NCCL 2.x 运行库，可额外下载同版本的 `mistralrs-v100-0.1.6-cuda12-libs.tar.gz` 解压到同一目录（不改动系统库）。
 
 <details>
 <summary>从源码编译（需要 CUDA 12.x + NCCL + Rust stable）</summary>
@@ -67,7 +68,7 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features "cuda v100 ncc
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="res/volta/bench-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="res/volta/bench-light.svg">
-  <img alt="mistralrs-volta v0.1.5 V100-32GB 实测概览" src="res/volta/bench-dark.svg" width="100%">
+  <img alt="mistralrs-volta v0.1.6 V100-32GB 三旗舰实测概览" src="res/volta/bench-dark.svg" width="100%">
 </picture>
 
 ### GLM-5.3-Flash（8× V100-SXM2-32GB，真实源码语料 `cached=0`）
@@ -119,6 +120,27 @@ cargo build --release -p mistralrs-cli --bin mistralrs --features "cuda v100 ncc
 | 64K Host-KV 并发解码（总 1.1M） | 188.8 tok/s | **209.4** tok/s（稳态 204–218） | **+10.9%** · 较固定 LRU 提速 **2.62×** |
 | 482K 75% 深度（~362K）大海捞针 | — | **63.0** tok/s（单流） | **1/1 精确命中**，彻底修复旧 256K 截断 |
 | 8M 池显存 / 主机内存占用 | **3,537 MB/卡** (-46.9%) | **14.1 GiB / 1M** (`/dev/shm`) | FP16 需 6,657 MB 超限；auto LRU 2,368 MiB |
+
+### Qwen4-35B-A3B（2×/4×/8× V100 · 原生 FP8 / NVFP4 + DFlash2 + `T>0` GPU 异步链 + 1M HBM）
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="res/volta/qwen4-35b-charts-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="res/volta/qwen4-35b-charts-light.svg">
+  <img alt="Qwen4-35B-A3B Wave 3.6 全栈与 2/4/8 卡拓扑扩展实测" src="res/volta/qwen4-35b-charts-dark.svg" width="100%">
+</picture>
+
+| 测试场景（V100-SXM2-32GB · `DFlash2 block8 tap=mix`） | **2 卡 `TP2` 64GB**<br/>`FP8 1M` (`I8G64`) | **4 卡 `TP4` 容量**<br/>`FP8 1M` (`I8G64`) | **4 卡 `TP4` 极速**<br/>`NVFP4 262K` (`FP16`) | **8 卡 `HTP8` 容量**<br/>`FP8 1M` (`I8G64`) | **8 卡 `HTP8` 极速**<br/>`NVFP4 262K` (`FP16`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 无投机纯解码（`r=1`, `T=0.0 / 0.6`） | — | `189.2 / 189.9` *(峰 194.0)* | **`191.9 / 191.2`** *(峰 195.7)* | — | — |
+| **SpecForge GSM8K**（`T=0.0`, Think） | — | **`714.8`** *(峰 **819.4**, AL `6.27`)* | **`709.9`** *(单题 **817.8**, AL `5.98`)* | `603.4` *(峰 `653.4`)* | `634.7` *(峰 `698.9`)* |
+| **HumanEval**（`T=0.0`, NT / SF） | — | `579.0` / **`597.1`** *(峰 `767.1`)* | **`634.1`** / `520.7` *(峰 **806.0**)* | `513.0` *(峰 `671.3`)* | `496.8` *(峰 `716.7`)* |
+| **4 域 `B=1`**（`T=0.0` / `T=0.6` 异步链） | **`353.2 / 335.4`** *(峰 `523.9`)* | `506.5 / 465.4` *(峰 `743.6`)* | **`581.2 / 503.7`** *(峰 `766.4`)* | `438.0 / 404.0` *(峰 `697.8`)* | `488.0 / 483.5` *(峰 `656.8`)* |
+| **`B=8` 短文并发**（`T=0.6` 共同窗 / 逐路和） | `943.5 / 965.2` | `1,427.0 / 1,454.2` | **`1,677.0 / 1,694.2`** | `1,465.6 / 1,512.5` *(T=0 `1,607`)* | **`1,676.4 / 1,701.2`** *(T=0 **`1,802.3`**)* |
+| **`16K×8` 并发预填 / 并发解码** | — | **`17,626.6`** / `765.1` | `16,687.9` / `726.8` | **`18,700.7`** / `844.5` | `18,346.3` / **`936.4`** |
+| **`128K` 单发预填 / `630K` 捞针** | `8,793.0` (`17.0s`) | **`16,687.1`** (`8.95s`) · **`630K HIT`** (`42.1s`) | `16,427.2` (`9.09s`) | 1M 池纯 HBM | 262K FP16 纯 HBM |
+| **就绪 / 峰值显存（每卡）** | `30.4 / 31.5 GiB` *(0 OOM)* | `24.6 / 29.9 GiB` | **`17.4 GiB`** *(余 `14+ GiB`)* | **`17.8 / 23.1 GiB`** | **`12.8 / 18.1 GiB`** *(余 `14.5 GiB`)* |
+
+> **关键消融与内核收益**：DFlash2 4-stream HC 聚合从 `tap=mean` 升级为 **`tap=mix`**（按层可学习 `hc_mix` 权重加权）后，同机实测 GSM8K `AL 4.34 -> 6.02 (+1.68)`（`436.0 -> 620.4 tok/s`）、HumanEval `AL 3.68 -> 5.00 (+1.32)`（`375.7 -> 511.3 tok/s`）；新增 **`T>0` 稀疏 GPU 异步验证→备草稿→草稿链**（零 `D2H` 中断），`T=0.6` 相比同步校验再提 **`+8.2%`**；4 卡 `target_graph (b=1, r=8)` 压至 **`7.34 ms`**（NVFP4）/ **`7.99 ms`**（FP8），325/325 项 SM70 真卡单测全绿。
 
 ### 8M 显存账本与 1K → 500K 超长上下文走势
 
@@ -286,14 +308,61 @@ MISTRALRS_PAGED_L2_CACHE_MIB=16384 \
 
 </details>
 
+### 3. Qwen4-35B-A3B（2× / 4× / 8× V100，通过 `./start.sh` 一键启动）
+
+| 场景 | 推荐档位 | 适用需求 |
+| --- | --- | --- |
+| **4 卡 FP8 1M 全能档（推荐）** | `TOPOLOGY=tp4 PROFILE=capacity` + `MTP_MODEL` | 纯 HBM **1M 上下文** + 原生块级 FP8 精度；GSM8K **`714.8`（峰 `819.4`）**、`630K` 捞针 `42.1 s` 命中 |
+| **4 卡 NVFP4 262K 极速档（推荐）** | `TOPOLOGY=tp4 PROFILE=speed` + `MTP_MODEL` | 仅占 **`17.4 GiB/卡`**；4 域 `B=1` **`581.2`** (`T=0`) / **`503.7`** (`T=0.6`)、`B=8` **`1,694.2 tok/s`** |
+| **2 卡 64GB 1M 紧凑档** | `TOPOLOGY=tp2 GPUS=0,1 PROFILE=capacity` | 仅需 **2 张 V100-32GB** 跑满 **1M 纯 HBM**（自动启用 `PLE_RESIDENT=0 + HC_W8=1`），`B=1 353` / `B=8 965` |
+| **8 卡 HTP8 大余量高并发档** | `TOPOLOGY=htp8 GPUS=0..7` + `MTP_MODEL` | 8 卡双岛对称 `hybrid_ep2`；`B=8` 最高 **`1,802.3`**、`16K×8` 预填 **`18,701`**，每卡仅占 `12.8–17.8 GiB` |
+
+<details>
+<summary><b>展开查看 Qwen4-35B-A3B 四档完整最佳启动命令（直接复制运行）</b></summary>
+
+#### 档位 A：4 卡 TP4 FP8 1M + DFlash2（GSM8K `714.8` / 峰 `819.4` · `630K` 捞针 HIT）
+```bash
+MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
+MTP_MODEL=/path/to/Qwen4-35B-A3B-Dflash2 \
+TOPOLOGY=tp4 PROFILE=capacity GPUS=0,1,2,3 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
+./start.sh --daemon
+```
+
+#### 档位 B：4 卡 TP4 NVFP4 262K + DFlash2（仅 `17.4 GiB/卡` · `B=1 581` / `B=8 1,694`）
+```bash
+MODEL_DIR=/path/to/Qwen4-35B-A3B-NVFP4 \
+MTP_MODEL=/path/to/Qwen4-35B-A3B-Dflash2 \
+TOPOLOGY=tp4 PROFILE=speed GPUS=0,1,2,3 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
+./start.sh --daemon
+```
+
+#### 档位 C：2 卡 64GB TP2 FP8 1M + DFlash2（双卡纯 HBM 1M · `B=1 353` / `B=8 965`）
+```bash
+MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
+MTP_MODEL=/path/to/Qwen4-35B-A3B-Dflash2 \
+TOPOLOGY=tp2 PROFILE=capacity GPUS=0,1 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
+./start.sh --daemon
+```
+
+#### 档位 D：8 卡双岛 HTP8 + DFlash2（FP8 1M `capacity` 或 NVFP4 262K `speed`）
+```bash
+MODEL_DIR=/path/to/Qwen4-35B-A3B-FP8 \
+MTP_MODEL=/path/to/Qwen4-35B-A3B-Dflash2 \
+TOPOLOGY=htp8 PROFILE=capacity GPUS=0,1,2,3,4,5,6,7 LISTEN_HOST=0.0.0.0 LISTEN_PORT=8196 \
+./start.sh --daemon
+```
+
+</details>
+
 ---
 
 ## 部署注意
 
-1. **硬件范围**：仅支持 **NVIDIA Tesla V100（SM70）**，4 卡或 8 卡部署；开启严格 VT-d IOMMU 的双桥主机由脚本默认 `NCCL_P2P_LEVEL=NVL` 规避跨桥 `DMAR`。
-2. **权重格式**：原生加载标准 ModelOpt `NVFP4` 权重；自定义压缩封装需先离线解包为标准格式。
+1. **硬件范围**：仅支持 **NVIDIA Tesla V100（SM70）**，2 卡（Qwen4-35B-A3B）、4 卡或 8 卡部署；开启严格 VT-d IOMMU 的双桥主机由脚本默认 `NCCL_P2P_LEVEL=NVL` 规避跨桥 `DMAR`。
+2. **权重格式**：原生加载标准 ModelOpt `NVFP4` 与 `[128,128]` 块级 `FP8` 权重；自定义压缩封装需先离线解包为标准格式。
 3. **GLM-5.3 PP2 分界层**：PP2 场景推荐 `BOUNDARY=24` 或 `25` 拉平两段显存余量（切勿降到 `21/22`）；跨段屏障超时可通过 `MISTRALRS_VOTE_MIN_TIMEOUT_S` 调整。
 4. **Qwen3.8 8M 模式**：4 卡 32GB 解锁 `8M (16×512K)` 时必须同时开启 `MISTRALRS_V100_QSA_HOST_KV=1` 与 `MISTRALRS_V100_QSA_INDEX_I8=1`（GPU Pool LRU 默认 `auto` 自动计算）。
+5. **Qwen4-35B-A3B 2 卡 64GB 1M**：`start.sh` 检测到 2 卡 `tp2` 时自动设置 `MISTRALRS_V100_PLE_RESIDENT=0` 与 `MISTRALRS_V100_HC_W8=1`，无需额外配置即可稳跑 1M 纯 HBM 池（峰值 `31.5 GiB/卡`，0 OOM）。
 
 ---
 

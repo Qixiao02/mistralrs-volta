@@ -242,6 +242,8 @@ pub struct TextConfig {
     pub heads_per_ngram: usize,
     #[serde(default = "default_ngram_vocab_size_base")]
     pub ngram_vocab_size_base: u64,
+    #[serde(default)]
+    pub make_ngram_vocab_size_divisible_by: Option<usize>,
     #[serde(default = "default_seed")]
     pub seed: u64,
     #[serde(default)]
@@ -492,6 +494,7 @@ impl TextConfig {
                     || ple.heads_per_ngram == 0
                     || ple.conv_kernel_size == 0
                     || !ple.embed_dim.is_multiple_of(ple.num_heads())
+                    || self.make_ngram_vocab_size_divisible_by == Some(0)
                     || explicit_hash_mismatch
                 {
                     candle_core::bail!("Qwen4-Exp PLE config is invalid: {ple:?}");
@@ -678,7 +681,7 @@ pub(super) mod tests {
     pub(crate) fn flash_next_text_config(num_layers: usize) -> TextConfig {
         let layer_types = (0..num_layers)
             .map(|i| {
-                if (i + 1) % 4 == 0 {
+                if (i + 1).is_multiple_of(4) {
                     "full_attention"
                 } else {
                     "linear_attention"
@@ -733,6 +736,66 @@ pub(super) mod tests {
         .unwrap()
     }
 
+    /// The text config of `Qwen/Qwen4-35B-A3B`, with the layer list shortened.
+    pub(crate) fn qwen4_35b_a3b_text_config(num_layers: usize) -> TextConfig {
+        let layer_types = (0..num_layers)
+            .map(|i| {
+                if (i + 1).is_multiple_of(4) {
+                    "full_attention"
+                } else {
+                    "linear_attention"
+                }
+            })
+            .collect::<Vec<_>>();
+        serde_json::from_value(serde_json::json!({
+            "eos_token_id": 248044,
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "head_dim": 256,
+            "heads_per_ngram": 8,
+            "hidden_act": "silu",
+            "hidden_size": 2048,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+            "indexer_head_dim": 128,
+            "indexer_kv_heads": 1,
+            "indexer_n_heads": 4,
+            "layer_types": layer_types,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128,
+            "make_ngram_vocab_size_divisible_by": 512,
+            "mamba_ssm_dtype": "float32",
+            "max_position_embeddings": 1048576,
+            "moe_intermediate_size": 512,
+            "mtp_num_hidden_layers": 1,
+            "ngram_size": 3,
+            "ngram_vocab_size_base": 10000000,
+            "num_attention_heads": 16,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "num_hidden_layers": num_layers,
+            "num_key_value_heads": 2,
+            "output_gate_type": "sigmoid",
+            "ple_conv_kernel_size": 4,
+            "ple_embed_dim": 2048,
+            "ple_layer_ids": [2],
+            "rms_norm_eps": 1e-06,
+            "rope_parameters": {
+                "mrope_interleaved": true,
+                "mrope_section": [11, 11, 10],
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 10000000,
+                "rope_type": "default"
+            },
+            "shared_expert_intermediate_size": 512,
+            "vocab_size": 248320
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn flash_next_config_parses_and_validates() {
         let cfg = flash_next_text_config(48);
@@ -751,5 +814,40 @@ pub(super) mod tests {
             (16, 160, 9)
         );
         assert_eq!(cfg.layer_types()[3], LayerType::FullAttention);
+    }
+
+    #[test]
+    fn qwen4_35b_a3b_config_parses_and_validates() {
+        let mut cfg = qwen4_35b_a3b_text_config(40);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.make_ngram_vocab_size_divisible_by, Some(512));
+        assert_eq!(cfg.max_position_embeddings, 1_048_576);
+        assert_eq!(cfg.rot_dim(), 64);
+        assert_eq!(cfg.hc_hidden_size(), 8192);
+        let qsa = cfg.qsa().unwrap().unwrap();
+        assert_eq!((qsa.block_topk(), qsa.max_selected_tokens()), (512, 2051));
+        let ple = cfg.ple().unwrap().unwrap();
+        assert_eq!(ple.layer_idx, 1);
+        assert_eq!(
+            (ple.num_heads(), ple.head_dim(), ple.conv_state_len()),
+            (16, 128, 9)
+        );
+        assert_eq!(cfg.layer_types().len(), 40);
+        assert_eq!(
+            cfg.layer_types()
+                .iter()
+                .filter(|t| **t == LayerType::FullAttention)
+                .count(),
+            10
+        );
+        for r in 0..8 {
+            let (base, cnt) = qwen4_expert_range(256, r, 8, Qwen4MoeMode::HybridEp2Tp4);
+            assert_eq!(cnt, 128);
+            assert_eq!(base, if r < 4 { 0 } else { 128 });
+            let (off, len) = qwen4_shared_expert_shard(512, r, 8, true);
+            assert_eq!((off, len), (r * 64, 64));
+        }
+        cfg.make_ngram_vocab_size_divisible_by = Some(0);
+        assert!(cfg.ple().is_err());
     }
 }

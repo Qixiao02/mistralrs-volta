@@ -54,10 +54,28 @@ fn resident_bytes(rows: usize, head_dim: usize, bits: usize) -> usize {
     rows * (head_dim * bits / 8 + head_dim / RESIDENT_GROUP * 2)
 }
 
-/// Whether a table of `dtype` stays in pinned host memory (see `PleTable::load_fp8_pinned`), so the device map
-/// plans no device bytes for it.
-pub(crate) fn table_in_host_memory(dtype: Option<&str>) -> bool {
-    crate::v100::enabled() && dtype == Some(FP8_TABLE_DTYPE)
+fn fp8_ple_in_quant_config(
+    quantization_config: Option<&mistralrs_quant::QuantizedConfig>,
+    ple_layer_idx: usize,
+) -> bool {
+    let Some(quant) = quantization_config else {
+        return false;
+    };
+    let prefix =
+        format!("model.language_model.layers.{ple_layer_idx}.ple.ple_embedding.ngram_embedding");
+    quant.resolve_fp8(&prefix).ok().flatten().is_some()
+}
+
+/// Whether a table is handled as V100 FP8 PLE (sharded in host-pinned UVA or device HBM2), so the
+/// device map plans no unsharded Q4 device bytes for it.
+pub(crate) fn table_in_host_memory(
+    dtype: Option<&str>,
+    quantization_config: Option<&mistralrs_quant::QuantizedConfig>,
+    ple_layer_idx: usize,
+) -> bool {
+    crate::v100::enabled()
+        && (dtype == Some(FP8_TABLE_DTYPE)
+            || fp8_ple_in_quant_config(quantization_config, ple_layer_idx))
 }
 
 fn splitmix64(value: u64) -> u64 {
@@ -213,7 +231,7 @@ impl PleHash {
     }
 }
 
-/// Where the ~100 GB hashed n-gram table lives; it is never loaded as a weight tensor.
+/// Where the hashed n-gram table lives; it is never loaded as a weight tensor.
 enum TableSource {
     /// bf16/f16 row shards in the safetensors memory map.
     Shards {
@@ -221,6 +239,14 @@ enum TableSource {
         names: Vec<String>,
         starts: Vec<usize>,
         dtype: DType,
+    },
+    /// Deferred FP8 row shards materialized into device HBM2 or host-pinned UVA after all layers load.
+    #[cfg(feature = "v100")]
+    Fp8Shards {
+        raw: Arc<MmapedSafetensors>,
+        names: Vec<String>,
+        starts: Vec<usize>,
+        scale: f32,
     },
     /// One tensor in the GGUF memory map; `load_gguf` admits only IQ4_NL, which llama.cpp emits.
     Gguf {
@@ -300,12 +326,7 @@ fn dequantize_iq4_nl_row(src: &[u8], out: &mut [f32]) {
 }
 
 impl PleTable {
-    fn load(
-        vb: &ShardedVarBuilder,
-        head_dim: usize,
-        device: &Device,
-        #[cfg(feature = "v100")] comm: &Arc<mistralrs_quant::Comm>,
-    ) -> Result<Self> {
+    fn load(vb: &ShardedVarBuilder, head_dim: usize, device: &Device) -> Result<Self> {
         if let Some(archive) = vb.raw_gguf() {
             return Self::load_gguf(archive, head_dim);
         }
@@ -316,7 +337,7 @@ impl PleTable {
         })?;
         let prefix = vb.prefix();
         #[cfg(feature = "v100")]
-        if let Some(table) = Self::load_fp8_pinned(&raw, &prefix, head_dim, device, comm)? {
+        if let Some(table) = Self::load_fp8_metadata(&raw, &prefix, head_dim, device)? {
             return Ok(table);
         }
         let mut names = Vec::new();
@@ -436,15 +457,14 @@ impl PleTable {
         })
     }
 
-    /// FP8 shards are copied to pinned host memory that the device gathers from over UVA, so the table
-    /// costs no device memory; `None` when the table is not FP8.
+    /// Validates FP8 shard metadata and scale; placement (device HBM2 vs host-pinned UVA) runs in
+    /// `make_resident` once all layers are loaded so free VRAM reflects the true post-load budget.
     #[cfg(feature = "v100")]
-    fn load_fp8_pinned(
+    fn load_fp8_metadata(
         raw: &Arc<MmapedSafetensors>,
         prefix: &str,
         head_dim: usize,
         device: &Device,
-        comm: &Arc<mistralrs_quant::Comm>,
     ) -> Result<Option<Self>> {
         let shard_name = |i: usize| format!("{prefix}.{TABLE_SHARD_PREFIX}{i}.weight");
         let Ok(first) = raw.get(&shard_name(0)) else {
@@ -489,52 +509,101 @@ impl PleTable {
         let &[scale] = scale.as_slice() else {
             candle_core::bail!("Qwen4-Exp FP8 PLE table needs one per-tensor scale");
         };
+        Ok(Some(Self {
+            source: TableSource::Fp8Shards {
+                raw: raw.clone(),
+                names,
+                starts,
+                scale,
+            },
+            head_dim,
+            device_index: None,
+            resident: None,
+            pinned: None,
+        }))
+    }
+
+    #[cfg(feature = "v100")]
+    fn materialize_fp8(
+        &mut self,
+        device: &Device,
+        comm: &Arc<mistralrs_quant::Comm>,
+    ) -> Result<()> {
+        let (raw, names, starts, scale) = match &self.source {
+            TableSource::Fp8Shards {
+                raw,
+                names,
+                starts,
+                scale,
+            } => (raw.clone(), names.clone(), starts.clone(), *scale),
+            _ => candle_core::bail!("Qwen4-Exp PLE table is not an FP8 table"),
+        };
         let views = names
             .iter()
             .map(|name| raw.get(name))
             .collect::<Result<Vec<_>>>()?;
         let data = views.iter().map(|view| view.data()).collect::<Vec<_>>();
-        let start = std::time::Instant::now();
-        let in_place = std::env::var(PLE_MAP_ENV).as_deref() == Ok("1");
+        let rows = self.total_rows()?;
         let holding = crate::v100::ple_fp8::ShardHolding::for_rank(data.len(), comm);
-        let (pinned, ptrs) = if in_place {
-            crate::v100::ple_fp8::PinnedPleShards::register_in_place(
-                &data,
-                raw.clone(),
-                device,
-                holding,
-            )?
+        let held_indices = holding.held().to_vec();
+        let local_bytes = holding.local_bytes(&data);
+        let available = crate::MemoryUsage.query(device)?.available();
+        let mode = crate::v100::ple_fp8::PleResidentMode::from_env();
+        let upload_to_vram = mode.should_upload_to_vram(local_bytes, available);
+        let start = std::time::Instant::now();
+        let (shards, ptrs) = if upload_to_vram {
+            let result = crate::v100::ple_fp8::PinnedPleShards::new_device(&data, device, holding)?;
+            for &i in &held_indices {
+                evict_page_cache(data[i]);
+            }
+            tracing::info!(
+                shards = names.len(),
+                local_shards = held_indices.len(),
+                rows,
+                local_mib = local_bytes >> 20,
+                available_mib = available >> 20,
+                mode = ?mode,
+                elapsed_ms = start.elapsed().as_millis(),
+                "[v100] Qwen4-Exp FP8 PLE local shards resident in device HBM2"
+            );
+            result
         } else {
-            crate::v100::ple_fp8::PinnedPleShards::new(&data, device, holding)?
+            let in_place = std::env::var(PLE_MAP_ENV).as_deref() == Ok("1");
+            let result = if in_place {
+                crate::v100::ple_fp8::PinnedPleShards::register_in_place(
+                    &data,
+                    raw.clone(),
+                    device,
+                    holding,
+                )?
+            } else {
+                crate::v100::ple_fp8::PinnedPleShards::new(&data, device, holding)?
+            };
+            tracing::info!(
+                shards = names.len(),
+                local_shards = held_indices.len(),
+                rows,
+                size_gb = (rows * self.head_dim) >> 30,
+                local_mib = local_bytes >> 20,
+                available_mib = available >> 20,
+                mode = ?mode,
+                in_place,
+                elapsed_s = start.elapsed().as_secs(),
+                "[v100] Qwen4-Exp FP8 PLE table pinned in host memory"
+            );
+            result
         };
-        tracing::info!(
-            shards = names.len(),
-            rows,
-            size_gb = (rows * head_dim) >> 30,
-            in_place,
-            elapsed_s = start.elapsed().as_secs(),
-            "[v100] Qwen4-Exp FP8 PLE table pinned in host memory"
-        );
         let n = ptrs.len();
         let starts_i64 = starts.iter().map(|s| *s as i64).collect::<Vec<_>>();
-        Ok(Some(Self {
-            source: TableSource::Shards {
-                raw: raw.clone(),
-                names,
-                starts,
-                dtype: DType::F8E4M3,
-            },
-            head_dim,
-            device_index: Some((
-                Tensor::from_vec(ptrs, n, device)?,
-                Tensor::from_vec(starts_i64, n, device)?,
-            )),
-            resident: None,
-            pinned: Some(PinnedTable {
-                shards: pinned,
-                rows: PinnedRows::Fp8 { scale },
-            }),
-        }))
+        self.device_index = Some((
+            Tensor::from_vec(ptrs, n, device)?,
+            Tensor::from_vec(starts_i64, n, device)?,
+        ));
+        self.pinned = Some(PinnedTable {
+            shards,
+            rows: PinnedRows::Fp8 { scale },
+        });
+        Ok(())
     }
 
     #[cfg(feature = "v100")]
@@ -563,6 +632,8 @@ impl PleTable {
     fn shard_dtype(&self) -> DType {
         match &self.source {
             TableSource::Shards { dtype, .. } => *dtype,
+            #[cfg(feature = "v100")]
+            TableSource::Fp8Shards { .. } => DType::F8E4M3,
             TableSource::Gguf { .. } => DType::U8,
         }
     }
@@ -570,6 +641,13 @@ impl PleTable {
     fn total_rows(&self) -> Result<usize> {
         match &self.source {
             TableSource::Shards {
+                raw, names, starts, ..
+            } => {
+                let last = names.len() - 1;
+                Ok(starts[last] + raw.get(&names[last])?.shape()[0])
+            }
+            #[cfg(feature = "v100")]
+            TableSource::Fp8Shards {
                 raw, names, starts, ..
             } => {
                 let last = names.len() - 1;
@@ -600,6 +678,10 @@ impl PleTable {
         #[cfg(feature = "v100")]
         if self.pinned.is_some() {
             return Ok(());
+        }
+        #[cfg(feature = "v100")]
+        if matches!(self.source, TableSource::Fp8Shards { .. }) {
+            return self.materialize_fp8(device, comm);
         }
         #[cfg(feature = "v100")]
         if self.gguf_q4_0() {
@@ -638,6 +720,8 @@ impl PleTable {
         let start = std::time::Instant::now();
         let resident = match &self.source {
             TableSource::Gguf { archive, .. } => self.copy_iq4_nl(archive, rows, device)?,
+            #[cfg(feature = "v100")]
+            TableSource::Fp8Shards { .. } => unreachable!("handled by materialize_fp8"),
             TableSource::Shards {
                 raw,
                 names,
@@ -674,7 +758,7 @@ impl PleTable {
                 rows,
                 q4_0,
             } => (archive.clone(), *rows, *q4_0),
-            TableSource::Shards { .. } => {
+            TableSource::Shards { .. } | TableSource::Fp8Shards { .. } => {
                 candle_core::bail!("Qwen4-Exp PLE table is not a GGUF table")
             }
         };
@@ -858,6 +942,10 @@ impl PleTable {
                 }
                 Tensor::from_raw_buffer(&data, *dtype, &[rows.len(), self.head_dim], &Device::Cpu)?
                     .to_device(device)
+            }
+            #[cfg(feature = "v100")]
+            TableSource::Fp8Shards { .. } => {
+                candle_core::bail!("Qwen4-Exp FP8 PLE table requires device or pinned gather")
             }
             TableSource::Gguf { archive, .. } => {
                 let row_bytes = iq4_nl_row_bytes(self.head_dim);
@@ -1255,17 +1343,21 @@ impl PleLayer {
         let device = vb.device().clone();
         let hash = PleHash::new(cfg, ple, 0);
         let table_vb = vb.pp("ple_embedding").pp("ngram_embedding");
-        #[cfg(feature = "v100")]
-        let table = PleTable::load(&table_vb, ple.head_dim(), &device, comm)?;
-        #[cfg(not(feature = "v100"))]
         let table = PleTable::load(&table_vb, ple.head_dim(), &device)?;
         let overlay = crate::v100::ple_overlay::PleOverlay::from_env(
             ple.head_dim(),
             table.total_rows()?,
             &device,
         )?;
-        if let TableSource::Shards { raw, .. } = &table.source {
-            verify_hash_buffers(raw, &vb.pp("ple_embedding").prefix(), &hash)?;
+        match &table.source {
+            TableSource::Shards { raw, .. } => {
+                verify_hash_buffers(raw, &vb.pp("ple_embedding").prefix(), &hash)?;
+            }
+            #[cfg(feature = "v100")]
+            TableSource::Fp8Shards { raw, .. } => {
+                verify_hash_buffers(raw, &vb.pp("ple_embedding").prefix(), &hash)?;
+            }
+            TableSource::Gguf { .. } => {}
         }
         // Keep the 47.7 GiB FP8 hash table sharded across all 8 ranks, while sharding key/value projections
         // intra-island under HTP8 so PLE stats reduce and residual push-gather stay 100% NVLink2 P2P.
@@ -1937,7 +2029,9 @@ fn verify_hash_buffers(raw: &MmapedSafetensors, prefix: &str, hash: &PleHash) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v100::models::qwen4_exp::config::tests::flash_next_text_config;
+    use crate::v100::models::qwen4_exp::config::tests::{
+        flash_next_text_config, qwen4_35b_a3b_text_config,
+    };
 
     #[cfg(feature = "v100")]
     #[test]
@@ -2124,5 +2218,81 @@ mod tests {
         hash.rows(&tokens[5..], 0, &[Some(248044), Some(553)], &mut split);
         hash.rows(&tokens, 5, &[None, None], &mut rows);
         assert_eq!(split, rows);
+    }
+
+    #[test]
+    fn qwen4_35b_a3b_ple_hash_and_fp8_quant_detection() {
+        let cfg = qwen4_35b_a3b_text_config(4);
+        let ple = cfg.ple().unwrap().unwrap();
+        let hash = PleHash::new(&cfg, &ple, 0);
+        assert_eq!(hash.num_heads(), 16);
+        assert_eq!(
+            &hash.vocab_sizes[..3],
+            &[10_000_019, 10_000_079, 10_000_103]
+        );
+        assert_eq!(&hash.offsets[..3], &[0, 10_000_019, 20_000_098]);
+        let sum: u64 = hash.vocab_sizes.iter().sum();
+        assert_eq!(sum, 160_003_086);
+        let div = cfg.make_ngram_vocab_size_divisible_by.unwrap() as u64;
+        let padded = sum.div_ceil(div) * div;
+        assert_eq!(padded, 160_003_584);
+        assert_eq!(padded / 128, 1_250_028);
+
+        let tokens = [9707, 11, 1879, 248044, 553, 1024];
+        let mut rows = vec![0u64; hash.num_heads()];
+        let mut split = vec![0u64; hash.num_heads()];
+        hash.rows(&tokens, 5, &[None, None], &mut rows);
+        hash.rows(&tokens[5..], 0, &[Some(248044), Some(553)], &mut split);
+        assert_eq!(rows, split);
+        for ((&row, &offset), &size) in rows.iter().zip(&hash.offsets).zip(&hash.vocab_sizes) {
+            assert!(row >= offset && row < offset + size);
+        }
+
+        let modelopt_mixed: mistralrs_quant::QuantizedConfig =
+            serde_json::from_value(serde_json::json!({
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "config_groups": {
+                    "group_0": {
+                        "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
+                        "targets": ["model.language_model.layers.0.mlp.experts"]
+                    },
+                    "group_1": {
+                        "weights": {"dynamic": false, "num_bits": 8, "type": "float"},
+                        "input_activations": {"dynamic": false, "num_bits": 8, "type": "float"},
+                        "targets": ["model.language_model.layers.1.ple.ple_embedding.ngram_embedding"]
+                    }
+                }
+            }))
+            .unwrap();
+        assert!(fp8_ple_in_quant_config(
+            Some(&modelopt_mixed),
+            ple.layer_idx
+        ));
+
+        let native_fp8: mistralrs_quant::QuantizedConfig =
+            serde_json::from_value(serde_json::json!({
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [128, 128],
+                "modules_to_not_convert": ["lm_head", "model.language_model.layers.1.ple.key_proj"]
+            }))
+            .unwrap();
+        assert!(fp8_ple_in_quant_config(Some(&native_fp8), ple.layer_idx));
+
+        let nvfp4_only: mistralrs_quant::QuantizedConfig =
+            serde_json::from_value(serde_json::json!({
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "config_groups": {
+                    "group_0": {
+                        "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
+                        "targets": ["model.language_model.layers.0.mlp.experts"]
+                    }
+                }
+            }))
+            .unwrap();
+        assert!(!fp8_ple_in_quant_config(Some(&nvfp4_only), ple.layer_idx));
+        assert!(!fp8_ple_in_quant_config(None, ple.layer_idx));
     }
 }

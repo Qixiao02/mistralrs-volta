@@ -251,10 +251,11 @@ pub(super) fn experts_are_prequantized(
         None => false,
         Some(QuantizedConfig::Fp8 { .. }) => {
             experts_vb.contains_tensor("gate_up_proj.weight_scale_inv")
+                || experts_vb.contains_tensor("gate_up_proj_scale_inv")
                 || crate::moe::ExpertProjNames::KNOWN.iter().any(|names| {
-                    experts_vb
-                        .pp("0")
-                        .contains_tensor(&format!("{}.weight_scale_inv", names.gate))
+                    let e0 = experts_vb.pp("0");
+                    e0.contains_tensor(&format!("{}.weight_scale_inv", names.gate))
+                        || e0.contains_tensor(&format!("{}.weight_scale", names.gate))
                 })
         }
         Some(_) => true,

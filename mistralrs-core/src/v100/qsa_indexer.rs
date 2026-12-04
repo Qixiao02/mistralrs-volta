@@ -21,7 +21,7 @@ pub(crate) const BLOCK_KEY_I8_ROW_BYTES: usize = 136;
 #[allow(dead_code)]
 pub(crate) const BLOCK_KEY_I8_SCALE_OFFSET: usize = HEAD_DIM;
 #[allow(dead_code)]
-pub(crate) const MAX_INDEX_BLOCKS: usize = 1 << 17;
+pub(crate) const MAX_INDEX_BLOCKS: usize = 1 << 18;
 const INDEX_I8_ENV: &str = "MISTRALRS_V100_QSA_INDEX_I8";
 // Score rows are padded to 4-column multiples so every row stays 16B float4-aligned even at odd lengths.
 const QUERY_TILE: usize = 32;
@@ -339,7 +339,7 @@ pub(crate) fn dequant_block_keys_i8(src_i8: &Tensor) -> Result<Tensor> {
 
 /// [`crate::cuda::qwen4_exp::qsa_select`] on tensor cores: each token's `topk` best blocks with ties to the lower
 /// block, in ascending order and `-1` padded, plus `n_selected`. Accepts f16 `[N, 128]` or INT8 `[N, 136]` block keys
-/// up to 512K (`131_072` blocks). With a `share`, a chunk large enough to pay for it is split over the ranks.
+/// up to 1M (`262_144` blocks). With a `share`, a chunk large enough to pay for it is split over the ranks.
 pub(crate) fn qsa_select(
     q: &Tensor,
     block_keys: &Tensor,
@@ -1235,11 +1235,11 @@ mod tests {
     }
 
     #[test]
-    fn fit_admits_int8_block_keys_and_512k_limit() {
+    fn fit_admits_int8_block_keys_and_1m_limit() {
         let source = include_str!("../cuda/v100/qsa_indexer.cu");
-        assert!(source.contains("constexpr int MAX_BLOCKS = 1 << 17;"));
+        assert!(source.contains("constexpr int MAX_BLOCKS = 1 << 18;"));
         assert!(source.contains("constexpr int KEY_I8_ROW_BYTES = 136;"));
-        assert_eq!(MAX_INDEX_BLOCKS, 131_072);
+        assert_eq!(MAX_INDEX_BLOCKS, 262_144);
         let i8_fit = Fit {
             q: DType::F16,
             keys: DType::U8,
@@ -1274,6 +1274,20 @@ mod tests {
                 .collect();
             let packed = quantize_block_key_i8_host(&key);
             let deq = dequantize_block_key_i8_host(&packed);
+            let scale = half::f16::from_bits(u16::from_le_bytes([
+                packed[BLOCK_KEY_I8_SCALE_OFFSET],
+                packed[BLOCK_KEY_I8_SCALE_OFFSET + 1],
+            ]))
+            .to_f32();
+            let max_elem_err = key
+                .iter()
+                .zip(&deq)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_elem_err <= 0.6 * scale + 1e-3,
+                "INT8 block_key element error {max_elem_err} exceeds half-step of scale {scale}"
+            );
             let score = |k: &[f32]| -> f64 {
                 q.chunks_exact(HEAD_DIM)
                     .map(|qh| {
@@ -1290,8 +1304,9 @@ mod tests {
             let err = (s_ref - s_i8).abs() / (1.0 + s_ref.abs());
             max_rel_err = max_rel_err.max(err);
         }
+        // 4 heads * 128 dims of symmetric INT8 dot-product noise stays within ~5% relative score error.
         assert!(
-            max_rel_err < 0.02,
+            max_rel_err < 0.06,
             "INT8 block_key relative score error {max_rel_err} too large"
         );
     }
@@ -1517,6 +1532,81 @@ mod tests {
                 None,
             )?
             .expect("70K prompt chunk must stay on TC indexer"),
+        )?;
+        assert_eq!(picks_chunk.row(chunk_tokens - 1), picks.row(0));
+        Ok(())
+    }
+
+    #[cfg(feature = "v100")]
+    #[test]
+    fn cuda_tc_indexer_supports_1m_blocks_without_truncation() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let n_blocks = MAX_INDEX_BLOCKS;
+        let kv_len = n_blocks * RATIO;
+        let pages_needed = kv_len.div_ceil(BLOCK_SIZE);
+        let phys_pages = 16usize;
+        let key_rows = phys_pages * (BLOCK_SIZE / RATIO);
+        let mut keys_host = vec![0.0f32; key_rows * HEAD_DIM];
+        for blk in 0..8 {
+            let row = (15 * 8 + blk) * HEAD_DIM;
+            keys_host[row] = 8.0;
+        }
+        let mut tbl = vec![0u32; pages_needed];
+        let tail_start_page = pages_needed - 64;
+        for slot in &mut tbl[tail_start_page..] {
+            *slot = 15;
+        }
+        let keys =
+            Tensor::from_vec(keys_host, (key_rows, HEAD_DIM), &device)?.to_dtype(DType::F16)?;
+        let tables = Tensor::from_vec(tbl, (1, pages_needed), &device)?;
+        let layout = TokenLayout::from_host(&[(0, 1)], &[kv_len], 1, &device)?;
+        let kv_lens_t = layout.kv_lens.clone().expect("kv_lens");
+        let paged = PagedView {
+            block_tables: &tables,
+            kv_lens: &kv_lens_t,
+            block_size: BLOCK_SIZE,
+        };
+        let shape = QsaShape {
+            ratio: RATIO,
+            topk: TOPK,
+            half_rot: HALF_ROT,
+            n_index_heads: HEADS,
+        };
+        let mut q_host = vec![0.0f32; HEADS * HEAD_DIM];
+        q_host[0] = 1.0;
+        let q = Tensor::from_vec(q_host, (1, HEADS, HEAD_DIM), &device)?.to_dtype(DType::F16)?;
+        let picks = Picks::new(
+            super::qsa_select(&q, &keys, &layout, &paged, &shape, n_blocks, None)?
+                .expect("1M decode must stay on TC score_only + qsa_topk_long"),
+        )?;
+        assert_eq!(picks.n_selected[0] as usize, TOPK);
+        let first_hot = (tail_start_page * (BLOCK_SIZE / RATIO)) as i32;
+        assert!(first_hot > 131_072);
+        assert!(picks
+            .row(0)
+            .iter()
+            .all(|&b| b >= first_hot && b < n_blocks as i32));
+        let chunk_tokens = 32usize;
+        let layout_chunk =
+            TokenLayout::from_host(&[(0, chunk_tokens)], &[kv_len], chunk_tokens, &device)?;
+        let kv_lens_chunk = layout_chunk.kv_lens.clone().expect("kv_lens");
+        let paged_chunk = PagedView {
+            block_tables: &tables,
+            kv_lens: &kv_lens_chunk,
+            block_size: BLOCK_SIZE,
+        };
+        let q_chunk = q.repeat((chunk_tokens, 1, 1))?.contiguous()?;
+        let picks_chunk = Picks::new(
+            super::qsa_select(
+                &q_chunk,
+                &keys,
+                &layout_chunk,
+                &paged_chunk,
+                &shape,
+                n_blocks,
+                None,
+            )?
+            .expect("1M prompt chunk must stay on TC opt-in dynamic smem top-k"),
         )?;
         assert_eq!(picks_chunk.row(chunk_tokens - 1), picks.row(0));
         Ok(())

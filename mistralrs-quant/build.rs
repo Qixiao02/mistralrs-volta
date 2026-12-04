@@ -263,6 +263,8 @@ fn main() -> Result<(), String> {
         excluded_files.push("v100_gguf_*.cu");
         if cfg!(feature = "v100") {
             println!("cargo:rerun-if-changed=kernels/v100/v100_island_allreduce.cu");
+            println!("cargo:rerun-if-changed=kernels/v100/v100_fp8_dequant.cu");
+            println!("cargo:rerun-if-changed=kernels/v100/v100_fp8_moe.cu");
         } else {
             excluded_files.push("v100_*.cu");
         }

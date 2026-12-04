@@ -37,10 +37,231 @@ pub(crate) const SHARDED_VERIFY_TOPK: usize = 64;
 pub(crate) const SHARDED_VERIFY_PACKED_COLS: usize = 2 * SHARDED_VERIFY_TOPK;
 pub(crate) const SHARDED_VERIFY_FULL_LOGITS_SENTINEL: [(usize, usize); 0] = [];
 const SHARDED_VERIFY_VOCAB_ALIGN: usize = 4096;
+#[cfg(any(feature = "cuda", test))]
+pub(crate) const GREEDY_CHAIN_PREP_MAGIC: usize = usize::MAX - 1;
+#[cfg(any(feature = "cuda", test))]
+pub(crate) const SPARSE_CHAIN_PREP_MAGIC: usize = usize::MAX - 2;
 
 static LAST_DECODE_PROPOSAL_LEN: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) struct ShardedVerifyFullLogits(pub(crate) Tensor);
+
+#[cfg(any(feature = "cuda", test))]
+pub(crate) struct GreedyChainVerifyRequest {
+    pub(crate) seq_id: usize,
+    pub(crate) base_len: usize,
+    pub(crate) staged_len: usize,
+    pub(crate) vocab_bound: usize,
+    pub(crate) packed_logits: Tensor,
+    pub(crate) prev_drafts: Tensor,
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[cfg_attr(not(any(feature = "v100", test)), allow(dead_code))]
+pub(crate) enum GreedyChainedVerifyOutcome {
+    Verified {
+        targets: Vec<u32>,
+        prev_drafts: Vec<u32>,
+        ready: Box<dyn SpeculativeProposePreparation>,
+    },
+    InvalidStatus {
+        prev_drafts: Vec<u32>,
+    },
+}
+
+#[cfg(any(feature = "cuda", test))]
+type GreedyChainedCompleter = Box<dyn FnOnce() -> Result<GreedyChainedVerifyOutcome> + Send>;
+
+#[cfg(any(feature = "cuda", test))]
+pub(crate) struct GreedyChainedVerifyHandle {
+    completer: std::sync::Mutex<Option<GreedyChainedCompleter>>,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl GreedyChainedVerifyHandle {
+    #[cfg_attr(not(any(feature = "v100", test)), allow(dead_code))]
+    pub(crate) fn new(completer: GreedyChainedCompleter) -> Self {
+        Self {
+            completer: std::sync::Mutex::new(Some(completer)),
+        }
+    }
+
+    pub(crate) fn complete(&self) -> Result<GreedyChainedVerifyOutcome> {
+        let completer = self
+            .completer
+            .lock()
+            .expect("greedy chain verify completer poisoned")
+            .take()
+            .ok_or_else(|| {
+                candle_core::Error::Msg("greedy chain verify handle already completed".into())
+            })?;
+        completer()
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+std::thread_local! {
+    static PENDING_GREEDY_CHAIN_REQ: std::cell::RefCell<Option<GreedyChainVerifyRequest>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(feature = "cuda", test))]
+struct GreedyChainReqGuard;
+
+#[cfg(any(feature = "cuda", test))]
+impl Drop for GreedyChainReqGuard {
+    fn drop(&mut self) {
+        PENDING_GREEDY_CHAIN_REQ.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn install_greedy_chain_verify_request(req: GreedyChainVerifyRequest) -> GreedyChainReqGuard {
+    PENDING_GREEDY_CHAIN_REQ.with(|slot| {
+        *slot.borrow_mut() = Some(req);
+    });
+    GreedyChainReqGuard
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[cfg_attr(not(any(feature = "v100", test)), allow(dead_code))]
+pub(crate) fn take_greedy_chain_verify_request() -> Option<GreedyChainVerifyRequest> {
+    PENDING_GREEDY_CHAIN_REQ.with(|slot| slot.borrow_mut().take())
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[cfg_attr(not(any(feature = "v100", test)), allow(dead_code))]
+pub(crate) const fn is_greedy_chain_prep_request(ctx: &SpeculativeProposePrepareCtx<'_>) -> bool {
+    ctx.seq_ids.len() == 1
+        && ctx.base_lens.len() == 1
+        && ctx.target_rows.len() == 1
+        && ctx.target_rows[0].0 == GREEDY_CHAIN_PREP_MAGIC
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SparseChainSampling {
+    pub(crate) inv_temp: f32,
+    pub(crate) top_k: usize,
+    pub(crate) top_p: f32,
+    pub(crate) min_p: f32,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl SparseChainSampling {
+    #[cfg_attr(not(any(feature = "v100", test)), allow(dead_code))]
+    pub(crate) fn bits_key(self) -> (u32, usize, u32, u32) {
+        (
+            self.inv_temp.to_bits(),
+            self.top_k,
+            self.top_p.to_bits(),
+            self.min_p.to_bits(),
+        )
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[cfg_attr(not(any(feature = "v100", test)), allow(dead_code))]
+pub(crate) struct SparseChainVerifyRequest {
+    pub(crate) seq_id: usize,
+    pub(crate) base_len: usize,
+    pub(crate) staged_len: usize,
+    pub(crate) vocab_bound: usize,
+    pub(crate) packed_logits: Tensor,
+    pub(crate) prev_drafts: Tensor,
+    pub(crate) q_token_ids: Option<Tensor>,
+    pub(crate) q_probs: Option<Tensor>,
+    pub(crate) sampling: SparseChainSampling,
+    pub(crate) seq_rng: Arc<std::sync::Mutex<Isaac64Rng>>,
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[cfg_attr(not(any(feature = "v100", test)), allow(dead_code))]
+pub(crate) enum SparseChainedVerifyOutcome {
+    Verified {
+        accepted_drafts: usize,
+        continuation_token: u32,
+        prev_drafts: Vec<u32>,
+        ready: Box<dyn SpeculativeProposePreparation>,
+    },
+    InvalidStatus {
+        status: u32,
+        prev_drafts: Vec<u32>,
+    },
+}
+
+#[cfg(any(feature = "cuda", test))]
+type SparseChainedCompleter = Box<dyn FnOnce() -> Result<SparseChainedVerifyOutcome> + Send>;
+
+#[cfg(any(feature = "cuda", test))]
+pub(crate) struct SparseChainedVerifyHandle {
+    completer: std::sync::Mutex<Option<SparseChainedCompleter>>,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl SparseChainedVerifyHandle {
+    #[cfg_attr(not(any(feature = "v100", test)), allow(dead_code))]
+    pub(crate) fn new(completer: SparseChainedCompleter) -> Self {
+        Self {
+            completer: std::sync::Mutex::new(Some(completer)),
+        }
+    }
+
+    pub(crate) fn complete(&self) -> Result<SparseChainedVerifyOutcome> {
+        let completer = self
+            .completer
+            .lock()
+            .expect("sparse chain verify completer poisoned")
+            .take()
+            .ok_or_else(|| {
+                candle_core::Error::Msg("sparse chain verify handle already completed".into())
+            })?;
+        completer()
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+std::thread_local! {
+    static PENDING_SPARSE_CHAIN_REQ: std::cell::RefCell<Option<SparseChainVerifyRequest>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(feature = "cuda", test))]
+struct SparseChainReqGuard;
+
+#[cfg(any(feature = "cuda", test))]
+impl Drop for SparseChainReqGuard {
+    fn drop(&mut self) {
+        PENDING_SPARSE_CHAIN_REQ.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn install_sparse_chain_verify_request(req: SparseChainVerifyRequest) -> SparseChainReqGuard {
+    PENDING_SPARSE_CHAIN_REQ.with(|slot| {
+        *slot.borrow_mut() = Some(req);
+    });
+    SparseChainReqGuard
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[cfg_attr(not(any(feature = "v100", test)), allow(dead_code))]
+pub(crate) fn take_sparse_chain_verify_request() -> Option<SparseChainVerifyRequest> {
+    PENDING_SPARSE_CHAIN_REQ.with(|slot| slot.borrow_mut().take())
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[cfg_attr(not(any(feature = "v100", test)), allow(dead_code))]
+pub(crate) const fn is_sparse_chain_prep_request(ctx: &SpeculativeProposePrepareCtx<'_>) -> bool {
+    ctx.seq_ids.len() == 1
+        && ctx.base_lens.len() == 1
+        && ctx.target_rows.len() == 1
+        && ctx.target_rows[0].0 == SPARSE_CHAIN_PREP_MAGIC
+}
 
 pub(crate) const fn sharded_verify_full_logits_ctx() -> SpeculativeProposePrepareCtx<'static> {
     SpeculativeProposePrepareCtx {
@@ -254,6 +475,8 @@ where
 /// constraint makes specdec unavailable for that pass, keeping them would let a
 /// later step verify tokens against the wrong target state.
 pub(crate) fn clear_staged_speculative_tokens(seqs: &mut [&mut Sequence]) {
+    #[cfg(feature = "cuda")]
+    crate::pipeline::cuda_graph::invalidate_b1_spec_input_ready();
     for seq in seqs.iter_mut() {
         if seq.active_staged_speculative_len() > 0 {
             metrics::counter!("mistralrs_speculative_staged_drops_total").increment(1);
@@ -561,8 +784,208 @@ where
         sharded_verify_vocab_bound(target, logits, &verify_active_indices, staged_len);
 
     #[cfg(feature = "cuda")]
-    let sharded_fast_verifications = match sharded_vocab_bound {
-        Some(vocab_bound) => try_verify_sharded_packed_batch(ShardedPackedVerifyArgs {
+    let mut chained_verifications: Option<Vec<Option<DeviceVerification>>> = None;
+    #[cfg(feature = "cuda")]
+    if let Some(vocab_bound) = sharded_vocab_bound {
+        if seqs.len() == 1 && verify_active_indices.as_slice() == [0] && !seqs[0].is_prompt() {
+            if super::verifier::can_greedy_device_verify(seqs[0]) {
+                let chain_prep = if let Some(prep0) = prepared[0].as_ref() {
+                    if let Some(prev_drafts) = prep0.proposal.as_device() {
+                        if prev_drafts.device().is_cuda()
+                            && prev_drafts.dtype() == DType::U32
+                            && prev_drafts.dims() == [staged_len]
+                            && logits[0].device().is_cuda()
+                        {
+                            let seq_ids = [*seqs[0].id()];
+                            let base_lens = [prep0.base_len];
+                            let target_rows = [(GREEDY_CHAIN_PREP_MAGIC, staged_len)];
+                            let _guard =
+                                install_greedy_chain_verify_request(GreedyChainVerifyRequest {
+                                    seq_id: seq_ids[0],
+                                    base_len: base_lens[0],
+                                    staged_len,
+                                    vocab_bound,
+                                    packed_logits: logits[0].clone(),
+                                    prev_drafts: prev_drafts.clone(),
+                                });
+                            target.speculative_prepare_propose(SpeculativeProposePrepareCtx {
+                                seq_ids: &seq_ids,
+                                base_lens: &base_lens,
+                                target_rows: &target_rows,
+                            })?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(prep) = chain_prep {
+                    if let Some(handle) = prep
+                        .as_ref()
+                        .as_any()
+                        .downcast_ref::<GreedyChainedVerifyHandle>()
+                    {
+                        match handle.complete()? {
+                            GreedyChainedVerifyOutcome::Verified {
+                                targets,
+                                prev_drafts,
+                                ready,
+                            } => {
+                                prepared[0]
+                                    .as_mut()
+                                    .expect("active b=1 speculative row disappeared")
+                                    .proposal = SpeculativeTokens::Host(prev_drafts);
+                                proposer_preparation = Some(ready);
+                                chained_verifications =
+                                    Some(vec![Some(DeviceVerification::TargetTokens(targets))]);
+                            }
+                            GreedyChainedVerifyOutcome::InvalidStatus { prev_drafts } => {
+                                prepared[0]
+                                    .as_mut()
+                                    .expect("active b=1 speculative row disappeared")
+                                    .proposal = SpeculativeTokens::Host(prev_drafts);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(plan) = super::verifier::sparse_rejection_plan(seqs[0]) {
+                if plan.top_k <= SHARDED_VERIFY_TOPK {
+                    let chain_prep = if let Some(prep0) = prepared[0].as_ref() {
+                        if let Some(prev_drafts) = prep0.proposal.as_device() {
+                            let q_tensors = match prep0.proposal_distribution.as_ref() {
+                                None => Some((None, None)),
+                                Some(SpeculativeProposalDistribution::SparseProbs(sp)) => {
+                                    match *sp.token_ids().dims() {
+                                        [positions, width]
+                                            if positions == staged_len
+                                                && width > 0
+                                                && width
+                                                    <= crate::cuda::speculative_rejection::SPARSE_REJECTION_MAX_Q_WIDTH
+                                                && sp.probs().dims() == [staged_len, width]
+                                                && sp.token_ids().is_contiguous()
+                                                && sp.probs().is_contiguous()
+                                                && sp.token_ids().dtype() == DType::U32
+                                                && sp.probs().dtype() == DType::F32
+                                                && sp
+                                                    .token_ids()
+                                                    .device()
+                                                    .same_device(logits[0].device())
+                                                && sp
+                                                    .probs()
+                                                    .device()
+                                                    .same_device(logits[0].device()) =>
+                                        {
+                                            Some((
+                                                Some(sp.token_ids().clone()),
+                                                Some(sp.probs().clone()),
+                                            ))
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                Some(SpeculativeProposalDistribution::Logits(_)) => None,
+                            };
+                            if let Some((q_token_ids, q_probs)) = q_tensors {
+                                if prev_drafts.device().is_cuda()
+                                    && prev_drafts.dtype() == DType::U32
+                                    && prev_drafts.is_contiguous()
+                                    && prev_drafts.dims() == [staged_len]
+                                    && logits[0].device().is_cuda()
+                                    && prev_drafts.device().same_device(logits[0].device())
+                                {
+                                    let seq_ids = [*seqs[0].id()];
+                                    let base_lens = [prep0.base_len];
+                                    let target_rows = [(SPARSE_CHAIN_PREP_MAGIC, staged_len)];
+                                    let _guard = install_sparse_chain_verify_request(
+                                        SparseChainVerifyRequest {
+                                            seq_id: seq_ids[0],
+                                            base_len: base_lens[0],
+                                            staged_len,
+                                            vocab_bound,
+                                            packed_logits: logits[0].clone(),
+                                            prev_drafts: prev_drafts.clone(),
+                                            q_token_ids,
+                                            q_probs,
+                                            sampling: SparseChainSampling {
+                                                inv_temp: plan.inverse_temperature,
+                                                top_k: plan.top_k,
+                                                top_p: plan.top_p,
+                                                min_p: plan.min_p,
+                                            },
+                                            seq_rng: seqs[0].sampling_rng(&rng),
+                                        },
+                                    );
+                                    target.speculative_prepare_propose(
+                                        SpeculativeProposePrepareCtx {
+                                            seq_ids: &seq_ids,
+                                            base_lens: &base_lens,
+                                            target_rows: &target_rows,
+                                        },
+                                    )?
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(prep) = chain_prep {
+                        if let Some(handle) = prep
+                            .as_ref()
+                            .as_any()
+                            .downcast_ref::<SparseChainedVerifyHandle>()
+                        {
+                            match handle.complete()? {
+                                SparseChainedVerifyOutcome::Verified {
+                                    accepted_drafts,
+                                    continuation_token,
+                                    prev_drafts,
+                                    ready,
+                                } => {
+                                    prepared[0]
+                                        .as_mut()
+                                        .expect("active b=1 speculative row disappeared")
+                                        .proposal = SpeculativeTokens::Host(prev_drafts);
+                                    proposer_preparation = Some(ready);
+                                    metrics::counter!(
+                                        "mistralrs_speculative_sparse_gpu_verify_total"
+                                    )
+                                    .increment(1);
+                                    chained_verifications =
+                                        Some(vec![Some(DeviceVerification::SparseRejection {
+                                            accepted_drafts,
+                                            continuation_token,
+                                        })]);
+                                }
+                                SparseChainedVerifyOutcome::InvalidStatus {
+                                    status: _,
+                                    prev_drafts,
+                                } => {
+                                    prepared[0]
+                                        .as_mut()
+                                        .expect("active b=1 speculative row disappeared")
+                                        .proposal = SpeculativeTokens::Host(prev_drafts);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    let sharded_fast_verifications = match (chained_verifications, sharded_vocab_bound) {
+        (Some(aligned), _) => Some(aligned),
+        (None, Some(vocab_bound)) => try_verify_sharded_packed_batch(ShardedPackedVerifyArgs {
             seqs,
             logits,
             batched_logits,
@@ -572,7 +995,7 @@ where
             vocab_bound,
             rng: &rng,
         })?,
-        None => None,
+        (None, None) => None,
     };
     #[cfg(not(feature = "cuda"))]
     let sharded_fast_verifications: Option<Vec<Option<DeviceVerification>>> = None;
@@ -1156,6 +1579,20 @@ fn fetch_sharded_verify_full_logits<P: SpeculativePipelineExt>(
 }
 
 #[cfg(any(feature = "cuda", test))]
+fn decode_sharded_verify_top1_id(raw_id: f32, vocab_bound: usize) -> Result<u32> {
+    if !raw_id.is_finite() || raw_id < 0.0 || raw_id.fract() != 0.0 {
+        candle_core::bail!("invalid sharded verify top-1 token index {raw_id}");
+    }
+    let tok = raw_id as u32;
+    if (tok as usize) >= vocab_bound {
+        candle_core::bail!(
+            "sharded verify top-1 token index {tok} exceeds vocab bound {vocab_bound}"
+        );
+    }
+    Ok(tok)
+}
+
+#[cfg(test)]
 fn decode_sharded_packed_greedy_rows(
     packed_rows: &[Vec<f32>],
     rows_per_seq: usize,
@@ -1177,21 +1614,83 @@ fn decode_sharded_packed_greedy_rows(
                     row.len()
                 );
             }
-            let raw_id = row[SHARDED_VERIFY_TOPK];
-            if !raw_id.is_finite() || raw_id < 0.0 || raw_id.fract() != 0.0 {
-                candle_core::bail!("invalid sharded verify top-1 token index {raw_id}");
-            }
-            let tok = raw_id as u32;
-            if (tok as usize) >= vocab_bound {
-                candle_core::bail!(
-                    "sharded verify top-1 token index {tok} exceeds vocab bound {vocab_bound}"
-                );
-            }
-            seq_tokens.push(tok);
+            seq_tokens.push(decode_sharded_verify_top1_id(
+                row[SHARDED_VERIFY_TOPK],
+                vocab_bound,
+            )?);
         }
         out.push(seq_tokens);
     }
     Ok(out)
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn decode_sharded_packed_greedy_top1_ids(
+    top1_ids: &[f32],
+    rows_per_seq: usize,
+    vocab_bound: usize,
+) -> Result<Vec<Vec<u32>>> {
+    if rows_per_seq == 0 || !top1_ids.len().is_multiple_of(rows_per_seq) {
+        candle_core::bail!(
+            "sharded greedy verify top-1 count {} is not a multiple of {rows_per_seq}",
+            top1_ids.len()
+        );
+    }
+    let mut out = Vec::with_capacity(top1_ids.len() / rows_per_seq);
+    for seq_chunk in top1_ids.chunks_exact(rows_per_seq) {
+        let mut seq_tokens = Vec::with_capacity(rows_per_seq);
+        for &raw_id in seq_chunk {
+            seq_tokens.push(decode_sharded_verify_top1_id(raw_id, vocab_bound)?);
+        }
+        out.push(seq_tokens);
+    }
+    Ok(out)
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[derive(Clone, Copy)]
+struct CombinedGreedyLayout {
+    num_seqs: usize,
+    rows_per_seq: usize,
+    num_device_drafts: usize,
+    staged_len: usize,
+    vocab_bound: usize,
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn decode_combined_sharded_greedy_u32(
+    combined: &[u32],
+    layout: CombinedGreedyLayout,
+) -> Result<(Vec<Vec<u32>>, Vec<Vec<u32>>)> {
+    let top1_elems = layout.num_seqs * layout.rows_per_seq;
+    let draft_elems = layout.num_device_drafts * layout.staged_len;
+    let expected = top1_elems + draft_elems;
+    if layout.rows_per_seq == 0 || combined.len() != expected {
+        candle_core::bail!(
+            "combined sharded greedy buffer length {} does not match expected {expected}",
+            combined.len()
+        );
+    }
+    let mut targets = Vec::with_capacity(layout.num_seqs);
+    for seq_chunk in combined[..top1_elems].chunks_exact(layout.rows_per_seq) {
+        let mut seq_tokens = Vec::with_capacity(layout.rows_per_seq);
+        for &bits in seq_chunk {
+            seq_tokens.push(decode_sharded_verify_top1_id(
+                f32::from_bits(bits),
+                layout.vocab_bound,
+            )?);
+        }
+        targets.push(seq_tokens);
+    }
+    let mut drafts = Vec::with_capacity(layout.num_device_drafts);
+    if layout.staged_len > 0 {
+        for draft_chunk in combined[top1_elems..].chunks_exact(layout.staged_len) {
+            drafts.push(draft_chunk.to_vec());
+        }
+    } else {
+        drafts.resize_with(layout.num_device_drafts, Vec::new);
+    }
+    Ok((targets, drafts))
 }
 
 #[cfg(feature = "cuda")]
@@ -1483,17 +1982,24 @@ fn try_verify_sharded_packed_batch(
         .collect::<Vec<Option<DeviceVerification>>>();
 
     if !greedy_indices.is_empty() {
-        let packed_2d = if let Some(batched) = batched_logits.filter(|b| {
+        use candle_core::cuda_backend::cudarc::driver::result::memcpy_dtod_async;
+
+        let top1 = if let Some(batched) = batched_logits.filter(|b| {
             greedy_indices.len() == seqs.len()
                 && greedy_indices.iter().copied().eq(0..seqs.len())
+                && b.dtype() == DType::F32
                 && b.dims() == [seqs.len(), rows_per_seq, SHARDED_VERIFY_PACKED_COLS]
                 && b.is_contiguous()
         }) {
-            batched.reshape((seqs.len() * rows_per_seq, SHARDED_VERIFY_PACKED_COLS))?
+            batched.narrow(2, SHARDED_VERIFY_TOPK, 1)?.contiguous()?
         } else {
             let parts = greedy_indices
                 .iter()
-                .map(|&idx| logits[idx].reshape((rows_per_seq, SHARDED_VERIFY_PACKED_COLS)))
+                .map(|&idx| {
+                    logits[idx]
+                        .reshape((rows_per_seq, SHARDED_VERIFY_PACKED_COLS))?
+                        .narrow(1, SHARDED_VERIFY_TOPK, 1)
+                })
                 .collect::<Result<Vec<_>>>()?;
             if parts.len() == 1 {
                 parts[0].contiguous()?
@@ -1501,8 +2007,69 @@ fn try_verify_sharded_packed_batch(
                 Tensor::cat(&parts, 0)?.contiguous()?
             }
         };
-        let host_rows = packed_2d.to_vec2::<f32>()?;
-        let decoded = decode_sharded_packed_greedy_rows(&host_rows, rows_per_seq, vocab_bound)?;
+        let dev = top1.device().clone();
+        let mut device_draft_indices = Vec::new();
+        let mut device_draft_rows = Vec::new();
+        for &idx in &greedy_indices {
+            if let Some(tok) = prepared[idx]
+                .as_ref()
+                .and_then(|prep| prep.proposal.as_device())
+            {
+                if tok.device().same_device(&dev) && tok.dims() == [staged_len] {
+                    let row = if tok.dtype() == DType::U32 && tok.is_contiguous() {
+                        tok.clone()
+                    } else {
+                        tok.to_dtype(DType::U32)?.contiguous()?
+                    };
+                    device_draft_indices.push(idx);
+                    device_draft_rows.push(row);
+                }
+            }
+        }
+        let decoded = if !device_draft_rows.is_empty() && staged_len > 0 {
+            let top1_elems = greedy_indices.len() * rows_per_seq;
+            let draft_elems = device_draft_rows.len() * staged_len;
+            let word_bytes = std::mem::size_of::<u32>();
+            // Pack target top-1 f32 bits + u32 draft tokens into one DtoH to avoid a 2nd sync.
+            // Safety: both memcpy_dtod_async calls below write every word before readback.
+            let combined = unsafe { Tensor::empty((top1_elems + draft_elems,), DType::U32, &dev)? };
+            let stream = dev.as_cuda_device()?.cuda_stream().cu_stream();
+            let combined_ptr = crate::cuda::qwen4_exp::dev_ptr(&combined)?;
+            let top1_ptr = crate::cuda::qwen4_exp::dev_ptr(&top1)?;
+            let (drafts_ptr, draft_keep) = contiguous_stacked_rows_ptr(device_draft_rows)?;
+            unsafe {
+                memcpy_dtod_async(combined_ptr, top1_ptr, top1_elems * word_bytes, stream)
+                    .map_err(candle_core::Error::wrap)?;
+                memcpy_dtod_async(
+                    combined_ptr + (top1_elems * word_bytes) as u64,
+                    drafts_ptr,
+                    draft_elems * word_bytes,
+                    stream,
+                )
+                .map_err(candle_core::Error::wrap)?;
+            }
+            let combined_host = combined.to_vec1::<u32>()?;
+            drop((top1, draft_keep, combined));
+            let (targets, drafts) = decode_combined_sharded_greedy_u32(
+                &combined_host,
+                CombinedGreedyLayout {
+                    num_seqs: greedy_indices.len(),
+                    rows_per_seq,
+                    num_device_drafts: device_draft_indices.len(),
+                    staged_len,
+                    vocab_bound,
+                },
+            )?;
+            for (idx, draft_tokens) in device_draft_indices.into_iter().zip(drafts) {
+                if let Some(prep) = prepared[idx].as_mut() {
+                    prep.proposal = SpeculativeTokens::Host(draft_tokens);
+                }
+            }
+            targets
+        } else {
+            let top1_host = top1.flatten_all()?.to_vec1::<f32>()?;
+            decode_sharded_packed_greedy_top1_ids(&top1_host, rows_per_seq, vocab_bound)?
+        };
         for (idx, seq_tokens) in greedy_indices.into_iter().zip(decoded) {
             aligned[idx] = Some(DeviceVerification::TargetTokens(seq_tokens));
         }
@@ -1714,9 +2281,10 @@ mod tests {
 
     use super::{
         build_draft_tokens_tensor, commit_then_publish_verified_batch, complete_after_preparation,
-        decode_sharded_packed_greedy_rows, is_sharded_verify_full_logits_request,
+        decode_combined_sharded_greedy_u32, decode_sharded_packed_greedy_rows,
+        decode_sharded_packed_greedy_top1_ids, is_sharded_verify_full_logits_request,
         materialize_prepared_proposals, sharded_verify_full_logits_ctx, split_combined_outcome_row,
-        verify_row_count, PreparedVerification, ShardedVerifyFullLogits,
+        verify_row_count, CombinedGreedyLayout, PreparedVerification, ShardedVerifyFullLogits,
         SHARDED_VERIFY_PACKED_COLS, SHARDED_VERIFY_TOPK,
     };
     use crate::speculative::{
@@ -1888,11 +2456,309 @@ mod tests {
     }
 
     #[test]
+    fn combined_sharded_greedy_readback_decodes_targets_and_drafts() -> candle_core::Result<()> {
+        let targets = [[12u32, 62_081, 180_000, 248_319, 7], [1, 2, 3, 4, 200_500]];
+        let drafts = [[12u32, 62_081, 180_000, 248_319], [1, 2, 99, 4]];
+        let mut combined = Vec::new();
+        for seq_targets in targets {
+            for id in seq_targets {
+                combined.push((id as f32).to_bits());
+            }
+        }
+        for seq_drafts in drafts {
+            combined.extend_from_slice(&seq_drafts);
+        }
+        let layout = CombinedGreedyLayout {
+            num_seqs: 2,
+            rows_per_seq: 5,
+            num_device_drafts: 2,
+            staged_len: 4,
+            vocab_bound: 250_000,
+        };
+        let (got_targets, got_drafts) = decode_combined_sharded_greedy_u32(&combined, layout)?;
+        assert_eq!(got_targets, vec![targets[0].to_vec(), targets[1].to_vec()]);
+        assert_eq!(got_drafts, vec![drafts[0].to_vec(), drafts[1].to_vec()]);
+
+        let top1_f32: Vec<f32> = targets
+            .iter()
+            .flat_map(|row| row.iter().map(|&id| id as f32))
+            .collect();
+        assert_eq!(
+            decode_sharded_packed_greedy_top1_ids(&top1_f32, 5, 250_000)?,
+            vec![targets[0].to_vec(), targets[1].to_vec()]
+        );
+
+        // Reject out-of-range, fractional, negative, NaN, and truncated payloads.
+        let mut bad = combined.clone();
+        bad[0] = (250_000.0f32).to_bits();
+        assert!(decode_combined_sharded_greedy_u32(&bad, layout).is_err());
+        bad[0] = (3.5f32).to_bits();
+        assert!(decode_combined_sharded_greedy_u32(&bad, layout).is_err());
+        bad[0] = (-1.0f32).to_bits();
+        assert!(decode_combined_sharded_greedy_u32(&bad, layout).is_err());
+        bad[0] = f32::NAN.to_bits();
+        assert!(decode_combined_sharded_greedy_u32(&bad, layout).is_err());
+        assert!(
+            decode_combined_sharded_greedy_u32(&combined[..combined.len() - 1], layout).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn prompt_bootstrap_clamps_to_active_decode_proposal_width() {
         assert_eq!(super::clamp_prompt_proposal_len(5, Some(4), true), 4);
         assert_eq!(super::clamp_prompt_proposal_len(4, Some(5), true), 4);
         assert_eq!(super::clamp_prompt_proposal_len(5, Some(0), true), 5);
         assert_eq!(super::clamp_prompt_proposal_len(5, None, true), 5);
         assert_eq!(super::clamp_prompt_proposal_len(5, Some(4), false), 5);
+    }
+
+    #[test]
+    fn greedy_chain_prep_request_and_handle_round_trip() -> candle_core::Result<()> {
+        let chain_ctx = SpeculativeProposePrepareCtx {
+            seq_ids: &[7],
+            base_lens: &[42],
+            target_rows: &[(super::GREEDY_CHAIN_PREP_MAGIC, 7)],
+        };
+        assert!(super::is_greedy_chain_prep_request(&chain_ctx));
+        assert!(!super::is_greedy_chain_prep_request(
+            &sharded_verify_full_logits_ctx()
+        ));
+        let normal_ctx = SpeculativeProposePrepareCtx {
+            seq_ids: &[7],
+            base_lens: &[42],
+            target_rows: &[(0, 8)],
+        };
+        assert!(!super::is_greedy_chain_prep_request(&normal_ctx));
+
+        let packed = Tensor::zeros((8, SHARDED_VERIFY_PACKED_COLS), DType::F32, &Device::Cpu)?;
+        let drafts = Tensor::new(&[1u32, 2, 3, 4, 5, 6, 7], &Device::Cpu)?;
+        {
+            let _guard =
+                super::install_greedy_chain_verify_request(super::GreedyChainVerifyRequest {
+                    seq_id: 7,
+                    base_len: 42,
+                    staged_len: 7,
+                    vocab_bound: 248_320,
+                    packed_logits: packed.clone(),
+                    prev_drafts: drafts.clone(),
+                });
+            let taken = super::take_greedy_chain_verify_request()
+                .expect("installed greedy chain request must be retrievable");
+            assert_eq!(
+                (
+                    taken.seq_id,
+                    taken.base_len,
+                    taken.staged_len,
+                    taken.vocab_bound
+                ),
+                (7, 42, 7, 248_320)
+            );
+            assert_eq!(taken.packed_logits.dims(), &[8, SHARDED_VERIFY_PACKED_COLS]);
+            assert_eq!(taken.prev_drafts.dims(), &[7]);
+            assert!(super::take_greedy_chain_verify_request().is_none());
+        }
+        // Guard drop clears any untaken request cleanly.
+        {
+            let _guard =
+                super::install_greedy_chain_verify_request(super::GreedyChainVerifyRequest {
+                    seq_id: 9,
+                    base_len: 10,
+                    staged_len: 7,
+                    vocab_bound: 248_320,
+                    packed_logits: packed,
+                    prev_drafts: drafts,
+                });
+        }
+        assert!(super::take_greedy_chain_verify_request().is_none());
+
+        let prep: Box<dyn SpeculativeProposePreparation> =
+            Box::new(super::GreedyChainedVerifyHandle::new(Box::new(|| {
+                Ok(super::GreedyChainedVerifyOutcome::Verified {
+                    targets: vec![1, 2, 99, 4, 5, 6, 7, 8],
+                    prev_drafts: vec![1, 2, 3, 4, 5, 6, 7],
+                    ready: Box::new(42usize),
+                })
+            })));
+        let handle = prep
+            .as_ref()
+            .as_any()
+            .downcast_ref::<super::GreedyChainedVerifyHandle>()
+            .expect("GreedyChainedVerifyHandle must downcast via trait object");
+        match handle.complete()? {
+            super::GreedyChainedVerifyOutcome::Verified {
+                targets,
+                prev_drafts,
+                ready,
+            } => {
+                assert_eq!(targets, vec![1, 2, 99, 4, 5, 6, 7, 8]);
+                assert_eq!(prev_drafts, vec![1, 2, 3, 4, 5, 6, 7]);
+                assert_eq!(ready.as_ref().as_any().downcast_ref::<usize>(), Some(&42));
+            }
+            super::GreedyChainedVerifyOutcome::InvalidStatus { .. } => {
+                panic!("expected Verified outcome")
+            }
+        }
+        assert!(handle.complete().is_err());
+
+        let invalid = super::GreedyChainedVerifyHandle::new(Box::new(|| {
+            Ok(super::GreedyChainedVerifyOutcome::InvalidStatus {
+                prev_drafts: vec![1, 2, 3],
+            })
+        }));
+        match invalid.complete()? {
+            super::GreedyChainedVerifyOutcome::InvalidStatus { prev_drafts } => {
+                assert_eq!(prev_drafts, vec![1, 2, 3]);
+            }
+            super::GreedyChainedVerifyOutcome::Verified { .. } => {
+                panic!("expected InvalidStatus outcome")
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_chain_prep_request_and_handle_round_trip() -> candle_core::Result<()> {
+        use rand::{Rng, SeedableRng};
+        use rand_isaac::Isaac64Rng;
+        use std::sync::Arc;
+
+        let sparse_ctx = SpeculativeProposePrepareCtx {
+            seq_ids: &[11],
+            base_lens: &[128],
+            target_rows: &[(super::SPARSE_CHAIN_PREP_MAGIC, 7)],
+        };
+        assert!(super::is_sparse_chain_prep_request(&sparse_ctx));
+        assert!(!super::is_greedy_chain_prep_request(&sparse_ctx));
+        assert!(!super::is_sparse_chain_prep_request(
+            &sharded_verify_full_logits_ctx()
+        ));
+        let greedy_ctx = SpeculativeProposePrepareCtx {
+            seq_ids: &[11],
+            base_lens: &[128],
+            target_rows: &[(super::GREEDY_CHAIN_PREP_MAGIC, 7)],
+        };
+        assert!(!super::is_sparse_chain_prep_request(&greedy_ctx));
+
+        let packed = Tensor::zeros((8, SHARDED_VERIFY_PACKED_COLS), DType::F32, &Device::Cpu)?;
+        let drafts = Tensor::new(&[10u32, 20, 30, 40, 50, 60, 70], &Device::Cpu)?;
+        let q_ids = Tensor::zeros((7, 16), DType::U32, &Device::Cpu)?;
+        let q_probs = Tensor::zeros((7, 16), DType::F32, &Device::Cpu)?;
+        let sampling = super::SparseChainSampling {
+            inv_temp: 1.0 / 0.6,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+        };
+        let seq_rng = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(0x5eed)));
+        let mut ref_rng = Isaac64Rng::seed_from_u64(0x5eed);
+        {
+            let _guard =
+                super::install_sparse_chain_verify_request(super::SparseChainVerifyRequest {
+                    seq_id: 11,
+                    base_len: 128,
+                    staged_len: 7,
+                    vocab_bound: 248_320,
+                    packed_logits: packed.clone(),
+                    prev_drafts: drafts.clone(),
+                    q_token_ids: Some(q_ids.clone()),
+                    q_probs: Some(q_probs.clone()),
+                    sampling,
+                    seq_rng: seq_rng.clone(),
+                });
+            let taken = super::take_sparse_chain_verify_request()
+                .expect("installed sparse chain request must be retrievable");
+            assert_eq!(
+                (
+                    taken.seq_id,
+                    taken.base_len,
+                    taken.staged_len,
+                    taken.vocab_bound
+                ),
+                (11, 128, 7, 248_320)
+            );
+            assert_eq!(taken.sampling.bits_key(), sampling.bits_key());
+            assert_eq!(taken.packed_logits.dims(), &[8, SHARDED_VERIFY_PACKED_COLS]);
+            assert_eq!(taken.prev_drafts.dims(), &[7]);
+            assert!(Arc::ptr_eq(&taken.seq_rng, &seq_rng));
+            assert_eq!(
+                taken.q_token_ids.as_ref().map(|t| t.dims()),
+                Some(&[7, 16][..])
+            );
+            assert_eq!(taken.q_probs.as_ref().map(|t| t.dims()), Some(&[7, 16][..]));
+            assert!(super::take_sparse_chain_verify_request().is_none());
+        }
+        // Guard drop clears any untaken request without advancing RNG.
+        {
+            let _guard =
+                super::install_sparse_chain_verify_request(super::SparseChainVerifyRequest {
+                    seq_id: 12,
+                    base_len: 16,
+                    staged_len: 7,
+                    vocab_bound: 248_320,
+                    packed_logits: packed,
+                    prev_drafts: drafts,
+                    q_token_ids: None,
+                    q_probs: None,
+                    sampling,
+                    seq_rng: seq_rng.clone(),
+                });
+        }
+        assert!(super::take_sparse_chain_verify_request().is_none());
+        assert_eq!(
+            seq_rng.lock().unwrap().random::<u64>(),
+            ref_rng.random::<u64>()
+        );
+
+        let prep: Box<dyn SpeculativeProposePreparation> =
+            Box::new(super::SparseChainedVerifyHandle::new(Box::new(|| {
+                Ok(super::SparseChainedVerifyOutcome::Verified {
+                    accepted_drafts: 3,
+                    continuation_token: 777,
+                    prev_drafts: vec![10, 20, 30, 40, 50, 60, 70],
+                    ready: Box::new(99usize),
+                })
+            })));
+        let handle = prep
+            .as_ref()
+            .as_any()
+            .downcast_ref::<super::SparseChainedVerifyHandle>()
+            .expect("SparseChainedVerifyHandle must downcast via trait object");
+        match handle.complete()? {
+            super::SparseChainedVerifyOutcome::Verified {
+                accepted_drafts,
+                continuation_token,
+                prev_drafts,
+                ready,
+            } => {
+                assert_eq!((accepted_drafts, continuation_token), (3, 777));
+                assert_eq!(prev_drafts, vec![10, 20, 30, 40, 50, 60, 70]);
+                assert_eq!(ready.as_ref().as_any().downcast_ref::<usize>(), Some(&99));
+            }
+            super::SparseChainedVerifyOutcome::InvalidStatus { .. } => {
+                panic!("expected Verified outcome")
+            }
+        }
+        assert!(handle.complete().is_err());
+
+        let invalid = super::SparseChainedVerifyHandle::new(Box::new(|| {
+            Ok(super::SparseChainedVerifyOutcome::InvalidStatus {
+                status: 3,
+                prev_drafts: vec![10, 20, 30],
+            })
+        }));
+        match invalid.complete()? {
+            super::SparseChainedVerifyOutcome::InvalidStatus {
+                status,
+                prev_drafts,
+            } => {
+                assert_eq!(status, 3);
+                assert_eq!(prev_drafts, vec![10, 20, 30]);
+            }
+            super::SparseChainedVerifyOutcome::Verified { .. } => {
+                panic!("expected InvalidStatus outcome")
+            }
+        }
+        Ok(())
     }
 }

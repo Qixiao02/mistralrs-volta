@@ -13,8 +13,9 @@ constexpr unsigned int FULL_MASK = 0xffffffffu;
 constexpr int ROWS_PER_BLOCK = 4;
 constexpr int MAX_HEAD_DIM = 256;
 constexpr int BITS_THREADS = 128;
-// 1024 words cover 32768 4-key blocks, i.e. 128K keys (compress_ratio=4).
-constexpr int MAX_SELECT_WORDS = 1024;
+// 8192 words cover 262144 4-key blocks, i.e. 1M keys (compress_ratio=4), in 32 KiB dynamic SMEM.
+constexpr int MAX_SELECT_WORDS = 8192;
+static_assert(MAX_SELECT_WORDS * sizeof(uint32_t) <= 48 * 1024, "1M select_bits smem fits 48 KiB");
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -73,7 +74,7 @@ __global__ void __launch_bounds__(BITS_THREADS)
     qsa_select_bits_kernel(const int32_t *__restrict__ selected,
                            const int32_t *__restrict__ n_selected,
                            uint32_t *__restrict__ bits, int topk, int words) {
-  __shared__ uint32_t row[MAX_SELECT_WORDS];
+  extern __shared__ uint32_t row[];
   const int t = blockIdx.x;
   for (int w = threadIdx.x; w < words; w += BITS_THREADS) {
     row[w] = 0u;
@@ -136,7 +137,8 @@ extern "C" int32_t mistralrs_v100_qsa_select_bits(const int32_t *selected,
   if (tokens == 0) {
     return cudaSuccess;
   }
-  qsa_select_bits_kernel<<<tokens, BITS_THREADS, 0, (cudaStream_t)stream>>>(
+  const size_t smem = static_cast<size_t>(words) * sizeof(uint32_t);
+  qsa_select_bits_kernel<<<tokens, BITS_THREADS, smem, (cudaStream_t)stream>>>(
       selected, n_selected, bits, topk, words);
   return cudaGetLastError();
 }

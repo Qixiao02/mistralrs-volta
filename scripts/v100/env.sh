@@ -10,18 +10,22 @@ export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
 GROUP_FAIL_STOP_EXIT=70
 
 SWIFT_ARCH=Qwen4ExpForConditionalGeneration
-# architectures this build has loaded and answered with (README 1.2); the Swift one is also tuned
-VALIDATED_ARCHS="$SWIFT_ARCH Qwen3_5MoeForConditionalGeneration Qwen3_5ForConditionalGeneration"
+QWEN4_MOE_ARCH=Qwen4MoeForConditionalGeneration
+# architectures this build has loaded and answered with (README 1.2); Swift and Qwen4-35B-A3B are also tuned
+VALIDATED_ARCHS="$SWIFT_ARCH $QWEN4_MOE_ARCH Qwen3_5MoeForConditionalGeneration Qwen3_5ForConditionalGeneration"
 
 # architectures[0] of DIR/config.json, empty when it cannot be read
 model_arch() {
   local cfg="$1/config.json"
+  local arch=""
   [ -f "$cfg" ] || return 0
   if command -v python3 > /dev/null 2>&1; then
-    python3 -c 'import json, sys; print((json.load(open(sys.argv[1], encoding="utf-8")).get("architectures") or [""])[0])' "$cfg" 2> /dev/null || true
-  else
-    tr -d '\n' < "$cfg" | grep -o '"architectures" *: *\[[^]]*\]' | grep -o '"[A-Za-z0-9_]*"' | sed -n 2p | tr -d '"' || true
+    arch="$(python3 -c 'import json, sys; print((json.load(open(sys.argv[1], encoding="utf-8")).get("architectures") or [""])[0])' "$cfg" 2> /dev/null || true)"
   fi
+  if [ -z "$arch" ]; then
+    arch="$(tr -d '\r\n' < "$cfg" | grep -o '"architectures" *: *\[[^]]*\]' | grep -o '"[A-Za-z0-9_]*"' | sed -n 2p | tr -d '"' || true)"
+  fi
+  printf '%s\n' "$arch"
 }
 
 # GGUF files of DIR, one path per line (symlinks followed): the model shards and the vision projector(s)
@@ -94,7 +98,8 @@ gguf_arch() {
 }
 
 # gguf-dense = Qwen3.8-27B GSQ-RCO (qwen35, needs its vision projector), gguf-moe = Qwen3.8-Flash-Next GSQ-RCO (qwen4exp),
-# gguf-other = any other GGUF (not tested), swift = the tuned Swift-1.5-Qwen3.8-Flash-Next family, generic = any other safetensors model
+# gguf-other = any other GGUF (not tested), swift = Swift-1.5-Qwen3.8-Flash-Next, qwen4-moe = Qwen4-35B-A3B (FP8/NVFP4),
+# generic = any other safetensors model
 model_family() {
   local first
   first="$(gguf_models "$1" | head -1)"
@@ -106,6 +111,8 @@ model_family() {
     esac
   elif [ "$(model_arch "$1")" = "$SWIFT_ARCH" ]; then
     echo swift
+  elif [ "$(model_arch "$1")" = "$QWEN4_MOE_ARCH" ]; then
+    echo qwen4-moe
   else
     echo generic
   fi

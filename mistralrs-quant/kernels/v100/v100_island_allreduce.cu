@@ -595,6 +595,9 @@ __global__ void __launch_bounds__(ZC_1CTA_THREADS)
         }
         const uint2 h0 = f4_to_h4(reg_lo);
         const uint2 h1 = f4_to_h4(reg_hi);
+        // Round local registers to match the F16 wire payload so both islands add identical operands.
+        reg_lo = h4_to_f4(h0);
+        reg_hi = h4_to_f4(h1);
         st_wt_u4(&zc->tx_data[slot][t], make_uint4(h0.x, h0.y, h1.x, h1.y));
       } else {
         if (gp < total_packs) {
@@ -816,6 +819,9 @@ __global__ void __launch_bounds__(THREADS)
       }
       const uint2 h0 = f4_to_h4(local_lo);
       const uint2 h1 = f4_to_h4(local_hi);
+      // Round local registers to match the F16 wire payload so both islands add identical operands.
+      local_lo = h4_to_f4(h0);
+      local_hi = h4_to_f4(h1);
       st_wt_u4(&zc->tx_data[slot][cta * TX_PACKS + t],
                make_uint4(h0.x, h0.y, h1.x, h1.y));
     } else {

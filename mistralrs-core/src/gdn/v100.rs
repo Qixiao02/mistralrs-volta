@@ -2,10 +2,13 @@
 //! channels, so the recurrence and its state stay rank-local and only out_proj's row split is summed.
 
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{atomic::AtomicUsize, Arc, OnceLock};
 
-use candle_core::{DType, Result, Tensor};
-use mistralrs_quant::{RowParallelLayer, Shard, ShardedVarBuilder};
+use candle_core::{DType, Device, Result, Tensor};
+use mistralrs_quant::{
+    Comm, DistributedKind, IsqPlanParams, IsqRequest, IsqType, QuantMethod, QuantMethodConfig,
+    QuantizeOntoGuard, QuantizedSerde, RowParallelLayer, Shard, ShardedVarBuilder, V100W8Linear,
+};
 
 use crate::ops::MergedDenseProjection;
 
@@ -18,10 +21,124 @@ use super::weights::{
 };
 
 const GDN_QUANT_TP_ENV: &str = "MISTRALRS_V100_GDN_QUANT_TP";
+const W8_VEC_HALVES: usize = 8;
 
 fn quant_tp_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var(GDN_QUANT_TP_ENV).as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| match std::env::var(GDN_QUANT_TP_ENV).ok().as_deref() {
+        Some("0") | Some("false") | Some("off") => false,
+        Some("1") | Some("true") | Some("on") => true,
+        _ => crate::v100::enabled(),
+    })
+}
+
+/// Thin wrapper over `RowParallelLayer` so `out_proj` exposes its rank-local `V100W8Linear` for fused AR-combine.
+#[derive(Debug)]
+struct V100W8RowParallel {
+    inner: Arc<dyn QuantMethod>,
+    w8: Arc<V100W8Linear>,
+}
+
+impl V100W8RowParallel {
+    fn new(w8: Arc<V100W8Linear>, comm: &Arc<Comm>) -> Self {
+        let inner = RowParallelLayer::from_rank_weight(w8.clone(), comm);
+        Self { inner, w8 }
+    }
+}
+
+impl QuantizedSerde for V100W8RowParallel {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+}
+
+impl QuantMethod for V100W8RowParallel {
+    fn new(_method: QuantMethodConfig) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        candle_core::bail!("V100W8RowParallel must be constructed via V100W8RowParallel::new")
+    }
+
+    fn dequantize_w(&self) -> Result<Tensor> {
+        self.inner.dequantize_w()
+    }
+
+    fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
+        self.inner.forward_raw(a)
+    }
+
+    fn forward_no_reduce(&self, a: &Tensor) -> Result<Tensor> {
+        self.inner.forward_no_reduce(a)
+    }
+
+    fn v100_w8_linear(&self) -> Option<&V100W8Linear> {
+        Some(&self.w8)
+    }
+
+    fn quantized_act_type(&self) -> Option<DType> {
+        self.inner.quantized_act_type()
+    }
+
+    fn dtype_and_device(&self) -> (DType, Device) {
+        self.inner.dtype_and_device()
+    }
+
+    fn plan_isq(&self, request: &IsqRequest) -> Result<IsqPlanParams> {
+        self.inner.plan_isq(request)
+    }
+
+    fn add_delta_w(&self, delta: &Tensor) -> Result<Arc<dyn QuantMethod>> {
+        self.inner.add_delta_w(delta)
+    }
+
+    fn apply_isq(
+        self: Arc<Self>,
+        dtype: Option<IsqType>,
+        device: Device,
+        n_quantized: &AtomicUsize,
+        imatrix_weight: Option<Vec<f32>>,
+        guard: QuantizeOntoGuard,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        self.inner
+            .clone()
+            .apply_isq(dtype, device, n_quantized, imatrix_weight, guard)
+    }
+
+    fn has_bias(&self) -> bool {
+        self.inner.has_bias()
+    }
+
+    fn is_distributed(&self) -> Option<DistributedKind> {
+        self.inner.is_distributed()
+    }
+}
+
+pub(super) fn maybe_wrap_out_proj_w8(
+    layer: Arc<dyn QuantMethod>,
+    comm: &Arc<Comm>,
+) -> Result<Arc<dyn QuantMethod>> {
+    if mistralrs_quant::get_immediate_isq().is_some()
+        || !mistralrs_quant::v100_w8_enabled()
+        || layer.has_bias()
+        || layer.is_dynamic_lora_active()
+        || layer.v100_w8_linear().is_some()
+    {
+        return Ok(layer);
+    }
+    let (_, device) = layer.dtype_and_device();
+    if !mistralrs_quant::v100_sm70(&device) {
+        return Ok(layer);
+    }
+    let w = layer.dequantize_w()?.to_dtype(DType::F16)?;
+    if !w
+        .dims2()
+        .is_ok_and(|(n, k)| n > 0 && k > 0 && k.is_multiple_of(W8_VEC_HALVES))
+    {
+        return Ok(layer);
+    }
+    let w8 = Arc::new(V100W8Linear::from_weight(&w, None)?);
+    Ok(Arc::new(V100W8RowParallel::new(w8, comm)))
 }
 
 /// How many ways a GDN layer's heads are split: the tensor-parallel world size when split projections let every
@@ -213,21 +330,33 @@ pub(super) fn load(
                 world_size: world,
             },
         )?;
-        let lin = std::sync::Arc::new(
-            <mistralrs_quant::UnquantLinear as mistralrs_quant::QuantMethod>::new(
-                mistralrs_quant::QuantMethodConfig::Unquantized(candle_nn::Linear::new(w, None)),
-            )?,
-        ) as std::sync::Arc<dyn mistralrs_quant::QuantMethod>;
-        RowParallelLayer::from_rank_weight(mistralrs_quant::v100_quantize_linear_w8(lin)?, ctx.comm)
+        if mistralrs_quant::v100_sm70(w.device())
+            && matches!(w.dtype(), DType::F16 | DType::BF16)
+            && w.dims2()
+                .is_ok_and(|(n, k)| n > 0 && k > 0 && k.is_multiple_of(W8_VEC_HALVES))
+        {
+            let w8 = Arc::new(V100W8Linear::from_weight(&w, None)?);
+            Arc::new(V100W8RowParallel::new(w8, ctx.comm)) as Arc<dyn QuantMethod>
+        } else {
+            let lin = Arc::new(<mistralrs_quant::UnquantLinear as QuantMethod>::new(
+                QuantMethodConfig::Unquantized(candle_nn::Linear::new(w, None)),
+            )?) as Arc<dyn QuantMethod>;
+            RowParallelLayer::from_rank_weight(lin, ctx.comm)
+        }
     } else {
-        RowParallelLayer::new(
+        let raw = RowParallelLayer::new(
             dims.value_dim,
             dims.hidden_size,
             ctx.cfg.quantization_config(),
             false,
             ctx.comm,
             out_vb,
-        )?
+        )?;
+        if !ctx.loading_isq {
+            maybe_wrap_out_proj_w8(raw, ctx.comm)?
+        } else {
+            raw
+        }
     };
     let weights = GdnWeights {
         input_proj: GdnInputProjection::Split {
@@ -381,9 +510,28 @@ impl super::layer::GatedDeltaNet {
         Some((num_k_heads, num_v_heads, conv_dim, conv_width))
     }
 
-    pub(crate) fn v100_fast_ring_forward(
+    /// Rank-local W8 `(weight_i8, scales)` for fused 64-CTA `out_proj` + AR-combine when bias-free and non-LoRA.
+    pub(crate) fn out_proj_w8_weight(&self) -> Option<(&Tensor, &Tensor)> {
+        if self.is_dynamic_lora_active() {
+            return None;
+        }
+        let w8 = self.out_proj.v100_w8_linear()?;
+        let local_value_dim = self.a_log.dim(0).ok()?.checked_mul(FAST_RING_HEAD_DIM)?;
+        let (_, k) = w8.weight_i8().dims2().ok()?;
+        (k == local_value_dim
+            && w8.bias().is_none()
+            && w8.weight_i8().dtype() == DType::U8
+            && w8.scales().dtype() == DType::F32
+            && w8.weight_i8().is_contiguous()
+            && w8.scales().is_contiguous())
+        .then(|| (w8.weight_i8(), w8.scales()))
+    }
+
+    /// Runs `in_proj` + fused 64-CTA `conv+rec+norm_gate` and returns pre-`out_proj` `y` (`[batch, seq_len, value_dim]`).
+    pub(crate) fn v100_fast_ring_core(
         &self,
         exec: &crate::v100::qwen4_spec::GdnFastRingExec<'_>,
+        zero_snap_stash: Option<&crate::v100::qwen4_spec::GdnZeroSnapStash>,
     ) -> Result<Tensor> {
         let (batch_size, seq_len, hidden_size) = exec.x.dims3()?;
         let projected = self.project(exec.x, batch_size, seq_len, exec.batch_kind)?;
@@ -426,13 +574,30 @@ impl super::layer::GatedDeltaNet {
                 tiled_v_heads: self.is_tiled_v_heads(),
                 sigmoid_gate: self.norm.activation() == super::config::GdnGateActivation::Sigmoid,
                 rms_eps: self.norm.eps(),
+                zero_snap_stash,
             },
         )?;
         Self::record_activation_audit(&y, 1, "gdn_norm_gate")?;
+        Ok(y)
+    }
+
+    pub(crate) fn v100_fast_ring_forward_with_stash(
+        &self,
+        exec: &crate::v100::qwen4_spec::GdnFastRingExec<'_>,
+        zero_snap_stash: Option<&crate::v100::qwen4_spec::GdnZeroSnapStash>,
+    ) -> Result<Tensor> {
+        let y = self.v100_fast_ring_core(exec, zero_snap_stash)?;
         if exec.defer_output_reduce {
             self.out_proj.forward_no_reduce(&y)
         } else {
             self.out_proj.forward(&y)
         }
+    }
+
+    pub(crate) fn v100_fast_ring_forward(
+        &self,
+        exec: &crate::v100::qwen4_spec::GdnFastRingExec<'_>,
+    ) -> Result<Tensor> {
+        self.v100_fast_ring_forward_with_stash(exec, None)
     }
 }

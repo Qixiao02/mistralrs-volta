@@ -46,10 +46,23 @@ constexpr int SCATTER_THREADS = 128;
 constexpr int ATTN_WARPS = 4;
 constexpr int ATTN_THREADS = ATTN_WARPS * WARP;
 constexpr int LANE_DIMS = HEAD_DIM / WARP;
+constexpr int HPW_3 = 3;
+constexpr int HPW_4 = 4;
 constexpr int MAX_HPW = 6;
 constexpr int TARGET_CTAS = 160;
 constexpr int MAX_SPLITS = 64;
 constexpr int REDUCE_THREADS = HEAD_DIM;
+
+// Use exact 4-head slices for group=4/8/16 (eliminates wasted lanes on GQA=4 TP4 and GQA=8 TP1/TP2).
+constexpr int32_t choose_hpw(int32_t group) {
+  if (group <= HPW_3) {
+    return HPW_3;
+  }
+  if (group == HPW_4 || (group % HPW_4 == 0 && group % MAX_HPW != 0)) {
+    return HPW_4;
+  }
+  return MAX_HPW;
+}
 
 static_assert(ROW_BYTES == 264, "I8G64 row is 256 int8 plus 4 fp16 scales");
 static_assert(POOL_HALF_BYTES == 1056 && POOL_KV_BYTES == 2112, "4-token K+V pool size");
@@ -381,7 +394,7 @@ int32_t choose_splits(int32_t n_tokens, int32_t n_q_heads, int32_t n_kv_heads, i
     return 1;
   }
   const int32_t group = n_q_heads / n_kv_heads;
-  const int32_t hpw = (group <= 3) ? 3 : MAX_HPW;
+  const int32_t hpw = choose_hpw(group);
   const int32_t slices = (group + hpw - 1) / hpw;
   const int32_t base_ctas = n_tokens * n_kv_heads * slices;
   if (base_ctas >= TARGET_CTAS || topk <= 32) {
@@ -451,14 +464,16 @@ extern "C" int32_t mistralrs_v100_qsa_cold_attn_i8g64(const ColdQsaAttnParams *p
   }
   ColdQsaAttnParams p = *params;
   p.group = p.n_q_heads / p.n_kv_heads;
-  const int32_t hpw = (p.group <= 3) ? 3 : MAX_HPW;
+  const int32_t hpw = choose_hpw(p.group);
   p.slices = (p.group + hpw - 1) / hpw;
   const dim3 grid(static_cast<unsigned int>(p.n_tokens),
                   static_cast<unsigned int>(p.n_kv_heads * p.slices),
                   static_cast<unsigned int>(p.splits));
   cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
-  if (hpw == 3) {
-    qsa_cold_attn_i8g64_kernel<3><<<grid, ATTN_THREADS, 0, st>>>(p);
+  if (hpw == HPW_3) {
+    qsa_cold_attn_i8g64_kernel<HPW_3><<<grid, ATTN_THREADS, 0, st>>>(p);
+  } else if (hpw == HPW_4) {
+    qsa_cold_attn_i8g64_kernel<HPW_4><<<grid, ATTN_THREADS, 0, st>>>(p);
   } else {
     qsa_cold_attn_i8g64_kernel<MAX_HPW><<<grid, ATTN_THREADS, 0, st>>>(p);
   }

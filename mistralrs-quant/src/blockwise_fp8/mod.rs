@@ -47,6 +47,8 @@ pub struct BlockwiseFP8Linear {
 #[derive(Clone, Debug)]
 enum BlockwiseFp8Provider {
     Legacy,
+    #[cfg(feature = "v100")]
+    V100Moe,
     #[cfg(all(feature = "cuda", feature = "cutile"))]
     CutileW8A16,
     #[cfg(all(feature = "cuda", has_cutlass_fp8_sm90_kernels))]
@@ -72,6 +74,8 @@ impl BlockwiseFp8Provider {
     fn supports_shared_activation(&self) -> bool {
         match self {
             Self::Legacy => false,
+            #[cfg(feature = "v100")]
+            Self::V100Moe => false,
             #[cfg(all(feature = "cuda", feature = "cutile"))]
             Self::CutileW8A16 => false,
             #[cfg(all(feature = "cuda", has_cutlass_fp8_sm90_kernels))]
@@ -98,6 +102,29 @@ impl BlockwiseFP8Linear {
 
     fn prepare_provider(&mut self) -> Result<()> {
         self.provider = BlockwiseFp8Provider::Legacy;
+        #[cfg(feature = "v100")]
+        if self.weight.rank() == 3
+            && self.weight.dtype() == DType::F8E4M3
+            && self.weight_scale_inv.rank() == 3
+            && self.weight_scale_inv.dtype() == DType::F32
+            && self.weight_block_size == [crate::v100::fp8_moe::FP8_BLOCK; 2]
+            && self.bias.is_none()
+            && crate::v100::sm70(self.weight.device())
+        {
+            let (e, n, k) = self.weight.dims3()?;
+            let (se, sn, sk) = self.weight_scale_inv.dims3()?;
+            if e == se
+                && sn == n.div_ceil(crate::v100::fp8_moe::FP8_BLOCK)
+                && sk == k.div_ceil(crate::v100::fp8_moe::FP8_BLOCK)
+                && n.is_multiple_of(crate::v100::nvfp4::K_ALIGN)
+                && k.is_multiple_of(crate::v100::nvfp4::K_ALIGN)
+            {
+                self.weight = crate::v100::fp8_moe::lane_major(&self.weight)?;
+                self.weight_scale_inv = self.weight_scale_inv.contiguous()?;
+                self.provider = BlockwiseFp8Provider::V100Moe;
+                return Ok(());
+            }
+        }
         #[cfg(all(feature = "cuda", feature = "cutile"))]
         if self.activation_scheme.is_none()
             && self.weight_block_size == [128, 128]
@@ -285,6 +312,16 @@ impl QuantMethod for BlockwiseFP8Linear {
         }
     }
     fn dequantize_w(&self) -> Result<candle_core::Tensor> {
+        #[cfg(feature = "v100")]
+        if matches!(self.provider, BlockwiseFp8Provider::V100Moe) {
+            let row_major = crate::v100::fp8_moe::from_lane_major(&self.weight)?;
+            return ops::fp8_blockwise_dequantize(
+                &row_major,
+                &self.weight_scale_inv,
+                self.weight_block_size.to_vec(),
+                self.dequant_dtype,
+            );
+        }
         ops::fp8_blockwise_dequantize(
             &self.weight,
             &self.weight_scale_inv,
@@ -459,6 +496,21 @@ impl QuantMethod for BlockwiseFP8Linear {
     /// If `a` is (n_tokens, 1, cols), `self` weights are (n_experts, rows, cols),
     /// then the indices are (n_tokens, n_experts_per_tok).
     fn gather_forward_raw(&self, x: &Tensor, indices: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "v100")]
+        if matches!(self.provider, BlockwiseFp8Provider::V100Moe) {
+            let result = crate::v100::fp8_moe::moe_gather(
+                x,
+                indices,
+                &crate::v100::fp8_moe::Fp8Experts {
+                    weight: &self.weight,
+                    scales: &self.weight_scale_inv,
+                },
+            )?;
+            if let Some(ref bias) = self.bias {
+                return result.broadcast_add(bias);
+            }
+            return Ok(result);
+        }
         // Try to use native FP8 indexed MoE GEMM kernel on CUDA
         #[cfg(feature = "cuda")]
         {
@@ -899,6 +951,15 @@ impl QuantMethod for BlockwiseFP8Linear {
         self.bias.is_some()
     }
 
+    #[cfg(feature = "v100")]
+    fn v100_nvfp4_experts(&self) -> Option<(&Tensor, &Tensor, &Tensor)> {
+        matches!(self.provider, BlockwiseFp8Provider::V100Moe).then_some((
+            &self.weight,
+            &self.weight_scale_inv,
+            &self.weight_scale_inv,
+        ))
+    }
+
     fn plan_isq(&self, request: &crate::IsqRequest) -> Result<crate::IsqPlanParams> {
         Ok(crate::plan_weight_isq(
             self.dequant_dtype,
@@ -917,12 +978,7 @@ impl QuantMethod for BlockwiseFP8Linear {
         imatrix_weight: Option<Vec<f32>>,
         guard: QuantizeOntoGuard,
     ) -> Result<Arc<dyn QuantMethod>> {
-        let weight = ops::fp8_blockwise_dequantize(
-            &self.weight,
-            &self.weight_scale_inv,
-            self.weight_block_size.to_vec(),
-            self.dequant_dtype,
-        )?;
+        let weight = self.dequantize_w()?;
         match dtype {
             /*Some(IsqType::HQQ1 | IsqType::HQQ2 | IsqType::HQQ3 | */
             Some(IsqType::HQQ4 | IsqType::HQQ8) => {

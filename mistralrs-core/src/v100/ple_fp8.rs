@@ -1,5 +1,5 @@
-//! n-gram (PLE) tables kept in pinned host memory, FP8 rows or GGUF IQ4_NL / Q4_0 blocks; the GPU gathers
-//! rows over UVA instead of spending device memory on a 27-48 GiB table.
+//! n-gram (PLE) tables kept in pinned host memory or sharded in device HBM2, FP8 rows or GGUF
+//! IQ4_NL / Q4_0 blocks; the GPU gathers rows over UVA or local HBM2 depending on free VRAM.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -16,6 +16,53 @@ pub(crate) const ROW_BYTE_MULTIPLE: usize = 4;
 const HOST_PAGE_BYTES: usize = 4096;
 // Unit of work when the loading workers fault a rank's table shards in.
 const PREFAULT_CHUNK_BYTES: usize = 64 << 20;
+pub(crate) const PLE_RESIDENT_ENV: &str = "MISTRALRS_V100_PLE_RESIDENT";
+pub(crate) const PLE_RESIDENT_AUTO_HEADROOM_BYTES: usize = 12 << 30;
+pub(crate) const PLE_RESIDENT_FORCE_HEADROOM_BYTES: usize = 4 << 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PleResidentMode {
+    Auto,
+    Force,
+    Off,
+}
+
+impl PleResidentMode {
+    pub(crate) fn from_env() -> Self {
+        Self::parse(std::env::var(PLE_RESIDENT_ENV).ok().as_deref())
+    }
+
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(v)
+                if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") =>
+            {
+                Self::Off
+            }
+            Some(v)
+                if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") =>
+            {
+                Self::Force
+            }
+            _ => Self::Auto,
+        }
+    }
+
+    pub(crate) fn should_upload_to_vram(
+        self,
+        local_shard_bytes: usize,
+        available_vram_bytes: usize,
+    ) -> bool {
+        let headroom = match self {
+            Self::Off => return false,
+            Self::Auto => PLE_RESIDENT_AUTO_HEADROOM_BYTES,
+            Self::Force => PLE_RESIDENT_FORCE_HEADROOM_BYTES,
+        };
+        local_shard_bytes
+            .checked_add(headroom)
+            .is_some_and(|needed| needed <= available_vram_bytes)
+    }
+}
 
 mod ffi {
     use core::ffi::c_void;
@@ -49,9 +96,10 @@ mod ffi {
 enum ShardStorage {
     Copied { _slices: Vec<PinnedHostSlice<u8>> },
     Registered { _pages: RegisteredPages },
+    Device { _buffers: Vec<Tensor> },
 }
 
-/// Page-locked table shards; they must outlive every gather that reads them.
+/// Page-locked or device-resident table shards; they must outlive every gather that reads them.
 pub(crate) struct PinnedPleShards {
     _storage: ShardStorage,
     // Under tensor parallelism each rank holds every world_size-th shard and gathers zeros elsewhere.
@@ -75,6 +123,14 @@ impl ShardHolding {
         }
     }
 
+    pub(crate) fn held(&self) -> &[usize] {
+        &self.held
+    }
+
+    pub(crate) fn local_bytes(&self, shards: &[&[u8]]) -> usize {
+        self.held.iter().map(|&i| shards[i].len()).sum()
+    }
+
     #[cfg(test)]
     pub(crate) fn subset(held: Vec<usize>) -> Self {
         Self {
@@ -85,6 +141,32 @@ impl ShardHolding {
 }
 
 impl PinnedPleShards {
+    /// Uploads this rank's shards directly into GPU HBM2 and returns their device pointers.
+    pub(crate) fn new_device(
+        shards: &[&[u8]],
+        device: &Device,
+        holding: ShardHolding,
+    ) -> Result<(Self, Vec<i64>)> {
+        let held = &holding.held;
+        let mut buffers = Vec::with_capacity(held.len());
+        let mut ptrs = vec![0i64; shards.len()];
+        for &i in held {
+            if shards[i].is_empty() {
+                continue;
+            }
+            let buf = Tensor::from_slice(shards[i], shards[i].len(), device)?;
+            ptrs[i] = dev_ptr(&buf)? as i64;
+            buffers.push(buf);
+        }
+        Ok((
+            Self {
+                _storage: ShardStorage::Device { _buffers: buffers },
+                partial: holding.partial,
+            },
+            ptrs,
+        ))
+    }
+
     /// Copies this rank's shards into host memory every device can address and returns the shard base
     /// pointers.
     pub(crate) fn new(
@@ -369,24 +451,30 @@ mod tests {
     use std::io::Write;
 
     const HEAD_DIM: usize = 160;
+    const HEAD_DIM_128: usize = 128;
     const SHARD_ROWS: [usize; 3] = [7, 5, 9];
     const SCALE: f32 = 0.75;
+    const NON_DYADIC_SCALE: f32 = 0.00183924;
     // Shards start mid-page and off word alignment in the file, so neighbours share boundary pages and the
     // gather takes its byte path, as with real checkpoints.
     const FILE_HEADER_BYTES: usize = 101;
 
     // Every byte value appears, including subnormals, both signs and the NaN codes.
-    fn shards() -> Vec<Vec<u8>> {
+    fn shards_with_dim(head_dim: usize) -> Vec<Vec<u8>> {
         SHARD_ROWS
             .iter()
             .scan(0usize, |next, &rows| {
-                let shard = (0..rows * HEAD_DIM)
+                let shard = (0..rows * head_dim)
                     .map(|i| ((*next + i) * 37 % 256) as u8)
                     .collect::<Vec<u8>>();
-                *next += rows * HEAD_DIM;
+                *next += rows * head_dim;
                 Some(shard)
             })
             .collect()
+    }
+
+    fn shards() -> Vec<Vec<u8>> {
+        shards_with_dim(HEAD_DIM)
     }
 
     fn shard_of(row: usize) -> usize {
@@ -401,11 +489,13 @@ mod tests {
     }
 
     // Rows of shards outside `held` must gather as zeros.
-    fn check_gather(
+    fn check_gather_with(
         ptrs: Vec<i64>,
         shards: &[Vec<u8>],
         device: &Device,
         held: &[usize],
+        head_dim: usize,
+        scale: f32,
     ) -> Result<()> {
         let starts = SHARD_ROWS
             .iter()
@@ -421,25 +511,74 @@ mod tests {
         let total_rows = SHARD_ROWS.iter().sum::<usize>() as i64;
         let wanted = vec![0i64, 6, 7, 11, 12, total_rows - 1];
         let rows = Tensor::from_vec(wanted.clone(), (2, 3), device)?;
-        let got = gather_fp8(&rows, &shard_ptrs, &shard_starts, HEAD_DIM, SCALE)?
+        let got = gather_fp8(&rows, &shard_ptrs, &shard_starts, head_dim, scale)?
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
         let flat = shards.concat();
         for (lookup, &row) in wanted.iter().enumerate() {
-            for d in 0..HEAD_DIM {
-                let byte = flat[row as usize * HEAD_DIM + d];
+            for d in 0..head_dim {
+                let byte = flat[row as usize * head_dim + d];
                 let want = if held.contains(&shard_of(row as usize)) {
-                    half::f16::from_f32(F8E4M3::from_bits(byte).to_f32() * SCALE).to_f32()
+                    half::f16::from_f32(F8E4M3::from_bits(byte).to_f32() * scale).to_f32()
                 } else {
                     0.0
                 };
-                let got = got[lookup * HEAD_DIM + d];
+                let got = got[lookup * head_dim + d];
                 assert!(
                     got == want || (got.is_nan() && want.is_nan()),
-                    "row {row} dim {d} byte {byte:#04x}: got {got}, want {want}"
+                    "head_dim {head_dim} scale {scale} row {row} dim {d} byte {byte:#04x}: got {got}, want {want}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    fn check_gather(
+        ptrs: Vec<i64>,
+        shards: &[Vec<u8>],
+        device: &Device,
+        held: &[usize],
+    ) -> Result<()> {
+        check_gather_with(ptrs, shards, device, held, HEAD_DIM, SCALE)
+    }
+
+    #[test]
+    fn ple_resident_mode_policy_handles_qwen4_and_qwen38_budgets() {
+        const GIB: usize = 1 << 30;
+        assert_eq!(PleResidentMode::parse(None), PleResidentMode::Auto);
+        assert_eq!(PleResidentMode::parse(Some("auto")), PleResidentMode::Auto);
+        assert_eq!(PleResidentMode::parse(Some("1")), PleResidentMode::Force);
+        assert_eq!(PleResidentMode::parse(Some("true")), PleResidentMode::Force);
+        assert_eq!(PleResidentMode::parse(Some("0")), PleResidentMode::Off);
+        assert_eq!(PleResidentMode::parse(Some("off")), PleResidentMode::Off);
+
+        // Qwen4-35B-A3B TP4 (~4.77 GiB local) and HTP8 (~2.38 GiB local) fit with >= 12 GiB headroom.
+        assert!(PleResidentMode::Auto.should_upload_to_vram(5 * GIB, 21 * GIB));
+        assert!(PleResidentMode::Auto.should_upload_to_vram(3 * GIB, 24 * GIB));
+        assert!(!PleResidentMode::Off.should_upload_to_vram(3 * GIB, 24 * GIB));
+
+        // Qwen3.8-Flash-Next TP4 (~11.9 GiB local) with ~14 GiB free stays on host-pinned UVA in auto.
+        assert!(!PleResidentMode::Auto.should_upload_to_vram(12 * GIB, 14 * GIB));
+        assert!(!PleResidentMode::Force.should_upload_to_vram(12 * GIB, 14 * GIB));
+        assert!(PleResidentMode::Force.should_upload_to_vram(12 * GIB, 16 * GIB));
+    }
+
+    #[test]
+    fn device_resident_gather_128_matches_host_decode() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let shards = shards_with_dim(HEAD_DIM_128);
+        let views = shards.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let all = (0..shards.len()).collect::<Vec<_>>();
+        for scale in [SCALE, NON_DYADIC_SCALE] {
+            let (_dev_all, ptrs) =
+                PinnedPleShards::new_device(&views, &device, ShardHolding::subset(all.clone()))?;
+            check_gather_with(ptrs, &shards, &device, &all, HEAD_DIM_128, scale)?;
+            let (_dev_part, ptrs) =
+                PinnedPleShards::new_device(&views, &device, ShardHolding::subset(vec![1]))?;
+            check_gather_with(ptrs, &shards, &device, &[1], HEAD_DIM_128, scale)?;
         }
         Ok(())
     }
@@ -457,7 +596,20 @@ mod tests {
         check_gather(ptrs, &shards, &device, &all)?;
         // A tensor-parallel rank holding only shard 1 contributes zeros for the rest.
         let (_pinned, ptrs) = PinnedPleShards::new(&views, &device, ShardHolding::subset(vec![1]))?;
-        check_gather(ptrs, &shards, &device, &[1])
+        check_gather(ptrs, &shards, &device, &[1])?;
+
+        let shards128 = shards_with_dim(HEAD_DIM_128);
+        let views128 = shards128.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let (_pinned, ptrs) =
+            PinnedPleShards::new(&views128, &device, ShardHolding::subset(all.clone()))?;
+        check_gather_with(
+            ptrs,
+            &shards128,
+            &device,
+            &all,
+            HEAD_DIM_128,
+            NON_DYADIC_SCALE,
+        )
     }
 
     struct ReadOnlyMap {
@@ -480,42 +632,45 @@ mod tests {
         let Ok(device) = Device::new_cuda(0) else {
             return Ok(());
         };
-        let shards = shards();
-        let mut file = tempfile::tempfile()?;
-        file.write_all(&[0u8; FILE_HEADER_BYTES])?;
-        for shard in &shards {
-            file.write_all(shard)?;
+        for head_dim in [HEAD_DIM, HEAD_DIM_128] {
+            let shards = shards_with_dim(head_dim);
+            let mut file = tempfile::tempfile()?;
+            file.write_all(&[0u8; FILE_HEADER_BYTES])?;
+            for shard in &shards {
+                file.write_all(shard)?;
+            }
+            let len = FILE_HEADER_BYTES + shards.iter().map(Vec::len).sum::<usize>();
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED);
+            let map = Arc::new(ReadOnlyMap { ptr, len });
+            let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+            let mut offset = FILE_HEADER_BYTES;
+            let views = shards
+                .iter()
+                .map(|shard| {
+                    let view = &bytes[offset..offset + shard.len()];
+                    offset += shard.len();
+                    view
+                })
+                .collect::<Vec<_>>();
+            let all = (0..shards.len()).collect::<Vec<_>>();
+            let (_registered, ptrs) = PinnedPleShards::register_in_place(
+                &views,
+                map.clone(),
+                &device,
+                ShardHolding::subset(all.clone()),
+            )?;
+            check_gather_with(ptrs, &shards, &device, &all, head_dim, SCALE)?;
         }
-        let len = FILE_HEADER_BYTES + shards.iter().map(Vec::len).sum::<usize>();
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        assert_ne!(ptr, libc::MAP_FAILED);
-        let map = Arc::new(ReadOnlyMap { ptr, len });
-        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-        let mut offset = FILE_HEADER_BYTES;
-        let views = shards
-            .iter()
-            .map(|shard| {
-                let view = &bytes[offset..offset + shard.len()];
-                offset += shard.len();
-                view
-            })
-            .collect::<Vec<_>>();
-        let all = (0..shards.len()).collect::<Vec<_>>();
-        let (_registered, ptrs) = PinnedPleShards::register_in_place(
-            &views,
-            map.clone(),
-            &device,
-            ShardHolding::subset(all.clone()),
-        )?;
-        check_gather(ptrs, &shards, &device, &all)
+        Ok(())
     }
 }

@@ -69,6 +69,181 @@ static NEXT_CUDA_DECODE_GRAPH_GENERATION: AtomicU64 = AtomicU64::new(1);
 static CUDA_GRAPH_MEMORY_POOL_SCOPES: OnceLock<Mutex<HashMap<usize, MemoryPoolScopeState>>> =
     OnceLock::new();
 static CUDA_PHASE_TIMINGS_ENABLED: OnceLock<bool> = OnceLock::new();
+static B1_SPEC_INPUT_STATE: OnceLock<Mutex<B1SpecInputState>> = OnceLock::new();
+
+#[cfg_attr(not(feature = "v100"), allow(dead_code))]
+#[derive(Clone)]
+pub(crate) struct B1SpecInputSlot {
+    pub(crate) generation: u64,
+    pub(crate) replay_epoch: u64,
+    pub(crate) q_len: usize,
+    pub(crate) state_index: Option<u32>,
+    pub(crate) input_ids: Tensor,
+    pub(crate) input_ids_ptr: u64,
+}
+
+#[cfg_attr(not(feature = "v100"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct B1SpecResidentReady {
+    pub(crate) generation: u64,
+    pub(crate) replay_epoch: u64,
+    pub(crate) q_len: usize,
+    pub(crate) state_index: Option<u32>,
+    pub(crate) input_ids_ptr: u64,
+    pub(crate) expected_offset: usize,
+}
+
+#[derive(Default)]
+struct B1SpecInputState {
+    last: HashMap<DeviceLocation, B1SpecInputSlot>,
+    ready: HashMap<DeviceLocation, B1SpecResidentReady>,
+}
+
+fn b1_spec_input_state() -> &'static Mutex<B1SpecInputState> {
+    B1_SPEC_INPUT_STATE.get_or_init(|| Mutex::new(B1SpecInputState::default()))
+}
+
+fn cuda_u32_dev_ptr(tensor: &Tensor) -> Option<u64> {
+    if tensor.dtype() != DType::U32 || !tensor.is_contiguous() {
+        return None;
+    }
+    let (storage, layout) = tensor.storage_and_layout();
+    let Storage::Cuda(cuda_storage) = &*storage else {
+        return None;
+    };
+    let slice = cuda_storage.as_cuda_slice::<u32>().ok()?;
+    let start = layout.start_offset();
+    let len = layout.shape().elem_count();
+    let view = slice.slice(start..start + len);
+    let stream = cuda_storage.device.cuda_stream();
+    let (ptr, _guard) = view.device_ptr(&stream);
+    Some(ptr)
+}
+
+#[cfg_attr(not(feature = "v100"), allow(dead_code))]
+pub(crate) fn last_b1_spec_input(device: &Device, q_len: usize) -> Option<B1SpecInputSlot> {
+    let state = b1_spec_input_state()
+        .lock()
+        .expect("b1 spec input state poisoned");
+    state
+        .last
+        .get(&device.location())
+        .filter(|slot| slot.q_len == q_len)
+        .cloned()
+}
+
+#[cfg_attr(not(feature = "v100"), allow(dead_code))]
+pub(crate) fn mark_b1_spec_input_resident(device: &Device, ready: B1SpecResidentReady) {
+    let mut state = b1_spec_input_state()
+        .lock()
+        .expect("b1 spec input state poisoned");
+    let loc = device.location();
+    let matches_last = state.last.get(&loc).is_some_and(|slot| {
+        slot.generation == ready.generation
+            && slot.replay_epoch == ready.replay_epoch
+            && slot.q_len == ready.q_len
+            && slot.state_index == ready.state_index
+            && slot.input_ids_ptr == ready.input_ids_ptr
+    });
+    if matches_last {
+        state.ready.insert(loc, ready);
+    }
+}
+
+pub(crate) fn invalidate_b1_spec_input_ready() {
+    if let Some(lock) = B1_SPEC_INPUT_STATE.get() {
+        lock.lock()
+            .expect("b1 spec input state poisoned")
+            .ready
+            .clear();
+    }
+}
+
+fn take_matching_b1_spec_ready(entry: &CudaDecodeGraphEntry, step: &CudaGraphDecodeStep) -> bool {
+    let loc = entry.input_ids.device().location();
+    let ready = b1_spec_input_state()
+        .lock()
+        .expect("b1 spec input state poisoned")
+        .ready
+        .remove(&loc);
+    let Some(ready) = ready else {
+        return false;
+    };
+    if step.real_batch != 1
+        || entry.generation != ready.generation
+        || entry.replay_epoch != ready.replay_epoch
+        || step.seqlen_offsets.first() != Some(&ready.expected_offset)
+        || step
+            .state_indices
+            .as_deref()
+            .and_then(|s| s.first().copied())
+            != ready.state_index
+    {
+        return false;
+    }
+    let detached = entry.input_ids.as_detached_tensor();
+    detached.dims2().ok() == Some((1, ready.q_len))
+        && step.input_ids.dims2().ok() == Some((1, ready.q_len))
+        && cuda_u32_dev_ptr(&detached) == Some(ready.input_ids_ptr)
+}
+
+fn record_b1_spec_input_after_replay(
+    entry: &CudaDecodeGraphEntry,
+    step: &CudaGraphDecodeStep,
+    replay_epoch: u64,
+) {
+    let detached = entry.input_ids.as_detached_tensor();
+    let loc = detached.device().location();
+    let mut state = b1_spec_input_state()
+        .lock()
+        .expect("b1 spec input state poisoned");
+    if step.real_batch == 1 {
+        if let (Ok((1, q_len)), Some(input_ids_ptr)) =
+            (detached.dims2(), cuda_u32_dev_ptr(&detached))
+        {
+            if q_len > 1 {
+                state.last.insert(
+                    loc,
+                    B1SpecInputSlot {
+                        generation: entry.generation,
+                        replay_epoch,
+                        q_len,
+                        state_index: step
+                            .state_indices
+                            .as_deref()
+                            .and_then(|s| s.first().copied()),
+                        input_ids: detached,
+                        input_ids_ptr,
+                    },
+                );
+                return;
+            }
+        }
+    }
+    state.ready.remove(&loc);
+}
+
+fn clear_b1_spec_input_for_location(loc: DeviceLocation) {
+    if let Some(lock) = B1_SPEC_INPUT_STATE.get() {
+        let mut state = lock.lock().expect("b1 spec input state poisoned");
+        state.last.remove(&loc);
+        state.ready.remove(&loc);
+    }
+}
+
+fn clear_b1_spec_input_for_entries(entries: &[CudaDecodeGraphEntry]) {
+    if entries.is_empty() {
+        return;
+    }
+    if let Some(lock) = B1_SPEC_INPUT_STATE.get() {
+        let mut state = lock.lock().expect("b1 spec input state poisoned");
+        for entry in entries {
+            let gen = entry.generation;
+            state.last.retain(|_, slot| slot.generation != gen);
+            state.ready.retain(|_, ready| ready.generation != gen);
+        }
+    }
+}
 
 pub(crate) struct CudaPhaseTimer {
     start: CudaEvent,
@@ -2212,12 +2387,14 @@ impl CudaDecodeGraphState {
         let prelaunch = (|| -> candle_core::Result<_> {
             match input {
                 CudaDecodeGraphReplayInput::Host => {
-                    entry.input_ids.set(&step.input_ids).map_err(|err| {
-                        err.context(format!(
-                            "CUDA graph input update failed for generation {}, replay epoch {}, {} live rows, key {:?}",
-                            entry.generation, entry.replay_epoch, step.real_batch, entry.key
-                        ))
-                    })?
+                    if !take_matching_b1_spec_ready(&entry, step) {
+                        entry.input_ids.set(&step.input_ids).map_err(|err| {
+                            err.context(format!(
+                                "CUDA graph input update failed for generation {}, replay epoch {}, {} live rows, key {:?}",
+                                entry.generation, entry.replay_epoch, step.real_batch, entry.key
+                            ))
+                        })?
+                    }
                 }
                 CudaDecodeGraphReplayInput::Resident(_) => {}
             }
@@ -2288,6 +2465,7 @@ impl CudaDecodeGraphState {
                 entry.generation, entry.replay_epoch, step.real_batch, entry.key
             ))
         }) {
+            clear_b1_spec_input_for_location(entry.input_ids.device().location());
             self.disabled = true;
             self.block_eager_retry();
             self.entries.push(entry);
@@ -2302,6 +2480,7 @@ impl CudaDecodeGraphState {
                 entry.generation, entry.replay_epoch, step.real_batch, entry.key
             ))
         }) {
+            clear_b1_spec_input_for_location(entry.input_ids.device().location());
             let synchronize_result = entry
                 .graph
                 .stream()
@@ -2336,6 +2515,7 @@ impl CudaDecodeGraphState {
             };
         }
         entry.replay_epoch = replay_epoch;
+        record_b1_spec_input_after_replay(&entry, step, replay_epoch);
         self.entries.push(entry);
         graph_event.success();
         record_cuda_graph_dispatch(
@@ -2448,6 +2628,7 @@ fn drain_lru_entries<T>(entries: &mut Vec<T>, max_entries: usize) -> Vec<T> {
 }
 
 fn release_cuda_graph_entries(entries: Vec<CudaDecodeGraphEntry>) {
+    clear_b1_spec_input_for_entries(&entries);
     let mut streams = Vec::new();
     for entry in entries {
         let (stream, release_result) = entry.release();

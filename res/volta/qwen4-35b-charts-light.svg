@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="Qwen4-35B-A3B Wave 3.6 Benchmarks and 2x/4x/8x V100 Scaling" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs>
+  <linearGradient id="gBase" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#CBD5E1"/><stop offset="100%" stop-color="#94A3B8"/></linearGradient>
+  <linearGradient id="gPurple" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#6D28D9"/><stop offset="100%" stop-color="#8B5CF6"/></linearGradient>
+  <linearGradient id="gPurpleV" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#8B5CF6"/><stop offset="100%" stop-color="#6D28D9"/></linearGradient>
+  <linearGradient id="gBlue" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0369A1"/><stop offset="100%" stop-color="#0284C7"/></linearGradient>
+  <linearGradient id="gBlueV" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0284C7"/><stop offset="100%" stop-color="#0369A1"/></linearGradient>
+  <linearGradient id="gGreen" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#15803D"/><stop offset="100%" stop-color="#16A34A"/></linearGradient>
+  <linearGradient id="gCyan" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0E7490"/><stop offset="100%" stop-color="#0891B2"/></linearGradient>
+</defs>
+<rect x="0.5" y="0.5" width="1199" height="419" rx="14" fill="#FFFFFF" stroke="#D0D7DE"/>
+
+<text x="26" y="34" font-size="16" font-weight="700" fill="#0F172A">Qwen4-35B-A3B（FP8 / NVFP4 · 2×/4×/8× V100）Wave 3.6 全栈实测</text>
+<text x="1174" y="33" font-size="11.5" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">DFlash2 block8 (tap=mix) · T&gt;0 GPU 异步链 · 1M HBM · DMAR=0</text>
+<line x1="26" y1="50" x2="1174" y2="50" stroke="#E2E8F0"/>
+
+<!-- Left Card: Speculative + Tap + T>0 Async Chain -->
+<g transform="translate(24, 66)">
+  <rect x="0" y="0" width="564" height="330" rx="10" fill="#F8FAFC" stroke="#D0D7DE"/>
+  <text x="20" y="28" font-size="14" font-weight="700" fill="#0F172A">SM70 DFlash2 (tap=mix) 与 T&gt;0 GPU 异步链实测 (4卡 · tok/s)</text>
+  <rect x="410" y="17" width="10" height="10" rx="2" fill="url(#gBase)"/><text x="425" y="26" font-size="10.5" fill="#64748B">基线/对照</text>
+  <rect x="486" y="17" width="10" height="10" rx="2" fill="url(#gPurple)"/><text x="501" y="26" font-size="10.5" fill="#334155">Wave 3.6</text>
+
+  <!-- Row 1: GSM8K FP8 1M -->
+  <text x="20" y="73" font-size="12" font-weight="700" fill="#0F172A">GSM8K (FP8 1M)</text>
+  <text x="20" y="90" font-size="10" fill="#64748B">W2.5 → W3.6 (峰 819.4)</text>
+  <rect x="148" y="61" width="300" height="12" rx="4" fill="#E2E8F0"/>
+  <rect x="148" y="61" width="165.0" height="12" rx="4" fill="url(#gBase)"/>
+  <text x="319.0" y="71" font-size="10" font-weight="600" fill="#64748B" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">451.0</text>
+  <rect x="148" y="78" width="300" height="15" rx="4.5" fill="#E2E8F0"/>
+  <rect x="148" y="78" width="261.5" height="15" rx="4.5" fill="url(#gPurple)"/>
+  <text x="415.5" y="90" font-size="11" font-weight="800" fill="#0F172A" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">714.8</text>
+  <rect x="494" y="75" width="54" height="19" rx="9.5" fill="#DCFCE7" stroke="#16A34A" stroke-width="1"/>
+  <text x="521" y="88.5" font-size="10" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">+58.5%</text>
+
+  <!-- Row 2: B=1 4-Domain T=0.0 NVFP4 -->
+  <text x="20" y="129" font-size="12" font-weight="700" fill="#0F172A">4域 B=1 (T=0.0)</text>
+  <text x="20" y="146" font-size="10" fill="#64748B">无投机 r=1 → DF2 NVFP4</text>
+  <rect x="148" y="117" width="300" height="12" rx="4" fill="#E2E8F0"/>
+  <rect x="148" y="117" width="70.2" height="12" rx="4" fill="url(#gBase)"/>
+  <text x="224.2" y="127" font-size="10" font-weight="600" fill="#64748B" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">191.9</text>
+  <rect x="148" y="134" width="300" height="15" rx="4.5" fill="#E2E8F0"/>
+  <rect x="148" y="134" width="212.6" height="15" rx="4.5" fill="url(#gBlue)"/>
+  <text x="366.6" y="146" font-size="11" font-weight="800" fill="#0F172A" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">581.2</text>
+  <rect x="494" y="131" width="54" height="19" rx="9.5" fill="#DCFCE7" stroke="#16A34A" stroke-width="1"/>
+  <text x="521" y="144.5" font-size="10" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">3.03×</text>
+
+  <!-- Row 3: B=1 4-Domain T=0.6 NVFP4 -->
+  <text x="20" y="185" font-size="12" font-weight="700" fill="#0F172A">4域 B=1 (T=0.6)</text>
+  <text x="20" y="202" font-size="10" fill="#64748B">无投机 r=1 → GPU 异步链</text>
+  <rect x="148" y="173" width="300" height="12" rx="4" fill="#E2E8F0"/>
+  <rect x="148" y="173" width="70.0" height="12" rx="4" fill="url(#gBase)"/>
+  <text x="224.0" y="183" font-size="10" font-weight="600" fill="#64748B" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">191.2</text>
+  <rect x="148" y="190" width="300" height="15" rx="4.5" fill="#E2E8F0"/>
+  <rect x="148" y="190" width="184.3" height="15" rx="4.5" fill="url(#gGreen)"/>
+  <text x="338.3" y="202" font-size="11" font-weight="800" fill="#0F172A" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">503.7 (峰 766)</text>
+  <rect x="494" y="187" width="54" height="19" rx="9.5" fill="#DCFCE7" stroke="#16A34A" stroke-width="1"/>
+  <text x="521" y="200.5" font-size="10" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">2.63×</text>
+
+  <!-- Row 4: tap=mean vs tap=mix A/B -->
+  <text x="20" y="241" font-size="12" font-weight="700" fill="#0F172A">Tap 消融 (GSM8K)</text>
+  <text x="20" y="258" font-size="10" fill="#64748B">tap=mean → tap=mix (AL+1.68)</text>
+  <rect x="148" y="229" width="300" height="12" rx="4" fill="#E2E8F0"/>
+  <rect x="148" y="229" width="159.5" height="12" rx="4" fill="url(#gBase)"/>
+  <text x="313.5" y="239" font-size="10" font-weight="600" fill="#64748B" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">436.0</text>
+  <rect x="148" y="246" width="300" height="15" rx="4.5" fill="#E2E8F0"/>
+  <rect x="148" y="246" width="227.0" height="15" rx="4.5" fill="url(#gCyan)"/>
+  <text x="381.0" y="258" font-size="11" font-weight="800" fill="#0F172A" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">620.4</text>
+  <rect x="494" y="243" width="54" height="19" rx="9.5" fill="#DCFCE7" stroke="#16A34A" stroke-width="1"/>
+  <text x="521" y="256.5" font-size="10" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">+42.3%</text>
+
+  <line x1="20" y1="286" x2="544" y2="286" stroke="#E2E8F0"/>
+  <text x="20" y="311" font-size="11.5" fill="#64748B">target_graph <tspan font-weight="700" fill="#7C3AED" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">7.34 ms</tspan> (NVFP4) / <tspan font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">7.99 ms</tspan> (FP8) · 630K 捞针 <tspan font-weight="700" fill="#15803D" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">HIT 42.1s</tspan></text>
+</g>
+
+<!-- Right Card: 2x / 4x / 8x Topology Scaling -->
+<g transform="translate(612, 66)">
+  <rect x="0" y="0" width="564" height="330" rx="10" fill="#F8FAFC" stroke="#D0D7DE"/>
+  <text x="20" y="28" font-size="14" font-weight="700" fill="#0F172A">2× / 4× / 8× V100 拓扑扩展（B=1 vs B=8 短文 · tok/s）</text>
+  <rect x="372" y="17" width="10" height="10" rx="2" fill="url(#gBlueV)"/><text x="387" y="26" font-size="10.5" fill="#334155">B=1 (T=0)</text>
+  <rect x="462" y="17" width="10" height="10" rx="2" fill="url(#gPurpleV)"/><text x="477" y="26" font-size="10.5" fill="#334155">B=8 短文</text>
+
+  <line x1="56" y1="246.0" x2="544" y2="246.0" stroke="#E2E8F0" stroke-width="1"/><text x="46" y="250.0" font-size="10.5" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">0</text>
+  <line x1="56" y1="202.0" x2="544" y2="202.0" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="4 4"/><text x="46" y="206.0" font-size="10.5" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">500</text>
+  <line x1="56" y1="158.0" x2="544" y2="158.0" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="4 4"/><text x="46" y="162.0" font-size="10.5" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1000</text>
+  <line x1="56" y1="114.0" x2="544" y2="114.0" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="4 4"/><text x="46" y="118.0" font-size="10.5" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1500</text>
+  <line x1="56" y1="70.0" x2="544" y2="70.0" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="4 4"/><text x="46" y="74.0" font-size="10.5" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">2000</text>
+
+  <!-- Col 1: 2x TP2 FP8 1M -->
+  <rect x="86" y="214.9" width="28" height="31.1" rx="4" fill="url(#gBlueV)"/>
+  <text x="100" y="208.9" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">353</text>
+  <rect x="120" y="161.1" width="28" height="84.9" rx="4" fill="url(#gPurpleV)"/>
+  <text x="134" y="155.1" font-size="10.5" font-weight="700" fill="#7C3AED" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">965</text>
+  <rect x="87" y="128" width="60" height="18" rx="9" fill="#E0F2FE" stroke="#0284C7" stroke-width="1"/>
+  <text x="117" y="140.5" font-size="9.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">64GB 1M</text>
+  <text x="117" y="266" font-size="11.5" font-weight="600" fill="#334155" text-anchor="middle">2× TP2 FP8</text>
+
+  <!-- Col 2: 4x TP4 FP8 1M -->
+  <rect x="208" y="201.4" width="28" height="44.6" rx="4" fill="url(#gBlueV)"/>
+  <text x="222" y="195.4" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">507</text>
+  <rect x="242" y="118.0" width="28" height="128.0" rx="4" fill="url(#gPurpleV)"/>
+  <text x="256" y="112.0" font-size="10.5" font-weight="700" fill="#7C3AED" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,454</text>
+  <rect x="207" y="85" width="64" height="18" rx="9" fill="#DCFCE7" stroke="#16A34A" stroke-width="1"/>
+  <text x="239" y="97.5" font-size="9.5" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">GS 715</text>
+  <text x="239" y="266" font-size="11.5" font-weight="600" fill="#334155" text-anchor="middle">4× TP4 FP8</text>
+
+  <!-- Col 3: 4x TP4 NVFP4 -->
+  <rect x="330" y="194.9" width="28" height="51.1" rx="4" fill="url(#gBlueV)"/>
+  <text x="344" y="188.9" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">581</text>
+  <rect x="364" y="96.9" width="28" height="149.1" rx="4" fill="url(#gPurpleV)"/>
+  <text x="378" y="90.9" font-size="10.5" font-weight="700" fill="#7C3AED" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,694</text>
+  <rect x="329" y="64" width="64" height="18" rx="9" fill="#DCFCE7" stroke="#16A34A" stroke-width="1"/>
+  <text x="361" y="76.5" font-size="9.5" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">仅 17.4G</text>
+  <text x="361" y="266" font-size="11.5" font-weight="600" fill="#334155" text-anchor="middle">4× NVFP4</text>
+
+  <!-- Col 4: 8x HTP8 NVFP4 -->
+  <rect x="452" y="203.1" width="28" height="42.9" rx="4" fill="url(#gBlueV)"/>
+  <text x="466" y="197.1" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">488</text>
+  <rect x="486" y="87.4" width="28" height="158.6" rx="4" fill="url(#gPurpleV)"/>
+  <text x="500" y="81.4" font-size="10.5" font-weight="700" fill="#7C3AED" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,802</text>
+  <rect x="451" y="54" width="64" height="18" rx="9" fill="#F3E8FF" stroke="#7C3AED" stroke-width="1"/>
+  <text x="483" y="66.5" font-size="9.5" font-weight="700" fill="#7C3AED" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">余 14.5G</text>
+  <text x="483" y="266" font-size="11.5" font-weight="600" fill="#334155" text-anchor="middle">8× HTP8</text>
+
+  <line x1="20" y1="286" x2="544" y2="286" stroke="#E2E8F0"/>
+  <text x="20" y="311" font-size="11.5" fill="#64748B">16K×8 预填 <tspan font-weight="700" fill="#7C3AED" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">18,701</tspan> (8卡) / <tspan font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">17,627</tspan> (4卡) · 128K <tspan font-weight="700" fill="#0F172A" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">16,687</tspan> · <tspan font-weight="700" fill="#15803D" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">325/325 PASS</tspan></text>
+</g>
+</svg>

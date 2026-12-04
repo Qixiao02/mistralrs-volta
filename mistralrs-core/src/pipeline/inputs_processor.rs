@@ -126,7 +126,22 @@ pub mod text_models_inputs_processor {
 
     const CUDA_GRAPH_CONTEXT_BUCKET_MIN_TOKENS: usize = 512;
     const CUDA_GRAPH_DECODE_CONTEXT_FLOOR_TOKENS: usize = 2048;
+    const V100_CUDA_GRAPH_SHORT_CONTEXT_TOKENS: usize = 2048;
     const V100_CUDA_GRAPH_CONTEXT_BUCKET_MIN_TOKENS: usize = 65_536;
+
+    // Two-tier V100 floor keeps short dense QSA (<=2048) on its own compact graph while avoiding thrash up to 64K.
+    fn v100_graph_floor_tokens(
+        required_tokens: usize,
+        max_paged_context_len: usize,
+        block_size: usize,
+    ) -> usize {
+        let tier_tokens = if required_tokens <= V100_CUDA_GRAPH_SHORT_CONTEXT_TOKENS {
+            V100_CUDA_GRAPH_SHORT_CONTEXT_TOKENS
+        } else {
+            V100_CUDA_GRAPH_CONTEXT_BUCKET_MIN_TOKENS
+        };
+        tier_tokens.min(max_paged_context_len.max(block_size))
+    }
 
     #[derive(Clone)]
     pub struct KvmemForwardContext {
@@ -2022,8 +2037,12 @@ pub mod text_models_inputs_processor {
             let minimum_blocks = if !crate::perf_flags::cuda_graphs_enabled() {
                 0
             } else if crate::v100::enabled() {
-                let floor_tokens = V100_CUDA_GRAPH_CONTEXT_BUCKET_MIN_TOKENS
-                    .min(self.max_paged_context_len.max(self.block_size));
+                let required_tokens = live_context_len.max(blocks.saturating_mul(self.block_size));
+                let floor_tokens = v100_graph_floor_tokens(
+                    required_tokens,
+                    self.max_paged_context_len,
+                    self.block_size,
+                );
                 capacity
                     .unwrap_or(floor_tokens)
                     .min(floor_tokens)
@@ -3240,6 +3259,31 @@ pub mod text_models_inputs_processor {
         fn sliding_metadata_rejects_inconsistent_lengths() {
             assert!(sliding_k_lengths(&[0, 2], &[0], 4).is_err());
             assert!(sliding_k_lengths(&[0, 3], &[0, 2], 4).is_err());
+        }
+
+        #[test]
+        fn v100_graph_bucket_separates_short_dense_from_sparse_tier() {
+            const BLOCK: usize = 32;
+            const CAP: usize = 131_072;
+            let bucket_for = |kv_len: usize| {
+                let blocks = kv_len.div_ceil(BLOCK);
+                let floor = v100_graph_floor_tokens(kv_len.max(blocks * BLOCK), CAP, BLOCK);
+                let min_blocks = floor.div_ceil(BLOCK);
+                cuda_graph_block_table_len_with_cap(
+                    blocks.max(min_blocks),
+                    BLOCK,
+                    true,
+                    kv_len,
+                    Some(CAP),
+                )
+            };
+            assert_eq!(bucket_for(1), 64);
+            assert_eq!(bucket_for(128), 64);
+            assert_eq!(bucket_for(2048), 64);
+            assert_eq!(bucket_for(2049), 2048);
+            assert_eq!(bucket_for(65_536), 2048);
+            assert_eq!(bucket_for(65_537), 4096);
+            assert_eq!(v100_graph_floor_tokens(4096, 16_384, BLOCK), 16_384);
         }
     }
 }

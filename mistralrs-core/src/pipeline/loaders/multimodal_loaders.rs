@@ -359,7 +359,9 @@ impl MultimodalLoaderType {
             "Qwen3VLMoeForConditionalGeneration" => Ok(Self::Qwen3VLMoE),
             "Qwen3_5ForConditionalGeneration" => Ok(Self::Qwen3_5),
             "Qwen3_5MoeForConditionalGeneration" => Ok(Self::Qwen3_5Moe),
-            "Qwen4ExpForConditionalGeneration" => Ok(Self::Qwen4Exp),
+            "Qwen4ExpForConditionalGeneration" | "Qwen4MoeForConditionalGeneration" => {
+                Ok(Self::Qwen4Exp)
+            }
             "VoxtralRealtimeForConditionalGeneration" => Ok(Self::Voxtral),
             other => anyhow::bail!(
                 "Unsupported Hugging Face Transformers -CausalLM model class `{other}`. Please raise an issue."
@@ -394,7 +396,7 @@ impl FromStr for MultimodalLoaderType {
             "qwen3vlmoe" => Ok(Self::Qwen3VLMoE),
             "qwen3_5" => Ok(Self::Qwen3_5),
             "qwen3_5moe" => Ok(Self::Qwen3_5Moe),
-            "qwen4exp" => Ok(Self::Qwen4Exp),
+            "qwen4exp" | "qwen4moe" | "qwen4_moe" => Ok(Self::Qwen4Exp),
             "voxtral" => Ok(Self::Voxtral),
             a => Err(format!("Unknown architecture `{a}`. Possible architectures: `phi3v`, `idefics2`, `llava_next`, `llava`, `lfm2vl`, `vllama`, `qwen2vl`, `idefics3`, `minicpmo`, `phi4mm`, `qwen2_5vl`, `gemma3`, `mistral3`, `llama4`, `gemma3n`, `gemma4`, `muse_glimmer`, `qwen3vl`, `qwen3vlmoe`, `qwen3_5`, `qwen3_5moe`, `qwen4exp`, `voxtral`, `diffusiongemma`.")),
         }
@@ -8093,7 +8095,10 @@ impl DeviceMappedModelLoader for Qwen4ExpLoader {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         use crate::vision_models::qwen4_exp::config::LayerType;
-        let cfg: Qwen4ExpConfig = serde_json::from_str(config)?;
+        let mut cfg: Qwen4ExpConfig = serde_json::from_str(config)?;
+        if cfg.text_config.quantization_config.is_none() {
+            cfg.text_config.quantization_config = cfg.quantization_config.clone();
+        }
         let text = &cfg.text_config;
         let qsa = text.qsa()?;
         let ple = text.ple()?;
@@ -8157,7 +8162,10 @@ impl DeviceMappedModelLoader for Qwen4ExpLoader {
     }
 
     fn unbound_layer_bytes(&self, config: &str) -> Result<Vec<(usize, usize)>> {
-        let cfg: Qwen4ExpConfig = serde_json::from_str(config)?;
+        let mut cfg: Qwen4ExpConfig = serde_json::from_str(config)?;
+        if cfg.text_config.quantization_config.is_none() {
+            cfg.text_config.quantization_config = cfg.quantization_config.clone();
+        }
         let text = &cfg.text_config;
         #[cfg(feature = "cuda")]
         return Ok(text.ple()?.map_or_else(Vec::new, |ple| {

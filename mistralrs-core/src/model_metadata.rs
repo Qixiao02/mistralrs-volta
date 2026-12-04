@@ -644,4 +644,18 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn qwen4_moe_aliases_resolve_to_qwen4_exp() {
+        assert_eq!(
+            MultimodalLoaderType::from_causal_lm_name("Qwen4MoeForConditionalGeneration").unwrap(),
+            MultimodalLoaderType::Qwen4Exp
+        );
+        for alias in ["qwen4exp", "qwen4moe", "qwen4_moe"] {
+            assert_eq!(
+                alias.parse::<MultimodalLoaderType>().unwrap(),
+                MultimodalLoaderType::Qwen4Exp
+            );
+        }
+    }
 }
