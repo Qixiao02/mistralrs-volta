@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 291" width="1200" height="291" role="img" aria-label="GLM-5.3-Flash 最佳运行档位速选（8× V100 · glm5-serve.sh）" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><clipPath id="clip_tbl_glm5_profiles_dark"><rect x="24.5" y="60.5" width="1151" height="212.0" rx="9.5"/></clipPath></defs>
+<rect x="0.5" y="0.5" width="1199" height="290" rx="14" fill="#0D1117" stroke="#30363D"/>
+<rect x="24" y="17" width="4" height="22" rx="2" fill="#3FB950"/>
+<text x="38" y="34" font-size="15.5" font-weight="700" fill="#F0F6FC">GLM-5.3-Flash 最佳运行档位速选（8× V100 · glm5-serve.sh）</text>
+<text x="1176" y="33" font-size="11.5" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">Profile A / B / C 能力滑条一目了然</text>
+<rect x="24" y="60.0" width="1152" height="213.0" rx="10" fill="#0D1117" stroke="#30363D"/>
+<g clip-path="url(#clip_tbl_glm5_profiles_dark)">
+<rect x="24" y="60.0" width="1152" height="36.0" fill="#161B22"/>
+<text x="37.0" y="82.0" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#F0F6FC">适用场景</tspan></text>
+<text x="253.0" y="82.0" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#F0F6FC">推荐档位</tspan></text>
+<text x="529.0" y="82.0" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#F0F6FC">单流 / 预填 / 冷层强度</tspan></text>
+<text x="741.0" y="82.0" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#F0F6FC">适用需求说明</tspan></text>
+<line x1="24" y1="96.0" x2="1176" y2="96.0" stroke="#30363D"/>
+<rect x="24" y="96.0" width="1152" height="59.0" fill="#0D1117"/>
+<rect x="24" y="97.0" width="3.5" height="57.0" fill="#3FB950"/>
+<text x="37.0" y="119.0" xml:space="preserve"><tspan font-size="12.0" font-weight="700" fill="#F0F6FC">日常全能 / 单流优先</tspan></text>
+<rect x="37.0" y="126.3" width="60.5" height="18.0" rx="9.0" fill="#122B1B" stroke="#2EA043" stroke-width="1"/><text x="67.3" y="138.5" font-size="10.5" font-weight="700" fill="#3FB950" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">默认推荐</text>
+<line x1="240.0" y1="96.0" x2="240.0" y2="155.0" stroke="#21262D" opacity="0.55"/>
+<text x="253.0" y="119.0" xml:space="preserve"><tspan font-size="12.0" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">Profile A</tspan></text>
+<text x="253.0" y="139.0" xml:space="preserve"><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">HTP8 + INT4G16 + 2M 冷存</tspan></text>
+<line x1="516.0" y1="96.0" x2="516.0" y2="155.0" stroke="#21262D" opacity="0.55"/>
+<rect x="529.0" y="111.5" width="72.0" height="6.5" rx="3.2" fill="#1F2630"/><rect x="529.0" y="111.5" width="72.0" height="6.5" rx="3.2" fill="#3FB950"/><circle cx="601.0" cy="114.8" r="3.4" fill="#56D364" stroke="#0D1117" stroke-width="1"/><text x="608.0" y="118.5" font-size="11.0" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">单流 210</text>
+<rect x="529.0" y="131.5" width="72.0" height="6.5" rx="3.2" fill="#1F2630"/><rect x="529.0" y="131.5" width="63.4" height="6.5" rx="3.2" fill="#58A6FF"/><circle cx="592.4" cy="134.8" r="3.4" fill="#79C0FF" stroke="#0D1117" stroke-width="1"/><text x="608.0" y="138.5" font-size="11.0" font-weight="700" fill="#58A6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">预填 5.9K</text>
+<line x1="728.0" y1="96.0" x2="728.0" y2="155.0" stroke="#21262D" opacity="0.55"/>
+<text x="741.0" y="119.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">最低单流延迟（</tspan><tspan font-size="12.0" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">200–210</tspan><tspan font-size="12.0" fill="#E6EDF3">）、128K 解码 </tspan><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">148–161</tspan><tspan font-size="12.0" fill="#E6EDF3">、8 卡显存均匀</tspan></text>
+<text x="741.0" y="139.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">跨岛 NVLink 节点 </tspan><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">B=8</tspan><tspan font-size="12.0" fill="#E6EDF3"> 可达 </tspan><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">380+</tspan></text>
+<rect x="24" y="155.0" width="1152" height="59.0" fill="#131922"/>
+<rect x="24" y="156.0" width="3.5" height="57.0" fill="#39C5CF"/>
+<line x1="24" y1="155.0" x2="1176" y2="155.0" stroke="#21262D"/>
+<text x="37.0" y="188.0" xml:space="preserve"><tspan font-size="12.0" font-weight="700" fill="#F0F6FC">极限预填 / 125G 内存</tspan></text>
+<line x1="240.0" y1="155.0" x2="240.0" y2="214.0" stroke="#21262D" opacity="0.55"/>
+<text x="253.0" y="178.0" xml:space="preserve"><tspan font-size="12.0" font-weight="700" fill="#39C5CF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">Profile B</tspan></text>
+<text x="253.0" y="198.0" xml:space="preserve"><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">PP2×TP4 (B24/25) + leapquant</tspan></text>
+<line x1="516.0" y1="155.0" x2="516.0" y2="214.0" stroke="#21262D" opacity="0.55"/>
+<rect x="529.0" y="170.5" width="72.0" height="6.5" rx="3.2" fill="#1F2630"/><rect x="529.0" y="170.5" width="72.0" height="6.5" rx="3.2" fill="#39C5CF"/><circle cx="601.0" cy="173.8" r="3.4" fill="#56D4DD" stroke="#0D1117" stroke-width="1"/><text x="608.0" y="177.5" font-size="11.0" font-weight="700" fill="#39C5CF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">预填 6.7K</text>
+<rect x="529.0" y="190.5" width="72.0" height="6.5" rx="3.2" fill="#1F2630"/><rect x="529.0" y="190.5" width="56.2" height="6.5" rx="3.2" fill="#9EA7B3"/><circle cx="585.2" cy="193.8" r="3.4" fill="#C9D1D9" stroke="#0D1117" stroke-width="1"/><text x="608.0" y="197.5" font-size="11.0" font-weight="700" fill="#9EA7B3" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">单流 164</text>
+<line x1="728.0" y1="155.0" x2="728.0" y2="214.0" stroke="#21262D" opacity="0.55"/>
+<text x="741.0" y="188.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">128K 预填最高（</tspan><tspan font-size="12.0" font-weight="700" fill="#39C5CF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">6,673 tok/s</tspan><tspan font-size="12.0" fill="#E6EDF3">）、关闭冷层零主存压力、两段显存余量最平衡</tspan></text>
+<rect x="24" y="214.0" width="1152" height="59.0" fill="#0D1117"/>
+<rect x="24" y="215.0" width="3.5" height="57.0" fill="#E3B341"/>
+<line x1="24" y1="214.0" x2="1176" y2="214.0" stroke="#21262D"/>
+<text x="37.0" y="247.0" xml:space="preserve"><tspan font-size="12.0" font-weight="700" fill="#F0F6FC">超长多子代理 4×500K</tspan></text>
+<line x1="240.0" y1="214.0" x2="240.0" y2="273.0" stroke="#21262D" opacity="0.55"/>
+<text x="253.0" y="237.0" xml:space="preserve"><tspan font-size="12.0" font-weight="700" fill="#E3B341" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">Profile C</tspan></text>
+<text x="253.0" y="257.0" xml:space="preserve"><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">PP2×TP4 + 2M 冷存 + SHM去重</tspan></text>
+<line x1="516.0" y1="214.0" x2="516.0" y2="273.0" stroke="#21262D" opacity="0.55"/>
+<rect x="529.0" y="229.5" width="72.0" height="6.5" rx="3.2" fill="#1F2630"/><rect x="529.0" y="229.5" width="72.0" height="6.5" rx="3.2" fill="#E3B341"/><circle cx="601.0" cy="232.8" r="3.4" fill="#F2CC60" stroke="#0D1117" stroke-width="1"/><text x="608.0" y="236.5" font-size="11.0" font-weight="700" fill="#E3B341" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">冷层 104</text>
+<rect x="529.0" y="249.5" width="72.0" height="6.5" rx="3.2" fill="#1F2630"/><rect x="529.0" y="249.5" width="66.2" height="6.5" rx="3.2" fill="#3FB950"/><circle cx="595.2" cy="252.8" r="3.4" fill="#56D364" stroke="#0D1117" stroke-width="1"/><text x="608.0" y="256.5" font-size="11.0" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">SHM 2.9G</text>
+<line x1="728.0" y1="214.0" x2="728.0" y2="273.0" stroke="#21262D" opacity="0.55"/>
+<text x="741.0" y="237.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">500K 冷层解码最高（</tspan><tspan font-size="12.0" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">104.2 tok/s</tspan><tspan font-size="12.0" fill="#E6EDF3">）、总墙钟比 HTP8 快、</tspan></text>
+<text x="741.0" y="257.0" xml:space="preserve"><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">/dev/shm</tspan><tspan font-size="12.0" fill="#E6EDF3"> 峰值仅 </tspan><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">2.9 GiB</tspan></text>
+</g>
+</svg>

@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 549" width="1200" height="549" role="img" aria-label="支持旗舰模型总览（v0.1.6 · 2× / 4× / 8× V100-32GB）" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><linearGradient id="g_tbl_models_dark_c0_s0" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#BC8CFF" stop-opacity="0.24"/><stop offset="100%" stop-color="#BC8CFF" stop-opacity="0.01"/></linearGradient><linearGradient id="g_tbl_models_dark_c1_s0" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3FB950" stop-opacity="0.24"/><stop offset="100%" stop-color="#3FB950" stop-opacity="0.01"/></linearGradient><clipPath id="clip_tbl_models_dark"><rect x="24.5" y="282.5" width="1151" height="232.0" rx="9.5"/></clipPath></defs>
+<rect x="0.5" y="0.5" width="1199" height="548" rx="14" fill="#0D1117" stroke="#30363D"/>
+<rect x="24" y="17" width="4" height="22" rx="2" fill="#39C5CF"/>
+<text x="38" y="34" font-size="15.5" font-weight="700" fill="#F0F6FC">支持旗舰模型总览（v0.1.6 · 2× / 4× / 8× V100-32GB）</text>
+<text x="1176" y="33" font-size="11.5" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">OpenAI &amp; Anthropic API · SM70 Native NVFP4 / FP8</text>
+<rect x="24.0" y="58.0" width="568.0" height="208.0" rx="10" fill="#11161F" stroke="#30363D"/>
+<text x="40.0" y="81.0" font-size="12.5" font-weight="700" fill="#F0F6FC">三旗舰解码速度梯度曲线（B=1 峰值 vs B=8 并发 · tok/s）</text>
+<line x1="40.0" y1="93.5" x2="54.0" y2="93.5" stroke="#BC8CFF" stroke-width="2.4"/>
+<circle cx="47.0" cy="93.5" r="2.8" fill="#D2A8FF"/>
+<text x="59.0" y="97.0" font-size="10.5" fill="#8B949E">B=8 并发</text>
+<line x1="121.4" y1="93.5" x2="135.4" y2="93.5" stroke="#39C5CF" stroke-width="2.4"/>
+<circle cx="128.4" cy="93.5" r="2.8" fill="#56D4DD"/>
+<text x="140.4" y="97.0" font-size="10.5" fill="#8B949E">B=1 峰值</text>
+<line x1="78.0" y1="236.0" x2="566.0" y2="236.0" stroke="#242C37" stroke-width="1"/>
+<text x="70.0" y="239.5" font-size="10" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">0</text>
+<line x1="78.0" y1="207.0" x2="566.0" y2="207.0" stroke="#242C37" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="70.0" y="210.5" font-size="10" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">500</text>
+<line x1="78.0" y1="177.9" x2="566.0" y2="177.9" stroke="#242C37" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="70.0" y="181.4" font-size="10" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1000</text>
+<line x1="78.0" y1="148.9" x2="566.0" y2="148.9" stroke="#242C37" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="70.0" y="152.4" font-size="10" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1500</text>
+<line x1="78.0" y1="119.8" x2="566.0" y2="119.8" stroke="#242C37" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="70.0" y="123.3" font-size="10" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">2000</text>
+<text x="116.0" y="253.0" font-size="10.5" font-weight="600" fill="#8B949E" text-anchor="middle">GLM-5.3-Flash (8卡)</text>
+<text x="322.0" y="253.0" font-size="10.5" font-weight="600" fill="#8B949E" text-anchor="middle">Qwen3.8-Flash (4/8卡)</text>
+<text x="528.0" y="253.0" font-size="10.5" font-weight="600" fill="#8B949E" text-anchor="middle">Qwen4-35B-A3B (4/8卡)</text>
+<path d="M 116.0 236.0 L 116.0 218.9 L 322.0 174.1 L 528.0 131.3 L 528.0 236.0 Z" fill="url(#g_tbl_models_dark_c0_s0)"/>
+<path d="M 116.0 218.9 L 322.0 174.1 L 528.0 131.3" fill="none" stroke="#BC8CFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="116.0" cy="218.9" r="4.2" fill="#D2A8FF" stroke="#11161F" stroke-width="1.8"/>
+<text x="116.0" y="208.9" font-size="10.5" font-weight="700" fill="#BC8CFF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">295</text>
+<circle cx="322.0" cy="174.1" r="4.2" fill="#D2A8FF" stroke="#11161F" stroke-width="1.8"/>
+<text x="322.0" y="164.1" font-size="10.5" font-weight="700" fill="#BC8CFF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,066</text>
+<circle cx="528.0" cy="131.3" r="4.2" fill="#D2A8FF" stroke="#11161F" stroke-width="1.8"/>
+<text x="528.0" y="121.3" font-size="10.5" font-weight="700" fill="#BC8CFF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,802</text>
+<path d="M 116.0 223.8 L 322.0 210.8 L 528.0 188.4" fill="none" stroke="#39C5CF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="116.0" cy="223.8" r="4.2" fill="#56D4DD" stroke="#11161F" stroke-width="1.8"/>
+<text x="116.0" y="238.8" font-size="10.5" font-weight="700" fill="#39C5CF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">210.0</text>
+<circle cx="322.0" cy="210.8" r="4.2" fill="#56D4DD" stroke="#11161F" stroke-width="1.8"/>
+<text x="322.0" y="225.8" font-size="10.5" font-weight="700" fill="#39C5CF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">433.5</text>
+<circle cx="528.0" cy="188.4" r="4.2" fill="#56D4DD" stroke="#11161F" stroke-width="1.8"/>
+<text x="528.0" y="203.4" font-size="10.5" font-weight="700" fill="#39C5CF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">819.4</text>
+<rect x="608.0" y="58.0" width="568.0" height="208.0" rx="10" fill="#11161F" stroke="#30363D"/>
+<text x="624.0" y="81.0" font-size="12.5" font-weight="700" fill="#F0F6FC">三旗舰长上下文预填吞吐曲线（128K / 16K×8 峰值 · tok/s）</text>
+<line x1="624.0" y1="93.5" x2="638.0" y2="93.5" stroke="#3FB950" stroke-width="2.4"/>
+<circle cx="631.0" cy="93.5" r="2.8" fill="#56D364"/>
+<text x="643.0" y="97.0" font-size="10.5" fill="#8B949E">峰值预填</text>
+<line x1="704.3" y1="93.5" x2="718.3" y2="93.5" stroke="#58A6FF" stroke-width="2.4" stroke-dasharray="3 2"/>
+<circle cx="711.3" cy="93.5" r="2.8" fill="#79C0FF"/>
+<text x="723.3" y="97.0" font-size="10.5" fill="#8B949E">128K 单发</text>
+<line x1="662.0" y1="236.0" x2="1150.0" y2="236.0" stroke="#242C37" stroke-width="1"/>
+<text x="654.0" y="239.5" font-size="10" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">0</text>
+<line x1="662.0" y1="208.3" x2="1150.0" y2="208.3" stroke="#242C37" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="654.0" y="211.8" font-size="10" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">5K</text>
+<line x1="662.0" y1="180.5" x2="1150.0" y2="180.5" stroke="#242C37" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="654.0" y="184.0" font-size="10" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">10K</text>
+<line x1="662.0" y1="152.8" x2="1150.0" y2="152.8" stroke="#242C37" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="654.0" y="156.3" font-size="10" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">15K</text>
+<line x1="662.0" y1="125.1" x2="1150.0" y2="125.1" stroke="#242C37" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="654.0" y="128.6" font-size="10" fill="#8B949E" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">20K</text>
+<text x="700.0" y="253.0" font-size="10.5" font-weight="600" fill="#8B949E" text-anchor="middle">GLM-5.3-Flash</text>
+<text x="906.0" y="253.0" font-size="10.5" font-weight="600" fill="#8B949E" text-anchor="middle">Qwen3.8-Flash-Next</text>
+<text x="1112.0" y="253.0" font-size="10.5" font-weight="600" fill="#8B949E" text-anchor="middle">Qwen4-35B-A3B</text>
+<path d="M 700.0 236.0 L 700.0 199.0 L 906.0 174.4 L 1112.0 132.3 L 1112.0 236.0 Z" fill="url(#g_tbl_models_dark_c1_s0)"/>
+<path d="M 700.0 199.0 L 906.0 174.4 L 1112.0 132.3" fill="none" stroke="#3FB950" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="700.0" cy="199.0" r="4.2" fill="#56D364" stroke="#11161F" stroke-width="1.8"/>
+<text x="700.0" y="189.0" font-size="10.5" font-weight="700" fill="#3FB950" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">6,673</text>
+<circle cx="906.0" cy="174.4" r="4.2" fill="#56D364" stroke="#11161F" stroke-width="1.8"/>
+<text x="906.0" y="164.4" font-size="10.5" font-weight="700" fill="#3FB950" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">11,112</text>
+<circle cx="1112.0" cy="132.3" r="4.2" fill="#56D364" stroke="#11161F" stroke-width="1.8"/>
+<text x="1112.0" y="122.3" font-size="10.5" font-weight="700" fill="#3FB950" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">18,701</text>
+<path d="M 700.0 199.0 L 906.0 174.4 L 1112.0 143.5" fill="none" stroke="#58A6FF" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4"/>
+<circle cx="700.0" cy="199.0" r="4.2" fill="#79C0FF" stroke="#11161F" stroke-width="1.8"/>
+<text x="700.0" y="215.0" font-size="10.5" font-weight="700" fill="#58A6FF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">6,673</text>
+<circle cx="906.0" cy="174.4" r="4.2" fill="#79C0FF" stroke="#11161F" stroke-width="1.8"/>
+<text x="906.0" y="190.4" font-size="10.5" font-weight="700" fill="#58A6FF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">11,112</text>
+<circle cx="1112.0" cy="143.5" r="4.2" fill="#79C0FF" stroke="#11161F" stroke-width="1.8"/>
+<text x="1112.0" y="159.5" font-size="10.5" font-weight="700" fill="#58A6FF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">16,687</text>
+<rect x="24" y="282.0" width="1152" height="233.0" rx="10" fill="#0D1117" stroke="#30363D"/>
+<g clip-path="url(#clip_tbl_models_dark)">
+<rect x="24" y="282.0" width="1152" height="36.0" fill="#161B22"/>
+<rect x="660.0" y="282.0" width="366" height="2.5" fill="#39C5CF"/>
+<text x="37.0" y="304.0" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#F0F6FC">模型与量化</tspan></text>
+<text x="243.0" y="304.0" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#F0F6FC">硬件拓扑</tspan></text>
+<text x="449.0" y="304.0" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#F0F6FC">上下文 / KV 池</tspan></text>
+<text x="673.0" y="304.0" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#F0F6FC">核心速度（V100-SXM2-32GB）</tspan></text>
+<text x="1101.0" y="304.0" text-anchor="middle" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#F0F6FC">启动脚本</tspan></text>
+<line x1="24" y1="318.0" x2="1176" y2="318.0" stroke="#30363D"/>
+<rect x="24" y="318.0" width="1152" height="59.0" fill="#0D1117"/>
+<rect x="24" y="319.0" width="3.5" height="57.0" fill="#3FB950"/>
+<text x="37.0" y="341.0" xml:space="preserve"><tspan font-size="12.0" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">GLM-5.3-Flash</tspan></text>
+<rect x="37.0" y="348.0" width="49.2" height="18.0" rx="5.0" fill="#122B1B" stroke="#2EA043" stroke-width="1"/><text x="61.6" y="360.6" font-size="11.0" font-weight="700" fill="#3FB950" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">NVFP4</text>
+<line x1="230.0" y1="318.0" x2="230.0" y2="377.0" stroke="#21262D" opacity="0.55"/>
+<text x="243.0" y="341.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">8 卡 HTP8 / PP2×TP4</tspan></text>
+<text x="243.0" y="361.0" xml:space="preserve"><tspan font-size="11.0" fill="#8B949E">双岛对称压缩 / 跨段流水</tspan></text>
+<line x1="436.0" y1="318.0" x2="436.0" y2="377.0" stroke="#21262D" opacity="0.55"/>
+<text x="449.0" y="341.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">2M 池级冷存</tspan></text>
+<text x="449.0" y="361.0" xml:space="preserve"><tspan font-size="11.0" fill="#8B949E">可扩展至 8M · /dev/shm 去重</tspan></text>
+<line x1="660.0" y1="318.0" x2="660.0" y2="377.0" stroke="#21262D" opacity="0.55"/>
+<text x="673.0" y="341.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">短文 </tspan><tspan font-size="12.0" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">200–210</tspan><tspan font-size="12.0" fill="#E6EDF3"> · 128K PF </tspan><tspan font-size="12.0" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">6,673</tspan><tspan font-size="12.0" fill="#E6EDF3"> / 解码 </tspan><tspan font-size="12.0" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">161</tspan></text>
+<text x="673.0" y="361.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">4×500K 冷层 </tspan><tspan font-size="12.0" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">104.2 tok/s</tspan></text><rect x="840.3" y="348.3" width="49.6" height="18.0" rx="9.0" fill="#122B1B" stroke="#2EA043" stroke-width="1"/><text x="865.1" y="360.5" font-size="10.5" font-weight="700" fill="#3FB950" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">7.66×</text>
+<line x1="1026.0" y1="318.0" x2="1026.0" y2="377.0" stroke="#21262D" opacity="0.55"/>
+<rect x="1048.2" y="338.0" width="105.5" height="18.0" rx="5.0" fill="#21262D" stroke="#30363D" stroke-width="1"/><text x="1101.0" y="350.6" font-size="11.0" font-weight="700" fill="#9EA7B3" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">glm5-serve.sh</text>
+<rect x="24" y="377.0" width="1152" height="59.0" fill="#131922"/>
+<rect x="24" y="378.0" width="3.5" height="57.0" fill="#58A6FF"/>
+<line x1="24" y1="377.0" x2="1176" y2="377.0" stroke="#21262D"/>
+<text x="37.0" y="400.0" xml:space="preserve"><tspan font-size="12.0" font-weight="700" fill="#58A6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">Qwen3.8-Flash-Next</tspan></text>
+<rect x="37.0" y="407.0" width="49.2" height="18.0" rx="5.0" fill="#12243B" stroke="#388BFD" stroke-width="1"/><text x="61.6" y="419.6" font-size="11.0" font-weight="700" fill="#58A6FF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">NVFP4</text>
+<line x1="230.0" y1="377.0" x2="230.0" y2="436.0" stroke="#21262D" opacity="0.55"/>
+<text x="243.0" y="400.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">4 卡 TP4 / 8 卡 HTP8</tspan></text>
+<rect x="243.0" y="407.0" width="112.6" height="18.0" rx="5.0" fill="#12243B" stroke="#388BFD" stroke-width="1"/><text x="299.3" y="419.6" font-size="11.0" font-weight="700" fill="#58A6FF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">DFlash2 block8</text>
+<line x1="436.0" y1="377.0" x2="436.0" y2="436.0" stroke="#21262D" opacity="0.55"/>
+<text x="449.0" y="400.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">纯 HBM 256K (</tspan><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">FP16</tspan><tspan font-size="12.0" fill="#E6EDF3"> / </tspan><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">I8G64</tspan><tspan font-size="12.0" fill="#E6EDF3">)</tspan></text>
+<text x="449.0" y="420.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">Host-KV </tspan><tspan font-size="12.0" font-weight="700" fill="#58A6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">8M–32M</tspan></text>
+<line x1="660.0" y1="377.0" x2="660.0" y2="436.0" stroke="#21262D" opacity="0.55"/>
+<text x="673.0" y="400.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">DF2 峰 </tspan><tspan font-size="12.0" font-weight="700" fill="#58A6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">433.5</tspan><tspan font-size="12.0" fill="#E6EDF3"> · 8 卡 B=8 </tspan><tspan font-size="12.0" font-weight="700" fill="#58A6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,031.6</tspan></text>
+<text x="673.0" y="420.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">128K PF </tspan><tspan font-size="12.0" font-weight="700" fill="#58A6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">11,112</tspan><tspan font-size="12.0" fill="#E6EDF3"> · Host-KV </tspan><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">16×64K</tspan><tspan font-size="12.0" fill="#E6EDF3"> </tspan><tspan font-size="12.0" font-weight="700" fill="#39C5CF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">209.4</tspan></text>
+<line x1="1026.0" y1="377.0" x2="1026.0" y2="436.0" stroke="#21262D" opacity="0.55"/>
+<rect x="1065.8" y="397.0" width="70.3" height="18.0" rx="5.0" fill="#21262D" stroke="#30363D" stroke-width="1"/><text x="1101.0" y="409.6" font-size="11.0" font-weight="700" fill="#9EA7B3" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">start.sh</text>
+<rect x="24" y="436.0" width="1152" height="79.0" fill="#0D1117"/>
+<rect x="24" y="437.0" width="3.5" height="77.0" fill="#BC8CFF"/>
+<line x1="24" y1="436.0" x2="1176" y2="436.0" stroke="#21262D"/>
+<text x="37.0" y="469.0" xml:space="preserve"><tspan font-size="12.0" font-weight="700" fill="#BC8CFF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">Qwen4-35B-A3B</tspan></text>
+<rect x="37.0" y="476.0" width="35.1" height="18.0" rx="5.0" fill="#26193B" stroke="#8957E5" stroke-width="1"/><text x="54.6" y="488.6" font-size="11.0" font-weight="700" fill="#BC8CFF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">FP8</text><rect x="78.1" y="476.0" width="49.2" height="18.0" rx="5.0" fill="#12243B" stroke="#388BFD" stroke-width="1"/><text x="102.7" y="488.6" font-size="11.0" font-weight="700" fill="#58A6FF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">NVFP4</text>
+<line x1="230.0" y1="436.0" x2="230.0" y2="515.0" stroke="#21262D" opacity="0.55"/>
+<text x="243.0" y="459.0" xml:space="preserve"><tspan font-size="12.0" font-weight="700" fill="#BC8CFF">2 卡 TP2 (64GB)</tspan></text>
+<text x="243.0" y="479.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">/ 4 卡 / 8 卡</tspan></text>
+<rect x="243.0" y="486.0" width="119.6" height="18.0" rx="5.0" fill="#26193B" stroke="#8957E5" stroke-width="1"/><text x="302.8" y="498.6" font-size="11.0" font-weight="700" fill="#BC8CFF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">DFlash2 tap=mix</text>
+<line x1="436.0" y1="436.0" x2="436.0" y2="515.0" stroke="#21262D" opacity="0.55"/>
+<text x="449.0" y="469.0" xml:space="preserve"><tspan font-size="12.0" font-weight="700" fill="#BC8CFF">纯 HBM 1M</tspan><tspan font-size="12.0" fill="#E6EDF3"> (</tspan><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">I8G64</tspan><tspan font-size="12.0" fill="#E6EDF3">)</tspan></text>
+<text x="449.0" y="489.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">262K 极速 (</tspan><tspan font-size="11.5" font-weight="600" fill="#A5D6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">FP16</tspan><tspan font-size="12.0" fill="#E6EDF3">)</tspan></text>
+<line x1="660.0" y1="436.0" x2="660.0" y2="515.0" stroke="#21262D" opacity="0.55"/>
+<text x="673.0" y="469.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">GSM8K </tspan><tspan font-size="12.0" font-weight="700" fill="#BC8CFF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">714.8</tspan></text><rect x="761.7" y="456.3" width="67.5" height="18.0" rx="9.0" fill="#26193B" stroke="#8957E5" stroke-width="1"/><text x="795.4" y="468.5" font-size="10.5" font-weight="700" fill="#BC8CFF" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">峰 819.4</text><text x="835.1" y="469.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">· 8 卡 B=8 </tspan><tspan font-size="12.0" font-weight="700" fill="#BC8CFF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,802</tspan></text>
+<text x="673.0" y="489.0" xml:space="preserve"><tspan font-size="12.0" fill="#E6EDF3">16K×8 PF </tspan><tspan font-size="12.0" font-weight="700" fill="#BC8CFF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">18,701</tspan><tspan font-size="12.0" fill="#E6EDF3"> · 2 卡 64GB </tspan><tspan font-size="12.0" font-weight="700" fill="#58A6FF" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">353 / 965</tspan></text>
+<line x1="1026.0" y1="436.0" x2="1026.0" y2="515.0" stroke="#21262D" opacity="0.55"/>
+<rect x="1065.8" y="466.0" width="70.3" height="18.0" rx="5.0" fill="#21262D" stroke="#30363D" stroke-width="1"/><text x="1101.0" y="478.6" font-size="11.0" font-weight="700" fill="#9EA7B3" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">start.sh</text>
+</g>
+<text x="28.0" y="538.0" xml:space="preserve"><tspan font-size="11.5" fill="#E6EDF3">注：全部实测均基于双岛 PCIe V100-SXM2-32GB（严格 VT-d IOMMU，</tspan><tspan font-size="11.5" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">DMAR=0</tspan><tspan font-size="11.5" fill="#E6EDF3"> · </tspan><tspan font-size="11.5" font-weight="700" fill="#3FB950" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">Xid=0</tspan><tspan font-size="11.5" fill="#E6EDF3">）。</tspan></text>
+</svg>

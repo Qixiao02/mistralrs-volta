@@ -1,0 +1,172 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-label="Qwen3.8-Flash-Next 纯 HBM 极速档（DFlash2 block8 + 8 卡对称 HTP8）" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Helvetica Neue',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<defs><linearGradient id="g_tbl_qwen38_hbm_light_c0_s0" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0369A1" stop-opacity="0.24"/><stop offset="100%" stop-color="#0369A1" stop-opacity="0.01"/></linearGradient><linearGradient id="g_tbl_qwen38_hbm_light_c1_s0" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0369A1" stop-opacity="0.24"/><stop offset="100%" stop-color="#0369A1" stop-opacity="0.01"/></linearGradient><clipPath id="clip_tbl_qwen38_hbm_light"><rect x="24.5" y="282.5" width="1151" height="419.5" rx="9.5"/></clipPath></defs>
+<rect x="0.5" y="0.5" width="1199" height="719" rx="14" fill="#FFFFFF" stroke="#D0D7DE"/>
+<rect x="24" y="17" width="4" height="22" rx="2" fill="#0369A1"/>
+<text x="38" y="34" font-size="15.5" font-weight="700" fill="#0F172A">Qwen3.8-Flash-Next 纯 HBM 极速档（DFlash2 block8 + 8 卡对称 HTP8）</text>
+<text x="1176" y="33" font-size="11.5" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">&lt;=256K Pool · SM70 W8 Drafter · Bit-Exact Island AR</text>
+<rect x="24.0" y="58.0" width="568.0" height="208.0" rx="10" fill="#F8FAFC" stroke="#D0D7DE"/>
+<text x="40.0" y="81.0" font-size="12.5" font-weight="700" fill="#0F172A">B=1 分域速度曲线（JSON → Math → Python → Prose · tok/s）</text>
+<line x1="40.0" y1="93.5" x2="54.0" y2="93.5" stroke="#0369A1" stroke-width="2.4"/>
+<circle cx="47.0" cy="93.5" r="2.8" fill="#0284C7"/>
+<text x="59.0" y="97.0" font-size="10.5" fill="#64748B">4卡 TP4+DF2</text>
+<line x1="144.8" y1="93.5" x2="158.8" y2="93.5" stroke="#0E7490" stroke-width="2.4"/>
+<circle cx="151.8" cy="93.5" r="2.8" fill="#0891B2"/>
+<text x="163.8" y="97.0" font-size="10.5" fill="#64748B">8卡 HTP8+DF2</text>
+<line x1="78.0" y1="236.0" x2="566.0" y2="236.0" stroke="#E2E8F0" stroke-width="1"/>
+<text x="70.0" y="239.5" font-size="10" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">100</text>
+<line x1="78.0" y1="202.1" x2="566.0" y2="202.1" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="70.0" y="205.6" font-size="10" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">200</text>
+<line x1="78.0" y1="168.2" x2="566.0" y2="168.2" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="70.0" y="171.7" font-size="10" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">300</text>
+<line x1="78.0" y1="134.3" x2="566.0" y2="134.3" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="70.0" y="137.8" font-size="10" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">400</text>
+<line x1="78.0" y1="185.9" x2="566.0" y2="185.9" stroke="#475569" stroke-width="1.3" stroke-dasharray="5 4" opacity="0.85"/>
+<text x="564.0" y="180.9" font-size="10" font-weight="700" fill="#475569" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">旧 MTP4 均线 247.8</text>
+<text x="116.0" y="253.0" font-size="10.5" font-weight="600" fill="#64748B" text-anchor="middle">JSON</text>
+<text x="253.3" y="253.0" font-size="10.5" font-weight="600" fill="#64748B" text-anchor="middle">Math</text>
+<text x="390.7" y="253.0" font-size="10.5" font-weight="600" fill="#64748B" text-anchor="middle">Python</text>
+<text x="528.0" y="253.0" font-size="10.5" font-weight="600" fill="#64748B" text-anchor="middle">Prose</text>
+<path d="M 116.0 236.0 L 116.0 131.7 L 253.3 140.8 L 390.7 159.8 L 528.0 211.0 L 528.0 236.0 Z" fill="url(#g_tbl_qwen38_hbm_light_c0_s0)"/>
+<path d="M 116.0 131.7 L 253.3 140.8 L 390.7 159.8 L 528.0 211.0" fill="none" stroke="#0369A1" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="116.0" cy="131.7" r="4.2" fill="#0284C7" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="116.0" y="121.7" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">407.9</text>
+<circle cx="253.3" cy="140.8" r="4.2" fill="#0284C7" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="253.3" y="130.8" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">381.0</text>
+<circle cx="390.7" cy="159.8" r="4.2" fill="#0284C7" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="390.7" y="149.8" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">324.8</text>
+<circle cx="528.0" cy="211.0" r="4.2" fill="#0284C7" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="528.0" y="226.0" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">173.7</text>
+<path d="M 116.0 140.3 L 253.3 140.3 L 390.7 162.4 L 528.0 203.9" fill="none" stroke="#0E7490" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="116.0" cy="140.3" r="4.2" fill="#0891B2" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="116.0" y="155.3" font-size="10.5" font-weight="700" fill="#0E7490" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">382.4</text>
+<circle cx="253.3" cy="140.3" r="4.2" fill="#0891B2" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="253.3" y="155.3" font-size="10.5" font-weight="700" fill="#0E7490" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">382.5</text>
+<circle cx="390.7" cy="162.4" r="4.2" fill="#0891B2" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="390.7" y="177.4" font-size="10.5" font-weight="700" fill="#0E7490" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">317.3</text>
+<circle cx="528.0" cy="203.9" r="4.2" fill="#0891B2" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="528.0" y="193.9" font-size="10.5" font-weight="700" fill="#0E7490" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">194.7</text>
+<rect x="608.0" y="58.0" width="568.0" height="208.0" rx="10" fill="#F8FAFC" stroke="#D0D7DE"/>
+<text x="624.0" y="81.0" font-size="12.5" font-weight="700" fill="#0F172A">版本演进曲线（旧 MTP4 → 4卡 DF2 → 8卡 HTP8 · 预填 tok/s）</text>
+<line x1="624.0" y1="93.5" x2="638.0" y2="93.5" stroke="#0369A1" stroke-width="2.4"/>
+<circle cx="631.0" cy="93.5" r="2.8" fill="#0284C7"/>
+<text x="643.0" y="97.0" font-size="10.5" fill="#64748B">128K 单发预填</text>
+<line x1="731.0" y1="93.5" x2="745.0" y2="93.5" stroke="#15803D" stroke-width="2.4"/>
+<circle cx="738.0" cy="93.5" r="2.8" fill="#16A34A"/>
+<text x="750.0" y="97.0" font-size="10.5" fill="#64748B">16K×8 并发预填</text>
+<line x1="662.0" y1="236.0" x2="1150.0" y2="236.0" stroke="#E2E8F0" stroke-width="1"/>
+<text x="654.0" y="239.5" font-size="10" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">7K</text>
+<line x1="662.0" y1="199.4" x2="1150.0" y2="199.4" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="654.0" y="202.9" font-size="10" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">8.5K</text>
+<line x1="662.0" y1="162.8" x2="1150.0" y2="162.8" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="654.0" y="166.3" font-size="10" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">10K</text>
+<line x1="662.0" y1="126.2" x2="1150.0" y2="126.2" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="654.0" y="129.7" font-size="10" fill="#64748B" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">11.5K</text>
+<text x="700.0" y="253.0" font-size="10.5" font-weight="600" fill="#64748B" text-anchor="middle">旧 4卡 MTP4</text>
+<text x="906.0" y="253.0" font-size="10.5" font-weight="600" fill="#64748B" text-anchor="middle">新 4卡 TP4+DF2</text>
+<text x="1112.0" y="253.0" font-size="10.5" font-weight="600" fill="#64748B" text-anchor="middle">新 8卡 HTP8+DF2</text>
+<path d="M 700.0 236.0 L 700.0 185.0 L 906.0 164.1 L 1112.0 135.7 L 1112.0 236.0 Z" fill="url(#g_tbl_qwen38_hbm_light_c1_s0)"/>
+<path d="M 700.0 185.0 L 906.0 164.1 L 1112.0 135.7" fill="none" stroke="#0369A1" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="700.0" cy="185.0" r="4.2" fill="#0284C7" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="700.0" y="175.0" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">9,092</text>
+<circle cx="906.0" cy="164.1" r="4.2" fill="#0284C7" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="906.0" y="180.1" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">9,948</text>
+<circle cx="1112.0" cy="135.7" r="4.2" fill="#0284C7" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="1112.0" y="125.7" font-size="10.5" font-weight="700" fill="#0369A1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">11,112</text>
+<path d="M 700.0 212.0 L 906.0 160.0 L 1112.0 140.6" fill="none" stroke="#15803D" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="700.0" cy="212.0" r="4.2" fill="#16A34A" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="700.0" y="227.0" font-size="10.5" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">7,982</text>
+<circle cx="906.0" cy="160.0" r="4.2" fill="#16A34A" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="906.0" y="150.0" font-size="10.5" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">10,115</text>
+<circle cx="1112.0" cy="140.6" r="4.2" fill="#16A34A" stroke="#F8FAFC" stroke-width="1.8"/>
+<text x="1112.0" y="156.6" font-size="10.5" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">10,910</text>
+<rect x="24" y="282.0" width="1152" height="420.5" rx="10" fill="#FFFFFF" stroke="#D0D7DE"/>
+<g clip-path="url(#clip_tbl_qwen38_hbm_light)">
+<rect x="24" y="282.0" width="1152" height="53.0" fill="#F1F5F9"/>
+<rect x="352.0" y="282.0" width="240" height="2.5" fill="#0369A1"/>
+<rect x="592.0" y="282.0" width="250" height="2.5" fill="#0369A1"/>
+<text x="37.0" y="312.5" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0F172A">测试场景</tspan></text>
+<text x="339.0" y="304.0" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0F172A">旧 4 卡</tspan></text>
+<text x="339.0" y="321.0" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0F172A" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">TP4 + MTP4</tspan></text>
+<text x="579.0" y="304.0" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0F172A">新 4 卡 TP4 + DFlash2</tspan></text>
+<text x="579.0" y="321.0" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0F172A" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">(I8G64 KV)</tspan></text>
+<text x="829.0" y="304.0" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0F172A">新 8 卡 HTP8 + DFlash2</tspan></text>
+<text x="829.0" y="321.0" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0F172A">(FP16 KV + 对称 INT4/ZC)</tspan></text>
+<text x="855.0" y="312.5" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0F172A">对比与说明</tspan></text>
+<line x1="24" y1="335.0" x2="1176" y2="335.0" stroke="#D0D7DE"/>
+<rect x="24" y="335.0" width="1152" height="58.0" fill="#FFFFFF"/>
+<text x="37.0" y="357.5" xml:space="preserve"><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">B=1</tspan><tspan font-size="11.5" fill="#1E293B"> 单发峰值</tspan></text>
+<text x="37.0" y="377.0" xml:space="preserve"><tspan font-size="10.5" fill="#64748B">(2s 窗, T=0)</tspan></text>
+<line x1="230.0" y1="335.0" x2="230.0" y2="393.0" stroke="#E2E8F0" opacity="0.55"/>
+<text x="339.0" y="367.2" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">274.6 tok/s</tspan></text>
+<line x1="352.0" y1="335.0" x2="352.0" y2="393.0" stroke="#E2E8F0" opacity="0.55"/>
+<text x="579.0" y="367.2" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">433.5</tspan><tspan font-size="11.5" fill="#1E293B"> tok/s</tspan></text>
+<line x1="592.0" y1="335.0" x2="592.0" y2="393.0" stroke="#E2E8F0" opacity="0.55"/>
+<text x="829.0" y="357.5" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">405.2 tok/s</tspan></text>
+<text x="829.0" y="377.0" text-anchor="end" xml:space="preserve"><tspan font-size="10.5" fill="#64748B">(精确 FP16 AR 408.4)</tspan></text>
+<line x1="842.0" y1="335.0" x2="842.0" y2="393.0" stroke="#E2E8F0" opacity="0.55"/>
+<rect x="855.0" y="355.1" width="54.4" height="17.5" rx="8.8" fill="#DCFCE7" stroke="#16A34A" stroke-width="1"/><text x="882.2" y="366.8" font-size="10.0" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">+57.9%</text><text x="915.4" y="367.2" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">草稿+校验仅 </tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1.58 ms</tspan><tspan font-size="11.5" fill="#1E293B"> (</tspan><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">9.4%</tspan><tspan font-size="11.5" fill="#1E293B">)</tspan></text>
+<rect x="24" y="393.0" width="1152" height="77.5" fill="#F8FAFC"/>
+<line x1="24" y1="393.0" x2="1176" y2="393.0" stroke="#E2E8F0"/>
+<text x="37.0" y="425.2" xml:space="preserve"><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">B=1</tspan><tspan font-size="11.5" fill="#1E293B"> 分域均速</tspan></text>
+<text x="37.0" y="444.8" xml:space="preserve"><tspan font-size="10.5" fill="#64748B">(json/math/py/prose)</tspan></text>
+<line x1="230.0" y1="393.0" x2="230.0" y2="470.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="339.0" y="435.0" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">均 247.8</tspan></text>
+<line x1="352.0" y1="393.0" x2="352.0" y2="470.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="579.0" y="415.5" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">407.9 </tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">/</tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"> </tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">381.0 </tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">/</tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"> </tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">324.8 </tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">/</tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"> </tspan></text>
+<text x="579.0" y="435.0" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">173.7</tspan></text>
+<text x="579.0" y="454.5" text-anchor="end" xml:space="preserve"><tspan font-size="10.5" fill="#64748B">(4 域均 287.8)</tspan></text>
+<line x1="592.0" y1="393.0" x2="592.0" y2="470.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="829.0" y="425.2" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">352.3 / 373.7 / 311.0 / 176.4</tspan></text>
+<text x="829.0" y="444.8" text-anchor="end" xml:space="preserve"><tspan font-size="10.5" fill="#64748B">(精确 AR 均 296.2)</tspan></text>
+<line x1="842.0" y1="393.0" x2="842.0" y2="470.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="855.0" y="435.0" xml:space="preserve"><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">T=0.6</tspan><tspan font-size="11.5" fill="#1E293B"> 零分叉；结构化接收率 </tspan><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">65–75%</tspan><tspan font-size="11.5" fill="#1E293B"> (</tspan><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">len 5.5–6.3</tspan><tspan font-size="11.5" fill="#1E293B">)</tspan></text>
+<rect x="24" y="470.5" width="1152" height="58.0" fill="#FFFFFF"/>
+<line x1="24" y1="470.5" x2="1176" y2="470.5" stroke="#E2E8F0"/>
+<text x="37.0" y="493.0" xml:space="preserve"><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">B=8</tspan><tspan font-size="11.5" fill="#1E293B"> 短文并发</tspan></text>
+<text x="37.0" y="512.5" xml:space="preserve"><tspan font-size="10.5" fill="#64748B">(T=0.6 共同窗 / 逐路和)</tspan></text>
+<line x1="230.0" y1="470.5" x2="230.0" y2="528.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="339.0" y="502.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">859.5 tok/s</tspan></text>
+<line x1="352.0" y1="470.5" x2="352.0" y2="528.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="579.0" y="502.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">965.5 / 993.4 tok/s</tspan></text>
+<line x1="592.0" y1="470.5" x2="592.0" y2="528.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="829.0" y="502.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,031.6</tspan><tspan font-size="11.5" fill="#1E293B"> / </tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">1,066.1</tspan><tspan font-size="11.5" fill="#1E293B"> tok/s</tspan></text>
+<line x1="842.0" y1="470.5" x2="842.0" y2="528.5" stroke="#E2E8F0" opacity="0.55"/>
+<rect x="855.0" y="490.6" width="54.4" height="17.5" rx="8.8" fill="#DCFCE7" stroke="#16A34A" stroke-width="1"/><text x="882.2" y="502.2" font-size="10.0" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">+20.0%</text><text x="915.4" y="502.8" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">草稿+校验仅 </tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">4.04 ms</tspan><tspan font-size="11.5" fill="#1E293B"> (</tspan><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">9.8%</tspan><tspan font-size="11.5" fill="#1E293B">)</tspan></text>
+<rect x="24" y="528.5" width="1152" height="58.0" fill="#F8FAFC"/>
+<line x1="24" y1="528.5" x2="1176" y2="528.5" stroke="#E2E8F0"/>
+<text x="37.0" y="551.0" xml:space="preserve"><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">16K×8</tspan><tspan font-size="11.5" fill="#1E293B"> 并发预填</tspan></text>
+<text x="37.0" y="570.5" xml:space="preserve"><tspan font-size="10.5" fill="#64748B">(125K tok)</tspan></text>
+<line x1="230.0" y1="528.5" x2="230.0" y2="586.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="339.0" y="560.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">7,982 tok/s</tspan></text>
+<line x1="352.0" y1="528.5" x2="352.0" y2="586.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="579.0" y="560.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">10,115.2 tok/s</tspan></text>
+<line x1="592.0" y1="528.5" x2="592.0" y2="586.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="829.0" y="560.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">10,909.6</tspan><tspan font-size="11.5" fill="#1E293B"> tok/s </tspan><tspan font-size="10.5" fill="#64748B">(11.49 s)</tspan></text>
+<line x1="842.0" y1="528.5" x2="842.0" y2="586.5" stroke="#E2E8F0" opacity="0.55"/>
+<rect x="855.0" y="548.5" width="54.4" height="17.5" rx="8.8" fill="#DCFCE7" stroke="#16A34A" stroke-width="1"/><text x="882.2" y="560.2" font-size="10.0" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">+36.7%</text><text x="915.4" y="560.8" xml:space="preserve"><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">16K×8</tspan><tspan font-size="11.5" fill="#1E293B"> 并发解码 </tspan><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">628–631 tok/s</tspan></text>
+<rect x="24" y="586.5" width="1152" height="58.0" fill="#FFFFFF"/>
+<line x1="24" y1="586.5" x2="1176" y2="586.5" stroke="#E2E8F0"/>
+<text x="37.0" y="609.0" xml:space="preserve"><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">128K</tspan><tspan font-size="11.5" fill="#1E293B"> 单发预填</tspan></text>
+<text x="37.0" y="628.5" xml:space="preserve"><tspan font-size="10.5" fill="#64748B">(127.9K tok)</tspan></text>
+<line x1="230.0" y1="586.5" x2="230.0" y2="644.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="339.0" y="618.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">9,092 tok/s</tspan></text>
+<line x1="352.0" y1="586.5" x2="352.0" y2="644.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="579.0" y="618.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">9,948.4 tok/s</tspan></text>
+<line x1="592.0" y1="586.5" x2="592.0" y2="644.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="829.0" y="618.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">11,112.4</tspan><tspan font-size="11.5" fill="#1E293B"> tok/s </tspan><tspan font-size="10.5" fill="#64748B">(11.51 s)</tspan></text>
+<line x1="842.0" y1="586.5" x2="842.0" y2="644.5" stroke="#E2E8F0" opacity="0.55"/>
+<rect x="855.0" y="606.5" width="54.4" height="17.5" rx="8.8" fill="#DCFCE7" stroke="#16A34A" stroke-width="1"/><text x="882.2" y="618.2" font-size="10.0" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">+22.2%</text><text x="915.4" y="618.8" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">4K–256K</tspan></text><rect x="972.0" y="606.5" width="96.8" height="17.5" rx="8.8" fill="#DCFCE7" stroke="#16A34A" stroke-width="1"/><text x="1020.4" y="618.2" font-size="10.0" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">16/16 捞针全过</text>
+<rect x="24" y="644.5" width="1152" height="58.0" fill="#F8FAFC"/>
+<line x1="24" y1="644.5" x2="1176" y2="644.5" stroke="#E2E8F0"/>
+<text x="37.0" y="676.8" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">峰值显存 / 启动后余量</tspan></text>
+<line x1="230.0" y1="644.5" x2="230.0" y2="702.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="339.0" y="676.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">—</tspan></text>
+<line x1="352.0" y1="644.5" x2="352.0" y2="702.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="579.0" y="676.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">29.5 GiB / 5.7 GiB</tspan></text>
+<line x1="592.0" y1="644.5" x2="592.0" y2="702.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="829.0" y="676.8" text-anchor="end" xml:space="preserve"><tspan font-size="11.5" font-weight="700" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">25.4 GiB</tspan><tspan font-size="11.5" fill="#1E293B"> / </tspan><tspan font-size="11.5" font-weight="700" fill="#15803D">12.1 GiB/卡</tspan></text>
+<line x1="842.0" y1="644.5" x2="842.0" y2="702.5" stroke="#E2E8F0" opacity="0.55"/>
+<text x="855.0" y="667.0" xml:space="preserve"><tspan font-size="11.5" fill="#1E293B">8 卡带 </tspan><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">262K</tspan><tspan font-size="11.5" fill="#1E293B"> </tspan><tspan font-size="11.5" font-weight="700" fill="#0F172A" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">FP16 KV</tspan><tspan font-size="11.5" fill="#1E293B"> 仍余 </tspan><tspan font-size="11.0" font-weight="600" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">12.1 GiB/卡</tspan></text>
+<text x="855.0" y="686.5" xml:space="preserve"><tspan font-size="10.5" fill="#64748B">跨岛 NVLink 节点可进一步释放 B=1/B=8/预填上限</tspan></text>
+</g>
+</svg>
