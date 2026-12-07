@@ -64,6 +64,12 @@ constexpr uint32_t W8_FP16_EXP = 0x64006400u;
 constexpr unsigned short W8_FP16_BIAS_HALF = 0x6480u;
 constexpr uint32_t W8_PERM_LO = 0x5150u;
 constexpr uint32_t W8_PERM_HI = 0x5352u;
+constexpr float FP16_FINITE_MAX = 65504.0f;
+constexpr float SILU_NEG_INF_CUTOFF = -80.0f;
+
+__device__ __forceinline__ float saturate_f16(float x) {
+  return fminf(fmaxf(x, -FP16_FINITE_MAX), FP16_FINITE_MAX);
+}
 
 // x: tokens rows `x_ld` halves apart; w: [n, k]; bias: [n] or null; y[t * y_ld + row].
 struct DenseParams {
@@ -259,7 +265,7 @@ template <int LANES, int TOKENS> __global__ void __launch_bounds__(GEMV_THREADS)
       const float b = p.bias != nullptr ? __half2float(p.bias[row]) : 0.0f;
 #pragma unroll
       for (int t = 0; t < TOKENS; ++t) {
-        p.y[(size_t)t * p.y_ld + row] = __float2half_rn(acc[j][t] + b);
+        p.y[(size_t)t * p.y_ld + row] = __float2half_rn(saturate_f16(acc[j][t] + b));
       }
     }
   }
@@ -329,7 +335,7 @@ template <int LANES, int TOKENS> __global__ void __launch_bounds__(GEMV_THREADS)
       const float b = p.bias != nullptr ? __half2float(p.bias[row]) : 0.0f;
 #pragma unroll
       for (int t = 0; t < TOKENS; ++t) {
-        p.y[(size_t)t * p.y_ld + row] = __float2half_rn(acc[j][t] + b);
+        p.y[(size_t)t * p.y_ld + row] = __float2half_rn(saturate_f16(acc[j][t] + b));
       }
     }
   }
@@ -375,7 +381,8 @@ __device__ __forceinline__ __half swiglu_eval_h(__half gate_h, __half up_h, floa
     g = fminf(g, limit);
     u = fminf(fmaxf(u, -limit), limit);
   }
-  return __float2half_rn((g / (1.0f + __expf(-g))) * u);
+  const float silu = g <= SILU_NEG_INF_CUTOFF ? 0.0f : g / (1.0f + __expf(-g));
+  return __float2half_rn(saturate_f16(silu * u));
 }
 
 template <bool CLAMPED>
@@ -702,7 +709,7 @@ __global__ void __launch_bounds__(TC_THREADS, TC_MIN_BLOCKS) dense_tc_kernel(con
           for (int mt = 0; mt < MT; ++mt) {
             const int t = warp_m * WARP_M + mt * TC_MMA_N + t_col;
             if (t < p.tokens) {
-              p.y[(size_t)t * p.y_ld + row] = __float2half_rn(acc[mt][i] + b);
+              p.y[(size_t)t * p.y_ld + row] = __float2half_rn(saturate_f16(acc[mt][i] + b));
             }
           }
         }
@@ -738,7 +745,7 @@ __global__ void __launch_bounds__(TC_THREADS, TC_MIN_BLOCKS) dense_tc_kernel(con
       if (p.bias != nullptr) {
         sum += __half2float(p.bias[row]);
       }
-      p.y[(size_t)t * p.y_ld + row] = __float2half_rn(sum);
+      p.y[(size_t)t * p.y_ld + row] = __float2half_rn(saturate_f16(sum));
     }
   }
 }

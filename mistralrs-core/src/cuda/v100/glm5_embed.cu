@@ -26,6 +26,11 @@ constexpr uint32_t CELL_READY = 1u;
 constexpr uint32_t F32_SIGN = 0x80000000u;
 constexpr uint32_t LOW_ALL = 0xffffffffu;
 constexpr int KEY_SHIFT = 32;
+constexpr float FP16_FINITE_MAX = 65504.0f;
+
+__device__ __forceinline__ float saturate_f16(float x) {
+  return fminf(fmaxf(x, -FP16_FINITE_MAX), FP16_FINITE_MAX);
+}
 
 // One block per row; a row is `vecs` 16-byte vectors.
 __global__ void __launch_bounds__(THREADS) gather_kernel(const uint4 *table, const uint32_t *ids, uint4 *out, int vecs) {
@@ -96,7 +101,7 @@ __global__ void __launch_bounds__(NORM_THREADS)
 #pragma unroll
   for (int k = 0; k < COLS; ++k) {
     const int c = tid + k * NORM_THREADS;
-    out_row[c] = __float2half_rn(__fmul_rn(__fmul_rn(mean[k], inv_rms), norm_w[c]));
+    out_row[c] = __float2half_rn(saturate_f16(__fmul_rn(__fmul_rn(mean[k], inv_rms), norm_w[c])));
   }
 }
 

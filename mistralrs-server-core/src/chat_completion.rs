@@ -1155,7 +1155,9 @@ pub async fn parse_request(
                 Some(oairequest.model.clone())
             },
             adapter: oairequest.adapter.map(Into::into),
-            truncate_sequence: oairequest.truncate_sequence.unwrap_or(false),
+            truncate_sequence: oairequest
+                .truncate_sequence
+                .unwrap_or_else(crate::default_truncate_sequence),
         })),
         is_streaming,
     ))

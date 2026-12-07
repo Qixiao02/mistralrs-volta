@@ -3602,17 +3602,26 @@ pub(crate) fn cuda_topk_sampling_device_tokens_release_after(
 }
 
 #[cfg(feature = "cuda")]
-pub(crate) fn cuda_topk_sampling_submission_complete<'a>(
+pub(crate) fn cuda_topk_sampling_submission_complete_raw<'a>(
     workspace: &'a mut CudaTopKSamplingWorkspace,
     submission: &CudaTopKSamplingSubmission,
 ) -> Result<CudaTopKSamplingCompletion<'a>> {
     let token_ids = workspace
         .token_ring
         .complete(&submission.token, "cuda_topk_sampling_submission_complete")?;
-    if token_ids.contains(&CUDA_TOP1_INVALID_TOKEN) {
+    Ok(CudaTopKSamplingCompletion { token_ids })
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_topk_sampling_submission_complete<'a>(
+    workspace: &'a mut CudaTopKSamplingWorkspace,
+    submission: &CudaTopKSamplingSubmission,
+) -> Result<CudaTopKSamplingCompletion<'a>> {
+    let completion = cuda_topk_sampling_submission_complete_raw(workspace, submission)?;
+    if completion.token_ids.contains(&CUDA_TOP1_INVALID_TOKEN) {
         candle_core::bail!("invalid CUDA top-k sampling output");
     }
-    Ok(CudaTopKSamplingCompletion { token_ids })
+    Ok(completion)
 }
 
 #[cfg(feature = "cuda")]

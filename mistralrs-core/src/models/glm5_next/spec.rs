@@ -13,6 +13,30 @@ pub const MAX_BLOCK: usize = MAX_VERIFY_ROWS - 1;
 // Rounds of one `mean:` cycle; large enough that every mean on a 0.01 grid is hit exactly for k up to 7.
 const MEAN_CYCLE_ROUNDS: usize = 100;
 const MEAN_BISECT_STEPS: usize = 64;
+pub const GRAPH_CAPTURE_OOM_COOLDOWN_STEPS: u32 = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GraphCaptureCooldown {
+    remaining: u32,
+}
+
+impl GraphCaptureCooldown {
+    pub(crate) fn note_oom(&mut self) {
+        self.remaining = GRAPH_CAPTURE_OOM_COOLDOWN_STEPS;
+    }
+
+    pub(crate) fn tick(&mut self) -> bool {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.remaining = 0;
+    }
+}
 
 /// How a round decides which drafts it keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -623,6 +647,7 @@ mod driver {
         pub(crate) tap_layers: Vec<usize>,
         pub(crate) taps: Vec<Tensor>,
         pub(crate) head: VerifyHead,
+        pub(crate) cooldown: super::GraphCaptureCooldown,
     }
 
     impl Glm5NextVerifyGraphs {
@@ -645,6 +670,10 @@ mod driver {
             self.sparse_warm = [None; MAX_VERIFY_ROWS + 1];
             self.sparse_graphs = std::array::from_fn(|_| None);
             self.tree = None;
+        }
+
+        pub fn reset_cooldown(&mut self) {
+            self.cooldown.reset();
         }
 
         pub fn has_graph(&self) -> bool {

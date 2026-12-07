@@ -80,6 +80,7 @@ enum RaggedCaptureOut {
 pub(super) struct Glm5NextRaggedDecodeGraphs {
     warm: VecDeque<RaggedGraphKey>,
     graphs: VecDeque<(RaggedGraphKey, Arc<RaggedDecodeGraph>)>,
+    cooldown: super::spec::GraphCaptureCooldown,
 }
 
 impl Glm5NextRaggedDecodeGraphs {
@@ -128,6 +129,12 @@ impl Glm5NextRaggedDecodeGraphs {
             self.graphs.pop_front();
         }
         self.graphs.push_back((key, graph));
+        self.cooldown.reset();
+    }
+
+    fn note_capture_oom(&mut self) {
+        self.warm.clear();
+        self.cooldown.note_oom();
     }
 
     fn take_all(&mut self) -> Vec<Arc<RaggedDecodeGraph>> {
@@ -163,6 +170,7 @@ pub struct Glm5NextDecodeGraphs {
     past: Option<Tensor>,
     warm: Option<GraphKey>,
     graph: Option<Arc<DecodeGraph>>,
+    cooldown: super::spec::GraphCaptureCooldown,
 }
 
 impl std::fmt::Debug for Glm5NextDecodeGraphs {
@@ -180,6 +188,10 @@ impl Glm5NextDecodeGraphs {
     pub fn clear(&mut self) {
         self.warm = None;
         self.graph = None;
+    }
+
+    pub fn reset_cooldown(&mut self) {
+        self.cooldown.reset();
     }
 
     /// Writes `seqlen` into the bound device past; the MLA layers read it on every single-token step.
@@ -299,6 +311,9 @@ impl Glm5NextModel {
         }
         cache.graphs.graph = None;
         cache.sync_past()?;
+        if cache.graphs.cooldown.tick() {
+            return self.forward_synced(self.stage_in(&input), cache, head);
+        }
         if cache.graphs.warm != Some(key) {
             cache.graphs.warm = Some(key);
             // The eager step fills the host-upload cache the capture then reads from.
@@ -317,6 +332,7 @@ impl Glm5NextModel {
             Ok(captured) => {
                 let graph = Arc::new(captured);
                 cache.graphs.graph = Some(graph.clone());
+                cache.graphs.cooldown.reset();
                 let output = graph.state()?.output.clone();
                 Ok(output)
             }
@@ -328,6 +344,7 @@ impl Glm5NextModel {
                 }
                 cache.rollback_seqlen(prev_seqlen);
                 cache.graphs.clear();
+                cache.graphs.cooldown.note_oom();
                 self.clear_ragged_decode_graphs();
                 self.clear_multi_verify_graphs();
                 crate::utils::cuda_oom_ctx::trim_cuda_mempool(self.device(), 0);
@@ -505,16 +522,26 @@ impl Glm5NextModel {
             }
             return clone_graph_out(&state.output);
         }
-        let warmed = self
-            .ragged_graphs
-            .lock()
-            .map_err(|_| candle_core::Error::Msg("the GLM5 ragged graph map is poisoned".into()))?
-            .mark_warm(key);
-        if !warmed {
-            let _htod = self
-                .device()
-                .as_cuda_device()?
-                .enable_cuda_graph_htod_cache();
+        let (cooling, warmed) = {
+            let mut guard = self.ragged_graphs.lock().map_err(|_| {
+                candle_core::Error::Msg("the GLM5 ragged graph map is poisoned".into())
+            })?;
+            if guard.cooldown.tick() {
+                (true, false)
+            } else {
+                (false, guard.mark_warm(key))
+            }
+        };
+        if cooling || !warmed {
+            let _htod = if !cooling {
+                Some(
+                    self.device()
+                        .as_cuda_device()?
+                        .enable_cuda_graph_htod_cache(),
+                )
+            } else {
+                None
+            };
             return self.forward_ragged_with_tables(
                 RaggedForward {
                     input: self.stage_in(&input),
@@ -563,7 +590,12 @@ impl Glm5NextModel {
                 let state = graph.state()?;
                 clone_graph_out(&state.output)
             }
-            Ok(RaggedCaptureOut::Uncached(out)) => Ok(out),
+            Ok(RaggedCaptureOut::Uncached(out)) => {
+                if let Ok(mut guard) = self.ragged_graphs.lock() {
+                    guard.note_capture_oom();
+                }
+                Ok(out)
+            }
             Err(err)
                 if !crate::utils::cuda_oom_ctx::is_sticky_device_rendered(&format!("{err:?}")) =>
             {
@@ -574,6 +606,9 @@ impl Glm5NextModel {
                     cache.graphs.clear();
                 }
                 self.clear_ragged_decode_graphs();
+                if let Ok(mut guard) = self.ragged_graphs.lock() {
+                    guard.note_capture_oom();
+                }
                 self.clear_multi_verify_graphs();
                 crate::utils::cuda_oom_ctx::trim_cuda_mempool(self.device(), 0);
                 tracing::warn!(
@@ -689,4 +724,29 @@ fn clone_graph_out(output: &Glm5NextStageOut) -> Result<Glm5NextStageOut> {
         Glm5NextStageOut::Logits(logits) => Glm5NextStageOut::Logits(compact_copy(logits)?),
         other => other.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::glm5_next::spec::GRAPH_CAPTURE_OOM_COOLDOWN_STEPS;
+
+    #[test]
+    fn ragged_and_decode_graph_cooldown_blocks_immediate_retry() {
+        let mut ragged = Glm5NextRaggedDecodeGraphs::default();
+        assert!(!ragged.cooldown.tick());
+        ragged.note_capture_oom();
+        for _ in 0..GRAPH_CAPTURE_OOM_COOLDOWN_STEPS {
+            assert!(ragged.cooldown.tick());
+        }
+        assert!(!ragged.cooldown.tick());
+
+        let mut decode = Glm5NextDecodeGraphs::default();
+        assert!(!decode.cooldown.tick());
+        decode.cooldown.note_oom();
+        for _ in 0..GRAPH_CAPTURE_OOM_COOLDOWN_STEPS {
+            assert!(decode.cooldown.tick());
+        }
+        assert!(!decode.cooldown.tick());
+    }
 }

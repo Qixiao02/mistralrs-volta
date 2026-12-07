@@ -264,3 +264,40 @@ pub mod streaming;
 pub mod types;
 pub mod util;
 pub mod video;
+
+const ENV_TRUNCATE_SEQUENCE: &str = "MISTRALRS_TRUNCATE_SEQUENCE";
+
+fn parse_env_bool(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub fn default_truncate_sequence() -> bool {
+    parse_env_bool(std::env::var(ENV_TRUNCATE_SEQUENCE).ok().as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_env_bool;
+
+    #[test]
+    fn parse_env_bool_handles_truthy_and_falsy_values() {
+        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_env_bool(Some(truthy)));
+        }
+        for falsy in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("no"),
+        ] {
+            assert!(!parse_env_bool(falsy));
+        }
+    }
+}

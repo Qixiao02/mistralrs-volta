@@ -165,6 +165,14 @@ impl MetadataMixin for Glm5NextHfPipeline {
     fn device_mapper(&self) -> Option<&dyn DeviceMapper> {
         None
     }
+
+    fn reclaim_cuda_graph_memory(
+        &self,
+        _max_entries: usize,
+        _origin: crate::distributed::GraphReclaimOrigin,
+    ) -> usize {
+        self.runner.reclaim_shared_graphs()
+    }
 }
 
 impl AnyMoePipelineMixin for Glm5NextHfPipeline {}

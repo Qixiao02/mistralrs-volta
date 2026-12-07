@@ -123,7 +123,9 @@ pub async fn embeddings(
                         state,
                         prompt,
                         model_override.as_deref(),
-                        oairequest.truncate_sequence.unwrap_or(false),
+                        oairequest
+                            .truncate_sequence
+                            .unwrap_or_else(crate::default_truncate_sequence),
                     )
                     .await
                 }
@@ -166,7 +168,9 @@ pub async fn embeddings(
                         state,
                         tokens,
                         model_override.as_deref(),
-                        oairequest.truncate_sequence.unwrap_or(false),
+                        oairequest
+                            .truncate_sequence
+                            .unwrap_or_else(crate::default_truncate_sequence),
                     )
                     .await
                 }

@@ -680,6 +680,16 @@ impl Glm5NextModel {
         graphs.graphs[rows] = None;
         graphs.sparse_graphs[rows] = None;
         graphs.tree = None;
+        if graphs.cooldown.tick() {
+            let (streams, taps) = self.run_tapped(
+                self.verify_in(&input),
+                cache,
+                &graphs.tap_layers,
+                TapPath::Verify,
+            )?;
+            graphs.taps = taps;
+            return self.stage_out(streams, graphs.head);
+        }
         if graphs.warm[rows] != Some(key) {
             graphs.warm[rows] = Some(key);
             // The eager pass fills the host-upload cache the capture then reads from.
@@ -712,6 +722,7 @@ impl Glm5NextModel {
                 let output = graph.output.clone();
                 graphs.taps = graph.taps.clone();
                 graphs.graphs[rows] = Some(graph);
+                graphs.cooldown.reset();
                 Ok(output)
             }
             Err(err)
@@ -721,6 +732,7 @@ impl Glm5NextModel {
                     let _ = cuda.cuda_stream().context().check_err();
                 }
                 graphs.clear();
+                graphs.cooldown.note_oom();
                 crate::utils::cuda_oom_ctx::trim_cuda_mempool(self.device(), 0);
                 self.sync_verify_past(cache, graphs)?;
                 cache.sync_past()?;

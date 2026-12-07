@@ -67,6 +67,8 @@ constexpr unsigned int FAST_PACK_B_MAG_MASK = 0x0e0e0e0eu;
 constexpr unsigned int FAST_PACK_B_SIGN_MASK = 0x80808080u;
 constexpr unsigned int FAST_PACK_PRMT_EVEN = 0x2404u;
 constexpr unsigned int FAST_PACK_PRMT_ODD = 0x3414u;
+constexpr float FP16_FINITE_MAX = 65504.0f;
+constexpr float SILU_NEG_INF_CUTOFF = -80.0f;
 
 __device__ __forceinline__ __half2 group_scale(unsigned int code) {
   const unsigned short bits = (unsigned short)(((code & 0x80u) << 8) | ((code & 0x7fu) << 7));
@@ -156,16 +158,24 @@ __device__ __forceinline__ void load_lane_scales(float s[4], const float *global
   s[3] = __ldg(p + 5);
 }
 
-__device__ __forceinline__ float silu_f(float v) { return v / (1.0f + __expf(-v)); }
+__device__ __forceinline__ float saturate_f16(float v) {
+  return fminf(fmaxf(v, -FP16_FINITE_MAX), FP16_FINITE_MAX);
+}
 
-__device__ __forceinline__ float clamped_swiglu_f(__half gate, __half up, float limit) {
-  float g = __half2float(gate);
-  float u = __half2float(up);
+__device__ __forceinline__ float silu_f(float v) {
+  return v <= SILU_NEG_INF_CUTOFF ? 0.0f : v / (1.0f + __expf(-v));
+}
+
+__device__ __forceinline__ float clamped_swiglu_ff(float g, float u, float limit) {
   if (isfinite(limit)) {
     g = fminf(g, limit);
     u = fminf(fmaxf(u, -limit), limit);
   }
   return silu_f(g) * u;
+}
+
+__device__ __forceinline__ float clamped_swiglu_f(__half gate, __half up, float limit) {
+  return clamped_swiglu_ff(__half2float(gate), __half2float(up), limit);
 }
 
 struct Nvfp4Experts {
@@ -504,11 +514,11 @@ __global__ void __launch_bounds__(Stage<WARPS_M, KC>::THREADS, Stage<WARPS_M, KC
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
           const int sc = v100_sm70::mma884_scale_slot(i);
-          const __half gh = __float2half_rn(cg[r][i] * DECODED_SCALE * gate_scale[sc]);
-          const __half uh = __float2half_rn(cu[r][i] * DECODED_SCALE * up_scale[sc]);
+          const float gf = cg[r][i] * DECODED_SCALE * gate_scale[sc];
+          const float uf = cu[r][i] * DECODED_SCALE * up_scale[sc];
           const int row_out = m0 + r * ROW_BLOCK + v100_sm70::mma884_c_row(lane, i);
           const int col_out = warp_col + v100_sm70::mma884_c_col(lane, i);
-          sh_out[row_out * OUT_HALF_LD + col_out] = __float2half_rn(clamped_swiglu_f(gh, uh, limit));
+          sh_out[row_out * OUT_HALF_LD + col_out] = __float2half_rn(saturate_f16(clamped_swiglu_ff(gf, uf, limit)));
         }
       }
     }
@@ -805,11 +815,11 @@ __global__ void __launch_bounds__(StageWn3<WARPS_M, KC>::THREADS, StageWn3<WARPS
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
           const int sc = v100_sm70::mma884_scale_slot(i);
-          const __half gh = __float2half_rn(cg[r][i] * DECODED_SCALE * gate_scale[sc]);
-          const __half uh = __float2half_rn(cu[r][i] * DECODED_SCALE * up_scale[sc]);
+          const float gf = cg[r][i] * DECODED_SCALE * gate_scale[sc];
+          const float uf = cu[r][i] * DECODED_SCALE * up_scale[sc];
           const int row_out = m0 + r * ROW_BLOCK + v100_sm70::mma884_c_row(lane, i);
           const int col_out = warp_col + v100_sm70::mma884_c_col(lane, i);
-          sh_out[row_out * OUT_HALF_LD_WN3 + col_out] = __float2half_rn(clamped_swiglu_f(gh, uh, limit));
+          sh_out[row_out * OUT_HALF_LD_WN3 + col_out] = __float2half_rn(saturate_f16(clamped_swiglu_ff(gf, uf, limit)));
         }
       }
     }
@@ -1025,8 +1035,8 @@ __global__ void __launch_bounds__(FINALIZE_THREADS)
     acc.w += f23.y;
   }
 
-  const __half2 o01 = __floats2half2_rn(acc.x, acc.y);
-  const __half2 o23 = __floats2half2_rn(acc.z, acc.w);
+  const __half2 o01 = __floats2half2_rn(saturate_f16(acc.x), saturate_f16(acc.y));
+  const __half2 o23 = __floats2half2_rn(saturate_f16(acc.z), saturate_f16(acc.w));
   uint2 out_packed;
   memcpy(&out_packed.x, &o01, sizeof(o01));
   memcpy(&out_packed.y, &o23, sizeof(o23));
@@ -1247,7 +1257,8 @@ __global__ void __launch_bounds__(W2Stage<WARPS_M, WARPS_N_W2>::THREADS, W2Stage
                 if (row_out < rows) {
                   const int sc_i = v100_sm70::mma884_scale_slot(i);
                   const float val = __fmul_rn(__fmul_rn(c[r][i], scale[sc_i]), s_rw[row_out]);
-                  sh_h[local_r * S::OUT_HALF_LD + warp_col + v100_sm70::mma884_c_col(lane, i)] = __float2half_rn(val);
+                  sh_h[local_r * S::OUT_HALF_LD + warp_col + v100_sm70::mma884_c_col(lane, i)] =
+                      __float2half_rn(saturate_f16(val));
                 }
               }
             }
@@ -1271,7 +1282,8 @@ __global__ void __launch_bounds__(W2Stage<WARPS_M, WARPS_N_W2>::THREADS, W2Stage
               if (local_r < rows) {
                 const int sc_i = v100_sm70::mma884_scale_slot(i);
                 const float val = __fmul_rn(__fmul_rn(c[r][i], scale[sc_i]), s_rw[local_r]);
-                sh_h[local_r * S::OUT_HALF_LD + warp_col + v100_sm70::mma884_c_col(lane, i)] = __float2half_rn(val);
+                sh_h[local_r * S::OUT_HALF_LD + warp_col + v100_sm70::mma884_c_col(lane, i)] =
+                    __float2half_rn(saturate_f16(val));
               }
             }
           }
@@ -1292,7 +1304,8 @@ __global__ void __launch_bounds__(W2Stage<WARPS_M, WARPS_N_W2>::THREADS, W2Stage
                 if (row_out < rows) {
                   const int sc_i = v100_sm70::mma884_scale_slot(i);
                   const float val = __fmul_rn(__fmul_rn(c[r][i], scale[sc_i]), s_rw[row_out]);
-                  sh_h[local_r * S::OUT_HALF_LD + warp_col + v100_sm70::mma884_c_col(lane, i)] = __float2half_rn(val);
+                  sh_h[local_r * S::OUT_HALF_LD + warp_col + v100_sm70::mma884_c_col(lane, i)] =
+                      __float2half_rn(saturate_f16(val));
                 }
               }
             }
@@ -1312,7 +1325,8 @@ __global__ void __launch_bounds__(W2Stage<WARPS_M, WARPS_N_W2>::THREADS, W2Stage
               if (row_out < rows) {
                 const int sc_i = v100_sm70::mma884_scale_slot(i);
                 const float val = __fmul_rn(__fmul_rn(c[r][i], scale[sc_i]), s_rw[row_out]);
-                sh_h[row_out * S::OUT_HALF_LD + warp_col + v100_sm70::mma884_c_col(lane, i)] = __float2half_rn(val);
+                sh_h[row_out * S::OUT_HALF_LD + warp_col + v100_sm70::mma884_c_col(lane, i)] =
+                    __float2half_rn(saturate_f16(val));
               }
             }
           }
@@ -1491,7 +1505,8 @@ __global__ void __launch_bounds__(W2Stage<WARPS_M, WARPS_N_W2>::THREADS, W2Stage
           if (row_out < rows) {
             const int sc_i = v100_sm70::mma884_scale_slot(i);
             const float val = __fmul_rn(__fmul_rn(c[r][i], scale[sc_i]), s_rw[row_out]);
-            sh_h[row_out * S::OUT_HALF_LD + warp_col + v100_sm70::mma884_c_col(lane, i)] = __float2half_rn(val);
+            sh_h[row_out * S::OUT_HALF_LD + warp_col + v100_sm70::mma884_c_col(lane, i)] =
+                __float2half_rn(saturate_f16(val));
           }
         }
       }
@@ -1582,8 +1597,8 @@ __global__ void __launch_bounds__(UNPERM_THREADS)
     acc3 += s23.y;
   }
 
-  const __half2 o01 = __floats2half2_rn(acc0, acc1);
-  const __half2 o23 = __floats2half2_rn(acc2, acc3);
+  const __half2 o01 = __floats2half2_rn(saturate_f16(acc0), saturate_f16(acc1));
+  const __half2 o23 = __floats2half2_rn(saturate_f16(acc2), saturate_f16(acc3));
   uint2 packed;
   memcpy(&packed.x, &o01, sizeof(o01));
   memcpy(&packed.y, &o23, sizeof(o23));
@@ -1665,10 +1680,10 @@ __global__ void __launch_bounds__(UNPERM_THREADS)
 
   uint4 packed;
   __half2 *oh = reinterpret_cast<__half2 *>(&packed);
-  oh[0] = __floats2half2_rn(a0, a1);
-  oh[1] = __floats2half2_rn(a2, a3);
-  oh[2] = __floats2half2_rn(a4, a5);
-  oh[3] = __floats2half2_rn(a6, a7);
+  oh[0] = __floats2half2_rn(saturate_f16(a0), saturate_f16(a1));
+  oh[1] = __floats2half2_rn(saturate_f16(a2), saturate_f16(a3));
+  oh[2] = __floats2half2_rn(saturate_f16(a4), saturate_f16(a5));
+  oh[3] = __floats2half2_rn(saturate_f16(a6), saturate_f16(a7));
   *reinterpret_cast<uint4 *>(out + static_cast<size_t>(tok) * out_stride + out_col_base + rel_col) = packed;
 }
 

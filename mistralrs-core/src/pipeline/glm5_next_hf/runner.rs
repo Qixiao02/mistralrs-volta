@@ -77,6 +77,8 @@ const LARGE_PROMPT_CLEAR_IDLE_TOKENS: usize = 4096;
 const UNTAPPED_WINDOW_ALIGN_ROWS: usize = crate::models::glm5_next::prefix_cache::BLOCK_TOKENS;
 const PREFILL_END_TRIM_FREE_BYTES: usize = 512 * 1024 * 1024;
 const PREFILL_END_KEEP_POOL_BYTES: usize = 1024 * 1024 * 1024;
+const IDLE_GRAPH_TRIM_FREE_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const LOGIT_DIAG_TOP_K: usize = 5;
 const VOTE_OK: u64 = 1;
 const VOTE_FAIL: u64 = 0;
 
@@ -487,6 +489,8 @@ pub trait PassModel: 'static {
     fn clear_cache_graphs(&self, _cache: &mut Self::Cache) {}
 
     fn clear_multi_verify_graphs(&self) {}
+
+    fn reset_graph_capture_cooldown(&self) {}
 
     fn can_hibernate(&self, prefix_cache: &Self::PrefixCache) -> bool {
         prefix_cache.can_hibernate()
@@ -1072,6 +1076,10 @@ impl PassModel for Glm5NextModel {
         Glm5NextModel::clear_ragged_decode_graphs(self);
     }
 
+    fn reset_graph_capture_cooldown(&self) {
+        Glm5NextModel::reset_graph_capture_cooldown(self);
+    }
+
     fn supports_discardable_verify(&self, cache: &Glm5NextCache) -> bool {
         self.cache_supports_discardable_verify(cache)
     }
@@ -1483,6 +1491,162 @@ fn sample_row_cpu(vals: &[f32], spec: RowSampleSpec) -> Result<u32> {
             Ok(last_pos as u32)
         }
     }
+}
+
+#[derive(Debug)]
+struct LogitRowDiagnostics {
+    vocab: usize,
+    finite: usize,
+    nan: usize,
+    pos_inf: usize,
+    neg_inf: usize,
+    max_finite: f32,
+    min_finite: f32,
+    top5: Vec<(usize, f32)>,
+}
+
+fn inspect_logit_row(vals: &[f32]) -> (LogitRowDiagnostics, Option<usize>, Option<usize>) {
+    let mut finite = 0usize;
+    let mut nan = 0usize;
+    let mut pos_inf = 0usize;
+    let mut neg_inf = 0usize;
+    let mut first_pos_inf: Option<usize> = None;
+    let mut best_finite: Option<(usize, f32)> = None;
+    let mut min_finite = f32::INFINITY;
+    let mut top5: Vec<(usize, f32)> = Vec::with_capacity(LOGIT_DIAG_TOP_K);
+
+    for (idx, &v) in vals.iter().enumerate() {
+        if v.is_nan() {
+            nan += 1;
+            continue;
+        }
+        if v.is_infinite() {
+            if v.is_sign_positive() {
+                pos_inf += 1;
+                if first_pos_inf.is_none() {
+                    first_pos_inf = Some(idx);
+                }
+            } else {
+                neg_inf += 1;
+            }
+            continue;
+        }
+        finite += 1;
+        if v < min_finite {
+            min_finite = v;
+        }
+        if best_finite.is_none_or(|(_, best_v)| v > best_v) {
+            best_finite = Some((idx, v));
+        }
+        if top5.len() < LOGIT_DIAG_TOP_K || v > top5.last().map_or(f32::NEG_INFINITY, |&(_, tv)| tv)
+        {
+            let pos = top5.partition_point(|&(_, tv)| tv >= v);
+            top5.insert(pos, (idx, v));
+            if top5.len() > LOGIT_DIAG_TOP_K {
+                top5.pop();
+            }
+        }
+    }
+
+    let max_finite = best_finite.map_or(f32::NEG_INFINITY, |(_, v)| v);
+    if finite == 0 {
+        min_finite = f32::INFINITY;
+    }
+    (
+        LogitRowDiagnostics {
+            vocab: vals.len(),
+            finite,
+            nan,
+            pos_inf,
+            neg_inf,
+            max_finite,
+            min_finite,
+            top5,
+        },
+        first_pos_inf,
+        best_finite.map(|(idx, _)| idx),
+    )
+}
+
+fn log_invalid_sample_recovery(
+    backend: &str,
+    row_idx: usize,
+    dtype: DType,
+    spec: RowSampleSpec,
+    diag: &LogitRowDiagnostics,
+    recovered_token: u32,
+) {
+    tracing::error!(
+        target: "glm5_sampling",
+        backend,
+        row = row_idx,
+        ?dtype,
+        vocab = diag.vocab,
+        ?spec,
+        finite = diag.finite,
+        nan = diag.nan,
+        pos_inf = diag.pos_inf,
+        neg_inf = diag.neg_inf,
+        max_finite = diag.max_finite,
+        min_finite = diag.min_finite,
+        top5 = ?diag.top5,
+        recovered_token,
+        "invalid sampling output recovered deterministically on CPU"
+    );
+}
+
+// Deterministic across Stage 1 TP ranks so exchange_tokens never aborts on one poisoned request.
+fn sample_row_cpu_sanitized(
+    vals: &[f32],
+    spec: RowSampleSpec,
+    fallback_token: u32,
+) -> (u32, LogitRowDiagnostics) {
+    let (diag, first_pos_inf, best_finite_idx) = inspect_logit_row(vals);
+    if let Some(idx) = first_pos_inf {
+        return (idx as u32, diag);
+    }
+    if let Some(argmax_idx) = best_finite_idx {
+        let sanitized: Vec<f32> = vals
+            .iter()
+            .map(|&v| if v.is_finite() { v } else { f32::NEG_INFINITY })
+            .collect();
+        let tok = sample_row_cpu(&sanitized, spec).unwrap_or(argmax_idx as u32);
+        return (tok, diag);
+    }
+    let fallback = if vals.is_empty() {
+        0
+    } else {
+        fallback_token.min((vals.len() - 1) as u32)
+    };
+    (fallback, diag)
+}
+
+#[cfg(feature = "cuda")]
+fn recover_invalid_sampled_rows(
+    flat: &Tensor,
+    specs: &[RowSampleSpec],
+    fallback_tokens: &[u32],
+    tokens: &mut [u32],
+    backend: &str,
+) -> Result<()> {
+    if !tokens.contains(&crate::ops::CUDA_TOP1_INVALID_TOKEN) {
+        return Ok(());
+    }
+    let rows = flat.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+    for (row_idx, (vals, (&spec, tok))) in rows
+        .iter()
+        .zip(specs.iter().zip(tokens.iter_mut()))
+        .enumerate()
+    {
+        if *tok != crate::ops::CUDA_TOP1_INVALID_TOKEN {
+            continue;
+        }
+        let fallback = fallback_tokens.get(row_idx).copied().unwrap_or(0);
+        let (recovered, diag) = sample_row_cpu_sanitized(vals, spec, fallback);
+        log_invalid_sample_recovery(backend, row_idx, flat.dtype(), spec, &diag, recovered);
+        *tok = recovered;
+    }
+    Ok(())
 }
 
 pub(super) fn pad_wire_drafts(drafts: &[u32]) -> Vec<u32> {
@@ -2259,6 +2423,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
                 }
                 if !slot.dirty && !slot.non_recyclable {
                     if let Some(idle) = ledger.park(seq_id) {
+                        model.clear_cache_graphs(&mut slot.state);
                         model.on_spec_recycled(&mut slot.spec);
                         pool.put(idle, (slot.state, slot.spec));
                     }
@@ -2277,19 +2442,20 @@ impl<M: PassModel> Glm5NextRunner<M> {
             self.states.live() + self.pool.len(),
         );
         if self.states.live() == 0 && self.swapped.is_empty() && self.prefilling.is_empty() {
-            if self
-                .model
-                .available_pass_bytes()
-                .is_some_and(|avail| avail < PREFILL_END_TRIM_FREE_BYTES)
-            {
-                trim_cuda_mempool(self.model.device(), 0);
-            } else if self
+            let tight_device = self
                 .model
                 .available_device_bytes()
-                .is_some_and(|avail| avail < PREFILL_END_TRIM_FREE_BYTES)
-            {
-                trim_cuda_mempool(self.model.device(), PREFILL_END_KEEP_POOL_BYTES);
+                .is_some_and(|avail| avail < IDLE_GRAPH_TRIM_FREE_BYTES);
+            let tight_pass = self
+                .model
+                .available_pass_bytes()
+                .is_some_and(|avail| avail < PREFILL_END_TRIM_FREE_BYTES);
+            if tight_device || tight_pass {
+                // Drop idle shared graphs first so live_cuda_graph_count reaches 0 and mempool trim runs.
+                self.clear_all_graphs_and_scratchpads();
+                trim_cuda_mempool(self.model.device(), 0);
             }
+            self.model.reset_graph_capture_cooldown();
         }
     }
 
@@ -2320,10 +2486,19 @@ impl<M: PassModel> Glm5NextRunner<M> {
             let (local_avail, local_cached, local_reserved) =
                 match crate::MemoryUsage.query_cuda_allocator(device)? {
                     Some(snapshot) => {
-                        let (cached, reserved) = snapshot.async_pool.map_or((0, 0), |pool| {
-                            (pool.current.cached(), pool.current.reserved)
-                        });
-                        (snapshot.available, cached, reserved)
+                        let (async_cached, async_reserved) =
+                            snapshot.async_pool.map_or((0, 0), |pool| {
+                                (pool.current.cached(), pool.current.reserved)
+                            });
+                        let (graph_cached, graph_reserved) =
+                            snapshot.graph_pool.map_or((0, 0), |pool| {
+                                (pool.reserved.saturating_sub(pool.used), pool.reserved)
+                            });
+                        (
+                            snapshot.available,
+                            async_cached.saturating_add(graph_cached),
+                            async_reserved.saturating_add(graph_reserved),
+                        )
                     }
                     None => (crate::MemoryUsage.query(device)?.available(), 0, 0),
                 };
@@ -2363,6 +2538,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
         }
         let demoted_l1_blocks = self.model.evict_all_prefix_gpu(&mut self.prefix_cache);
         let cleared_free_states = self.clear_idle_states();
+        self.model.reset_graph_capture_cooldown();
         let pool_trimmed = trim_cuda_mempool(self.model.device(), 0);
         #[cfg(feature = "cuda")]
         if !pool_trimmed {
@@ -2384,6 +2560,26 @@ impl<M: PassModel> Glm5NextRunner<M> {
             pool_trimmed,
             health_after,
         })
+    }
+
+    pub fn reclaim_shared_graphs(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        {
+            let device = self.model.device();
+            if !device.is_cuda() {
+                return 0;
+            }
+            let before = crate::pipeline::cuda_graph::live_cuda_graph_count(device);
+            self.model.clear_multi_verify_graphs();
+            crate::v100::purge_all_v100_scratchpads(device);
+            let _ = trim_cuda_mempool(device, 0);
+            let after = crate::pipeline::cuda_graph::live_cuda_graph_count(device);
+            before.saturating_sub(after)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            0
+        }
     }
 
     pub fn estimate_request_vram(
@@ -2627,7 +2823,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
             capacity,
             verified_chunk_rows: _,
             verified_alloc_gen: _,
-            state,
+            mut state,
             mut spec,
             tokens,
             cached_token,
@@ -2643,6 +2839,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
         } = slot;
         if !dirty && !non_recyclable {
             if let Some(idle) = self.ledger.park(victim_id) {
+                self.model.clear_cache_graphs(&mut state);
                 self.model.on_spec_recycled(&mut spec);
                 self.pool.put(idle, (state, spec));
             }
@@ -4252,6 +4449,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
         &mut self,
         out: Glm5NextStageOut,
         specs: &[RowSampleSpec],
+        fallback_tokens: &[u32],
     ) -> Result<Vec<u32>> {
         if specs.iter().all(|spec| spec.is_greedy()) {
             return extract_greedy_tokens(out, specs.len());
@@ -4282,17 +4480,29 @@ impl<M: PassModel> Glm5NextRunner<M> {
                 )?
                 .packed
                 .to_vec2::<f32>()?;
-                return packed
+                let mut tokens: Vec<u32> = packed
                     .into_iter()
                     .map(|row| {
                         let tok = row.first().copied().unwrap_or(f32::NAN);
-                        ensure!(
-                            tok.is_finite() && tok >= 0.0 && tok.fract() == 0.0,
-                            "invalid batched CUDA categorical token {tok}"
-                        );
-                        Ok(tok as u32)
+                        if tok.is_finite()
+                            && tok >= 0.0
+                            && tok.fract() == 0.0
+                            && tok <= u32::MAX as f32
+                        {
+                            tok as u32
+                        } else {
+                            crate::ops::CUDA_TOP1_INVALID_TOKEN
+                        }
                     })
                     .collect();
+                recover_invalid_sampled_rows(
+                    &flat,
+                    specs,
+                    fallback_tokens,
+                    &mut tokens,
+                    "cuda_categorical",
+                )?;
+                return Ok(tokens);
             }
             let params: Vec<crate::ops::CudaTopKSamplingParams> = specs
                 .iter()
@@ -4327,21 +4537,36 @@ impl<M: PassModel> Glm5NextRunner<M> {
                 &mut self.topk_workspace,
             )?;
             sub.wait()?;
-            let workspace = self
-                .topk_workspace
-                .as_mut()
-                .context("CUDA top-k sampling workspace missing after submission")?;
-            return Ok(
-                crate::ops::cuda_topk_sampling_submission_complete(workspace, &sub)?
+            let mut tokens = {
+                let workspace = self
+                    .topk_workspace
+                    .as_mut()
+                    .context("CUDA top-k sampling workspace missing after submission")?;
+                crate::ops::cuda_topk_sampling_submission_complete_raw(workspace, &sub)?
                     .token_ids()
-                    .to_vec(),
-            );
+                    .to_vec()
+            };
+            recover_invalid_sampled_rows(&flat, specs, fallback_tokens, &mut tokens, "cuda_topk")?;
+            return Ok(tokens);
         }
+        let dtype = flat.dtype();
         let rows = flat.to_dtype(DType::F32)?.to_vec2::<f32>()?;
-        rows.iter()
+        Ok(rows
+            .iter()
+            .enumerate()
             .zip(specs)
-            .map(|(vals, &spec)| sample_row_cpu(vals, spec))
-            .collect()
+            .map(
+                |((row_idx, vals), &spec)| match sample_row_cpu(vals, spec) {
+                    Ok(tok) => tok,
+                    Err(_) => {
+                        let fallback = fallback_tokens.get(row_idx).copied().unwrap_or(0);
+                        let (recovered, diag) = sample_row_cpu_sanitized(vals, spec, fallback);
+                        log_invalid_sample_recovery("cpu", row_idx, dtype, spec, &diag, recovered);
+                        recovered
+                    }
+                },
+            )
+            .collect())
     }
 
     fn flush_prefetched(&mut self) -> Result<()> {
@@ -4413,7 +4638,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
             head,
         )?;
         forward.finish()?;
-        let mut tokens = self.sample_microbatch_out(out, &live_specs)?;
+        let mut tokens = self.sample_microbatch_out(out, &live_specs, &[])?;
         for ((&(seq_id, _), tok), &spec) in ids_and_toks.iter().zip(&mut tokens).zip(&live_specs) {
             let slot = self
                 .states
@@ -4505,6 +4730,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
         runtime: &StageRuntime,
         batch: &[(usize, u32)],
         specs: &[RowSampleSpec],
+        fallback_tokens: &[u32],
     ) -> Result<Vec<u32>> {
         let forward = runtime.begin_forward();
         let incoming = self.receive_streams_shaped(&forward, batch.len(), 1)?;
@@ -4515,7 +4741,7 @@ impl<M: PassModel> Glm5NextRunner<M> {
         };
         let out = self.run_checked_out_ragged(batch, Glm5NextStageIn::Streams(&incoming), head)?;
         forward.finish()?;
-        self.sample_microbatch_out(out, specs)
+        self.sample_microbatch_out(out, specs, fallback_tokens)
     }
 
     fn run_two_microbatches(
@@ -4605,7 +4831,16 @@ impl<M: PassModel> Glm5NextRunner<M> {
             return Ok(StepOutput::ExchangedTokens(all));
         }
 
-        let mut local0 = self.stage1_recv_microbatch(&runtime, &mb0_in, mb0_specs)?;
+        let mb0_fallbacks: Vec<u32> = mb0_rows
+            .iter()
+            .map(|row| row.stop_tokens.first().copied().unwrap_or(0))
+            .collect();
+        let mb1_fallbacks: Vec<u32> = mb1_rows
+            .iter()
+            .map(|row| row.stop_tokens.first().copied().unwrap_or(0))
+            .collect();
+        let mut local0 =
+            self.stage1_recv_microbatch(&runtime, &mb0_in, mb0_specs, &mb0_fallbacks)?;
         for ((row, tok), &spec) in mb0_rows.iter().zip(&mut local0).zip(mb0_specs) {
             let slot = self
                 .states
@@ -4634,7 +4869,8 @@ impl<M: PassModel> Glm5NextRunner<M> {
                     .collect(),
             );
         }
-        let mut local1 = self.stage1_recv_microbatch(&runtime, &mb1_in, mb1_specs)?;
+        let mut local1 =
+            self.stage1_recv_microbatch(&runtime, &mb1_in, mb1_specs, &mb1_fallbacks)?;
         for ((row, tok), &spec) in mb1_rows.iter().zip(&mut local1).zip(mb1_specs) {
             let slot = self
                 .states
@@ -5716,8 +5952,9 @@ impl<M: PassModel> Glm5NextRunner<M> {
                     .context("empty logits seq dimension")?,
                 1,
             )?;
+            let fallback = [row.stop_tokens.first().copied().unwrap_or(0)];
             *self
-                .sample_microbatch_out(Glm5NextStageOut::Logits(last_row), &[sample])?
+                .sample_microbatch_out(Glm5NextStageOut::Logits(last_row), &[sample], &fallback)?
                 .first()
                 .context("stochastic tapped decode sampled no token")?
         };
@@ -5854,8 +6091,9 @@ impl<M: PassModel> Glm5NextRunner<M> {
             } else {
                 logits.clone()
             };
+            let fallback = [stop_tokens.first().copied().unwrap_or(0)];
             *self
-                .sample_microbatch_out(Glm5NextStageOut::Logits(last_row), &[sample])?
+                .sample_microbatch_out(Glm5NextStageOut::Logits(last_row), &[sample], &fallback)?
                 .first()
                 .context("stochastic speculative prefill sampled no token")?
         };
@@ -11317,5 +11555,40 @@ mod tests {
         assert!(report.cleared_free_states >= 1);
         assert_eq!(report.reaped_orphan_states, 0);
         assert_eq!(runner.idle_states(), 0);
+    }
+
+    #[test]
+    fn sample_row_cpu_sanitized_recovers_pos_inf_partial_nan_and_all_nan_to_fallback() {
+        let topk_spec = RowSampleSpec {
+            kind: RowSampleKind::TopK {
+                inv_temp_bits: 1.0f32.to_bits(),
+                top_k: 4,
+                top_p_bits: 1e-12f32.to_bits(),
+                min_p_bits: 0.999999f32.to_bits(),
+            },
+            uniform_bits: 0.5f32.to_bits(),
+            flush_uniform_bits: 0.5f32.to_bits(),
+        };
+
+        let (tok_inf, diag_inf) =
+            sample_row_cpu_sanitized(&[f32::NAN, f32::INFINITY, 2.0, f32::INFINITY], topk_spec, 9);
+        assert_eq!(tok_inf, 1);
+        assert_eq!(diag_inf.nan, 1);
+        assert_eq!(diag_inf.pos_inf, 2);
+
+        let (tok_partial, diag_partial) =
+            sample_row_cpu_sanitized(&[f32::NAN, 1.0, 5.0, f32::NEG_INFINITY], topk_spec, 9);
+        assert_eq!(tok_partial, 2);
+        assert_eq!(diag_partial.finite, 2);
+        assert_eq!(diag_partial.neg_inf, 1);
+
+        let (tok_all_nan, diag_all_nan) = sample_row_cpu_sanitized(
+            &[f32::NAN, f32::NAN, f32::NEG_INFINITY, f32::NAN],
+            topk_spec,
+            2,
+        );
+        assert_eq!(tok_all_nan, 2);
+        assert_eq!(diag_all_nan.finite, 0);
+        assert_eq!(diag_all_nan.nan, 3);
     }
 }

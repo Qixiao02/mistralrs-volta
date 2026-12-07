@@ -2056,8 +2056,12 @@ impl<M: PassModel> Glm5NextRunner<M> {
                 }
                 Tensor::cat(&anchor_rows, 1)?
             };
+            let fallbacks: Vec<u32> = rows
+                .iter()
+                .map(|row| row.stop_tokens.first().copied().unwrap_or(0))
+                .collect();
             return Ok(self
-                .sample_microbatch_out(Glm5NextStageOut::Logits(reseed_logits), specs)?
+                .sample_microbatch_out(Glm5NextStageOut::Logits(reseed_logits), specs, &fallbacks)?
                 .into_iter()
                 .map(|tok| (0usize, tok))
                 .collect());
@@ -2114,9 +2118,11 @@ impl<M: PassModel> Glm5NextRunner<M> {
             let logits_b = logits.narrow(1, slice.offset, valid_rows)?;
             let drafts_i = &prep.slot_verify[i][1..];
             if drafts_i.is_empty() {
+                let fallback = [rows[i].stop_tokens.first().copied().unwrap_or(0)];
                 let sampled = self.sample_microbatch_out(
                     Glm5NextStageOut::Logits(logits_b),
                     std::slice::from_ref(&specs[i]),
+                    &fallback,
                 )?;
                 mixed.push((0usize, sampled[0]));
             } else {

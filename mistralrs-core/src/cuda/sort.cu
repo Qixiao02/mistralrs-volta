@@ -1893,7 +1893,7 @@ __global__ void sample_ranked_topk_kernel(
   int retained = row_k;
   if (filter_top_p) {
     for (int rank = 0; rank < row_k; ++rank) {
-      if (nucleus_sum >= cutoff) {
+      if (rank > 0 && nucleus_sum >= cutoff) {
         retained = rank;
         break;
       }
@@ -1909,8 +1909,10 @@ __global__ void sample_ranked_topk_kernel(
   float total = 0.0f;
   for (int rank = 0; rank < retained; ++rank) {
     const float probability =
-        expf(row_packed[rank] * inv_temperature - scaled_max) / denominator;
-    if (!filter_min_p || !(min_probability >= probability)) {
+        rank == 0
+            ? first_probability
+            : expf(row_packed[rank] * inv_temperature - scaled_max) / denominator;
+    if (rank == 0 || !filter_min_p || !(min_probability >= probability)) {
       total += probability;
     }
   }
@@ -1925,8 +1927,10 @@ __global__ void sample_ranked_topk_kernel(
   int last_positive = -1;
   for (int rank = 0; rank < retained; ++rank) {
     const float probability =
-        expf(row_packed[rank] * inv_temperature - scaled_max) / denominator;
-    if (filter_min_p && min_probability >= probability) {
+        rank == 0
+            ? first_probability
+            : expf(row_packed[rank] * inv_temperature - scaled_max) / denominator;
+    if (rank > 0 && filter_min_p && min_probability >= probability) {
       continue;
     }
     cumulative += probability;

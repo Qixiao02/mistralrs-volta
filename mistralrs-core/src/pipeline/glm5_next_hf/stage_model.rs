@@ -1032,6 +1032,7 @@ impl PassModel for Glm5NextStageModel {
         #[cfg(feature = "v100")]
         if let Ok(cuda) = spec.cuda_mut() {
             cuda.verify_graphs.clear();
+            cuda.verify_graphs.reset_cooldown();
             if let Some(ds) = cuda.drafter_state.as_mut() {
                 ds.reset();
             }
@@ -1065,6 +1066,10 @@ impl PassModel for Glm5NextStageModel {
                 loaded.drafter.clear_multi_graphs();
             }
         }
+    }
+
+    fn reset_graph_capture_cooldown(&self) {
+        self.model.reset_graph_capture_cooldown();
     }
 
     fn forward_ragged(

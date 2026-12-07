@@ -27,6 +27,8 @@ constexpr int QKV = 3;
 constexpr int WARP = 32;
 constexpr unsigned FULL_MASK = 0xffffffffu;
 constexpr float L2_EPS = 1e-6f;
+constexpr float FP16_FINITE_MAX = 65504.0f;
+constexpr float SILU_NEG_INF_CUTOFF = -80.0f;
 constexpr int F4 = 4;
 constexpr int HALVES_PER_U4 = 8;
 static_assert(HEAD_DIM == WARP * F4, "a warp holds one head row as float4");
@@ -258,11 +260,21 @@ __device__ __forceinline__ float *conv_state(const KdaArgs &a, int sec) {
   return sec == 0 ? a.conv_state[0] : (sec == 1 ? a.conv_state[1] : a.conv_state[2]);
 }
 
+__device__ __forceinline__ float saturate_f16(float x) {
+  return fminf(fmaxf(x, -FP16_FINITE_MAX), FP16_FINITE_MAX);
+}
+
+__device__ __forceinline__ __half2 saturate_f16_pair(float a, float b) {
+  return __floats2half2_rn(saturate_f16(a), saturate_f16(b));
+}
+
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
-__device__ __forceinline__ float silu_f(float x) { return x / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float silu_f(float x) {
+  return x <= SILU_NEG_INF_CUTOFF ? 0.0f : x / (1.0f + __expf(-x));
+}
 
-__device__ __forceinline__ float round_half(float x) { return __half2float(__float2half_rn(x)); }
+__device__ __forceinline__ float round_half(float x) { return __half2float(__float2half_rn(saturate_f16(x))); }
 
 __device__ __forceinline__ float kda_log_decay(float g_raw, float bias, float exp_a, float lower_bound) {
   return lower_bound * sigmoid_f(exp_a * (g_raw + bias));
@@ -323,8 +335,8 @@ __device__ __forceinline__ void st4(float *p, float4 x) { *reinterpret_cast<floa
 
 __device__ __forceinline__ void store_half4(__half *dst, float4 x) {
   __half2 *o = reinterpret_cast<__half2 *>(dst);
-  o[0] = __floats2half2_rn(x.x, x.y);
-  o[1] = __floats2half2_rn(x.z, x.w);
+  o[0] = saturate_f16_pair(x.x, x.y);
+  o[1] = saturate_f16_pair(x.z, x.w);
 }
 
 __device__ __forceinline__ float dot8_hh(uint4 w, uint4 x) {
@@ -548,7 +560,7 @@ __global__ void __launch_bounds__(DR_THREADS) kda_decode_kernel(const KdaArgs a)
   for (int w = 0; w < DR_WARPS; ++w) {
     total += s_red[w];
   }
-  a.out[state_row] = __float2half_rn(__ldcg(&z_buf[mh * HEAD_DIM + t]) * rsqrtf(total / HEAD_DIM + a.rms_eps));
+  a.out[state_row] = __float2half_rn(saturate_f16(__ldcg(&z_buf[mh * HEAD_DIM + t]) * rsqrtf(total / HEAD_DIM + a.rms_eps)));
   // Every other block of this head has read the q / k conv states by now.
   conv_roll(a, 0, m, c, state_row, tq);
   conv_roll(a, 1, m, c, state_row, tk);
@@ -639,10 +651,10 @@ __device__ __forceinline__ void tri_product(__half *dst, const __half *t, const 
       v100_sm70::mma_m8n8k4_rr(acc, ta.x, ta.y, xb0.x, xb0.y);
       v100_sm70::mma_m8n8k4_rr(acc, ta.z, ta.w, xb1.x, xb1.y);
     }
-    *reinterpret_cast<__half2 *>(dst + (size_t)sr0 * HEAD_DIM + col_blk + c_b) = __floats2half2_rn(acc[0], acc[1]);
-    *reinterpret_cast<__half2 *>(dst + (size_t)sr2 * HEAD_DIM + col_blk + c_b) = __floats2half2_rn(acc[2], acc[3]);
-    *reinterpret_cast<__half2 *>(dst + (size_t)sr0 * HEAD_DIM + col_blk + c_b + 4) = __floats2half2_rn(acc[4], acc[5]);
-    *reinterpret_cast<__half2 *>(dst + (size_t)sr2 * HEAD_DIM + col_blk + c_b + 4) = __floats2half2_rn(acc[6], acc[7]);
+    *reinterpret_cast<__half2 *>(dst + (size_t)sr0 * HEAD_DIM + col_blk + c_b) = saturate_f16_pair(acc[0], acc[1]);
+    *reinterpret_cast<__half2 *>(dst + (size_t)sr2 * HEAD_DIM + col_blk + c_b) = saturate_f16_pair(acc[2], acc[3]);
+    *reinterpret_cast<__half2 *>(dst + (size_t)sr0 * HEAD_DIM + col_blk + c_b + 4) = saturate_f16_pair(acc[4], acc[5]);
+    *reinterpret_cast<__half2 *>(dst + (size_t)sr2 * HEAD_DIM + col_blk + c_b + 4) = saturate_f16_pair(acc[6], acc[7]);
   }
 }
 
@@ -887,9 +899,11 @@ __global__ void __launch_bounds__(CK_THREADS, 2) kda_chunk_prepare_kernel(const 
       for (int tt = 0; tt < PREP_TOK; ++tt) {
         const int r = r_base + tt;
         const bool live = t0 + r < seqlen;
-        q_sm[r * HEAD_DIM + d] = live ? __float2half_rn(yq[tt] * s_mul[half_id * WARP + tt]) : __float2half_rn(0.0f);
-        k_sm[r * HEAD_DIM + d] =
-            live ? __float2half_rn(yk[tt] * s_mul[half_id * WARP + PREP_TOK + tt]) : __float2half_rn(0.0f);
+        q_sm[r * HEAD_DIM + d] =
+            live ? __float2half_rn(saturate_f16(yq[tt] * s_mul[half_id * WARP + tt])) : __float2half_rn(0.0f);
+        k_sm[r * HEAD_DIM + d] = live
+                                     ? __float2half_rn(saturate_f16(yk[tt] * s_mul[half_id * WARP + PREP_TOK + tt]))
+                                     : __float2half_rn(0.0f);
       }
       __syncthreads();
     }
@@ -1015,7 +1029,7 @@ __global__ void __launch_bounds__(CK_THREADS, 2) kda_chunk_prepare_kernel(const 
       const int row = bi * SUB + pt;
       const int pcol = bj * SUB + pj;
       as[row * LD_CF + pcol] = bs[row] * a_val;
-      p_out[row * CHUNK + pcol] = __float2half_rn(p_val);
+      p_out[row * CHUNK + pcol] = __float2half_rn(saturate_f16(p_val));
       __syncthreads();
     }
   }
@@ -1035,7 +1049,7 @@ __global__ void __launch_bounds__(CK_THREADS, 2) kda_chunk_prepare_kernel(const 
     const float2 d = pj <= pt ? dual_dot(lf + pt * LD_KF, qlf + pt * LD_KF, rf + pj * LD_KF)
                               : make_float2(0.0f, 0.0f);
     as[row * LD_CF + pcol] = pcol < row ? bs[row] * d.x : 0.0f;
-    p_out[row * CHUNK + pcol] = __float2half_rn(d.y);
+    p_out[row * CHUNK + pcol] = __float2half_rn(saturate_f16(d.y));
     __syncthreads();
   }
 
@@ -1045,7 +1059,7 @@ __global__ void __launch_bounds__(CK_THREADS, 2) kda_chunk_prepare_kernel(const 
     const int i = tid + n * CK_THREADS;
     const int r = i / CHUNK;
     const int cc = i % CHUNK;
-    ts[r * LD_CH + cc] = __float2half_rn(cc <= r ? as[r * LD_CF + cc] : 0.0f);
+    ts[r * LD_CH + cc] = __float2half_rn(saturate_f16(cc <= r ? as[r * LD_CF + cc] : 0.0f));
   }
   __syncthreads();
   {
@@ -1087,7 +1101,7 @@ __global__ void __launch_bounds__(CK_THREADS, 2) kda_chunk_prepare_kernel(const 
       pv[0] = pv[1];
       pv[1] = pv[2];
       pv[2] = xv;
-      xy[r * LD_KH + d] = __float2half_rn(bs[r] * yv);
+      xy[r * LD_KH + d] = __float2half_rn(saturate_f16(bs[r] * yv));
     }
   }
   __syncthreads();
@@ -1189,7 +1203,7 @@ __device__ __forceinline__ void conv_norm_single_to_smem(
       const int r = r_base + tt;
       const bool live = t0 + r < seqlen;
       const float mul = s_mul[(b16 * PREP_HALVES + half_id) * PTX_PREP_BATCH + tt];
-      dst_sm[r * HEAD_DIM + d] = live ? __float2half_rn(y[tt] * mul) : __float2half_rn(0.0f);
+      dst_sm[r * HEAD_DIM + d] = live ? __float2half_rn(saturate_f16(y[tt] * mul)) : __float2half_rn(0.0f);
     }
   }
 }
@@ -1324,10 +1338,10 @@ __device__ __forceinline__ void store_p_8x16_half2(
   const int r0 = row_base + r_off;
   const int r2 = r0 + 2;
   const int c0 = col_base + n_half * BAND_ROWS + (((lane >> 1) & 1) << 1);
-  *reinterpret_cast<__half2 *>(p_out + r0 * CHUNK + c0) = __floats2half2_rn(acc[0], acc[1]);
-  *reinterpret_cast<__half2 *>(p_out + r2 * CHUNK + c0) = __floats2half2_rn(acc[2], acc[3]);
-  *reinterpret_cast<__half2 *>(p_out + r0 * CHUNK + c0 + 4) = __floats2half2_rn(acc[4], acc[5]);
-  *reinterpret_cast<__half2 *>(p_out + r2 * CHUNK + c0 + 4) = __floats2half2_rn(acc[6], acc[7]);
+  *reinterpret_cast<__half2 *>(p_out + r0 * CHUNK + c0) = saturate_f16_pair(acc[0], acc[1]);
+  *reinterpret_cast<__half2 *>(p_out + r2 * CHUNK + c0) = saturate_f16_pair(acc[2], acc[3]);
+  *reinterpret_cast<__half2 *>(p_out + r0 * CHUNK + c0 + 4) = saturate_f16_pair(acc[4], acc[5]);
+  *reinterpret_cast<__half2 *>(p_out + r2 * CHUNK + c0 + 4) = saturate_f16_pair(acc[6], acc[7]);
 }
 
 __device__ __forceinline__ void store_p_8x8_half2(
@@ -1344,10 +1358,10 @@ __device__ __forceinline__ void store_p_8x8_half2(
   const int r0 = row_base + r_off;
   const int r2 = r0 + 2;
   const int c0 = col_base + (((lane >> 1) & 1) << 1);
-  *reinterpret_cast<__half2 *>(p_out + r0 * CHUNK + c0) = __floats2half2_rn(acc[0], acc[1]);
-  *reinterpret_cast<__half2 *>(p_out + r2 * CHUNK + c0) = __floats2half2_rn(acc[2], acc[3]);
-  *reinterpret_cast<__half2 *>(p_out + r0 * CHUNK + c0 + 4) = __floats2half2_rn(acc[4], acc[5]);
-  *reinterpret_cast<__half2 *>(p_out + r2 * CHUNK + c0 + 4) = __floats2half2_rn(acc[6], acc[7]);
+  *reinterpret_cast<__half2 *>(p_out + r0 * CHUNK + c0) = saturate_f16_pair(acc[0], acc[1]);
+  *reinterpret_cast<__half2 *>(p_out + r2 * CHUNK + c0) = saturate_f16_pair(acc[2], acc[3]);
+  *reinterpret_cast<__half2 *>(p_out + r0 * CHUNK + c0 + 4) = saturate_f16_pair(acc[4], acc[5]);
+  *reinterpret_cast<__half2 *>(p_out + r2 * CHUNK + c0 + 4) = saturate_f16_pair(acc[6], acc[7]);
 }
 
 __device__ __forceinline__ void diag_8x8_a_warp(
@@ -1470,7 +1484,7 @@ __device__ __forceinline__ void diag_8x8_p_warp(
     if (lane < 15) {
       const int i = (lane >= 1) + (lane >= 3) + (lane >= 6) + (lane >= 10);
       const int j = lane - ((i * (i + 1)) >> 1);
-      p_out[(band_r0 + i) * CHUNK + (band_r0 + j)] = __float2half_rn(val);
+      p_out[(band_r0 + i) * CHUNK + (band_r0 + j)] = __float2half_rn(saturate_f16(val));
     }
   }
 
@@ -1495,7 +1509,7 @@ __device__ __forceinline__ void diag_8x8_p_warp(
       const int hi = lane >= 6;
       const int i = 5 + hi;
       const int j = lane - hi * 6;
-      p_out[(band_r0 + i) * CHUNK + (band_r0 + j)] = __float2half_rn(val);
+      p_out[(band_r0 + i) * CHUNK + (band_r0 + j)] = __float2half_rn(saturate_f16(val));
     }
   }
 
@@ -1515,7 +1529,7 @@ __device__ __forceinline__ void diag_8x8_p_warp(
     }
     const float val = fold_sums_16(v, lane);
     if (lane < BAND_ROWS) {
-      p_out[(band_r0 + 7) * CHUNK + (band_r0 + lane)] = __float2half_rn(val);
+      p_out[(band_r0 + 7) * CHUNK + (band_r0 + lane)] = __float2half_rn(saturate_f16(val));
     }
   }
 }
@@ -1674,7 +1688,7 @@ __device__ __forceinline__ void solve_unit_lower_ptx(
     for (int q = 0; q <= r; ++q) {
       y = fmaf(t33[r * AS_LD + q], x_tmp[q * AS_LD + c], y);
     }
-    ts[(3 * SOLVE + r) * LD_CH + c] = __float2half_rn(-y);
+    ts[(3 * SOLVE + r) * LD_CH + c] = __float2half_rn(saturate_f16(-y));
   }
 #pragma unroll
   for (int bi = 0; bi < SOLVE_BLOCKS; ++bi) {
@@ -1689,7 +1703,7 @@ __device__ __forceinline__ void solve_unit_lower_ptx(
       } else if (bi > bj) {
         val = t_off[off_idx(bi, bj) * AS_BLK_FLOATS + r * AS_LD + c];
       }
-      ts[(bi * SOLVE + r) * LD_CH + bj * SOLVE + c] = __float2half_rn(val);
+      ts[(bi * SOLVE + r) * LD_CH + bj * SOLVE + c] = __float2half_rn(saturate_f16(val));
     }
   }
 }
@@ -1887,7 +1901,7 @@ __global__ void __launch_bounds__(CK_THREADS, 2) kda_chunk_prepare_ptx_kernel(co
       pv[0] = pv[1];
       pv[1] = pv[2];
       pv[2] = xv;
-      xy[r * LD_KH + d] = __float2half_rn(bs[r] * yv);
+      xy[r * LD_KH + d] = __float2half_rn(saturate_f16(bs[r] * yv));
     }
   }
   __syncthreads();
@@ -2213,10 +2227,10 @@ __global__ void __launch_bounds__(CK_THREADS, STATE_MIN_BLOCKS)
       const int kb = warp * STATE_WARP_K_ROWS + b * 8;
       const int kr0 = kb + r_off;
       const int kr2 = kr0 + 2;
-      const __half2 h01 = __floats2half2_rn(h_reg[b][0], h_reg[b][1]);
-      const __half2 h23 = __floats2half2_rn(h_reg[b][2], h_reg[b][3]);
-      const __half2 h45 = __floats2half2_rn(h_reg[b][4], h_reg[b][5]);
-      const __half2 h67 = __floats2half2_rn(h_reg[b][6], h_reg[b][7]);
+      const __half2 h01 = saturate_f16_pair(h_reg[b][0], h_reg[b][1]);
+      const __half2 h23 = saturate_f16_pair(h_reg[b][2], h_reg[b][3]);
+      const __half2 h45 = saturate_f16_pair(h_reg[b][4], h_reg[b][5]);
+      const __half2 h67 = saturate_f16_pair(h_reg[b][6], h_reg[b][7]);
       *reinterpret_cast<__half2 *>(&sm.s_h[kr0][c_b]) = h01;
       *reinterpret_cast<__half2 *>(&sm.s_h[kr2][c_b]) = h23;
       *reinterpret_cast<__half2 *>(&sm.s_h[kr0][c_b + 4]) = h45;
@@ -2248,10 +2262,10 @@ __global__ void __launch_bounds__(CK_THREADS, STATE_MIN_BLOCKS)
       const __half2 u23 = *reinterpret_cast<const __half2 *>(&sm.s_u[sr2][c_b]);
       const __half2 u45 = *reinterpret_cast<const __half2 *>(&sm.s_u[sr0][c_b + 4]);
       const __half2 u67 = *reinterpret_cast<const __half2 *>(&sm.s_u[sr2][c_b + 4]);
-      const __half2 d01 = __floats2half2_rn(__half2float(u01.x) - ws[0], __half2float(u01.y) - ws[1]);
-      const __half2 d23 = __floats2half2_rn(__half2float(u23.x) - ws[2], __half2float(u23.y) - ws[3]);
-      const __half2 d45 = __floats2half2_rn(__half2float(u45.x) - ws[4], __half2float(u45.y) - ws[5]);
-      const __half2 d67 = __floats2half2_rn(__half2float(u67.x) - ws[6], __half2float(u67.y) - ws[7]);
+      const __half2 d01 = saturate_f16_pair(__half2float(u01.x) - ws[0], __half2float(u01.y) - ws[1]);
+      const __half2 d23 = saturate_f16_pair(__half2float(u23.x) - ws[2], __half2float(u23.y) - ws[3]);
+      const __half2 d45 = saturate_f16_pair(__half2float(u45.x) - ws[4], __half2float(u45.y) - ws[5]);
+      const __half2 d67 = saturate_f16_pair(__half2float(u67.x) - ws[6], __half2float(u67.y) - ws[7]);
       *reinterpret_cast<__half2 *>(&sm.s_u[sr0][c_b]) = d01;
       *reinterpret_cast<__half2 *>(&sm.s_u[sr2][c_b]) = d23;
       *reinterpret_cast<__half2 *>(&sm.s_u[sr0][c_b + 4]) = d45;
@@ -2467,8 +2481,8 @@ __global__ void __launch_bounds__(CK_THREADS, OUT_MIN_BLOCKS) kda_chunk_output_k
       const float2 gb = __half22float2(g2[1]);
       uint2 packed;
       __half2 *y2 = reinterpret_cast<__half2 *>(&packed);
-      y2[0] = __floats2half2_rn(o4.x * rstd * w4.x * sigmoid_f(ga.x), o4.y * rstd * w4.y * sigmoid_f(ga.y));
-      y2[1] = __floats2half2_rn(o4.z * rstd * w4.z * sigmoid_f(gb.x), o4.w * rstd * w4.w * sigmoid_f(gb.y));
+      y2[0] = saturate_f16_pair(o4.x * rstd * w4.x * sigmoid_f(ga.x), o4.y * rstd * w4.y * sigmoid_f(ga.y));
+      y2[1] = saturate_f16_pair(o4.z * rstd * w4.z * sigmoid_f(gb.x), o4.w * rstd * w4.w * sigmoid_f(gb.y));
       *reinterpret_cast<uint2 *>(a.out + base) = packed;
     }
     if (half == 0) {

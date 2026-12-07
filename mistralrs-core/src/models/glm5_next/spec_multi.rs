@@ -1384,6 +1384,7 @@ impl MultiVerifyGraph {
 pub(super) struct MultiVerifyCache<B, G> {
     warm: VecDeque<MultiVerifyKey<B>>,
     graphs: VecDeque<(MultiVerifyKey<B>, G)>,
+    cooldown: super::spec::GraphCaptureCooldown,
 }
 
 impl<B, G> Default for MultiVerifyCache<B, G> {
@@ -1391,6 +1392,7 @@ impl<B, G> Default for MultiVerifyCache<B, G> {
         Self {
             warm: VecDeque::new(),
             graphs: VecDeque::new(),
+            cooldown: super::spec::GraphCaptureCooldown::default(),
         }
     }
 }
@@ -1422,6 +1424,20 @@ impl<B: Copy + Eq, G: Clone> MultiVerifyCache<B, G> {
             self.graphs.pop_front();
         }
         self.graphs.push_back((key, graph));
+        self.cooldown.reset();
+    }
+
+    fn note_capture_oom(&mut self) {
+        self.warm.clear();
+        self.cooldown.note_oom();
+    }
+
+    fn tick_cooldown(&mut self) -> bool {
+        self.cooldown.tick()
+    }
+
+    fn reset_cooldown(&mut self) {
+        self.cooldown.reset();
     }
 
     fn take_evicted_for_capture(&mut self, key: &MultiVerifyKey<B>) -> Vec<G> {
@@ -2112,6 +2128,24 @@ impl Glm5NextModel {
             return Ok((state.output.clone(), state.taps.clone()));
         }
 
+        let cooling = self
+            .multi_verify_graphs
+            .lock()
+            .map_err(|_| {
+                candle_core::Error::Msg("the GLM5 multi-verify graph map is poisoned".into())
+            })?
+            .tick_cooldown();
+        if cooling {
+            return self.run_multi_verify_mode(
+                self.multi_verify_in(&input),
+                slices,
+                caches,
+                taps_of,
+                mode,
+                total_rows,
+            );
+        }
+
         evict_all_tree_verify_graphs(self.device());
         self.clear_ragged_decode_graphs();
         let mut cleared_single = false;
@@ -2188,6 +2222,9 @@ impl Glm5NextModel {
                     vg.clear();
                 }
                 self.clear_multi_verify_graphs();
+                if let Ok(mut guard) = self.multi_verify_graphs.lock() {
+                    guard.note_capture_oom();
+                }
                 crate::utils::cuda_oom_ctx::trim_cuda_mempool(self.device(), 0);
                 for (cache, vg) in caches.iter_mut().zip(verify_graphs.iter_mut()) {
                     self.sync_verify_past(cache, vg)?;
@@ -2348,6 +2385,17 @@ impl Glm5NextModel {
         verify_graphs.sparse_graphs[rows] = None;
         verify_graphs.graphs[rows] = None;
         verify_graphs.tree = None;
+        if verify_graphs.cooldown.tick() {
+            let (streams, taps) = self.run_multi_verify_streams(
+                self.multi_verify_in(&input_t),
+                &single_slice,
+                &mut [cache],
+                taps_of,
+                rows,
+            )?;
+            verify_graphs.taps = taps.clone();
+            return Ok((self.sparse_topk_from_streams(&streams)?, taps));
+        }
         if verify_graphs.sparse_warm[rows] != Some(key) {
             verify_graphs.sparse_warm[rows] = Some(key);
             let _htod = self
@@ -2381,6 +2429,7 @@ impl Glm5NextModel {
                 let res = (output.clone(), taps.clone());
                 verify_graphs.taps = taps.clone();
                 verify_graphs.sparse_graphs[rows] = Some(captured);
+                verify_graphs.cooldown.reset();
                 Ok(res)
             }
             Err(err)
@@ -2390,6 +2439,7 @@ impl Glm5NextModel {
                     let _ = cuda.cuda_stream().context().check_err();
                 }
                 verify_graphs.clear();
+                verify_graphs.cooldown.note_oom();
                 self.clear_multi_verify_graphs();
                 crate::utils::cuda_oom_ctx::trim_cuda_mempool(self.device(), 0);
                 self.sync_verify_past(cache, verify_graphs)?;
@@ -2486,6 +2536,18 @@ impl Glm5NextModel {
             evict_all_batched_drafter_graphs(self.device());
             self.clear_multi_verify_graphs_only();
             crate::utils::cuda_oom_ctx::trim_cuda_mempool(self.device(), 0);
+        }
+    }
+
+    pub fn reset_graph_capture_cooldown(&self) {
+        #[cfg(feature = "v100")]
+        {
+            if let Ok(mut guard) = self.multi_verify_graphs.lock() {
+                guard.reset_cooldown();
+            }
+            if let Ok(mut guard) = self.ragged_graphs.lock() {
+                guard.cooldown.reset();
+            }
         }
     }
 
@@ -2914,6 +2976,10 @@ impl Glm5NextModel {
             return Ok((out, taps));
         }
 
+        if verify_graphs.cooldown.tick() {
+            return self.forward_stage_tree_verify(input, cache, plan, taps_of, head);
+        }
+
         let (warmed, mask_u8, fork_i32) = {
             let tree = verify_graphs
                 .tree
@@ -2980,6 +3046,7 @@ impl Glm5NextModel {
                 let out = slice_tree_stage_out(&captured.output, rows)?;
                 let taps = slice_tree_taps(&captured.taps, rows)?;
                 verify_graphs.taps = taps.clone();
+                verify_graphs.cooldown.reset();
                 let graph_arc = Arc::new(TreeVerifyGraph {
                     state: Mutex::new(captured),
                 });
@@ -3000,6 +3067,7 @@ impl Glm5NextModel {
                     let _ = cuda.cuda_stream().context().check_err();
                 }
                 verify_graphs.clear();
+                verify_graphs.cooldown.note_oom();
                 self.clear_multi_verify_graphs();
                 crate::utils::cuda_oom_ctx::trim_cuda_mempool(self.device(), 0);
                 self.sync_verify_past(cache, verify_graphs)?;
@@ -3645,6 +3713,7 @@ enum BatchedStage {
     #[default]
     Cold,
     Warm,
+    Cooldown(super::spec::GraphCaptureCooldown),
     Captured(BatchedCaptured),
 }
 
@@ -4290,6 +4359,16 @@ where
             *stage = BatchedStage::Warm;
             Ok(())
         }
+        BatchedStage::Cooldown(cooldown) => {
+            if cooldown.tick() {
+                body()
+            } else {
+                let _htod = device.as_cuda_device()?.enable_cuda_graph_htod_cache();
+                body()?;
+                *stage = BatchedStage::Warm;
+                Ok(())
+            }
+        }
         BatchedStage::Warm => {
             crate::utils::cuda_oom_ctx::trim_cuda_mempool(device, 0);
             let capture_res: Result<CudaGraphHandle> = (|| {
@@ -4338,11 +4417,13 @@ where
                     if let Ok(cuda) = device.as_cuda_device() {
                         let _ = cuda.cuda_stream().context().check_err();
                     }
+                    let mut cooldown = super::spec::GraphCaptureCooldown::default();
+                    cooldown.note_oom();
+                    *stage = BatchedStage::Cooldown(cooldown);
                     crate::utils::cuda_oom_ctx::trim_cuda_mempool(device, 0);
                     tracing::warn!(
                         "GLM5 batched multi-drafter CUDA graph capture skipped under memory pressure ({err}); running eagerly"
                     );
-                    let _htod = device.as_cuda_device()?.enable_cuda_graph_htod_cache();
                     body()
                 }
                 Err(err) => Err(err),
@@ -6035,5 +6116,16 @@ mod tests {
             )
             .is_err());
         Ok(())
+    }
+
+    #[test]
+    fn capture_oom_cooldown_blocks_immediate_retry_and_expires() {
+        let mut cache: MultiVerifyCache<u8, usize> = MultiVerifyCache::default();
+        assert!(!cache.tick_cooldown());
+        cache.note_capture_oom();
+        for _ in 0..crate::models::glm5_next::spec::GRAPH_CAPTURE_OOM_COOLDOWN_STEPS {
+            assert!(cache.tick_cooldown());
+        }
+        assert!(!cache.tick_cooldown());
     }
 }

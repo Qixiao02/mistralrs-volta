@@ -478,21 +478,31 @@ impl CudaTopKBatchSubmission {
     pub(crate) fn complete(mut self) -> Result<Vec<u32>> {
         let submission = self
             .submission
-            .as_ref()
+            .take()
             .expect("CUDA top-k submission was already completed");
         submission.wait()?;
         let token_ids = {
             let mut cache = self.cache.lock().unwrap();
-            crate::ops::cuda_topk_sampling_submission_complete(
+            let raw = crate::ops::cuda_topk_sampling_submission_complete_raw(
                 cache
                     .as_mut()
                     .expect("CUDA top-k workspace exists while its submission is active"),
-                submission,
-            )?
-            .token_ids()
-            .to_vec()
+                &submission,
+            )?;
+            let ids = raw.token_ids().to_vec();
+            let invalid_rows: Vec<usize> = ids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &id)| (id == crate::ops::CUDA_TOP1_INVALID_TOKEN).then_some(i))
+                .collect();
+            if !invalid_rows.is_empty() {
+                candle_core::bail!(
+                    "invalid CUDA top-k sampling output at rows {invalid_rows:?} of {}",
+                    ids.len()
+                );
+            }
+            ids
         };
-        self.submission = None;
         Ok(token_ids)
     }
 }
