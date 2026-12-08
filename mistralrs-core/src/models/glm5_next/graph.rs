@@ -80,7 +80,7 @@ enum RaggedCaptureOut {
 pub(super) struct Glm5NextRaggedDecodeGraphs {
     warm: VecDeque<RaggedGraphKey>,
     graphs: VecDeque<(RaggedGraphKey, Arc<RaggedDecodeGraph>)>,
-    cooldown: super::spec::GraphCaptureCooldown,
+    pub(super) cooldown: super::spec::GraphCaptureCooldown,
 }
 
 impl Glm5NextRaggedDecodeGraphs {
@@ -170,7 +170,7 @@ pub struct Glm5NextDecodeGraphs {
     past: Option<Tensor>,
     warm: Option<GraphKey>,
     graph: Option<Arc<DecodeGraph>>,
-    cooldown: super::spec::GraphCaptureCooldown,
+    pub(super) cooldown: super::spec::GraphCaptureCooldown,
 }
 
 impl std::fmt::Debug for Glm5NextDecodeGraphs {
