@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="res/volta/hero-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="res/volta/hero-light.svg">
-  <img alt="mistralrs-volta v0.1.6" src="res/volta/hero-dark.svg" width="100%">
+  <img alt="mistralrs-volta v0.1.7" src="res/volta/hero-dark.svg" width="100%">
 </picture>
 
 <br/>
@@ -37,7 +37,7 @@
 > 运行环境：Linux x86_64（`glibc >= 2.35`，AVX2）、2× / 4× / 8× Tesla V100-32GB、NVIDIA 驱动 `>= 525`。
 
 ```bash
-VER=0.1.6
+VER=0.1.7
 BASE="https://github.com/Qixiao02/mistralrs-volta/releases/download/v${VER}"
 # 国内网络可改用镜像加速：
 # BASE="https://gh-proxy.com/${BASE}"
@@ -49,7 +49,7 @@ tar -xzf "mistralrs-v100-${VER}-linux-x86_64.tar.gz" && cd "mistralrs-v100-${VER
 ./check-env.sh
 ```
 
-> 宿主机若缺少 CUDA 12.x / NCCL 2.x 运行库，可复用 [`v0.1.5` 的 `mistralrs-v100-0.1.5-cuda12-libs.tar.gz`](https://github.com/Qixiao02/mistralrs-volta/releases/tag/v0.1.5) 解压覆盖到 `mistralrs-v100-0.1.6/`（`tar -xzf mistralrs-v100-0.1.5-cuda12-libs.tar.gz --strip-components=1 -C mistralrs-v100-0.1.6`，不改动系统库）。
+> 宿主机若缺少 CUDA 12.x / NCCL 2.x 运行库，可复用 [`v0.1.5` 的 `mistralrs-v100-0.1.5-cuda12-libs.tar.gz`](https://github.com/Qixiao02/mistralrs-volta/releases/tag/v0.1.5) 解压覆盖到 `mistralrs-v100-0.1.7/`（`tar -xzf mistralrs-v100-0.1.5-cuda12-libs.tar.gz --strip-components=1 -C mistralrs-v100-0.1.7`，不改动系统库）。
 
 <details>
 <summary>从源码编译（需要 CUDA 12.x + NCCL + Rust stable）</summary>

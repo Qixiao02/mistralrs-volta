@@ -10,7 +10,7 @@
 
 <text x="48" y="86" font-size="48" font-weight="800" fill="#0F172A" letter-spacing="-1.4">mistralrs-volta</text>
 <rect x="404" y="56" width="84" height="28" rx="14" fill="#DCFCE7" stroke="#16A34A"/>
-<text x="446" y="75" font-size="13.5" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">v0.1.6</text>
+<text x="446" y="75" font-size="13.5" font-weight="700" fill="#15803D" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">v0.1.7</text>
 
 <text x="48" y="124" font-size="18.5" font-weight="600" fill="#334155">专为 NVIDIA Tesla V100 (SM70) 打造的超长上下文推理引擎</text>
 <text x="48" y="156" font-size="14" fill="#64748B">原生 NVFP4 / 块级 FP8 · SM70 DFlash2 投机 · T&gt;0 GPU 异步链 · 2/4/8 卡统一 · 0 DMAR</text>

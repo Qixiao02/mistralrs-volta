@@ -2,6 +2,22 @@
 
 发布标签按语义化版本 `v0.x.y` 维护；底层 Rust CLI crate 沿用上游 `0.9.4`。
 
+## v0.1.7 (2026-12-08)
+
+### 问题修复
+- **彻底修复 GLM-5.3 长上下文 `invalid CUDA top-k sampling output` 触发 PP2 整组 `exit 70`（[#2](https://github.com/Qixiao02/mistralrs-volta/issues/2)）**：
+  - 修复 `glm5_moe_prefill.cu` 与 `glm5_dense.cu` 中 SwiGLU gate 单侧钳位及 F16 预舍入导致的 `silu_f(-Inf) = NaN`（改为 F32 双侧安全截断，并在 `silu_f` 增加 `<= -80.0f` 零保护），为 `glm5_moe_prefill.cu`、`glm5_dense.cu`、`glm5_embed.cu` 与 `glm5_kda.cu` 补齐 `FP16_FINITE_MAX`（`65504.0f`）有限饱和；
+  - 修复 `sort.cu`（`sample_ranked_topk_kernel`）中 `top_p` 循环漏判 `rank > 0` 及 `min_p` 在 FMA 误差下误过滤 `rank == 0` 的边界问题；
+  - 新增 `cuda_topk_sampling_submission_complete_raw`（`ops.rs`），`Glm5NextRunner::sample_microbatch_out` 遇到非法输出时仅拷贝异常行回 CPU F32 打印 `glm5_sampling` 诊断并执行跨 TP rank 确定性恢复（全 `NaN`/`-Inf` 时返回该序列 EOS 结束单条请求），Stage 1 照常完成 `exchange_tokens` 不再拖垮整组。
+- **修复 GLM-5.3 250K+ 上下文 `GPU0` 单独涨满与掉速至 `6–8 tok/s` 不恢复（[#1](https://github.com/Qixiao02/mistralrs-volta/issues/1)）**：
+  - 为 GLM-5.3 全套 5 条 CUDA Graph 捕获路径（`MultiVerifyCache`、`Glm5NextVerifyGraphs` verify/sparse/tree、`Glm5NextDecodeGraphs`、`Glm5NextRaggedDecodeGraphs`、`BatchedStage`）增加 `GRAPH_CAPTURE_OOM_COOLDOWN_STEPS = 64` 捕获 OOM 冷却退避，消除两步一抖的 `sync -> capture -> OOM -> teardown` 死循环；
+  - 槽位停入 `pool` 时清除 `cache_graphs`，空载且可用显存低于 `4 GiB` 时先清闲置共享图使 `live_cuda_graph_count` 归零再 `trim_cuda_mempool(..., 0)`；
+  - 实现 `Glm5NextHfPipeline` 的 `MetadataMixin::reclaim_cuda_graph_memory`，并将 `snapshot.graph_pool` 纳入 `probe_cluster_vram_health`。
+
+### 新增功能与文档改进
+- 新增服务端全局环境变量 `MISTRALRS_TRUNCATE_SEQUENCE=1`（支持 `1/true/yes/on`），为 `/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/messages` 与 `/v1/responses` 提供未传 `truncate_sequence` 时的默认截断（客户端显式传参仍优先）。
+- 将 `README.md` 与 `docs/BENCHMARKS.md` 中全部实测/规格 Markdown 表格升级为自适应亮/暗色 Data-Line SVG 图表，同步更新英雄页、首页与基准页展示。
+
 ## v0.1.6 (2026-12-04)
 
 ### 优化内容
